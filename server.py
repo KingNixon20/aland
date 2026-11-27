@@ -45,6 +45,7 @@ from urllib import error as urlerror, parse as urlparse, request as urlrequest
 from urllib.parse import quote, urlsplit
 
 import chess_service
+import peer_agent
 import reddit_service
 import web_tools_service
 
@@ -2780,6 +2781,7 @@ def reset_user_account(user_id):
     user_heartbeat_log_file(user_id).unlink(missing_ok=True)
     user_heartbeat_state_file(user_id).unlink(missing_ok=True)
     write_user_heartbeat_state(user_id, {})
+    (user_dir(user_id) / peer_agent.PEER_FILE).unlink(missing_ok=True)
     reset_user_code_workspace(user_id)
     return {"ok": True, "userId": user_id, "room": _load_starter_room()}
 
@@ -3280,6 +3282,7 @@ def complete_onboarding(user_id, body):
     if isinstance(provider, dict) and (str(provider.get("baseUrl") or "").strip() or str(provider.get("model") or "").strip()):
         cfg = resolve_provider_config(provider, read_user_provider_config(user_id))
         write_user_provider_config(user_id, cfg)
+        wake_peer_agent(user_id)
 
     now = _utc_now()
     conn = _auth_connection()
@@ -3912,6 +3915,28 @@ def extract_provider_text(cfg, data):
     return (data.get("choices") or [{}])[0].get("message", {}).get("content", "") or ""
 
 
+def call_provider_text(cfg, system, user, max_tokens=None, model_override=None, timeout=90):
+    """Synchronous provider call used by server-side background agents.
+
+    Unlike Handler._chat this never touches the HTTP response cycle. It raises
+    RuntimeError with a readable message so callers can log and retry.
+    """
+    url, headers, payload = build_provider_request(cfg, system, user, max_tokens, model_override)
+    request = urlrequest.Request(url, data=json.dumps(payload).encode(), headers=headers, method="POST")
+    try:
+        with urlrequest.urlopen(request, timeout=timeout) as response:
+            data = json.load(response)
+    except urlerror.HTTPError as error:
+        failure = provider_error_details(error)
+        raise RuntimeError(failure.get("message") or "provider returned %s" % failure.get("status"))
+    except (urlerror.URLError, OSError, json.JSONDecodeError) as error:
+        raise RuntimeError("could not reach the provider: %s" % error)
+    text = extract_provider_text(cfg, data)
+    if not isinstance(text, str):
+        raise RuntimeError("provider returned an unexpected response")
+    return text
+
+
 class PageTextParser(HTMLParser):
     """Extracts a title and visible text from a public HTML page."""
 
@@ -4123,6 +4148,161 @@ def proxy_public_image(url):
     image = download_public_image(url)
     payload = image["dataUrl"].split(",", 1)[-1]
     return base64.b64decode(payload), image["mime"]
+
+
+# ---- Resident peer agent -------------------------------------------------
+# A second, slower AI that lives in the same per-user world. It keeps its own
+# name, memories, and conversation log, can only search the web, and reaches
+# out to the ALander through the phone Messages thread. It never takes room,
+# phone, email, code, or MCP actions. The human cannot chat with it.
+
+PEER_AGENT_POLL_SEC = 30
+_peer_agent_thread = None
+
+
+def user_peer_profile(user_id):
+    return peer_agent.load_profile(user_dir(user_id))
+
+
+def peer_agent_payload(user_id):
+    profile = user_peer_profile(user_id)
+    return {
+        "ok": True,
+        "peer": peer_agent.public_profile(profile),
+        "thread": peer_agent.thread_from_profile(profile),
+    }
+
+
+def read_user_state_for_client(user_id):
+    """Returns state with the server-authoritative peer thread merged in.
+
+    The peer profile is the source of truth, so a stale client copy can never
+    erase or duplicate the peer conversation.
+    """
+    state = read_user_state(user_id)
+    if isinstance(state, dict):
+        peer_agent.merge_thread_into_state(state, user_peer_profile(user_id))
+    return state
+
+
+def peer_agent_due(user_id, now=None):
+    profile = user_peer_profile(user_id)
+    if not profile["config"]["enabled"]:
+        return False
+    current = now or datetime.now(timezone.utc)
+    next_at = peer_agent.parse_time(profile.get("nextBeatAt"))
+    return next_at is None or next_at <= current
+
+
+def peer_agent_web_search(user_id, query):
+    """The peer's only tool: keyless web search through the existing service."""
+    clean = " ".join(str(query or "").split())[:200]
+    if not clean:
+        return []
+    web_tools_service.configure(DATA)
+    try:
+        result = web_tools_service.free_web_search(clean, 5, None, user_id)
+    except Exception:
+        return []
+    rows = result.get("results") if isinstance(result, dict) else None
+    return rows if isinstance(rows, list) else []
+
+
+def run_peer_agent_beat(user_id, force=False):
+    """Runs one peer heartbeat and mirrors its thread into the user's state.
+
+    Returns a small status dict. Provider or search failures are recorded on
+    the peer profile and retried later; they never raise out of the loop.
+    """
+    cfg = read_user_provider_config(user_id)
+    configured = bool(cfg and cfg.get("baseUrl") and cfg.get("model")
+                      and (cfg.get("apiKey") or not config_requires_key(cfg)))
+    directory = user_dir(user_id)
+
+    def chat(system, user, max_tokens=None):
+        model_override = str((runtime.load().get("config") or {}).get("model") or "").strip() or None
+        return call_provider_text(cfg, system, user, max_tokens, model_override)
+
+    runtime = peer_agent.PeerAgent(
+        directory,
+        chat=chat,
+        search=lambda query: peer_agent_web_search(user_id, query),
+        logger=lambda message: print("peer-agent %s: %s" % (user_id, message)),
+    )
+    if not configured:
+        profile = runtime.load()
+        runtime.retry_later(profile, "provider not configured")
+        return {"ok": False, "reason": "provider", "acted": False}
+
+    try:
+        result = runtime.run_beat(read_user_state(user_id) or {}, force=force)
+    except Exception as error:
+        traceback.print_exc()
+        try:
+            runtime.retry_later(runtime.load(), str(error))
+        except Exception:
+            traceback.print_exc()
+        return {"ok": False, "reason": "error", "error": str(error), "acted": False}
+
+    profile = runtime.load()
+    try:
+        with lock:
+            state = read_user_state(user_id)
+            if isinstance(state, dict) and isinstance(state.get("agent"), dict):
+                if peer_agent.merge_thread_into_state(state, profile):
+                    write_user_state(user_id, state)
+    except Exception:
+        traceback.print_exc()
+    return result
+
+
+def wake_peer_agent(user_id):
+    """Lets the resident peer take its first/next beat soon after setup.
+
+    This only changes the heartbeat timestamp; it cannot make the peer skip
+    its own decision about whether to say anything.
+    """
+    try:
+        profile = user_peer_profile(user_id)
+        profile["nextBeatAt"] = peer_agent.utc_now()
+        profile["lastError"] = ""
+        peer_agent.save_profile(user_dir(user_id), profile)
+    except Exception:
+        traceback.print_exc()
+
+
+def list_user_ids():
+    conn = _auth_connection()
+    try:
+        return [row["id"] for row in conn.execute("SELECT id FROM users ORDER BY created_at").fetchall()]
+    finally:
+        conn.close()
+
+
+def _peer_agent_loop():
+    while True:
+        try:
+            for user_id in list_user_ids():
+                try:
+                    if peer_agent_due(user_id):
+                        run_peer_agent_beat(user_id)
+                except Exception:
+                    traceback.print_exc()
+        except Exception:
+            traceback.print_exc()
+        time.sleep(PEER_AGENT_POLL_SEC)
+
+
+def start_peer_agent_loop():
+    """Starts the single background heartbeat thread (idempotent)."""
+    global _peer_agent_thread
+    if _peer_agent_thread is not None and _peer_agent_thread.is_alive():
+        return _peer_agent_thread
+    _peer_agent_thread = threading.Thread(
+        target=_peer_agent_loop, name="peer-agent-heartbeat", daemon=True,
+    )
+    _peer_agent_thread.start()
+    return _peer_agent_thread
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -4343,7 +4523,10 @@ class Handler(BaseHTTPRequestHandler):
         # ---- Per-user state ----
         if path == "/api/state":
             if method == "GET":
-                return self._json(200, {"state": read_user_state(user_id), "userId": user_id})
+                return self._json(200, {
+                    "state": read_user_state_for_client(user_id),
+                    "userId": user_id,
+                })
             if method == "PUT":
                 state = self._body_json()
                 if not isinstance(state, dict) or not isinstance(state.get("agent"), dict):
@@ -4358,6 +4541,25 @@ class Handler(BaseHTTPRequestHandler):
                 with lock:
                     reset_user_account(user_id)
                 return self._json(200, {"ok": True})
+        elif path == "/api/peer-agent":
+            # Read-only status/config for the resident peer. It has no chat
+            # composer: the human observes the thread but never talks to it.
+            if method == "GET":
+                return self._json(200, peer_agent_payload(user_id))
+            if method == "POST":
+                body = self._body_json()
+                if not isinstance(body, dict):
+                    raise ValueError("peer config must be an object")
+                profile = user_peer_profile(user_id)
+                merged = dict(profile.get("config") or {})
+                merged.update({key: body[key] for key in ("enabled", "intervalSec", "interval_sec", "maxTokens", "max_tokens", "model") if key in body})
+                was_enabled = bool(profile["config"]["enabled"])
+                profile["config"] = peer_agent.normalize_config(merged)
+                if profile["config"]["enabled"] and not was_enabled:
+                    profile["nextBeatAt"] = peer_agent.utc_now()
+                peer_agent.save_profile(user_dir(user_id), profile)
+                return self._json(200, peer_agent_payload(user_id))
+            return self._err(405, "method not allowed")
         elif path == "/api/chats":
             channel = (q("channel") or "HOME_CHAT").upper()
             thread_id = q("threadId", "thread_id") or None
@@ -4642,6 +4844,7 @@ class Handler(BaseHTTPRequestHandler):
                 with lock:
                     cfg = resolve_provider_config(body, read_user_provider_config(user_id))
                     write_user_provider_config(user_id, cfg)
+                wake_peer_agent(user_id)
                 return self._json(200, {"ok": True, "provider": cfg["provider"], "protocol": cfg["protocol"]})
             if method == "DELETE":
                 with lock:
@@ -4952,6 +5155,7 @@ def main():
     DATA.mkdir(parents=True, exist_ok=True)
     web_tools_service.configure(DATA)
     init_db()
+    start_peer_agent_loop()
     LOOPBACK_ONLY = args.host in LOOPBACK
     if not LOOPBACK_ONLY and not PASSWORD and not args.insecure:
         sys.exit("Refusing to listen on %s without ALAND_PASSWORD set. Set it, or pass --insecure." % args.host)

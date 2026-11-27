@@ -713,10 +713,14 @@
       }
       rows.push(phoneThreadMessageMarkup(message));
     }
-    const roleLabel = CONTACT_ROLE_LABELS[thread.contactRole] || "Contact";
+    const roleLabel = thread.id === "peer-agent"
+      ? "Resident AI · own heartbeat"
+      : (CONTACT_ROLE_LABELS[thread.contactRole] || "Contact");
     const foot = thread.id === "user-thread"
       ? "Read-only mirror of our Home Visit conversation."
-      : (rows.length ? `Stored on my phone · ${roleLabel}` : "This thread is ready.");
+      : thread.id === "peer-agent"
+        ? "A separate AI on its own slow rhythm · read-only"
+        : (rows.length ? `Stored on my phone · ${roleLabel}` : "This thread is ready.");
     const empty = `<div class="phone-thread-empty">
       ${lucide("message-circle")}
       <strong>No messages in this thread yet</strong>
