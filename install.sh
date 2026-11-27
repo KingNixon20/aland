@@ -224,8 +224,8 @@ apt-get update $APT_OPTS >/dev/null || fail "apt-get update failed"
 info "apt-get full-upgrade (fixes any bootstrap/current library mismatches)"
 apt-get full-upgrade $APT_OPTS >/dev/null || fail "apt-get full-upgrade failed"
 
-info "apt-get install curl jq"
-apt-get install $APT_OPTS curl jq >/dev/null || fail "apt-get install curl/jq failed"
+info "apt-get install curl jq python"
+apt-get install $APT_OPTS curl jq python >/dev/null || fail "apt-get install curl/jq/python failed"
 ok "base tools installed"
 
 # --- glibc-runner + patchelf-glibc ---
@@ -343,6 +343,64 @@ fi
 
 fi  # end heavy first-time install (skipped on a refresh)
 
+# --- Coding sandbox ---
+# The agent may edit files in exactly one directory, and never Claude Code's
+# own files (settings, hooks, sessions, binaries and version downloads).
+# The sandbox is enforced twice:
+#   * permissions.deny rules make self-owned paths read-only even in
+#     bypassPermissions mode.
+#   * a PreToolUse hook re-checks every Edit/Write/MultiEdit/NotebookEdit and
+#     Bash call, resolving symlinks and rejecting anything outside the root.
+# Override the directory with CC_SANDBOX_DIR=/path bash install.sh
+SCRIPT_PATH="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)/$(basename "${BASH_SOURCE[0]}")"
+DEFAULT_CC_SANDBOX="$HOME/ALand-workspace"
+for candidate in "$HOME/ALands-code" "$HOME/ALand-code"; do
+  [ -d "$candidate" ] && DEFAULT_CC_SANDBOX="$candidate"
+done
+CC_SANDBOX_DIR="${CC_SANDBOX_DIR:-$DEFAULT_CC_SANDBOX}"
+case "$CC_SANDBOX_DIR" in
+  /*) ;;
+  *) CC_SANDBOX_DIR="$HOME/$CC_SANDBOX_DIR" ;;
+esac
+mkdir -p "$CC_SANDBOX_DIR" || fail "could not create sandbox directory: $CC_SANDBOX_DIR"
+CC_SANDBOX_DIR="$(cd "$CC_SANDBOX_DIR" && pwd -P)" || fail "could not resolve sandbox directory"
+case "$CC_SANDBOX_DIR" in
+  "$HOME"/*) ;;
+  *) fail "CC_SANDBOX_DIR must be inside $HOME (got: $CC_SANDBOX_DIR)" ;;
+esac
+[ "$CC_SANDBOX_DIR" != "$HOME" ] || fail "refusing to use the whole home directory as the coding sandbox"
+ok "coding sandbox: $CC_SANDBOX_DIR"
+
+GUARD_DIR="$HOME/.claude/hooks"
+GUARD="$GUARD_DIR/guard-edits.py"
+GUARD_CONF="$GUARD_DIR/guard.conf"
+mkdir -p "$GUARD_DIR"
+PYTHON_BIN="$(command -v python3 2>/dev/null || true)"
+if [ -z "$PYTHON_BIN" ] && [ ! -x "$PREFIX/bin/python3" ]; then
+  info "apt-get install python (required for the coding-sandbox hook)"
+  apt-get install $APT_OPTS python >/dev/null || fail "apt-get install python failed"
+fi
+[ -n "$PYTHON_BIN" ] || PYTHON_BIN="$PREFIX/bin/python3"
+[ -x "$PYTHON_BIN" ] || fail "python3 is required for the coding-sandbox hook"
+GUARD_SRC="$(dirname "$SCRIPT_PATH")/guard-edits.py"
+if [ -f "$GUARD_SRC" ]; then
+  cp "$GUARD_SRC" "$GUARD"
+else
+  info "downloading the coding-sandbox guard"
+  curl -fsSL --max-time 30 "https://raw.githubusercontent.com/KingNixon20/aland/main/guard-edits.py" -o "$GUARD" \
+    || fail "could not install guard-edits.py (keep it next to install.sh)"
+fi
+chmod +x "$GUARD"
+"$PYTHON_BIN" -m py_compile "$GUARD" 2>/dev/null || fail "guard-edits.py failed to compile"
+jq -n --arg root "$CC_SANDBOX_DIR" --arg guard "$GUARD" --arg guard_src "$GUARD_SRC" --arg install "$SCRIPT_PATH" \
+  --arg migrate "$HOME/migrate.sh" --arg migrate2 "$(dirname "$SCRIPT_PATH")/migrate.sh" \
+  --arg pinned "$HOME/install-pinned.sh" --arg pinned2 "$(dirname "$SCRIPT_PATH")/install-pinned.sh" \
+  '{sandbox_root: $root, additional_write_roots: [],
+    extra_protected: ([$guard, $guard_src, $install, $migrate, $migrate2, $pinned, $pinned2] | map(select(. != "")))}' > "$GUARD_CONF" \
+  || fail "could not write $GUARD_CONF"
+chmod 600 "$GUARD_CONF" 2>/dev/null || true
+ok "coding-sandbox guard installed"
+
 # --- ~/.claude/settings.json ---
 # autoUpdates:false disables claude's in-process updater; the wrapper handles
 # updates instead. No env.LD_PRELOAD: a bionic preload set here leaks into the
@@ -353,26 +411,62 @@ fi  # end heavy first-time install (skipped on a refresh)
 # termux-exec, so a directly-run "#!/usr/bin/env ..." script cannot find its
 # interpreter (Android has no /usr/bin/env). Grep correctness wins; the common
 # cases (bash/python/node FILE, and tools called by name) still work.
+#
+# The sandbox keys merge into existing settings and are safe to re-run:
+# existing allow rules, permissions, and unrelated hooks are preserved.
 SF="$HOME/.claude/settings.json"
-if [ -e "$SF" ]; then
-  TMP="$(mktemp "${TMPDIR:-$PREFIX/tmp}/cc-settings.XXXXXX")"
-  if jq 'del(.env.LD_PRELOAD) | .autoUpdates=false | if (.env // {}) == {} then del(.env) else . end' "$SF" > "$TMP" 2>/dev/null; then
-    cat "$TMP" > "$SF"     # write THROUGH a possible symlink rather than replacing it
-    rm -f "$TMP"
-    ok "settings.json updated (existing keys preserved; stale LD_PRELOAD removed)"
-  else
-    rm -f "$TMP"
-    warn "settings.json is not valid JSON; leaving it untouched."
-    warn "Set  \"autoUpdates\": false  by hand and remove any env.LD_PRELOAD."
-  fi
-else
-  cat > "$SF" <<'EOF'
-{
-  "autoUpdates": false
-}
-EOF
-  ok "settings.json written"
+TMP="$(mktemp "${TMPDIR:-$PREFIX/tmp}/cc-settings.XXXXXX")"
+GUARD_CMD="$PYTHON_BIN '$GUARD'"
+if [ -e "$SF" ] && ! jq empty "$SF" >/dev/null 2>&1; then
+  rm -f "$TMP"
+  fail "settings.json is not valid JSON; fix it and re-run install.sh so the coding sandbox can be enabled"
 fi
+if [ ! -e "$SF" ]; then
+  printf '%s\n' '{}' > "$SF"
+fi
+if jq --arg prefix "$PREFIX" --arg root "$CC_SANDBOX_DIR" --arg install "$SCRIPT_PATH" \
+  --arg guard_cmd "$GUARD_CMD" '
+  .autoUpdates = false
+  | (if (.env | type) == "object" then del(.env.LD_PRELOAD) else . end)
+  | (if (.env | type) == "object" and ((.env | length) == 0) then del(.env) else . end)
+  | (if (.permissions | type) == "object" then . else .permissions = {} end)
+  | .permissions.blockWritesOutsideWorkingDirectories = true
+  | .permissions.deny = (
+      (((if (.permissions.deny | type) == "array" then .permissions.deny else [] end)
+         | map(select(type == "string")))
+       + [
+           "Edit(~/.claude/**)",
+           "Edit(~/.claude.json)",
+           "Edit(~/.local/share/claude/**)",
+           "Edit(~/.local/bin/claude)",
+           ("Edit(" + ("//" + ($prefix | ltrimstr("/"))) + "/bin/claude)"),
+           ("Edit(" + ("//" + ($prefix | ltrimstr("/"))) + "/lib/node_modules/@anthropic-ai/claude-code/**)"),
+           ("Edit(" + ("//" + ($root | ltrimstr("/"))) + "/.claude/**)"),
+           ("Edit(" + ("//" + ($root | ltrimstr("/"))) + "/**/.claude/**)"),
+           ("Edit(" + ("//" + ($root | ltrimstr("/"))) + "/.mcp.json)"),
+           ("Edit(" + ("//" + ($root | ltrimstr("/"))) + "/.claude.json)")
+         ]
+       + (if $install != "" then [("Edit(" + ("//" + ($install | ltrimstr("/"))) + ")")] else [] end)
+      ) | unique
+    )
+  | (if (.hooks | type) == "object" then . else .hooks = {} end)
+  | .hooks.PreToolUse = (
+      ((if (.hooks.PreToolUse | type) == "array" then .hooks.PreToolUse else [] end)
+        | map(select(((.hooks // []) | map(.command // "") | index($guard_cmd)) == null)))
+      + [{
+          "matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash",
+          "hooks": [{"type": "command", "command": $guard_cmd, "timeout": 30}]
+        }]
+    )
+' "$SF" > "$TMP" 2>/dev/null; then
+  cat "$TMP" > "$SF"     # write THROUGH a possible symlink rather than replacing it
+  rm -f "$TMP"
+  ok "settings.json updated (sandbox + guard enabled; existing keys preserved)"
+else
+  rm -f "$TMP"
+  fail "could not update settings.json with the coding sandbox"
+fi
+
 
 # --- Wrapper at $PREFIX/bin/claude ---
 # Once per 24h on launch, checks npm for a newer version. If found,
@@ -611,6 +705,30 @@ exec "\$bin" "\${args[@]}"
 EOF
 # SYNC:END wrapper-heredoc
 chmod +x "$WRAPPER"
+# Start every session inside the coding sandbox so native working-directory
+# checks (permissions.blockWritesOutsideWorkingDirectories) agree with the
+# PreToolUse guard. Kept outside the synced wrapper heredoc.
+if ! grep -q 'claude-code-sandbox-cd' "$WRAPPER" 2>/dev/null; then
+  "$PYTHON_BIN" - "$WRAPPER" "$CC_SANDBOX_DIR" <<'PY' || warn "could not add the sandbox cd to the wrapper"
+import shlex
+import sys
+
+path, root = sys.argv[1], sys.argv[2]
+with open(path, "r", encoding="utf-8") as handle:
+    text = handle.read()
+needle = 'write_setdns "$CC_SETDNS"'
+if "claude-code-sandbox-cd" not in text and needle in text:
+    block = (
+        "# claude-code-sandbox-cd: start every session inside the edit sandbox\n"
+        "cc_sandbox=%s\n"
+        'if [ -d "$cc_sandbox" ]; then cd "$cc_sandbox" 2>/dev/null || true; fi\n'
+    ) % shlex.quote(root)
+    text = text.replace(needle, block + needle, 1)
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write(text)
+PY
+  ok "wrapper starts sessions inside the coding sandbox"
+fi
 ok "wrapper installed at $WRAPPER"
 
 # --- Native-install launcher discovery ---
@@ -653,6 +771,7 @@ Install complete, but this Claude Code release cannot run on this device.
   Wrapper:   $WRAPPER
   Binary:    $BINARY
   Settings:  $HOME/.claude/settings.json
+  Sandbox:   $CC_SANDBOX_DIR
 
 The installer finished successfully, but the native Claude Code binary crashes
 on this Android version. Do not start claude; it will not work here.
@@ -724,6 +843,7 @@ Install complete.
   Wrapper:   $WRAPPER
   Binary:    $BINARY
   Settings:  $HOME/.claude/settings.json
+  Sandbox:   $CC_SANDBOX_DIR
 
 The wrapper auto-checks for a new claude release once per day on launch.
 To force an immediate check at any time:  claude --update-now
