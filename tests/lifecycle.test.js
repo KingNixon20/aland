@@ -42,12 +42,16 @@ test("permissions bound the tool loop per state", () => {
   assert.ok(lifecycle.canUseTool("AWAKE", "chess_make_move"));
   assert.ok(lifecycle.canUseTool("AWAKE", "reddit_browse"));
   assert.ok(lifecycle.canUseTool("AWAKE", "reddit_submit_post"));
+  assert.ok(lifecycle.canUseTool("AWAKE", "list_code_files"));
+  assert.ok(lifecycle.canUseTool("AWAKE", "read_code_file"));
+  assert.ok(lifecycle.canUseTool("AWAKE", "write_code_file"));
 
   const asleep = lifecycle.permissionsFor("ASLEEP");
   assert.equal(asleep.canReply, false);
   assert.equal(asleep.canUseRoom, false);
   assert.equal(asleep.maxToolCalls, 1);
   assert.ok(lifecycle.canUseTool("ASLEEP", "log_activity"));
+  assert.equal(lifecycle.canUseTool("ASLEEP", "write_code_file"), false);
   assert.ok(lifecycle.canUseTool("ASLEEP", "remember"));
   assert.equal(lifecycle.canUseTool("ASLEEP", "place_decor_item"), false);
   assert.equal(lifecycle.canUseTool("ASLEEP", "buy_akea_item"), false);

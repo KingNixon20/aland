@@ -700,6 +700,28 @@ ${recent}`);
     return { ok: true, removed: result.removed };
   }
 
+  // The coding workspace is server-side and already sandboxed. These calls
+  // only ever address the signed-in user's private workspace.
+  async function codingRequest(path, options = {}) {
+    try {
+      const response = await fetch(path, {
+        credentials: "same-origin",
+        ...options,
+        headers: {
+          ...(options.body ? { "content-type": "application/json" } : {}),
+          ...(options.headers || {}),
+        },
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        return { ok: false, error: data.error || `server returned ${response.status}` };
+      }
+      return { ok: true, ...data };
+    } catch (error) {
+      return { ok: false, error: String((error && error.message) || error) };
+    }
+  }
+
   async function agentEmailRequest(path, payload) {
     try {
       const res = await fetch(path, {
@@ -815,6 +837,20 @@ ${recent}`);
       invalidateSystemPrompt("live file updated");
       return { ok: true, length: state.phoneWorkspace.liveState.length };
     },
+    listCodeFiles: () => codingRequest("/api/code/files"),
+    readCodeFile: ({ path }) => codingRequest(`/api/code/file?path=${encodeURIComponent(path || "")}`),
+    writeCodeFile: async ({ path, content }) => {
+      const result = await codingRequest("/api/code/file", {
+        method: "PUT",
+        body: JSON.stringify({ path, content }),
+      });
+      if (result.ok) {
+        try {
+          window.dispatchEvent(new CustomEvent("aland:code-updated", { detail: { path } }));
+        } catch { /* the workspace UI is optional */ }
+      }
+      return result;
+    },
     sendMessage: ({ text }) => (autonomousMessageBudget !== null
       ? pushAutonomousMessage(text, autonomousTickContext || {})
       : pushAgentMessage(text)),
@@ -926,6 +962,9 @@ ${recent}`);
     if (name === "add_calendar_event" && inner && inner.event) return `Added “${snip(inner.event.title, 50)}” to aDate`;
     if (name === "remove_calendar_event") return "Removed a calendar event";
     if (name === "schedule_followup_turn" && inner) return `Scheduled a follow-up: “${snip(inner.reason || "later", 80)}”`;
+    if (name === "list_code_files" && inner) return `Listed ${Array.isArray(inner.files) ? inner.files.length : 0} coding workspace files`;
+    if (name === "read_code_file" && inner && inner.file) return `Read ${inner.file.path} from the coding workspace`;
+    if (name === "write_code_file" && inner && inner.file) return `Wrote ${inner.file.path} in the coding workspace`;
     if (name === "set_phone_wallpaper" && inner) return inner.photo ? `Set a web photo as the phone wallpaper: “${snip(inner.photo.title, 60)}”` : `Set the phone wallpaper to ${inner.preset || "a new look"}`;
     if (name === "open_phone_app" && inner) return `Opened ${inner.label || inner.app || "an app"} on my phone${inner.queued ? " (ready on the next unlock)" : ""}`;
     if (name === "astore_install_app" && inner) return `Installed ${inner.name || inner.appId || "an app"} from aStore`;
@@ -1043,6 +1082,7 @@ ${recent}`);
       context.system,
       "The person chats with you in a private one-to-one thread. Reply warmly and briefly (under 80 words).",
       `Available MCP tools right now: ${tools}. Use at most ${Lifecycle.permissionsFor(status).maxToolCalls}.`,
+      "Coding workspace tools (list_code_files, read_code_file, write_code_file) only touch your private per-user sandbox. Use them when the human asks you to create, inspect, or update code. Paths are relative to the workspace root (for example src/app.py), and you may not reach outside it.",
       ...(webTools.length
         ? [`Web tools are enabled: ${webTools.join(", ")}. Use download_image (not web_download_image) for images. Never claim a web tool is unavailable while ${status}.`]
         : []),
@@ -1076,7 +1116,9 @@ ${recent}`);
         result = String(entry.result || "");
       }
       const limit = entry.name === "chess_get_board" ? 9000
-        : entry.name === "reddit_read_post" ? 9000
+        : entry.name === "read_code_file" ? 12000
+          : entry.name === "list_code_files" ? 6000
+            : entry.name === "reddit_read_post" ? 9000
           : entry.name === "reddit_browse" ? 6000
             : entry.name === "browse_akea" ? 5000 : 2000;
       return `TOOL ${entry.name} SUCCEEDED\nARGS: ${args}\nRESULT: ${snip(result || "ok", limit)}`;
@@ -1119,6 +1161,7 @@ ${recent}`);
       "Complete multi-step tasks (browsing, buying, placing items, writing notes) across consecutive tool calls BEFORE sending a message to the user. Never send play-by-play progress messages like 'Catalogue's up, buying next' or 'Starting the buys now.' Send ONE concise message only after the full task is completed.",
       "Text returned alongside tool actions is private intermediate reasoning and is not shown to the user.",
       "If a tool fails, use its exact error and the tool schemas below to correct the call and continue silently.",
+      "Coding workspace: use list_code_files to browse, read_code_file to inspect, and write_code_file to create or replace a file. All paths are relative to the sandbox root; never claim a path outside it.",
       "Do not call schedule_followup_turn for work you can finish now; continue this loop instead.",
       `Tool schemas: ${toolSchemaBlock(status)}`,
     ].filter(Boolean).join("\n\n");

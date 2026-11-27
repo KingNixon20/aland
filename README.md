@@ -18,6 +18,10 @@ Every operation goes through `/api/code/files` and `/api/code/file`, so the
 workspace cannot read or write ALand's own source or any other user's directory.
 The Code tab replaces the former World tab.
 
+ALander can use the same workspace through the MCP tools `list_code_files`,
+`read_code_file`, and `write_code_file` while awake. They use the same validated
+server API, so the AI cannot reach outside the per-user coding sandbox either.
+
 ## Autonomous desire loop
 
 While the heartbeat is idle and the agent is `AWAKE` (no pending human message,

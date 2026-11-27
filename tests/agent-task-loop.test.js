@@ -79,6 +79,18 @@ async function runScenario(actions, options = {}) {
           width: 1, height: 1, dataUrl: "data:image/png;base64,eA==",
         });
       }
+      if (value.includes("/api/code/")) {
+        let body = {};
+        try { body = JSON.parse(init.body || "{}"); } catch { body = {}; }
+        apiCalls.push({ path: value, body });
+        if (value.includes("/api/code/files")) {
+          return jsonResponse({ ok: true, files: [{ path: "README.md", size: 12 }] });
+        }
+        return jsonResponse({
+          ok: true,
+          file: { path: body.path || "README.md", content: body.content || "# hi", size: 12 },
+        });
+      }
       return jsonResponse({});
     },
     state, saveState() {}, render() {}, showToast() {},
@@ -431,5 +443,26 @@ test("agent message reveal delay is 0.5s per word and capped at 20s", async () =
   assert.ok(agentMessage, "the reply is stored immediately");
   const delay = Date.parse(agentMessage.revealAt) - Date.parse(agentMessage.createdAt);
   assert.ok(delay >= 1400 && delay <= 1700, `expected about 1500ms, got ${delay}ms`);
+});
+
+
+test("the agent can browse, read, and write coding workspace files", async () => {
+  const { state, apiCalls, chatCalls } = await runScenario([
+    { name: "list_code_files", args: {} },
+    { name: "read_code_file", args: { path: "README.md" } },
+    { name: "write_code_file", args: { path: "src/app.py", content: "print('hi')\n" } },
+  ], {
+    responses: [JSON.stringify({ reply: "Saved src/app.py in the coding workspace." })],
+  });
+  const codeCalls = apiCalls.filter((call) => call.path.includes("/api/code/"));
+  assert.equal(codeCalls.length, 3);
+  assert.match(codeCalls[0].path, /\/api\/code\/files$/);
+  assert.match(codeCalls[1].path, /\/api\/code\/file\?path=README.md$/);
+  assert.equal(codeCalls[2].path, "/api/code/file");
+  assert.deepEqual(codeCalls[2].body, { path: "src/app.py", content: "print('hi')\n" });
+  assert.ok(state.aLog.some((entry) => entry.summary.includes("src/app.py")));
+  assert.equal(chatCalls, 2);
+  const texts = state.messages.filter((message) => message.role === "agent").map((message) => message.text);
+  assert.deepEqual(texts, ["Saved src/app.py in the coding workspace."]);
 });
 
