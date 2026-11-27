@@ -17,7 +17,7 @@
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;450;500;550;600;650;700&family=Space+Grotesk:wght@400;500;600;700&display=swap" rel="stylesheet" />
-    <link rel="stylesheet" href="styles.css?v=8" />
+    <link rel="stylesheet" href="styles.css?v=9" />
     <script src="https://unpkg.com/lucide@0.468.0/dist/umd/lucide.min.js" defer></script>
     <script src="room-schema.js?v=2" defer></script>
     <script src="akea.js?v=2" defer></script>
@@ -206,98 +206,100 @@
 
 
     <main class="app-shell" id="app">
-      <header class="topbar">
-        <button class="home-identity" data-view="home" aria-label="Go to home">
-          <span class="avatar-stack" aria-hidden="true"><span class="avatar avatar-you"><i data-lucide="user-round"></i></span><span class="avatar avatar-agent"><i data-lucide="sparkles"></i></span></span>
-          <span class="identity-copy"><span class="home-title">Your Home</span><span class="level-line"><span id="level-label">Lv.0</span><span class="xp-track"><span id="xp-fill"></span></span><span id="xp-label">0%</span><i data-lucide="chevron-right"></i></span></span>
-        </button>
-        <button class="decor-shortcut logout-shortcut" data-signout aria-label="Log out"><i data-lucide="log-out"></i><span>Log Out</span></button>
-      </header>
+      <div class="home-scroll" id="home-scroll">
+        <header class="topbar">
+          <button class="home-identity" data-view="home" aria-label="Go to home">
+            <span class="avatar-stack" aria-hidden="true"><span class="avatar avatar-you"><i data-lucide="user-round"></i></span><span class="avatar avatar-agent"><i data-lucide="sparkles"></i></span></span>
+            <span class="identity-copy"><span class="home-title">Your Home</span><span class="level-line"><span id="level-label">Lv.0</span><span class="xp-track"><span id="xp-fill"></span></span><span id="xp-label">0%</span><i data-lucide="chevron-right"></i></span></span>
+          </button>
+          <button class="decor-shortcut logout-shortcut" data-signout aria-label="Log out"><i data-lucide="log-out"></i><span>Log Out</span></button>
+        </header>
 
-      <section class="room-area" id="room-area" aria-label="ALander's room">
-        <div class="room-fallback" id="room-fallback" aria-hidden="true">
-          <div class="fallback-window"><span></span></div>
-          <div class="fallback-floor"></div>
-          <div class="fallback-lamp"><span></span></div>
-          <div class="fallback-chair"><span></span></div>
-          <div class="fallback-glow"></div>
-        </div>
-        <canvas class="room-canvas" id="room-canvas" aria-hidden="true"></canvas>
-        <div class="room-scrim" aria-hidden="true"></div>
-
-        <div class="room-overlay">
-          <div class="status-pill" aria-live="polite">
-            <span class="status-moon" id="status-icon"><i data-lucide="moon"></i></span>
-            <span class="status-copy"><strong id="status-name">ALander</strong><span id="status-text">is Asleep</span></span>
-            <button class="wake-button" id="wake-button"><i data-lucide="sunrise"></i><span>Wake</span></button>
+        <section class="room-area" id="room-area" aria-label="ALander's room">
+          <div class="room-fallback" id="room-fallback" aria-hidden="true">
+            <div class="fallback-window"><span></span></div>
+            <div class="fallback-floor"></div>
+            <div class="fallback-lamp"><span></span></div>
+            <div class="fallback-chair"><span></span></div>
+            <div class="fallback-glow"></div>
           </div>
-          <div class="room-orbs">
-            <button class="orb-action widget-orb" data-open="widget" aria-label="Open Widget settings"><span class="orb-icon"><i data-lucide="layout-dashboard"></i><span class="orb-dot"></span></span><span>Widget</span></button>
-            <button class="orb-action call-orb" data-open="call" aria-label="Open voice call"><span class="orb-icon"><i data-lucide="phone-call"></i><span class="call-spark">✳</span></span><span>CALL</span></button>
+          <canvas class="room-canvas" id="room-canvas" aria-hidden="true"></canvas>
+          <div class="room-scrim" aria-hidden="true"></div>
+
+          <div class="room-overlay">
+            <div class="status-pill" aria-live="polite">
+              <span class="status-moon" id="status-icon"><i data-lucide="moon"></i></span>
+              <span class="status-copy"><strong id="status-name">ALander</strong><span id="status-text">is Asleep</span></span>
+              <button class="wake-button" id="wake-button"><i data-lucide="sunrise"></i><span>Wake</span></button>
+            </div>
+            <div class="room-orbs">
+              <button class="orb-action widget-orb" data-open="widget" aria-label="Open Widget settings"><span class="orb-icon"><i data-lucide="layout-dashboard"></i><span class="orb-dot"></span></span><span>Widget</span></button>
+              <button class="orb-action call-orb" data-open="call" aria-label="Open voice call"><span class="orb-icon"><i data-lucide="phone-call"></i><span class="call-spark">✳</span></span><span>CALL</span></button>
+            </div>
+            <button class="activity-pill" data-open="alog"><span class="live-dot"><span></span>LIVE</span><i data-lucide="notebook-pen"></i><span id="activity-label">No activity logs yet</span><i data-lucide="chevron-right"></i></button>
           </div>
-          <button class="activity-pill" data-open="alog"><span class="live-dot"><span></span>LIVE</span><i data-lucide="notebook-pen"></i><span id="activity-label">No activity logs yet</span><i data-lucide="chevron-right"></i></button>
-        </div>
-      </section>
+        </section>
 
-      <section class="dashboard-scroll" id="dashboard" aria-label="Home dashboard">
-        <div class="dashboard-heading"><span>YOUR SPACE</span><span class="today-label" id="today-label"></span></div>
-        <div class="bento-grid">
-          <button class="bento-card goal-card" data-open="goal">
-            <span class="card-head"><span class="card-kicker">Goal</span><i data-lucide="arrow-up-right"></i></span>
-            <strong class="goal-title" id="goal-title">No Active Goal</strong>
-            <span class="goal-empty"><span class="empty-radio"></span><span id="goal-description">Set a goal or let your ALander discover one...</span></span>
-            <span class="goal-foot"><span id="milestone-count">0 milestones</span><span class="tiny-progress"><span id="goal-progress"></span></span></span>
-          </button>
+        <section class="dashboard-scroll" id="dashboard" aria-label="Home dashboard">
+          <div class="dashboard-heading"><span>YOUR SPACE</span><span class="today-label" id="today-label"></span></div>
+          <div class="bento-grid">
+            <button class="bento-card goal-card" data-open="goal">
+              <span class="card-head"><span class="card-kicker">Goal</span><i data-lucide="arrow-up-right"></i></span>
+              <strong class="goal-title" id="goal-title">No Active Goal</strong>
+              <span class="goal-empty"><span class="empty-radio"></span><span id="goal-description">Set a goal or let your ALander discover one...</span></span>
+              <span class="goal-foot"><span id="milestone-count">0 milestones</span><span class="tiny-progress"><span id="goal-progress"></span></span></span>
+            </button>
 
-          <button class="bento-card wallet-card" data-open="wallet">
-            <span class="wallet-top"><span class="wallet-icon"><i data-lucide="wallet-cards"></i></span><span class="card-kicker">Wallet</span><i class="wallet-history" data-lucide="history"></i></span>
-            <span class="wallet-balance" id="wallet-balance">0 <small>AL</small></span>
-            <span class="wallet-foot">Available balance · <span id="wallet-cash-label">0 aCash</span></span>
-          </button>
+            <button class="bento-card wallet-card" data-open="wallet">
+              <span class="wallet-top"><span class="wallet-icon"><i data-lucide="wallet-cards"></i></span><span class="card-kicker">Wallet</span><i class="wallet-history" data-lucide="history"></i></span>
+              <span class="wallet-balance" id="wallet-balance">0 <small>AL</small></span>
+              <span class="wallet-foot">Available balance · <span id="wallet-cash-label">0 aCash</span></span>
+            </button>
 
-          <button class="bento-card phone-card" data-open="phone">
-            <span class="phone-graphic"><span class="phone-speaker"></span><span class="phone-screen"><i data-lucide="sparkles"></i></span><span class="phone-button"></span></span>
-            <span class="phone-label"><span class="card-kicker">ALander's</span><strong>Phone</strong></span>
-            <i class="phone-arrow" data-lucide="arrow-up-right"></i>
-          </button>
+            <button class="bento-card phone-card" data-open="phone">
+              <span class="phone-graphic"><span class="phone-speaker"></span><span class="phone-screen"><i data-lucide="sparkles"></i></span><span class="phone-button"></span></span>
+              <span class="phone-label"><span class="card-kicker">ALander's</span><strong>Phone</strong></span>
+              <i class="phone-arrow" data-lucide="arrow-up-right"></i>
+            </button>
 
-          <button class="bento-card talent-card" data-open="talent">
-            <span class="card-head"><span class="card-kicker">Talent</span><i data-lucide="arrow-up-right"></i></span>
-            <span class="talent-slots"><span><i data-lucide="plus"></i></span><span><i data-lucide="lock-keyhole"></i></span><span><i data-lucide="lock-keyhole"></i></span></span>
-            <span class="card-foot" id="talent-count">0 unlocked</span>
-          </button>
+            <button class="bento-card talent-card" data-open="talent">
+              <span class="card-head"><span class="card-kicker">Talent</span><i data-lucide="arrow-up-right"></i></span>
+              <span class="talent-slots"><span><i data-lucide="plus"></i></span><span><i data-lucide="lock-keyhole"></i></span><span><i data-lucide="lock-keyhole"></i></span></span>
+              <span class="card-foot" id="talent-count">0 unlocked</span>
+            </button>
 
-          <button class="bento-card collection-card" data-open="collections">
-            <span class="card-head"><span class="card-kicker">Collections</span><i data-lucide="arrow-up-right"></i></span>
-            <span class="collection-slots"><span><i data-lucide="shapes"></i></span><span><i data-lucide="sparkles"></i></span><span><i data-lucide="plus"></i></span></span>
-            <span class="card-foot" id="collection-count">0 items</span>
-          </button>
+            <button class="bento-card collection-card" data-open="collections">
+              <span class="card-head"><span class="card-kicker">Collections</span><i data-lucide="arrow-up-right"></i></span>
+              <span class="collection-slots"><span><i data-lucide="shapes"></i></span><span><i data-lucide="sparkles"></i></span><span><i data-lucide="plus"></i></span></span>
+              <span class="card-foot" id="collection-count">0 items</span>
+            </button>
 
-          <button class="bento-card log-card" data-open="log">
-            <span class="card-head"><span class="card-kicker">Log</span><span class="log-card-live"><span class="live-dot"><span></span>LIVE</span></span></span>
-            <span class="log-card-title" id="log-last">Waiting for the first heartbeat</span>
-            <span class="card-foot" id="log-count">0 events · 0 tokens</span>
-          </button>
-        </div>
-        <div class="dashboard-endnote"><span class="endnote-star">✳</span> A little room to grow.</div>
-      </section>
+            <button class="bento-card log-card" data-open="log">
+              <span class="card-head"><span class="card-kicker">Log</span><span class="log-card-live"><span class="live-dot"><span></span>LIVE</span></span></span>
+              <span class="log-card-title" id="log-last">Waiting for the first heartbeat</span>
+              <span class="card-foot" id="log-count">0 events · 0 tokens</span>
+            </button>
+          </div>
+          <div class="dashboard-endnote"><span class="endnote-star">✳</span> A little room to grow.</div>
+        </section>
 
-      <footer class="interaction-dock">
-        <form class="message-bar" id="message-form">
-          <button class="attach-button" type="button" id="attach-button" data-chat-open="attach" aria-label="Open chat attachments"><i data-lucide="plus"></i></button>
-          <input id="message-input" maxlength="2000" autocomplete="off" placeholder="Say something to ALander..." aria-label="Message your ALander" />
-          <button class="send-button" type="submit" aria-label="Open chat"><i data-lucide="arrow-up"></i></button>
-          <button class="mic-button" type="button" data-mic-toggle aria-label="Dictate a message"><i data-lucide="mic"></i></button>
-          <span class="message-bar-badge" id="chat-unread-badge" role="status" aria-live="polite" hidden>0</span>
-        </form>
-        <nav class="bottom-nav" aria-label="Main navigation">
-          <button class="nav-item" data-view="code"><i data-lucide="code-2"></i><span>Code</span></button>
-          <button class="nav-item" data-view="trade"><i data-lucide="compass"></i><span>Trade</span></button>
-          <button class="nav-item active" data-view="home" aria-current="page"><i data-lucide="palmtree"></i><span>Home</span></button>
-          <button class="nav-item" data-view="inbox"><i data-lucide="mail"></i><span>Inbox</span><span class="nav-badge" id="inbox-badge" hidden>0</span></button>
-          <button class="nav-item" data-view="me"><i data-lucide="smile"></i><span>Me</span></button>
-        </nav>
-      </footer>
+        <footer class="interaction-dock">
+          <form class="message-bar" id="message-form">
+            <button class="attach-button" type="button" id="attach-button" data-chat-open="attach" aria-label="Open chat attachments"><i data-lucide="plus"></i></button>
+            <input id="message-input" maxlength="2000" autocomplete="off" placeholder="Say something to ALander..." aria-label="Message your ALander" />
+            <button class="send-button" type="submit" aria-label="Open chat"><i data-lucide="arrow-up"></i></button>
+            <button class="mic-button" type="button" data-mic-toggle aria-label="Dictate a message"><i data-lucide="mic"></i></button>
+            <span class="message-bar-badge" id="chat-unread-badge" role="status" aria-live="polite" hidden>0</span>
+          </form>
+          <nav class="bottom-nav" aria-label="Main navigation">
+            <button class="nav-item" data-view="code"><i data-lucide="code-2"></i><span>Code</span></button>
+            <button class="nav-item" data-view="trade"><i data-lucide="compass"></i><span>Trade</span></button>
+            <button class="nav-item active" data-view="home" aria-current="page"><i data-lucide="palmtree"></i><span>Home</span></button>
+            <button class="nav-item" data-view="inbox"><i data-lucide="mail"></i><span>Inbox</span><span class="nav-badge" id="inbox-badge" hidden>0</span></button>
+            <button class="nav-item" data-view="me"><i data-lucide="smile"></i><span>Me</span></button>
+          </nav>
+        </footer>
+      </div>
       <section class="chat-screen" id="chat-screen" aria-label="Chat with your ALander" aria-hidden="true" inert>
         <header class="chat-header">
           <button class="chat-back" id="chat-back" type="button" aria-label="Back to home"><i data-lucide="chevron-left"></i></button>
