@@ -1,0 +1,224 @@
+"""Provider settings and request-builder tests. Run: python3 tests/test_provider.py"""
+import io
+import json
+import sys
+import unittest
+import urllib.error
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import server
+
+
+class ProviderCatalogTests(unittest.TestCase):
+    def test_free_providers_are_offered(self):
+        ids = [preset["id"] for preset in server.provider_options()]
+        for provider_id in ("gemini", "openrouter", "groq", "mistral", "cerebras",
+                            "huggingface", "github", "together", "deepseek", "ollama"):
+            self.assertIn(provider_id, ids)
+
+    def test_aliases_and_legacy_fields_resolve(self):
+        self.assertEqual(server.canonical_provider_id("google"), "gemini")
+        self.assertEqual(server.canonical_provider_id("github-models"), "github")
+        self.assertEqual(server.canonical_provider_id("together-ai"), "together")
+        self.assertEqual(server.canonical_provider_id(None, "gemini"), "gemini")
+        self.assertEqual(
+            server.canonical_provider_id(None, "openai", "https://openrouter.ai/api/v1"),
+            "openrouter",
+        )
+
+    def test_string_booleans_are_parsed(self):
+        self.assertFalse(server.as_bool("false"))
+        self.assertFalse(server.as_bool("0"))
+        self.assertTrue(server.as_bool("true"))
+        self.assertTrue(server.as_bool(None, True))
+
+
+class ProviderRequestTests(unittest.TestCase):
+    def test_tool_schema_prompts_are_not_truncated(self):
+        # The AWAKE tool-schema block is ~12K chars; download_image sits past
+        # the old 8000-char cutoff, which made the model think it had no
+        # browser or download tools.
+        schema_tail = '{"name": "download_image"}, {"name": "browser_open"}'
+        system = ("x" * 13000) + schema_tail
+        kept_system, kept_user = server.prompt_texts({"system": system, "user": "u" * 20000})
+        self.assertIn("download_image", kept_system)
+        self.assertIn("browser_open", kept_system)
+        self.assertEqual(len(kept_user), 20000)
+        self.assertGreaterEqual(server.MAX_SYSTEM_CHARS, 20000)
+
+    def test_gemini_request_and_response(self):
+        cfg = server.resolve_provider_config({"provider": "gemini", "apiKey": "k"})
+        url, headers, payload = server.build_provider_request(cfg, "sys", "hello")
+        self.assertEqual(
+            url,
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent",
+        )
+        self.assertEqual(headers["x-goog-api-key"], "k")
+        self.assertEqual(payload["systemInstruction"]["parts"][0]["text"], "sys")
+        self.assertEqual(payload["contents"][0]["parts"][0]["text"], "hello")
+        self.assertEqual(
+            server.extract_provider_text(cfg, {"candidates": [{"content": {"parts": [{"text": "hi"}]}}]}),
+            "hi",
+        )
+
+    def test_gemini_root_base_url_is_versioned(self):
+        cfg = server.resolve_provider_config({
+            "provider": "gemini",
+            "baseUrl": "https://generativelanguage.googleapis.com",
+            "model": "models/gemini-2.0-flash",
+            "apiKey": "k",
+        })
+        url, _headers, _payload = server.build_provider_request(cfg, "", "x")
+        self.assertIn("/v1beta/models/gemini-2.0-flash:generateContent", url)
+
+    def test_openrouter_attribution_headers(self):
+        cfg = server.resolve_provider_config({"provider": "openrouter", "apiKey": "k"})
+        url, headers, payload = server.build_provider_request(cfg, "s", "u")
+        self.assertEqual(url, "https://openrouter.ai/api/v1/chat/completions")
+        self.assertEqual(headers["authorization"], "Bearer k")
+        self.assertEqual(headers["X-Title"], "ALand")
+        self.assertEqual([message["role"] for message in payload["messages"]], ["system", "user"])
+
+    def test_free_openai_compatible_providers(self):
+        for provider_id in ("groq", "mistral", "cerebras", "huggingface", "github", "together"):
+            cfg = server.resolve_provider_config({"provider": provider_id, "apiKey": "k"})
+            url, headers, _payload = server.build_provider_request(cfg, "s", "u")
+            self.assertTrue(url.endswith("/chat/completions"), provider_id)
+            self.assertEqual(headers["authorization"], "Bearer k")
+            self.assertEqual(server.extract_provider_text(cfg, {"choices": [{"message": {"content": "ok"}}]}), "ok")
+
+    def test_keyless_local_provider(self):
+        cfg = server.resolve_provider_config({"provider": "ollama"})
+        self.assertFalse(server.config_requires_key(cfg))
+        _url, headers, _payload = server.build_provider_request(cfg, "s", "u")
+        self.assertNotIn("authorization", headers)
+
+    def test_custom_protocol_and_keyless_form_values(self):
+        gemini = server.resolve_provider_config({
+            "provider": "custom", "kind": "gemini", "baseUrl": "https://example.com/v1beta",
+            "model": "gemini-2.0-flash", "apiKey": "k",
+        })
+        self.assertEqual(gemini["protocol"], "gemini")
+        keyless = server.resolve_provider_config({
+            "provider": "custom", "kind": "anthropic", "baseUrl": "https://example.com",
+            "model": "claude", "requiresKey": "false",
+        })
+        self.assertEqual(keyless["protocol"], "anthropic")
+        self.assertFalse(keyless["requiresKey"])
+        self.assertEqual(keyless["apiKey"], "")
+
+    def test_deepseek_uses_v41_flash_with_low_thinking(self):
+        cfg = server.resolve_provider_config({"provider": "deepseek", "apiKey": "k"})
+        self.assertEqual(cfg["protocol"], "openai")
+        self.assertEqual(cfg["baseUrl"], "https://api.deepseek.com")
+        self.assertEqual(cfg["model"], "deepseek-flash")
+        url, headers, payload = server.build_provider_request(cfg, "sys", "hello")
+        self.assertEqual(url, "https://api.deepseek.com/chat/completions")
+        self.assertEqual(headers["authorization"], "Bearer k")
+        self.assertEqual(payload["model"], "deepseek-flash")
+        self.assertEqual(payload["thinking"], {"type": "enabled"})
+        self.assertEqual(payload["reasoning_effort"], "low")
+        self.assertGreaterEqual(payload["max_tokens"], 2000)
+        self.assertEqual(server.canonical_provider_id("deep-seek"), "deepseek")
+
+    def test_anthropic_request(self):
+        cfg = server.resolve_provider_config({"provider": "anthropic", "apiKey": "k"})
+        url, headers, payload = server.build_provider_request(cfg, "s", "u")
+        self.assertEqual(url, "https://api.anthropic.com/v1/messages")
+        self.assertEqual(headers["x-api-key"], "k")
+        self.assertEqual(payload["system"], "s")
+
+    def test_empty_system_prompt_is_omitted_for_every_protocol(self):
+        openai = server.resolve_provider_config({"provider": "openrouter", "apiKey": "k"})
+        _url, _headers, payload = server.build_provider_request(openai, "", "u")
+        self.assertEqual([message["role"] for message in payload["messages"]], ["user"])
+
+        anthropic = server.resolve_provider_config({"provider": "anthropic", "apiKey": "k"})
+        _url, _headers, payload = server.build_provider_request(anthropic, "", "u")
+        self.assertNotIn("system", payload)
+
+        gemini = server.resolve_provider_config({"provider": "gemini", "apiKey": "k"})
+        _url, _headers, payload = server.build_provider_request(gemini, "", "u")
+        self.assertNotIn("systemInstruction", payload)
+
+    def test_provider_reported_usage_is_normalized(self):
+        openai = server.extract_provider_usage(
+            {"protocol": "openai"},
+            {"usage": {"prompt_tokens": 120, "completion_tokens": 30, "total_tokens": 150}},
+        )
+        self.assertEqual(openai, {"prompt": 120, "completion": 30, "total": 150})
+
+        anthropic = server.extract_provider_usage(
+            {"protocol": "anthropic"},
+            {"usage": {"input_tokens": 80, "output_tokens": 20}},
+        )
+        self.assertEqual(anthropic, {"prompt": 80, "completion": 20, "total": 100})
+
+        gemini = server.extract_provider_usage(
+            {"protocol": "gemini"},
+            {"usageMetadata": {"promptTokenCount": 50, "candidatesTokenCount": 10, "totalTokenCount": 60}},
+        )
+        self.assertEqual(gemini, {"prompt": 50, "completion": 10, "total": 60})
+
+        ollama = server.extract_provider_usage(
+            {"protocol": "openai"},
+            {"prompt_eval_count": 9, "eval_count": 3},
+        )
+        self.assertEqual(ollama, {"prompt": 9, "completion": 3, "total": 12})
+
+    def test_missing_provider_usage_is_not_estimated(self):
+        self.assertIsNone(server.extract_provider_usage(
+            {"protocol": "openai"},
+            {"choices": [{"message": {"content": "hello"}}]},
+        ))
+        self.assertIsNone(server.extract_provider_usage({"protocol": "gemini"}, {"candidates": []}))
+
+
+class ProviderErrorTests(unittest.TestCase):
+    @staticmethod
+    def http_error(status, body):
+        return urllib.error.HTTPError(
+            "https://api.deepseek.com/chat/completions",
+            status,
+            "error",
+            {},
+            io.BytesIO(body if isinstance(body, bytes) else json.dumps(body).encode()),
+        )
+
+    def test_payment_required_explains_empty_balance(self):
+        failure = server.provider_error_details(self.http_error(
+            402,
+            {"error": {"message": "Insufficient Balance", "type": "unknown_error"}},
+        ))
+        self.assertEqual(failure["code"], "PROVIDER_PAYMENT_REQUIRED")
+        self.assertEqual(failure["status"], 402)
+        self.assertIn("provider balance is empty (402)", failure["message"])
+        self.assertIn("Insufficient Balance", failure["message"])
+
+    def test_rate_limit_and_auth_are_labelled(self):
+        limited = server.provider_error_details(self.http_error(
+            429, {"error": {"message": "Rate limit exceeded"}},
+        ))
+        self.assertEqual(limited["code"], "PROVIDER_RATE_LIMITED")
+        self.assertIn("Rate limit exceeded", limited["message"])
+
+        rejected = server.provider_error_details(self.http_error(
+            401, {"error": {"message": "Authentication Fails"}},
+        ))
+        self.assertEqual(rejected["code"], "PROVIDER_AUTH")
+        self.assertIn("provider rejected the API key (401)", rejected["message"])
+
+    def test_non_json_and_unknown_status_are_tolerated(self):
+        failure = server.provider_error_details(self.http_error(500, b"upstream exploded"))
+        self.assertEqual(failure["code"], "PROVIDER_ERROR")
+        self.assertEqual(failure["status"], 500)
+        self.assertIn("upstream exploded", failure["message"])
+
+    def test_missing_body_still_returns_a_message(self):
+        failure = server.provider_error_details(self.http_error(402, b""))
+        self.assertEqual(failure["message"], "provider balance is empty (402)")
+
+
+if __name__ == "__main__":
+    unittest.main()

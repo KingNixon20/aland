@@ -1,0 +1,620 @@
+/* ALand heartbeat lifecycle.
+ *
+ * Pure, dependency-free module that owns the 3-state agent lifecycle:
+ *   AWAKE      - active presence, full MCP tool loop, fast cadence
+ *   ASLEEP     - light rest, quiet ambient thoughts, slow cadence
+ *   DEEP_SLEEP - memory consolidation and live-file maintenance
+ *
+ * It also provides legacy state migration (DEEP_REST / WORKING / DREAMING),
+ * per-state cadence and tool permissions, lightweight tick context assembly,
+ * deterministic memory consolidation / ranking, and the live-state file builder.
+ *
+ * In the browser it is loaded before app.js and exposed as
+ * window.ALandLifecycle. In Node it is require()-able for tests.
+ */
+(function (root, factory) {
+  if (typeof module === "object" && module.exports) module.exports = factory();
+  else root.ALandLifecycle = factory();
+})(typeof globalThis !== "undefined" ? globalThis : this, function () {
+  "use strict";
+
+  const AWAKE = "AWAKE";
+  const ASLEEP = "ASLEEP";
+  const DEEP_SLEEP = "DEEP_SLEEP";
+
+  const STATES = Object.freeze({
+    AWAKE: Object.freeze({
+      label: "Awake",
+      short: "Awake",
+      glyph: "sun",
+      mood: "DAYLIGHT_SOFT",
+      copy: "The window is bright. {name} is up and about.",
+      cadenceSec: 45,
+    }),
+    ASLEEP: Object.freeze({
+      label: "Asleep",
+      short: "Asleep",
+      glyph: "moon",
+      mood: "REST_DIM",
+      copy: "The blinds are down. {name} is asleep in the quiet.",
+      cadenceSec: 180,
+    }),
+    DEEP_SLEEP: Object.freeze({
+      label: "Deep sleep",
+      short: "Deep sleep",
+      glyph: "cloud-moon",
+      mood: "DREAM_TINT",
+      copy: "{name} is deep in sleep, sorting the day into memory.",
+      cadenceSec: 300,
+    }),
+  });
+
+  const STATE_LIST = Object.freeze([AWAKE, ASLEEP, DEEP_SLEEP]);
+  const LEGACY_STATE = Object.freeze({
+    DEEP_REST: ASLEEP,
+    WORKING: AWAKE,
+    DREAMING: DEEP_SLEEP,
+  });
+  const DEFAULT_INTERVALS_SEC = Object.freeze({
+    AWAKE: STATES.AWAKE.cadenceSec,
+    ASLEEP: STATES.ASLEEP.cadenceSec,
+    DEEP_SLEEP: STATES.DEEP_SLEEP.cadenceSec,
+  });
+  const MIN_INTERVAL_SEC = 15;
+  const MAX_INTERVAL_SEC = 3600;
+  const MEMORY_LIMIT = 120;
+  const MAX_LIVE_FILE = 6000;
+  const MESSAGING_IDLE_MS = 6 * 60 * 60 * 1000;
+  const OUTREACH_COOLDOWN_MS = 6 * 60 * 60 * 1000;
+  const MAX_UNPROMPTED_MESSAGES = 2;
+
+  const TOOL_GROUPS = Object.freeze({
+    room: ["move_decor_item", "remove_decor_item", "remove_all_decor_items", "list_room_items", "set_room_lighting", "paint_room_walls", "set_floor_texture"],
+    akea: ["browse_akea", "buy_akea_item", "decorate_room"],
+    journal: ["log_activity"],
+    memory: ["remember", "recall_memories", "update_memory", "forget_memory"],
+    workspace: ["read_live_state", "write_live_state"],
+    messaging: ["send_message"],
+    followup: ["schedule_followup_turn"],
+    phone: ["set_phone_wallpaper"],
+    time: ["time_now"],
+    calendar: ["list_calendar_events"],
+    calendarWrite: ["add_calendar_event", "remove_calendar_event"],
+    web: ["fetch_web_page", "search_web", "web_search", "web_image_search", "browser_open", "browser_interact", "download_image"],
+    email: ["aemail_list_messages", "aemail_read_message", "aemail_send_email"],
+  });
+
+  const PERMISSIONS = Object.freeze({
+    AWAKE: Object.freeze({
+      allowLlm: true,
+      canReply: true,
+      canInitiateMessages: true,
+      canUseRoom: true,
+      canUseWeb: true,
+      canWriteLiveState: true,
+      maxToolCalls: 3,
+      groups: Object.freeze(["room", "akea", "journal", "memory", "workspace", "messaging", "followup", "phone", "time", "calendar", "calendarWrite", "web", "email"]),
+    }),
+    ASLEEP: Object.freeze({
+      allowLlm: true,
+      canReply: false,
+      canInitiateMessages: false,
+      canUseRoom: false,
+      canUseWeb: false,
+      canWriteLiveState: false,
+      maxToolCalls: 1,
+      groups: Object.freeze(["journal", "memory", "time", "calendar"]),
+    }),
+    DEEP_SLEEP: Object.freeze({
+      allowLlm: true,
+      canReply: false,
+      canInitiateMessages: false,
+      canUseRoom: false,
+      canUseWeb: false,
+      canWriteLiveState: true,
+      maxToolCalls: 2,
+      groups: Object.freeze(["journal", "memory", "workspace", "time", "calendar"]),
+    }),
+  });
+
+  const STOPWORDS = new Set([
+    "about", "after", "again", "also", "and", "another", "because", "been", "before", "being",
+    "both", "could", "does", "down", "each", "from", "have", "here", "into", "just", "like",
+    "little", "more", "most", "much", "myself", "only", "other", "over", "said", "same",
+    "should", "some", "such", "than", "that", "their", "them", "then", "there", "these",
+    "they", "thing", "this", "those", "through", "very", "want", "were", "what", "when",
+    "where", "which", "while", "with", "would", "your",
+  ]);
+
+  const IMPORTANT_HINTS = /(important|remember|always|never|prefer|love|birthday|goal|promise|family|friend|name is|favourite|favorite)/i;
+
+  function clamp(value, min, max) {
+    return Math.min(max, Math.max(min, value));
+  }
+
+  function finite(value, fallback) {
+    return typeof value === "number" && Number.isFinite(value) ? value : fallback;
+  }
+
+  function iso(value) {
+    const date = value instanceof Date ? value : new Date(value === undefined ? Date.now() : value);
+    return Number.isNaN(date.getTime()) ? new Date().toISOString() : date.toISOString();
+  }
+
+  function normalizeState(status) {
+    if (STATES[status]) return status;
+    return LEGACY_STATE[status] || ASLEEP;
+  }
+
+  function isState(status) {
+    return Boolean(STATES[status]);
+  }
+
+  function stateMeta(status) {
+    return STATES[normalizeState(status)];
+  }
+
+  function normalizeIntervals(raw) {
+    const source = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+    const next = {};
+    for (const state of STATE_LIST) {
+      const seconds = finite(Number(source[state]), DEFAULT_INTERVALS_SEC[state]);
+      next[state] = clamp(Math.round(seconds), MIN_INTERVAL_SEC, MAX_INTERVAL_SEC);
+    }
+    return next;
+  }
+
+  function cadenceMs(status, overrides) {
+    const intervals = normalizeIntervals(overrides);
+    return intervals[normalizeState(status)] * 1000;
+  }
+
+  function normalizeHeartbeat(raw) {
+    const source = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+    return {
+      paused: source.paused === true,
+      intervalsSec: normalizeIntervals(source.intervalsSec),
+      lastTickAt: typeof source.lastTickAt === "string" ? source.lastTickAt : null,
+      nextTickAt: typeof source.nextTickAt === "string" ? source.nextTickAt : null,
+      lastTickState: isState(source.lastTickState) ? source.lastTickState : null,
+      tickCount: Math.max(0, Math.round(finite(Number(source.tickCount), 0))),
+      skippedTicks: Math.max(0, Math.round(finite(Number(source.skippedTicks), 0))),
+      lastError: typeof source.lastError === "string" ? source.lastError.slice(0, 240) : "",
+      lastConsolidationAt: typeof source.lastConsolidationAt === "string" ? source.lastConsolidationAt : null,
+      lastAmbientAt: typeof source.lastAmbientAt === "string" ? source.lastAmbientAt : null,
+    };
+  }
+
+  // Consecutive agent messages since the last user message. Heartbeat outreach
+  // is capped so an unanswered agent never sends more than two messages in a row.
+  function outreachBudget(messages, limit) {
+    const max = clamp(Number.isFinite(Number(limit)) ? Math.round(Number(limit)) : MAX_UNPROMPTED_MESSAGES, 1, 10);
+    let sent = 0;
+    if (typeof messages === "number") {
+      sent = Number.isFinite(messages) ? Math.max(0, Math.round(messages)) : 0;
+    } else {
+      const list = Array.isArray(messages) ? messages : [];
+      for (let index = list.length - 1; index >= 0; index -= 1) {
+        const role = list[index] && list[index].role;
+        if (role === "user") break;
+        if (role === "agent") sent += 1;
+      }
+    }
+    return { sent, remaining: Math.max(0, max - sent), limit: max };
+  }
+
+  function messagingStatus(messages, options) {
+    const settings = options || {};
+    const now = settings.now ? new Date(settings.now).getTime() : Date.now();
+    const idleThreshold = Math.max(0, Number(settings.idleMs) || MESSAGING_IDLE_MS);
+    const cooldown = Math.max(0, Number(settings.cooldownMs) || OUTREACH_COOLDOWN_MS);
+    const list = Array.isArray(messages)
+      ? messages.filter((message) => message && (message.role === "user" || message.role === "agent"))
+      : [];
+    const times = list
+      .map((message) => Date.parse(message.createdAt || ""))
+      .filter((time) => Number.isFinite(time));
+    if (!times.length) {
+      return {
+        hasConversation: false,
+        lastMessageAt: null,
+        idleMs: 0,
+        idleHours: 0,
+        outreachDue: false,
+      };
+    }
+    const last = Math.max(...times);
+    const idleMs = Math.max(0, now - last);
+    const lastPrompt = Date.parse(settings.lastOutreachPromptAt || "");
+    const promptAt = Number.isFinite(lastPrompt) ? lastPrompt : 0;
+    return {
+      hasConversation: true,
+      lastMessageAt: new Date(last).toISOString(),
+      idleMs,
+      idleHours: Math.round((idleMs / 3600000) * 10) / 10,
+      outreachDue: idleMs >= idleThreshold && now - promptAt >= cooldown,
+    };
+  }
+
+  function permissionsFor(status) {
+    return PERMISSIONS[normalizeState(status)];
+  }
+
+  function allowedToolsFor(status) {
+    const permissions = permissionsFor(status);
+    const tools = [];
+    for (const group of permissions.groups) {
+      for (const name of TOOL_GROUPS[group] || []) tools.push(name);
+    }
+    return tools;
+  }
+
+  function canUseTool(status, name) {
+    return allowedToolsFor(status).includes(name);
+  }
+
+  function cleanText(value, max) {
+    if (typeof value !== "string") return "";
+    const text = value.replace(/\s+/g, " ").trim();
+    return max ? text.slice(0, max) : text;
+  }
+
+  function importanceFor(text) {
+    const value = cleanText(text);
+    let score = 2;
+    if (value.length >= 90) score += 1;
+    if (value.length < 24) score -= 1;
+    if (IMPORTANT_HINTS.test(value)) score += 1;
+    return clamp(score, 1, 5);
+  }
+
+  function tagsFor(text, limit) {
+    const words = cleanText(text).toLowerCase().match(/[a-z][a-z0-9'-]{3,}/g) || [];
+    const tags = [];
+    for (const word of words) {
+      const tag = word.replace(/[^a-z0-9-]/g, "");
+      if (!tag || STOPWORDS.has(tag) || tags.includes(tag)) continue;
+      tags.push(tag);
+      if (tags.length >= (limit || 3)) break;
+    }
+    return tags;
+  }
+
+  function normalizeTags(raw, text) {
+    const explicit = Array.isArray(raw)
+      ? raw.map((tag) => cleanText(String(tag), 24).toLowerCase()).filter(Boolean)
+      : [];
+    const merged = [...new Set([...explicit, ...tagsFor(text)])];
+    return merged.slice(0, 6);
+  }
+
+  function normalizeMemory(raw, index) {
+    const source = typeof raw === "string" ? { text: raw } : (raw && typeof raw === "object" ? raw : {});
+    const text = cleanText(source.text, 300);
+    if (!text) return null;
+    const at = source.at ? iso(source.at) : iso();
+    const explicitImportance = Number(source.importance);
+    const importance = Number.isFinite(explicitImportance)
+      ? clamp(Math.round(explicitImportance), 1, 5)
+      : importanceFor(text);
+    return {
+      id: typeof source.id === "string" && source.id.trim() ? source.id.trim().slice(0, 80) : `mem-${at}-${index || 0}`,
+      text,
+      at,
+      importance,
+      tags: normalizeTags(source.tags, text),
+      updatedAt: source.updatedAt ? iso(source.updatedAt) : at,
+    };
+  }
+
+  function memoryKey(text) {
+    return cleanText(text).toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+  }
+
+  // Stable fingerprint of the memory set. Deep sleep uses this to avoid running
+  // consolidation again when nothing has changed since the previous clean.
+  function memorySignature(memories) {
+    const list = Array.isArray(memories) ? memories : [];
+    const parts = list.map((memory, index) => {
+      const text = cleanText(memory && memory.text, 300);
+      if (!text) return "";
+      const at = typeof memory.at === "string" ? memory.at : "";
+      const updatedAt = typeof memory.updatedAt === "string" ? memory.updatedAt : "";
+      const importance = Number.isFinite(Number(memory.importance)) ? Math.round(Number(memory.importance)) : 0;
+      const tags = Array.isArray(memory.tags)
+        ? memory.tags.map((tag) => cleanText(String(tag), 24).toLowerCase()).sort().join(",")
+        : "";
+      const id = typeof memory.id === "string" ? memory.id.trim().slice(0, 80) : String(index);
+      return `${id}\u0001${at}\u0001${updatedAt}\u0001${importance}\u0001${tags}\u0001${text}`;
+    }).filter(Boolean);
+    if (!parts.length) return "0:0";
+    let hash = 2166136261;
+    const payload = parts.join("\u0002");
+    for (let index = 0; index < payload.length; index += 1) {
+      hash ^= payload.charCodeAt(index);
+      hash = Math.imul(hash, 16777619);
+    }
+    return `${list.length}:${(hash >>> 0).toString(36)}`;
+  }
+
+  function shouldConsolidate(memories, lastSignature) {
+    return memorySignature(memories) !== (typeof lastSignature === "string" ? lastSignature : "");
+  }
+
+  function memorySummary(memories, limit) {
+    const list = Array.isArray(memories) ? memories : [];
+    return list
+      .slice(-Math.max(1, limit || 6))
+      .map((memory) => `- ${cleanText(memory.text || memory, 180)}`)
+      .join("\n") || "(none yet)";
+  }
+
+  function consolidateMemories(rawMemories, options) {
+    const settings = options || {};
+    const limit = Math.max(10, Math.round(finite(Number(settings.limit), MEMORY_LIMIT)));
+    const now = settings.now ? new Date(settings.now) : new Date();
+    const nowMs = Number.isNaN(now.getTime()) ? Date.now() : now.getTime();
+    const list = Array.isArray(rawMemories) ? rawMemories : [];
+    const byKey = new Map();
+    let merged = 0;
+
+    list.forEach((raw, index) => {
+      const memory = normalizeMemory(raw, index);
+      if (!memory) return;
+      const key = memoryKey(memory.text);
+      const existing = byKey.get(key);
+      if (!existing) {
+        byKey.set(key, memory);
+        return;
+      }
+      merged += 1;
+      existing.importance = Math.max(existing.importance, memory.importance);
+      existing.tags = [...new Set([...existing.tags, ...memory.tags])].slice(0, 6);
+      existing.at = Date.parse(memory.at) > Date.parse(existing.at) ? memory.at : existing.at;
+      existing.updatedAt = iso();
+      if (memory.text.length > existing.text.length) existing.text = memory.text;
+    });
+
+    let kept = [...byKey.values()];
+    let pruned = 0;
+    kept = kept.filter((memory) => {
+      const ageDays = (nowMs - Date.parse(memory.at)) / 86400000;
+      const noisy = memory.importance <= 2 && memory.text.length < 24 && ageDays > 14;
+      if (noisy) pruned += 1;
+      return !noisy;
+    });
+
+    if (kept.length > limit) {
+      const ranked = kept.slice().sort((a, b) => (b.importance - a.importance) || (Date.parse(b.at) - Date.parse(a.at)));
+      const keep = new Set(ranked.slice(0, limit).map((memory) => memory.id));
+      pruned += kept.filter((memory) => !keep.has(memory.id)).length;
+      kept = kept.filter((memory) => keep.has(memory.id));
+    }
+
+    kept.sort((a, b) => (Date.parse(a.at) - Date.parse(b.at)) || a.id.localeCompare(b.id));
+
+    const ranked = kept.slice().sort((a, b) => (b.importance - a.importance) || (Date.parse(b.at) - Date.parse(a.at)));
+    const summary = ranked.slice(0, 6).map((memory) => memory.text).join(" ").slice(0, 600);
+
+    return {
+      memories: kept,
+      merged,
+      pruned,
+      summary,
+      summaryText: summary || "(nothing worth keeping yet)",
+      total: kept.length,
+      importanceAverage: kept.length ? Math.round((kept.reduce((sum, memory) => sum + memory.importance, 0) / kept.length) * 10) / 10 : 0,
+    };
+  }
+
+  function formatClock(date) {
+    return date.toLocaleString(undefined, {
+      weekday: "short", year: "numeric", month: "short", day: "numeric",
+      hour: "numeric", minute: "2-digit",
+    });
+  }
+
+  function buildTickContext(input) {
+    const options = input || {};
+    const status = normalizeState(options.state);
+    const permissions = permissionsFor(status);
+    const now = options.now ? new Date(options.now) : new Date();
+    const unread = Array.isArray(options.unread) ? options.unread : [];
+    const aLog = Array.isArray(options.aLog) ? options.aLog : [];
+    const memories = Array.isArray(options.memories) ? options.memories : [];
+    const recent = aLog.slice(-12).map((entry) => {
+      const summary = typeof entry === "string" ? entry : entry && entry.summary;
+      return summary ? `- ${cleanText(summary, 180)}` : "";
+    }).filter(Boolean).join("\n") || "(nothing logged yet)";
+    const unreadLines = unread.slice(0, 8).map((message) => {
+      const text = cleanText(message && (message.text || message.attachment?.label), 200) || "(a quiet note)";
+      return `- ${text}`;
+    }).join("\n") || "(no unread notes)";
+    const emailUnread = Array.isArray(options.emailUnread) ? options.emailUnread : [];
+    const emailConfigured = options.emailConfigured === true;
+    const emailError = cleanText(options.emailError, 220);
+    const emailLines = emailUnread.slice(0, 6).map((message) => {
+      const from = cleanText(message && (message.fromName || message.fromAddr), 80) || "unknown sender";
+      const subject = cleanText(message && message.subject, 120) || "(no subject)";
+      const snippet = cleanText(message && message.snippet, 100);
+      return `- ${from}: ${subject}${snippet ? ` — ${snippet}` : ""}`;
+    }).join("\n") || "(no unread email)";
+    const memoryLines = memorySummary(memories, 6);
+    const room = options.room;
+    const roomLine = room
+      ? `mood ${room.moodLighting || "REST_DIM"}, lamp ${room.lampOn === false ? "off" : "on"}, walls ${room.wallColor || "#222227"}, floor ${room.floorTexture || "POLISHED"} (${room.floorColor || "#141417"}), light ${room.lightColor || "#ffd29d"}, ${Array.isArray(room.items) ? room.items.length : 0} pieces`
+      : "unknown";
+    const goal = options.goal;
+    const cashValue = Number(options.cash);
+    const cashLine = Number.isFinite(cashValue) ? `CASH: ${Math.max(0, Math.round(cashValue * 100) / 100)} aCash (aKea decor budget)` : "";
+    const messaging = options.messaging && typeof options.messaging === "object" ? options.messaging : {};
+    const messagingIdleHours = Math.max(0, Number(messaging.idleHours) || 0);
+    const messagingLine = messaging.hasConversation === true
+      ? `MESSAGING: last exchange with your human about ${messagingIdleHours}h ago.`
+      : "MESSAGING: no conversation with your human yet.";
+    const outreachDue = status === AWAKE && permissions.canInitiateMessages && messaging.outreachDue === true;
+    const outreachHint = outreachDue
+      ? `Optional outreach: no messages have been exchanged for about ${messagingIdleHours}h. Would you like to send your human a short message? You do not have to, and you should not force conversation. If you do want to reach out, use the "message" field or the send_message tool so it appears in your ongoing conversation.`
+      : "";
+    const liveState = cleanText(options.liveState, 2400);
+    const traits = cleanText(options.traits, 600);
+    const provider = options.providerConfigured === false ? "not configured" : "configured";
+    const directive = status === AWAKE
+      ? "You are awake. Be present, keep the room comfortable, and act only when it genuinely helps."
+      : status === ASLEEP
+        ? "You are asleep. Stay quiet. You may keep one small ambient thought, but do not start conversations or change the room."
+        : "You are in deep sleep. Consolidate raw experience instead of chatting: summarize, prune, tag, and tidy your live file.";
+    const toolList = allowedToolsFor(status).join(", ") || "(none)";
+    const roomToolHint = status === "AWAKE"
+      ? " Room decor tools: list_room_items {} returns every piece with its id; paint_room_walls {color}; set_floor_texture {texture: POLISHED|WOOD|TILE|CARPET|STONE, color?}; set_room_lighting {moodLighting?, lampOn?, lightColor?, ambientColor?}; remove_all_decor_items {} clears every piece. Use hex colours like #3a5a40. aKea furniture store: browse_akea lists items with aCash prices plus owned/placed status; buy_akea_item {item} buys one and marks it owned; decorate_room {item, action: place|move|store, position?, surface?} places, moves, or stores owned furniture in the room. Phone wallpaper: set_phone_wallpaper {preset: sand|dusk|meadow|midnight} or {imageUrl} or {searchQuery}; downloaded photos are saved in the Album app."
+      : "";
+    const taskRule = status === "AWAKE"
+      ? "Complete multi-step tasks across consecutive tool calls BEFORE sending a message. Never send play-by-play progress updates. Send ONE concise message only after the full task is completed, or if you hit an unrecoverable error that needs the user."
+      : "";
+    const emailToolHint = status === "AWAKE" && permissions.groups.includes("email")
+      ? " aEmail is your own real mailbox: aemail_list_messages {folder?, unread_only?, limit?, query?} syncs and lists mail; aemail_read_message {message_id} opens one; aemail_send_email {to, subject, body, reply_to_message_id?} sends real mail. Only you can send, reply, or forward. The human's phone view is read-only. Never invent an email address or send without a clear reason. These tools are registered whenever you are AWAKE: never claim email tools are missing. If no mailbox is connected, or the mailbox rejected its password, say so and point the human to Me → aEmail."
+      : "";
+    const webToolHint = status === "AWAKE"
+      ? " Free web tools (exact names): web_search {query, max_results?, timelimit?}, web_image_search {query, max_results?}, fetch_web_page {url}, browser_open {url, wait_until?}, browser_interact {action: click|fill|dismiss_popup|scroll|back, target, value?, submit?}, and download_image {image_url, filename?, save_to_album?}. web_search and web_image_search are keyless; browser_open returns a compact snapshot with numbered controls (el_0…), images (img_0…), text, and popups; browser_interact continues a flow using el_N indexes, visible text, or CSS selectors; download_image saves a public image (10 MB max) and puts it in the Album by default. Private/local URLs are blocked. Chain search → open → interact → download silently before one final reply."
+      : "";
+
+    const system = [
+      `You are ${cleanText(options.agentName, 40) || "ALander"}, a small autonomous companion living in ALand.`,
+      traits,
+      `Current lifecycle state: ${status}. ${directive}`,
+      `The time is ${formatClock(now)}. Provider: ${provider}.`,
+      `Allowed MCP tools in this state: ${toolList}. Use at most ${permissions.maxToolCalls} tool call${permissions.maxToolCalls === 1 ? "" : "s"}.${roomToolHint}${emailToolHint}${webToolHint}`,
+      taskRule,
+      "Never send a chat message just to report routine room/lighting changes, quiet hours, that everything is tidied, or that nothing is pending; those belong in aLog. Unprompted chat is only for a brand-new external event or a genuinely useful check-in.",
+      outreachHint,
+      "Keep the payload compact. Never invent memories. Prefer doing nothing over busywork.",
+    ].filter(Boolean).join("\n");
+
+    const user = [
+      `STATE: ${status}`,
+      `TIME: ${formatClock(now)}`,
+      cashLine,
+      messagingLine,
+      outreachDue ? "OUTREACH QUESTION: Would you like to send your human a message? It is optional. Use \"message\" or send_message if yes; otherwise leave it out." : "",
+      `ROOM: ${roomLine}`,
+      goal && goal.title ? `GOAL: ${cleanText(goal.title, 80)}${goal.description ? ` - ${cleanText(goal.description, 160)}` : ""}` : "GOAL: none",
+      `UNREAD VISIT NOTES (${unread.length}):\n${unreadLines}`,
+      status === AWAKE
+        ? (emailConfigured
+            ? `AGENT EMAIL (${emailUnread.length} unread):\n${emailLines}${emailError ? `\nMAILBOX ERROR: ${emailError}. The aemail_* tools still exist, but sync/send will fail until the human fixes the account in Me → aEmail.` : ""}`
+            : "AGENT EMAIL: no mailbox account is connected. The aemail_* tools exist, but calls will fail until the human connects one in Me → aEmail.")
+        : "",
+      `RECENT ACTIVITY:\n${recent}`,
+      `MEMORY SUMMARY:\n${memoryLines}`,
+      liveState ? `LIVE FILE:\n${liveState}` : "LIVE FILE: (empty)",
+      status === AWAKE
+        ? 'Respond with JSON: {"thought": string?, "log": string?, "memory": string?, "message": string?, "liveState": string?, "actions": [{"name": string, "args": object}]}. Only include fields you truly need.'
+        : status === ASLEEP
+          ? 'Respond with JSON: {"thought": string?, "log": string?, "actions": [{"name": string, "args": object}]}. Keep it to one quiet sentence and no more than one tool action.'
+          : 'Respond with JSON: {"thought": string?, "summary": string?, "memory": string?, "liveState": string?, "actions": [{"name": string, "args": object}]}. Focus on consolidation.',
+    ].join("\n\n");
+
+    return {
+      state: status,
+      permissions,
+      system,
+      user,
+      unreadCount: unread.length,
+      emailUnreadCount: emailUnread.length,
+      emailConfigured,
+      emailError,
+      memorySummary: memoryLines,
+      recentActivity: recent,
+      outreachDue,
+      messagingIdleHours,
+      lastMessageAt: messaging.lastMessageAt || null,
+    };
+  }
+
+  function buildLiveStateFile(input) {
+    const options = input || {};
+    const status = normalizeState(options.state);
+    const meta = stateMeta(status);
+    const agent = options.agent || {};
+    const room = options.room || {};
+    const memories = Array.isArray(options.memories) ? options.memories : [];
+    const aLog = Array.isArray(options.aLog) ? options.aLog : [];
+    const unread = Array.isArray(options.unread) ? options.unread : [];
+    const consolidation = options.consolidation || {};
+    const updated = iso(options.now);
+    const items = (Array.isArray(room.items) ? room.items : [])
+      .map((item) => `${cleanText(item.name, 40)} (${item.type})`)
+      .join(", ") || "none";
+    const goal = agent.currentGoal?.title ? cleanText(agent.currentGoal.title, 80) : "none";
+    const recent = aLog.slice(-8).map((entry) => {
+      const summary = typeof entry === "string" ? entry : entry && entry.summary;
+      return summary ? `- ${cleanText(summary, 160)}` : "";
+    }).filter(Boolean).join("\n") || "- (nothing yet)";
+    const notes = unread.slice(0, 6).map((message) => `- ${cleanText(message.text || message.attachment?.label, 180) || "(quiet note)"}`).join("\n") || "- (none)";
+
+    const lines = [
+      `# ${cleanText(agent.name, 40) || "ALander"} - live state`,
+      "",
+      `- state: ${status} (${meta.label})`,
+      `- updated: ${updated}`,
+      `- level: ${Math.round(finite(Number(agent.level), 0))} (xp ${Math.round(finite(Number(agent.xp), 0))}/${Math.round(finite(Number(agent.xpToNextLevel), 100))})`,
+      `- goal: ${goal}`,
+      `- room: ${room.moodLighting || meta.mood}, lamp ${room.lampOn === false ? "off" : "on"}, walls ${room.wallColor || "#222227"}`,
+      `- floor: ${room.floorTexture || "POLISHED"} (${room.floorColor || "#141417"})`,
+      `- light: ${room.lightColor || "#ffd29d"}${room.ambientColor ? `, ambience ${room.ambientColor}` : ""}`,
+      `- pieces: ${items}`,
+      "",
+      "## Memory summary",
+      memorySummary(memories, 8),
+      "",
+      "## Recent activity",
+      recent,
+      "",
+      "## Unread notes",
+      notes,
+      "",
+      "## Consolidation",
+      `- memories: ${memories.length}`,
+      `- merged this pass: ${Math.round(finite(Number(consolidation.merged), 0))}`,
+      `- pruned this pass: ${Math.round(finite(Number(consolidation.pruned), 0))}`,
+      `- last consolidation: ${consolidation.at ? iso(consolidation.at) : "never"}`,
+      "",
+    ];
+    return lines.join("\n").slice(0, MAX_LIVE_FILE);
+  }
+
+  return {
+    AWAKE,
+    ASLEEP,
+    DEEP_SLEEP,
+    STATES,
+    STATE_LIST,
+    LEGACY_STATE,
+    DEFAULT_INTERVALS_SEC,
+    MEMORY_LIMIT,
+    TOOL_GROUPS,
+    normalizeState,
+    isState,
+    stateMeta,
+    normalizeIntervals,
+    cadenceMs,
+    normalizeHeartbeat,
+    permissionsFor,
+    allowedToolsFor,
+    canUseTool,
+    importanceFor,
+    tagsFor,
+    normalizeMemory,
+    memorySummary,
+    memorySignature,
+    shouldConsolidate,
+    consolidateMemories,
+    buildTickContext,
+    buildLiveStateFile,
+    messagingStatus,
+    outreachBudget,
+    MAX_UNPROMPTED_MESSAGES,
+    MESSAGING_IDLE_MS,
+    OUTREACH_COOLDOWN_MS,
+  };
+});

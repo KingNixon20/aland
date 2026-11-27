@@ -1,0 +1,268 @@
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
+const RoomSchema = require("../room-schema.js");
+const AKea = require("../akea.js");
+
+function makeElement() {
+  const children = new Map();
+  const classes = new Set();
+  const attributes = new Map();
+  return {
+    innerHTML: "",
+    textContent: "",
+    value: "",
+    className: "",
+    hidden: false,
+    scrollTop: 0,
+    scrollHeight: 0,
+    offsetWidth: 320,
+    offsetHeight: 640,
+    offsetLeft: 0,
+    offsetTop: 0,
+    offsetParent: null,
+    dataset: {},
+    style: { setProperty() {}, removeProperty() {} },
+    classList: {
+      add(...names) { names.forEach((name) => classes.add(name)); },
+      remove(...names) { names.forEach((name) => classes.delete(name)); },
+      toggle(name, force) {
+        if (force === undefined) {
+          if (classes.has(name)) classes.delete(name);
+          else classes.add(name);
+        } else if (force) classes.add(name);
+        else classes.delete(name);
+      },
+      contains(name) { return classes.has(name); },
+    },
+    setAttribute(name, value) { attributes.set(name, String(value)); },
+    getAttribute(name) { return attributes.get(name); },
+    removeAttribute(name) { attributes.delete(name); },
+    toggleAttribute(name, force) {
+      if (force === undefined) {
+        if (attributes.has(name)) attributes.delete(name);
+        else attributes.set(name, "");
+      } else if (force) attributes.set(name, "");
+      else attributes.delete(name);
+    },
+    addEventListener() {},
+    removeEventListener() {},
+    appendChild() {},
+    focus() {},
+    blur() {},
+    contains() { return false; },
+    closest() { return null; },
+    matches() { return false; },
+    remove() {},
+    replaceChildren() {},
+    setSelectionRange() {},
+    selectionStart: 0,
+    querySelector(selector) {
+      if (!children.has(selector)) children.set(selector, makeElement());
+      return children.get(selector);
+    },
+    querySelectorAll() { return []; },
+    getBoundingClientRect() { return { left: 0, top: 0, width: 320, height: 640 }; },
+  };
+}
+
+function buildPhone() {
+  const root = makeElement();
+  const listeners = { root: {}, window: {}, document: {} };
+  root.addEventListener = (type, handler) => { listeners.root[type] = handler; };
+  root.querySelector = (selector) => {
+    if (selector === "#phone-os") return root;
+    if (!root._children) root._children = new Map();
+    if (!root._children.has(selector)) root._children.set(selector, makeElement());
+    return root._children.get(selector);
+  };
+  const document = {
+    activeElement: null,
+    querySelector: (selector) => (selector === "#phone-os" ? root : makeElement()),
+    querySelectorAll: () => [],
+    createElement: () => makeElement(),
+    contains: () => false,
+    addEventListener: (type, handler) => { listeners.document[type] = handler; },
+  };
+  const state = {
+    userId: "test",
+    threadId: "default",
+    agent: {
+      name: "Theo", status: "ASLEEP", level: 0, xp: 0, xpToNextLevel: 100,
+      walletBalance: 0, cashBalance: 0, traits: [], talents: [], collections: [],
+      currentGoal: null, outreachCount: 0, lastActiveAt: null, lastConsolidationAt: null,
+      lastConsolidationSignature: "", lastOutreachPromptAt: null,
+      systemPromptSentAt: null, systemPromptSignature: "",
+    },
+    heartbeat: { paused: false, intervalsSec: { AWAKE: 45, ASLEEP: 180, DEEP_SLEEP: 300 } },
+    messages: [], aLog: [], traceLog: [], memories: [], inbox: [], visitMessages: [],
+    room: { items: [] },
+    phoneWorkspace: {
+      notes: [], drafts: [], contacts: [], messagesThreads: [], calendarEvents: [],
+      liveState: "", liveStateUpdatedAt: null, installedApps: [],
+      akeaPurchases: [], akeaOwned: [], akeaPlacements: [],
+      wallpaper: { kind: "preset", preset: "sand", at: null }, albumPhotos: [],
+    },
+    preferences: { widgetVisible: true, ambientSound: false, theme: "dark" },
+    billing: {},
+  };
+  const toasts = [];
+  const purchases = [];
+  const context = {
+    console, Date, Math, JSON, Intl, Promise, Set, Map, Number, String, Array, Object,
+    setTimeout: (fn) => { fn(); return 0; },
+    clearTimeout() {},
+    matchMedia: () => ({ matches: false }),
+    CustomEvent: class CustomEvent {
+      constructor(type, init) { this.type = type; this.detail = init?.detail; }
+    },
+    history: { state: null, pushState(next) { this.state = next; }, back() {} },
+    document,
+    state,
+    escapeHTML: (value) => String(value ?? "").replace(/[&<>"']/g, (character) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[character])),
+    icon: (name) => `<i data-lucide="${name}"></i>`,
+    refreshIcons() {},
+    formatAL: (value) => String(value ?? 0),
+    formatCash: (value) => String(value ?? 0),
+    saveState() {},
+    render() {},
+    showToast: (message) => toasts.push(message),
+    roomStateOf: () => state.agent.status,
+    ALandRoomSchema: RoomSchema,
+    ALandAKea: AKea,
+    ALandHost: {
+      buyAkeaItem(itemId) {
+        const result = AKea.purchase(itemId, state.agent.cashBalance, { owned: state.phoneWorkspace.akeaOwned });
+        if (!result.ok) return result;
+        purchases.push(itemId);
+        state.agent.cashBalance = result.balance;
+        state.phoneWorkspace.akeaOwned.push(result.catalogId);
+        state.phoneWorkspace.akeaPurchases.push({ itemId: result.catalogId, name: result.item.name, price: result.price });
+        return result;
+      },
+      setPhoneWallpaper({ preset }) {
+        state.phoneWorkspace.wallpaper = { kind: "preset", preset, at: new Date().toISOString() };
+        return { ok: true, preset };
+      },
+    },
+  };
+  context.window = context;
+  context.addEventListener = (type, handler) => { listeners.window[type] = handler; };
+  context.dispatchEvent = () => {};
+  vm.createContext(context);
+  vm.runInContext(fs.readFileSync(path.join(__dirname, "..", "phone-os.js"), "utf8"), context, { filename: "phone-os.js" });
+  return { phone: context.ALandPhone, root, state, listeners, purchases, toasts };
+}
+
+function click(target) {
+  return { target, preventDefault() {} };
+}
+
+function targetFor(selector, dataset) {
+  const node = {
+    dataset,
+    closest(candidate) { return candidate === selector ? node : null; },
+    matches(candidate) { return candidate === selector; },
+  };
+  return node;
+}
+
+
+test("aStore opens in zero state with Today, search, hero, and five app tabs", () => {
+  const { phone, root } = buildPhone();
+  phone.open();
+  phone.openApp("astore");
+  const markup = root.querySelector("#phone-app-shell").innerHTML;
+  assert.match(markup, /astore-nav/);
+  assert.match(markup, /Agent Storefront/);
+  assert.match(markup, /data-astore-search/);
+  assert.match(markup, /astore-hero/);
+  assert.match(markup, /APP OF THE DAY/);
+  assert.match(markup, /0 installed/);
+  assert.match(markup, /data-astore-install="akea"/);
+  for (const tab of ["today", "apps", "updates", "owned", "search"]) {
+    assert.match(markup, new RegExp(`data-astore-tab="${tab}"`));
+  }
+  assert.doesNotMatch(markup, /aCash/);
+  assert.doesNotMatch(markup, /ROOM &amp; GEAR/);
+  assert.doesNotMatch(markup, /Ember Weave Rug/);
+  assert.doesNotMatch(markup, /data-astore-buy/);
+});
+
+test("Owned starts empty, Updates is caught up, and Apps lists only apps", () => {
+  const { phone, root, listeners } = buildPhone();
+  phone.open();
+  phone.openApp("astore");
+  listeners.root.click(click(targetFor("[data-astore-tab]", { astoreTab: "owned" })));
+  let markup = root.querySelector("#phone-app-shell").innerHTML;
+  assert.match(markup, /Nothing owned yet/);
+  assert.match(markup, /0<\/strong><span>apps owned/);
+
+  listeners.root.click(click(targetFor("[data-astore-tab]", { astoreTab: "updates" })));
+  markup = root.querySelector("#phone-app-shell").innerHTML;
+  assert.match(markup, /All caught up/);
+
+  listeners.root.click(click(targetFor("[data-astore-tab]", { astoreTab: "apps" })));
+  markup = root.querySelector("#phone-app-shell").innerHTML;
+  assert.match(markup, /App catalog/);
+  assert.match(markup, /data-astore-install="akea"/);
+  assert.match(markup, /builtin-wallet/);
+  assert.doesNotMatch(markup, /Room catalog|Lighting|Rugs|Decor/);
+  assert.doesNotMatch(markup, /aCash|Ember Weave Rug|chair-poang/);
+});
+
+test("installing aKea from Apps moves Owned from 0 to 1", () => {
+  const { phone, root, state, listeners } = buildPhone();
+  phone.open();
+  phone.openApp("astore");
+  assert.deepEqual([...state.phoneWorkspace.installedApps], []);
+  listeners.root.click(click(targetFor("[data-astore-tab]", { astoreTab: "apps" })));
+  listeners.root.click(click(targetFor("[data-astore-install]", { astoreInstall: "akea" })));
+  assert.deepEqual([...state.phoneWorkspace.installedApps], ["akea"]);
+  let markup = root.querySelector("#phone-app-shell").innerHTML;
+  assert.match(markup, /OPEN/);
+  assert.doesNotMatch(markup, /data-astore-install="akea"/);
+
+  listeners.root.click(click(targetFor("[data-astore-tab]", { astoreTab: "owned" })));
+  markup = root.querySelector("#phone-app-shell").innerHTML;
+  assert.match(markup, /1<\/strong><span>apps owned/);
+  assert.match(markup, /INSTALLED/);
+
+  listeners.root.click(click(targetFor("[data-astore-tab]", { astoreTab: "updates" })));
+  markup = root.querySelector("#phone-app-shell").innerHTML;
+  assert.match(markup, /UP TO DATE/);
+});
+
+test("search filters app names and app rows open the detail sheet", () => {
+  const { phone, root, listeners } = buildPhone();
+  phone.open();
+  phone.openApp("astore");
+  const searchTarget = targetFor("[data-astore-search]", {});
+  searchTarget.value = "mail";
+  listeners.root.input({ target: searchTarget });
+  let markup = root.querySelector("#phone-app-shell").innerHTML;
+  assert.match(markup, /Search results/);
+  assert.match(markup, /aEmail/);
+  assert.doesNotMatch(markup, /aKea/);
+  assert.doesNotMatch(markup, /aCash|Ember Weave Rug/);
+
+  listeners.root.click(click(targetFor("[data-astore-item]", { astoreItem: "builtin-aemail" })));
+  markup = root.querySelector("#phone-app-shell").innerHTML;
+  assert.match(markup, /astore-sheet/);
+  assert.match(markup, /aEmail/);
+  assert.match(markup, /Built-in app/);
+  assert.match(markup, /Social/);
+  assert.doesNotMatch(markup, /aCash/);
+});
+
+test("built-in app OPEN buttons open the phone app", () => {
+  const { phone, root, listeners } = buildPhone();
+  phone.open();
+  phone.openApp("astore");
+  const openTarget = targetFor("[data-astore-item] [data-phone-app]", { phoneApp: "wallet" });
+  listeners.root.click(click(openTarget));
+  assert.equal(phone.currentApp(), "wallet");
+});
+

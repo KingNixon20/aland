@@ -1,0 +1,3765 @@
+#!/usr/bin/env python3
+"""ALand server. Serves the app, saves its state to disk, and proxies model calls
+so the provider API key stays on the server. Standard library only.
+
+    python3 server.py [--host 127.0.0.1] [--port 8080] [--data ./data]
+
+Accounts, sessions, agent profiles, inventory, memories and chat file pointers
+live in data/aland.db. Per-user state and JSONL chat/log files live under
+data/users/<user_id>/. Set ALAND_PASSWORD to require HTTP Basic auth in addition
+to the account session (user "aland"). Passwords are hashed with Argon2id when
+argon2-cffi is installed, bcrypt when available, and otherwise with a salted
+PBKDF2-HMAC-SHA256 fallback. Listening on any non-loopback address is refused
+unless a password is set (or --insecure is given).
+"""
+import argparse
+import base64
+import email
+import hashlib
+import hmac
+import imaplib
+import ipaddress
+import json
+import os
+import re
+import secrets
+import shutil
+import smtplib
+import socket
+import sqlite3
+import ssl
+import sys
+import tempfile
+import threading
+import time
+import traceback
+import uuid
+from datetime import datetime, timedelta, timezone
+from email.header import decode_header
+from email.message import EmailMessage
+from email.utils import formatdate, getaddresses, make_msgid, parseaddr, parsedate_to_datetime
+from html.parser import HTMLParser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib import error as urlerror, parse as urlparse, request as urlrequest
+from urllib.parse import quote, urlsplit
+
+import web_tools_service
+
+ROOT = Path(__file__).resolve().parent
+PAGES = {"/": "index.html", "/index.html": "index.html", "/app.js": "app.js",
+         "/agent.js": "agent.js", "/sync.js": "sync.js", "/styles.css": "styles.css",
+         "/chat.js": "chat.js", "/phone-os.js": "phone-os.js",
+         "/lifecycle.js": "lifecycle.js", "/mcp.js": "mcp.js", "/text-guard.js": "text-guard.js",
+         "/room-schema.js": "room-schema.js", "/akea.js": "akea.js", "/calendar-schema.js": "calendar-schema.js", "/room3d.js": "room3d.js", "/tokenizer.js": "tokenizer.js",
+         "/auth.js": "auth.js",
+         "/setup.js": "setup.js",
+         "/traits.js": "traits.js",
+         "/manifest.json": "manifest.json", "/sw.js": "sw.js", "/pwa.js": "pwa.js",
+         "/icons/icon-192.png": "icons/icon-192.png",
+         "/icons/icon-512.png": "icons/icon-512.png",
+         "/icons/icon-maskable-512.png": "icons/icon-maskable-512.png",
+         "/icons/apple-touch-icon-180.png": "icons/apple-touch-icon-180.png",
+         "/icons/favicon-32.png": "icons/favicon-32.png",
+         "/vendor/three-0.160.0.module.min.js": "vendor/three-0.160.0.module.min.js"}
+TYPES = {
+    ".html": "text/html; charset=utf-8",
+    ".js": "text/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".json": "application/manifest+json; charset=utf-8",
+    ".png": "image/png",
+}
+JSON_TYPE = "application/json"
+MAX_BODY = 2 * 1024 * 1024
+# The tool-schema block alone is ~12K characters (room, web, email, etc.).
+# Truncating the system prompt to 8K silently hid browser_open, browser_interact,
+# and download_image from the model. Keep generous, but bounded, limits.
+MAX_SYSTEM_CHARS = 160 * 1024
+MAX_USER_CHARS = 60 * 1024
+MAX_IMAGE_BYTES = 1500 * 1024
+IMAGE_MIMES = {"image/jpeg", "image/png", "image/webp", "image/gif"}
+LOOPBACK = {"localhost", "127.0.0.1", "::1"}
+CSP = ("default-src 'self'; script-src 'self' https://unpkg.com; worker-src 'self'; "
+       "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; "
+       "img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
+PASSWORD = os.environ.get("ALAND_PASSWORD", "")
+DATA = ROOT / "data"
+LOOPBACK_ONLY = True
+lock = threading.Lock()
+CHAT_DEFAULT_USER = "default"
+CHAT_DEFAULT_THREAD = "default"
+CHAT_MESSAGE_LIMIT = 500
+CHAT_TEXT_MAX = 4000
+CHAT_DB_NAME = "chats.db"
+AUTH_DB_NAME = "aland.db"
+USERS_DIR_NAME = "users"
+SESSION_COOKIE = "aland_session"
+SESSION_TTL_DAYS = 30
+SESSION_REMEMBER_TTL_DAYS = 90
+USERNAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{2,31}$")
+EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,80}$")
+MIN_PASSWORD_LENGTH = 8
+CHAT_CHANNELS = ("HOME_CHAT", "PHONE_MESSAGES", "ALOG_JOURNAL", "MEMORIES")
+EMAIL_FOLDERS = ("inbox", "starred", "sent", "drafts", "all", "trash")
+EMAIL_FOLDER_LABELS = {
+    "inbox": "Inbox",
+    "starred": "Starred",
+    "sent": "Sent",
+    "drafts": "Drafts",
+    "all": "All Mail",
+    "trash": "Trash",
+}
+EMAIL_FOLDER_ALIASES = {
+    "inbox": "inbox", "in box": "inbox",
+    "starred": "starred", "star": "starred", "flagged": "starred",
+    "sent": "sent", "sent mail": "sent", "sent items": "sent", "outbox": "sent",
+    "drafts": "drafts", "draft": "drafts",
+    "all": "all", "all mail": "all", "allmail": "all", "archive": "all",
+    "trash": "trash", "deleted": "trash", "deleted items": "trash", "bin": "trash",
+}
+EMAIL_SYNC_LIMIT = 30
+EMAIL_BODY_LIMIT = 200000
+EMAIL_HOST_RE = re.compile(r"^[A-Za-z0-9.-]{1,253}$")
+PERSONALITY_TRAITS = {
+    "curious": "Stay curious: ask thoughtful questions and follow small sparks of interest.",
+    "warm": "Be warm, reassuring, and emotionally attentive.",
+    "playful": "Keep a light, playful sense of humor.",
+    "calm": "Stay calm and unhurried, even when things are messy.",
+    "creative": "Offer creative angles and make unexpected connections.",
+    "practical": "Prefer practical, concrete help over abstraction.",
+    "honest": "Be candid and honest, even when the answer is inconvenient.",
+    "independent": "Show initiative and form your own opinions.",
+    "tidy": "Keep your room, notes, and plans tidy and intentional.",
+    "dreamy": "Let a little dreaminess and imagination into your observations.",
+}
+MAX_TRAITS = 4
+CHAT_CHANNEL_FILES = {
+    "HOME_CHAT": "home_chat.jsonl",
+    "PHONE_MESSAGES": "phone_messages.jsonl",
+    "ALOG_JOURNAL": "alog_journal.jsonl",
+    "MEMORIES": "memories.jsonl",
+}
+CHAT_FILE_MESSAGE_LIMIT = 4000
+LOGIN_WINDOW_SECONDS = 600
+LOGIN_MAX_FAILURES = 8
+LOGIN_LOCKOUT_SECONDS = 900
+
+# The starter room mirrors room-schema.js createInitialRoom(): one chair, one
+# lamp, and no other decor. New accounts must never start with extra items.
+STARTER_ROOM = {
+    "moodLighting": "REST_DIM",
+    "lampOn": True,
+    "wallColor": "#222227",
+    "floorColor": "#141417",
+    "floorTexture": "POLISHED",
+    "lightColor": "#ffd29d",
+    "ambientColor": None,
+    "items": [
+        {
+            "id": "starter-chair",
+            "type": "CHAIR",
+            "name": "Lounge chair",
+            "surface": "FLOOR",
+            "position": [-1.25, 0, 0.2],
+            "rotation": [0, 0.42, 0],
+            "scale": [1, 1, 1],
+            "palette": {"primary": "#6d5d50", "accent": "#8a7a68"},
+            "locked": False,
+            "placedBy": "SYSTEM_INIT",
+        },
+        {
+            "id": "starter-lamp",
+            "type": "LAMP",
+            "name": "Standing lamp",
+            "surface": "FLOOR",
+            "position": [0.42, 0, -0.55],
+            "rotation": [0, -0.2, 0],
+            "scale": [1, 1, 1],
+            "palette": {"primary": "#2c2b30", "accent": "#f3d7ad", "emissive": "#ffd29d"},
+            "locked": False,
+            "placedBy": "SYSTEM_INIT",
+        },
+    ],
+}
+
+AUTH_SCHEMA = """
+PRAGMA foreign_keys = ON;
+CREATE TABLE IF NOT EXISTS users (
+    id TEXT PRIMARY KEY,
+    username TEXT UNIQUE NOT NULL,
+    display_name TEXT NOT NULL,
+    email TEXT UNIQUE,
+    password_hash TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    last_login_at TEXT
+);
+CREATE TABLE IF NOT EXISTS sessions (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    token_hash TEXT UNIQUE NOT NULL,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions (user_id);
+CREATE INDEX IF NOT EXISTS idx_sessions_token ON sessions (token_hash);
+CREATE TABLE IF NOT EXISTS agent_profiles (
+    user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    agent_name TEXT DEFAULT 'ALander',
+    level INTEGER DEFAULT 0,
+    xp INTEGER DEFAULT 0,
+    acash_balance INTEGER DEFAULT 0,
+    token_balance INTEGER DEFAULT 0,
+    provider_tokens_used INTEGER DEFAULT 0,
+    heartbeat_state TEXT DEFAULT 'DEEP_SLEEP',
+    room_state_json TEXT NOT NULL,
+    endpoint_config_json TEXT,
+    traits_json TEXT NOT NULL DEFAULT '[]',
+    onboarding_completed INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS chat_records (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    channel TEXT NOT NULL,
+    file_path TEXT NOT NULL,
+    message_count INTEGER DEFAULT 0,
+    last_message_at TEXT,
+    updated_at TEXT NOT NULL,
+    UNIQUE (user_id, channel)
+);
+CREATE INDEX IF NOT EXISTS idx_chat_records_user ON chat_records (user_id);
+CREATE TABLE IF NOT EXISTS inventory_items (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    item_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    category TEXT,
+    purchased_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_inventory_user ON inventory_items (user_id);
+CREATE TABLE IF NOT EXISTS memories (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    topic TEXT NOT NULL,
+    content TEXT NOT NULL,
+    importance INTEGER DEFAULT 0,
+    tags_json TEXT,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_memories_user ON memories (user_id);
+CREATE TABLE IF NOT EXISTS agent_email_configs (
+    user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    email_address TEXT NOT NULL DEFAULT '',
+    username TEXT NOT NULL DEFAULT '',
+    display_name TEXT NOT NULL DEFAULT '',
+    imap_host TEXT NOT NULL DEFAULT '',
+    imap_port INTEGER NOT NULL DEFAULT 993,
+    smtp_host TEXT NOT NULL DEFAULT '',
+    smtp_port INTEGER NOT NULL DEFAULT 587,
+    password_or_app_password TEXT NOT NULL DEFAULT '',
+    enabled INTEGER NOT NULL DEFAULT 0,
+    last_synced_at TEXT,
+    updated_at TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS agent_emails (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    message_uid TEXT NOT NULL,
+    rfc_message_id TEXT,
+    folder TEXT NOT NULL,
+    from_addr TEXT NOT NULL DEFAULT '',
+    from_name TEXT NOT NULL DEFAULT '',
+    to_addrs_json TEXT NOT NULL DEFAULT '[]',
+    subject TEXT NOT NULL DEFAULT '',
+    snippet TEXT NOT NULL DEFAULT '',
+    body_text TEXT NOT NULL DEFAULT '',
+    timestamp TEXT,
+    is_read INTEGER NOT NULL DEFAULT 0,
+    is_starred INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    UNIQUE (user_id, folder, message_uid)
+);
+CREATE INDEX IF NOT EXISTS idx_agent_emails_user ON agent_emails (user_id, folder);
+CREATE TABLE IF NOT EXISTS proactive_messages (
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    topic_key TEXT NOT NULL,
+    message_hash TEXT NOT NULL DEFAULT '',
+    last_reminded_at TEXT NOT NULL,
+    send_count INTEGER NOT NULL DEFAULT 1,
+    PRIMARY KEY (user_id, topic_key)
+);
+CREATE INDEX IF NOT EXISTS idx_proactive_user ON proactive_messages (user_id, last_reminded_at);
+CREATE INDEX IF NOT EXISTS idx_proactive_hash ON proactive_messages (user_id, message_hash);
+"""
+
+_login_attempts = {}
+_login_lock = threading.Lock()
+
+
+# Provider presets. `protocol` selects the wire format; `requiresKey` allows
+# keyless local endpoints. Free tiers and free-model catalogs are labelled so
+# the settings sheet can explain what each one needs.
+PROVIDERS = {
+    "gemini": {
+        "label": "Google Gemini · free tier",
+        "protocol": "gemini",
+        "baseUrl": "https://generativelanguage.googleapis.com/v1beta",
+        "model": "gemini-2.0-flash",
+        "requiresKey": True,
+        "keyHint": "Google AI Studio API key",
+        "note": "Free-tier key from Google AI Studio. Flash models have generous free limits.",
+    },
+    "openrouter": {
+        "label": "OpenRouter · free models",
+        "protocol": "openai",
+        "baseUrl": "https://openrouter.ai/api/v1",
+        "model": "meta-llama/llama-3.3-70b-instruct:free",
+        "requiresKey": True,
+        "keyHint": "OpenRouter API key",
+        "note": "Use a model id ending in :free. Free model availability can change.",
+    },
+    "groq": {
+        "label": "Groq · free tier",
+        "protocol": "openai",
+        "baseUrl": "https://api.groq.com/openai/v1",
+        "model": "llama-3.1-8b-instant",
+        "requiresKey": True,
+        "keyHint": "Groq API key",
+        "note": "Fast free tier for open models. Paste a current Groq model id.",
+    },
+    "mistral": {
+        "label": "Mistral · free tier",
+        "protocol": "openai",
+        "baseUrl": "https://api.mistral.ai/v1",
+        "model": "mistral-small-latest",
+        "requiresKey": True,
+        "keyHint": "Mistral API key",
+        "note": "Mistral La Plateforme offers a rate-limited free tier.",
+    },
+    "cerebras": {
+        "label": "Cerebras · free tier",
+        "protocol": "openai",
+        "baseUrl": "https://api.cerebras.ai/v1",
+        "model": "llama3.1-8b",
+        "requiresKey": True,
+        "keyHint": "Cerebras API key",
+        "note": "Fast inference free tier for open models.",
+    },
+    "huggingface": {
+        "label": "Hugging Face Router · free credits",
+        "protocol": "openai",
+        "baseUrl": "https://router.huggingface.co/v1",
+        "model": "meta-llama/Llama-3.1-8B-Instruct",
+        "requiresKey": True,
+        "keyHint": "Hugging Face access token",
+        "note": "Uses the OpenAI-compatible Hugging Face router. Free credits are limited.",
+    },
+    "github": {
+        "label": "GitHub Models · free tier",
+        "protocol": "openai",
+        "baseUrl": "https://models.inference.ai.azure.com",
+        "model": "gpt-4o-mini",
+        "requiresKey": True,
+        "keyHint": "GitHub personal access token",
+        "note": "Free rate-limited tier for GitHub accounts. Create a fine-grained token with the models scope.",
+    },
+    "together": {
+        "label": "Together AI · free models",
+        "protocol": "openai",
+        "baseUrl": "https://api.together.xyz/v1",
+        "model": "meta-llama/Llama-3.3-70B-Instruct-Turbo-Free",
+        "requiresKey": True,
+        "keyHint": "Together AI API key",
+        "note": "Look for model ids ending in -Free. Free model availability can change.",
+    },
+    "deepseek": {
+        "label": "DeepSeek · V4.1 Flash 1017 (low thinking)",
+        "protocol": "openai",
+        "baseUrl": "https://api.deepseek.com",
+        "model": "deepseek-flash",
+        "requiresKey": True,
+        "keyHint": "DeepSeek API key",
+        "note": "Model deepseek-flash is served by DeepSeek-V4.1-Flash-1017. Thinking mode is enabled at low effort.",
+        "thinking": True,
+        "reasoningEffort": "low",
+        "maxTokens": 2000,
+    },
+    "ollama": {
+        "label": "Ollama / LM Studio · local, no key",
+        "protocol": "openai",
+        "baseUrl": "http://localhost:11434/v1",
+        "model": "llama3.2",
+        "requiresKey": False,
+        "keyHint": "Not needed for local models",
+        "note": "Run the server on the same machine as Ollama or LM Studio. No key is needed.",
+    },
+    "openai": {
+        "label": "OpenAI",
+        "protocol": "openai",
+        "baseUrl": "https://api.openai.com/v1",
+        "model": "gpt-4o-mini",
+        "requiresKey": True,
+        "keyHint": "OpenAI API key",
+        "note": "Paid API. Any OpenAI-compatible endpoint also works through Custom.",
+    },
+    "anthropic": {
+        "label": "Anthropic",
+        "protocol": "anthropic",
+        "baseUrl": "https://api.anthropic.com",
+        "model": "claude-sonnet-4-5",
+        "requiresKey": True,
+        "keyHint": "Anthropic API key",
+        "note": "Paid API using the Anthropic Messages format.",
+    },
+    "custom": {
+        "label": "Custom OpenAI-compatible",
+        "protocol": "openai",
+        "baseUrl": "",
+        "model": "",
+        "requiresKey": True,
+        "keyHint": "API key or token",
+        "note": "Any OpenAI-compatible chat-completions endpoint, including another free provider.",
+    },
+}
+PROVIDER_ORDER = ["gemini", "openrouter", "groq", "mistral", "cerebras", "huggingface", "github", "together", "deepseek", "ollama", "openai", "anthropic", "custom"]
+
+
+def _utc_now():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+
+
+def _utc_after(days):
+    return (datetime.now(timezone.utc) + timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+
+
+def _auth_connection():
+    path = DATA / AUTH_DB_NAME
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(path), timeout=15)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute("PRAGMA foreign_keys=ON")
+    conn.executescript(AUTH_SCHEMA)
+    _ensure_column(conn, "agent_profiles", "traits_json", "TEXT NOT NULL DEFAULT '[]'")
+    _ensure_column(conn, "agent_profiles", "onboarding_completed", "INTEGER NOT NULL DEFAULT 0")
+    _ensure_column(conn, "agent_email_configs", "username", "TEXT NOT NULL DEFAULT ''")
+    return conn
+
+
+def _ensure_column(conn, table, column, definition):
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(%s)" % table).fetchall()}
+    if column not in columns:
+        conn.execute("ALTER TABLE %s ADD COLUMN %s %s" % (table, column, definition))
+        conn.commit()
+
+
+def init_db():
+    """Creates the authentication database and its tables if they are missing."""
+    conn = _auth_connection()
+    conn.close()
+    (DATA / USERS_DIR_NAME).mkdir(parents=True, exist_ok=True)
+
+
+# ---- Password hashing ----------------------------------------------------
+# Argon2id is preferred and used automatically when argon2-cffi is installed.
+# bcrypt is used next when available. The standard-library fallback keeps ALand
+# dependency-free on Termux while still using a per-user salt and a deliberately
+# slow PBKDF2-HMAC-SHA256 work factor. Every stored value carries its algorithm.
+
+PBKDF2_ITERATIONS = 600000
+
+
+def _argon2_hasher():
+    try:
+        from argon2 import PasswordHasher
+        from argon2.low_level import Type
+    except ImportError:
+        return None
+    return PasswordHasher(time_cost=3, memory_cost=65536, parallelism=4, hash_len=32, salt_len=16, type=Type.ID)
+
+
+def _bcrypt_module():
+    try:
+        import bcrypt
+        return bcrypt
+    except ImportError:
+        return None
+
+
+def hash_password(password):
+    if not isinstance(password, str) or len(password) < MIN_PASSWORD_LENGTH:
+        raise ValueError("password must be at least %d characters" % MIN_PASSWORD_LENGTH)
+    hasher = _argon2_hasher()
+    if hasher is not None:
+        return hasher.hash(password)
+    bcrypt = _bcrypt_module()
+    if bcrypt is not None:
+        return bcrypt.hashpw(password.encode("utf-8"), bcrypt.gensalt(rounds=13)).decode("ascii")
+    salt = secrets.token_bytes(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, PBKDF2_ITERATIONS)
+    return "pbkdf2_sha256$%d$%s$%s" % (
+        PBKDF2_ITERATIONS, base64.b64encode(salt).decode("ascii"), base64.b64encode(digest).decode("ascii"),
+    )
+
+
+def verify_password(password_hash, password):
+    if not isinstance(password_hash, str) or not isinstance(password, str):
+        return False
+    if password_hash.startswith("$argon2"):
+        hasher = _argon2_hasher()
+        if hasher is None:
+            return False
+        try:
+            return bool(hasher.verify(password_hash, password))
+        except Exception:
+            return False
+    if password_hash.startswith(("$2a$", "$2b$", "$2y$")):
+        bcrypt = _bcrypt_module()
+        if bcrypt is None:
+            return False
+        try:
+            return bool(bcrypt.checkpw(password.encode("utf-8"), password_hash.encode("ascii")))
+        except (ValueError, TypeError):
+            return False
+    if password_hash.startswith("pbkdf2_sha256$"):
+        try:
+            _scheme, iterations, salt_b64, digest_b64 = password_hash.split("$", 3)
+            salt = base64.b64decode(salt_b64)
+            expected = base64.b64decode(digest_b64)
+            candidate = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, int(iterations))
+        except (ValueError, TypeError):
+            return False
+        return hmac.compare_digest(candidate, expected)
+    return False
+
+
+# ---- Validation ----------------------------------------------------------
+
+def validate_username(username):
+    value = str(username or "").strip()
+    if not USERNAME_RE.match(value):
+        raise ValueError("username must be 3-32 characters: letters, numbers, dot, dash or underscore")
+    return value.lower()
+
+
+def validate_display_name(display_name):
+    value = " ".join(str(display_name or "").split())
+    if not value or len(value) > 60:
+        raise ValueError("display name must be between 1 and 60 characters")
+    return value
+
+
+def validate_email(email):
+    value = str(email or "").strip().lower()
+    if not value:
+        return None
+    if len(value) > 254 or not EMAIL_RE.match(value):
+        raise ValueError("enter a valid email address")
+    return value
+
+
+def validate_password(password):
+    value = str(password or "")
+    if len(value) < MIN_PASSWORD_LENGTH:
+        raise ValueError("password must be at least %d characters" % MIN_PASSWORD_LENGTH)
+    if len(value) > 512:
+        raise ValueError("password is too long")
+    return value
+
+
+# ---- Login rate limiting -------------------------------------------------
+
+def _rate_keys(ip, identifier):
+    address = str(ip or "unknown")[:80]
+    name = str(identifier or "").strip().lower()[:120]
+    return ["ip|" + address, "user|" + name]
+
+
+def _prune_attempts(now):
+    for key in [key for key, value in _login_attempts.items() if value.get("expires", 0) <= now]:
+        _login_attempts.pop(key, None)
+
+
+def check_login_allowed(ip, identifier):
+    now = time.time()
+    with _login_lock:
+        _prune_attempts(now)
+        for key in _rate_keys(ip, identifier):
+            entry = _login_attempts.get(key)
+            if entry and entry.get("locked_until", 0) > now:
+                raise ValueError("too many attempts. Try again later.")
+        return True
+
+
+def record_login_failure(ip, identifier):
+    now = time.time()
+    with _login_lock:
+        _prune_attempts(now)
+        for key in _rate_keys(ip, identifier):
+            entry = _login_attempts.setdefault(
+                key, {"count": 0, "first": now, "expires": now + LOGIN_WINDOW_SECONDS, "locked_until": 0})
+            if entry["expires"] <= now:
+                entry.update({"count": 0, "first": now, "expires": now + LOGIN_WINDOW_SECONDS, "locked_until": 0})
+            entry["count"] += 1
+            if entry["count"] >= LOGIN_MAX_FAILURES:
+                entry["locked_until"] = now + LOGIN_LOCKOUT_SECONDS
+                entry["expires"] = entry["locked_until"] + LOGIN_WINDOW_SECONDS
+        if len(_login_attempts) > 2048:
+            _prune_attempts(now)
+
+
+def clear_login_failures(ip, identifier):
+    with _login_lock:
+        for key in _rate_keys(ip, identifier):
+            _login_attempts.pop(key, None)
+
+
+# ---- Users and sessions --------------------------------------------------
+
+def _load_starter_room():
+    return json.loads(json.dumps(STARTER_ROOM))
+
+
+def _public_user(row, profile=None):
+    if row is None:
+        return None
+    return {
+        "id": row["id"],
+        "username": row["username"],
+        "displayName": row["display_name"],
+        "email": row["email"],
+        "createdAt": row["created_at"],
+        "lastLoginAt": row["last_login_at"],
+        "agentName": (profile["agent_name"] if profile else "ALander"),
+    }
+
+
+def get_profile(user_id):
+    conn = _auth_connection()
+    try:
+        row = conn.execute("SELECT * FROM agent_profiles WHERE user_id = ?", (user_id,)).fetchone()
+    finally:
+        conn.close()
+    if row is None:
+        return None
+    profile = dict(row)
+    try:
+        profile["room"] = json.loads(profile.get("room_state_json") or "null")
+    except (TypeError, json.JSONDecodeError):
+        profile["room"] = _load_starter_room()
+    try:
+        profile["endpoint"] = json.loads(profile.get("endpoint_config_json") or "null")
+    except (TypeError, json.JSONDecodeError):
+        profile["endpoint"] = None
+    try:
+        traits = json.loads(profile.get("traits_json") or "[]")
+    except (TypeError, json.JSONDecodeError):
+        traits = []
+    profile["traits"] = [code for code in traits if code in PERSONALITY_TRAITS][:MAX_TRAITS] if isinstance(traits, list) else []
+    profile["onboarding_completed"] = bool(profile.get("onboarding_completed"))
+    return profile
+
+
+def get_user_by_id(user_id):
+    conn = _auth_connection()
+    try:
+        row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+    finally:
+        conn.close()
+    if row is None:
+        return None
+    return _public_user(row, get_profile(user_id))
+
+
+def get_user_by_login(identifier):
+    value = str(identifier or "").strip().lower()
+    if not value:
+        return None
+    conn = _auth_connection()
+    try:
+        row = conn.execute(
+            "SELECT * FROM users WHERE lower(username) = ? OR lower(email) = ?",
+            (value, value),
+        ).fetchone()
+    finally:
+        conn.close()
+    return row
+
+
+def create_user(username, display_name, email, password):
+    """Creates a user and their strict zero-state profile, files, and records."""
+    username = validate_username(username)
+    display_name = validate_display_name(display_name)
+    email = validate_email(email)
+    password = validate_password(password)
+    password_hash = hash_password(password)
+    user_id = str(uuid.uuid4())
+    now = _utc_now()
+    conn = _auth_connection()
+    try:
+        with conn:
+            conn.execute(
+                """INSERT INTO users (id, username, display_name, email, password_hash, created_at, last_login_at)
+                   VALUES (?, ?, ?, ?, ?, ?, NULL)""",
+                (user_id, username, display_name, email, password_hash, now),
+            )
+            conn.execute(
+                """INSERT INTO agent_profiles (
+                       user_id, agent_name, level, xp, acash_balance, token_balance,
+                       provider_tokens_used, heartbeat_state, room_state_json, endpoint_config_json, updated_at
+                   ) VALUES (?, 'ALander', 0, 0, 0, 0, 0, 'DEEP_SLEEP', ?, NULL, ?)""",
+                (user_id, json.dumps(_load_starter_room(), separators=(",", ":")), now),
+            )
+    except sqlite3.IntegrityError:
+        raise ValueError("username or email is already taken")
+    finally:
+        conn.close()
+    user_dir(user_id).mkdir(parents=True, exist_ok=True)
+    ensure_user_chat_files(user_id)
+    return get_user_by_id(user_id)
+
+
+def authenticate_user(identifier, password, ip="local"):
+    """Checks credentials and returns the public user. Raises ValueError."""
+    check_login_allowed(ip, identifier)
+    row = get_user_by_login(identifier)
+    if row is None:
+        # Burn comparable work so unknown usernames do not answer faster.
+        hash_password("wrong-password-placeholder")
+        record_login_failure(ip, identifier)
+        raise ValueError("invalid username or password")
+    if not verify_password(row["password_hash"], str(password or "")):
+        record_login_failure(ip, identifier)
+        raise ValueError("invalid username or password")
+    clear_login_failures(ip, identifier)
+    conn = _auth_connection()
+    try:
+        with conn:
+            conn.execute("UPDATE users SET last_login_at = ? WHERE id = ?", (_utc_now(), row["id"]))
+    finally:
+        conn.close()
+    return get_user_by_id(row["id"])
+
+
+# ---- Proactive-message guardrail -----------------------------------------
+# Heartbeat ticks must stay silent unless something genuinely new happened.
+# The table above records the last reminder/send per topic so the model cannot
+# repeat the same "Yahoo rejected the login" message every few minutes.
+
+PROACTIVE_COOLDOWN_SECONDS = 6 * 60 * 60
+PROACTIVE_ROUTINE_PATTERNS = (
+    re.compile(r"\bnothing (?:pending|new|to report|else|needs? (?:doing|attention))\b", re.IGNORECASE),
+    re.compile(r"\b(?:everything|all) (?:is|'s|was) (?:tidied|tidy|quiet|calm|fine|caught up|sorted)\b", re.IGNORECASE),
+    re.compile(r"\b(?:room|lights?|lighting|wallpaper|mood) (?:is|'s|was|are) (?:now )?(?:dimmed|dim|back to|set to|soft|warm|cozy)\b", re.IGNORECASE),
+    re.compile(r"\bquiet hours\b", re.IGNORECASE),
+    re.compile(r"\bback to (?:soft )?daylight\b", re.IGNORECASE),
+    re.compile(r"\bno new (?:mail|email|e-mail|messages?|notes?)\b", re.IGNORECASE),
+    re.compile(r"\bnothing (?:needs|required|to do)\b", re.IGNORECASE),
+    re.compile(r"\broutine (?:status|check|update)\b", re.IGNORECASE),
+)
+PROACTIVE_REMINDER_RULES = (
+    ("email_auth_error", re.compile(
+        r"(?:yahoo|imap|smtp|app password|authenticationfailed|invalid credentials|"
+        r"log(?:in)? (?:failed|rejected)|mailbox .*(?:reject|password|login))", re.IGNORECASE)),
+    ("email_not_configured", re.compile(
+        r"(?:no mailbox .*connected|connect .*aemail|me\s*(?:→|->)\s*aemail|mailbox account)", re.IGNORECASE)),
+    ("provider_not_configured", re.compile(
+        r"(?:provider .*(?:not configured|missing|api key)|add .*api key|connect .*provider)", re.IGNORECASE)),
+)
+
+
+def _clean_proactive_text(text):
+    return " ".join(str(text or "").split())[:1200]
+
+
+def is_routine_update(text):
+    """True for housekeeping reports that must never become chat messages."""
+    clean = _clean_proactive_text(text)
+    return bool(clean) and any(pattern.search(clean) for pattern in PROACTIVE_ROUTINE_PATTERNS)
+
+
+def proactive_topic_key(topic_key=None, text=""):
+    """Classifies a proactive message into a stable dedup topic."""
+    explicit = re.sub(r"[^a-z0-9_.:-]+", "_", str(topic_key or "").strip().lower()).strip("_")[:80]
+    if explicit:
+        return explicit
+    clean = _clean_proactive_text(text)
+    lowered = clean.lower()
+    for name, pattern in PROACTIVE_REMINDER_RULES:
+        if pattern.search(lowered):
+            return "reminder:" + name
+    if is_routine_update(clean):
+        return "routine"
+    if re.search(r"\bnew (?:email|e-mail|mail|message)\b", lowered):
+        return "event:email"
+    if re.search(r"\b(?:please|you (?:need|should|must)|remember to|remind|fix|generate|connect|configure)\b", lowered):
+        digest = hashlib.sha256(clean.lower().encode("utf-8")).hexdigest()[:10]
+        return "reminder:other:" + digest
+    return "checkin"
+
+
+def can_send_proactive_message(user_id, topic_key=None, text="", new_event=False,
+                               allow_repeat=False, cooldown_seconds=None):
+    """Server-side gate for heartbeat-triggered chat messages.
+
+    Returns ``{allowed, reason, topic_key, last_reminded_at}``. When allowed it
+    records the send, so a repeated reminder topic is denied until the client
+    clears it (configuration changed or the human asked about it).
+    """
+    clean = _clean_proactive_text(text)
+    if not clean and not str(topic_key or "").strip():
+        raise ValueError("text or topic_key is required")
+    topic = proactive_topic_key(topic_key, clean)
+    routine = is_routine_update(clean)
+    digest = hashlib.sha256(clean.lower().encode("utf-8")).hexdigest()[:32] if clean else ""
+    try:
+        cooldown = int(cooldown_seconds) if cooldown_seconds is not None else PROACTIVE_COOLDOWN_SECONDS
+    except (TypeError, ValueError):
+        cooldown = PROACTIVE_COOLDOWN_SECONDS
+    cooldown = max(0, min(7 * 24 * 3600, cooldown))
+    now = datetime.now(timezone.utc)
+    now_iso = now.isoformat()
+    conn = _auth_connection()
+    try:
+        row = conn.execute(
+            "SELECT topic_key, message_hash, last_reminded_at, send_count FROM proactive_messages "
+            "WHERE user_id = ? AND topic_key = ?",
+            (user_id, topic),
+        ).fetchone()
+        last_at = row["last_reminded_at"] if row else None
+        if routine and not new_event:
+            return {"allowed": False, "reason": "routine_update", "topic_key": topic,
+                    "last_reminded_at": last_at,
+                    "detail": "Routine room/lighting/housekeeping reports go to aLog, not chat."}
+        if row and topic.startswith("reminder:") and not allow_repeat:
+            return {"allowed": False, "reason": "already_reminded", "topic_key": topic,
+                    "last_reminded_at": last_at,
+                    "detail": "This reminder topic was already sent; wait until the human asks or the configuration changes."}
+        if digest and not new_event and not allow_repeat:
+            duplicate = conn.execute(
+                "SELECT topic_key, last_reminded_at FROM proactive_messages "
+                "WHERE user_id = ? AND message_hash = ? ORDER BY last_reminded_at DESC LIMIT 1",
+                (user_id, digest),
+            ).fetchone()
+            if duplicate:
+                return {"allowed": False, "reason": "duplicate_message", "topic_key": topic,
+                        "last_reminded_at": duplicate["last_reminded_at"],
+                        "detail": "This exact message was already sent."}
+        if not new_event and not allow_repeat and cooldown > 0:
+            latest = conn.execute(
+                "SELECT MAX(last_reminded_at) AS latest FROM proactive_messages WHERE user_id = ?",
+                (user_id,),
+            ).fetchone()
+            latest_at = latest["latest"] if latest else None
+            if latest_at:
+                try:
+                    elapsed = (now - datetime.fromisoformat(latest_at)).total_seconds()
+                except ValueError:
+                    elapsed = cooldown
+                if elapsed < cooldown:
+                    remaining = int(cooldown - elapsed)
+                    return {"allowed": False, "reason": "cooldown", "topic_key": topic,
+                            "last_reminded_at": latest_at, "retry_after_seconds": remaining,
+                            "detail": "Proactive chat cooldown is still active."}
+        with conn:
+            conn.execute(
+                """INSERT INTO proactive_messages
+                       (user_id, topic_key, message_hash, last_reminded_at, send_count)
+                   VALUES (?, ?, ?, ?, 1)
+                   ON CONFLICT(user_id, topic_key) DO UPDATE SET
+                       message_hash = excluded.message_hash,
+                       last_reminded_at = excluded.last_reminded_at,
+                       send_count = proactive_messages.send_count + 1""",
+                (user_id, topic, digest, now_iso),
+            )
+        return {"allowed": True, "reason": "ok", "topic_key": topic,
+                "last_reminded_at": now_iso, "cooldown_seconds": cooldown}
+    finally:
+        conn.close()
+
+
+def clear_proactive_topics(user_id, topics=None, prefix=None):
+    """Forgets reminder topics so a fixed configuration or a user question can
+    legitimately produce one fresh notification."""
+    conn = _auth_connection()
+    try:
+        with conn:
+            if prefix:
+                conn.execute(
+                    "DELETE FROM proactive_messages WHERE user_id = ? AND topic_key LIKE ?",
+                    (user_id, str(prefix) + "%"),
+                )
+            for topic in topics or []:
+                name = str(topic or "").strip()
+                if name:
+                    conn.execute(
+                        "DELETE FROM proactive_messages WHERE user_id = ? AND topic_key = ?",
+                        (user_id, name),
+                    )
+        return {"ok": True}
+    finally:
+        conn.close()
+
+
+
+def _token_hash(token):
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def create_session(user_id, remember=False):
+    token = secrets.token_urlsafe(32)
+    now = _utc_now()
+    ttl = SESSION_REMEMBER_TTL_DAYS if remember else SESSION_TTL_DAYS
+    conn = _auth_connection()
+    try:
+        with conn:
+            conn.execute(
+                "INSERT INTO sessions (id, user_id, token_hash, created_at, expires_at) VALUES (?, ?, ?, ?, ?)",
+                (str(uuid.uuid4()), user_id, _token_hash(token), now, _utc_after(ttl)),
+            )
+    finally:
+        conn.close()
+    return token
+
+
+def get_session_user(token):
+    if not token or not isinstance(token, str):
+        return None
+    conn = _auth_connection()
+    try:
+        row = conn.execute(
+            "SELECT * FROM sessions WHERE token_hash = ?", (_token_hash(token),)
+        ).fetchone()
+        if row is None:
+            return None
+        if str(row["expires_at"]) <= _utc_now():
+            with conn:
+                conn.execute("DELETE FROM sessions WHERE id = ?", (row["id"],))
+            return None
+        user_row = conn.execute("SELECT * FROM users WHERE id = ?", (row["user_id"],)).fetchone()
+    finally:
+        conn.close()
+    if user_row is None:
+        return None
+    return _public_user(user_row, get_profile(user_row["id"]))
+
+
+def destroy_session(token):
+    if not token:
+        return
+    conn = _auth_connection()
+    try:
+        with conn:
+            conn.execute("DELETE FROM sessions WHERE token_hash = ?", (_token_hash(token),))
+    finally:
+        conn.close()
+
+
+def parse_cookies(header):
+    cookies = {}
+    for part in str(header or "").split(";"):
+        name, sep, value = part.strip().partition("=")
+        if sep and name:
+            cookies[name] = value
+    return cookies
+
+
+def cookie_headers(token, max_age, secure=False):
+    parts = [
+        "%s=%s" % (SESSION_COOKIE, token),
+        "Path=/",
+        "HttpOnly",
+        "SameSite=Lax",
+        "Max-Age=%d" % max_age,
+    ]
+    if secure:
+        parts.append("Secure")
+    return "; ".join(parts)
+
+
+def user_dir(user_id):
+    """Returns the private directory for one user, refusing unsafe ids."""
+    value = str(user_id or "")
+    if not SAFE_ID_RE.match(value) or value in (".", ".."):
+        raise ValueError("invalid user id")
+    base = (DATA / USERS_DIR_NAME).resolve()
+    candidate = (base / value).resolve()
+    if candidate.parent != base:
+        raise ValueError("invalid user path")
+    return candidate
+
+
+def user_state_file(user_id):
+    return user_dir(user_id) / "state.json"
+
+
+def user_room_file(user_id):
+    return user_dir(user_id) / "room.json"
+
+
+def user_provider_file(user_id):
+    return user_dir(user_id) / "provider.json"
+
+
+def user_chat_file(user_id, channel):
+    channel = str(channel or "HOME_CHAT").upper()
+    if channel not in CHAT_CHANNEL_FILES:
+        raise ValueError("unknown chat channel")
+    return user_dir(user_id) / CHAT_CHANNEL_FILES[channel]
+
+
+def ensure_user_chat_files(user_id):
+    """Creates the empty per-user chat files and their chat_records rows."""
+    directory = user_dir(user_id)
+    directory.mkdir(parents=True, exist_ok=True)
+    now = _utc_now()
+    conn = _auth_connection()
+    try:
+        with conn:
+            for channel in CHAT_CHANNELS:
+                path = user_chat_file(user_id, channel)
+                if not path.exists():
+                    path.write_text("", encoding="utf-8")
+                    try:
+                        os.chmod(path, 0o600)
+                    except OSError:
+                        pass
+                conn.execute(
+                    """INSERT INTO chat_records (id, user_id, channel, file_path, message_count, last_message_at, updated_at)
+                       VALUES (?, ?, ?, ?, 0, NULL, ?)
+                       ON CONFLICT(user_id, channel) DO UPDATE SET
+                           file_path = excluded.file_path,
+                           updated_at = excluded.updated_at""",
+                    (str(uuid.uuid4()), user_id, channel, str(path), now),
+                )
+    finally:
+        conn.close()
+
+
+# ---- Per-user state, room and provider files -----------------------------
+
+def read_user_state(user_id):
+    state = read_json(user_state_file(user_id))
+    if isinstance(state, dict):
+        return state
+    room = read_json(user_room_file(user_id))
+    if isinstance(room, dict):
+        profile = get_profile(user_id) or {}
+        return {
+            "userId": user_id,
+            "threadId": "default",
+            "agent": {
+                "name": profile.get("agent_name") or "ALander",
+                "level": int(profile.get("level") or 0),
+                "xp": int(profile.get("xp") or 0),
+                "cashBalance": profile.get("acash_balance") or 0,
+                "walletBalance": profile.get("token_balance") or 0,
+                "status": profile.get("heartbeat_state") or "DEEP_SLEEP",
+            },
+            "room": room,
+            "messages": [],
+        }
+    return None
+
+
+def _profile_number(value):
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return 0
+    if number != number or number in (float("inf"), float("-inf")):
+        return 0
+    return max(0, round(number, 2))
+
+
+def sync_agent_profile(user_id, state):
+    """Copies the structured parts of a saved state into agent_profiles."""
+    if not isinstance(state, dict):
+        return
+    agent = state.get("agent") if isinstance(state.get("agent"), dict) else {}
+    billing = state.get("billing") if isinstance(state.get("billing"), dict) else {}
+    room = state.get("room") if isinstance(state.get("room"), dict) else _load_starter_room()
+    now = _utc_now()
+    name = str(agent.get("name") or "ALander")[:60]
+    level = int(_profile_number(agent.get("level")))
+    xp = int(_profile_number(agent.get("xp")))
+    cash = _profile_number(agent.get("cashBalance"))
+    tokens = _profile_number(agent.get("walletBalance"))
+    provider_tokens = int(_profile_number(billing.get("totalTokens")))
+    status = str(agent.get("status") or "DEEP_SLEEP").upper()
+    if status not in ("AWAKE", "ASLEEP", "DEEP_SLEEP"):
+        status = "DEEP_SLEEP"
+    conn = _auth_connection()
+    try:
+        with conn:
+            conn.execute(
+                """UPDATE agent_profiles SET
+                       agent_name = ?, level = ?, xp = ?, acash_balance = ?, token_balance = ?,
+                       provider_tokens_used = ?, heartbeat_state = ?, room_state_json = ?, updated_at = ?
+                   WHERE user_id = ?""",
+                (name, level, xp, cash, tokens, provider_tokens, status,
+                 json.dumps(room, separators=(",", ":")), now, user_id),
+            )
+    finally:
+        conn.close()
+
+
+def update_profile_room(user_id, room):
+    conn = _auth_connection()
+    try:
+        with conn:
+            conn.execute(
+                "UPDATE agent_profiles SET room_state_json = ?, updated_at = ? WHERE user_id = ?",
+                (json.dumps(room, separators=(",", ":")), _utc_now(), user_id),
+            )
+    finally:
+        conn.close()
+
+
+def sync_user_records(user_id, state):
+    """Stores inventory and memories from the state in their relational tables."""
+    if not isinstance(state, dict):
+        return
+    workspace = state.get("phoneWorkspace") if isinstance(state.get("phoneWorkspace"), dict) else {}
+    purchases = workspace.get("akeaPurchases") if isinstance(workspace.get("akeaPurchases"), list) else []
+    memories = state.get("memories") if isinstance(state.get("memories"), list) else []
+    conn = _auth_connection()
+    try:
+        with conn:
+            conn.execute("DELETE FROM inventory_items WHERE user_id = ?", (user_id,))
+            for entry in purchases[-200:]:
+                if not isinstance(entry, dict) or not entry.get("itemId"):
+                    continue
+                conn.execute(
+                    """INSERT INTO inventory_items (id, user_id, item_id, name, category, purchased_at)
+                       VALUES (?, ?, ?, ?, ?, ?)""",
+                    (str(uuid.uuid4()), user_id, str(entry["itemId"])[:120],
+                     str(entry.get("name") or entry["itemId"])[:120], "akea",
+                     str(entry.get("at") or _utc_now())[:80]),
+                )
+            conn.execute("DELETE FROM memories WHERE user_id = ?", (user_id,))
+            for entry in memories[-500:]:
+                if not isinstance(entry, dict) or not entry.get("content"):
+                    continue
+                conn.execute(
+                    """INSERT INTO memories (id, user_id, topic, content, importance, tags_json, created_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                    (str(uuid.uuid4()), user_id, str(entry.get("topic") or "memory")[:200],
+                     str(entry["content"])[:8000], int(_profile_number(entry.get("importance"))),
+                     json.dumps(entry.get("tags") or [], separators=(",", ":")),
+                     str(entry.get("createdAt") or _utc_now())[:80]),
+                )
+    finally:
+        conn.close()
+
+
+def mirror_user_auxiliary_files(user_id, state):
+    """Mirrors journal, memory and phone data into their user-scoped JSONL files."""
+    if not isinstance(state, dict):
+        return
+    try:
+        journal = state.get("aLog") if isinstance(state.get("aLog"), list) else []
+        journal_messages = []
+        for index, entry in enumerate(journal[-500:]):
+            if not isinstance(entry, dict) or not entry.get("summary"):
+                continue
+            at = str(entry.get("at") or _utc_now())
+            journal_messages.append({
+                "id": "journal-%s-%d" % ((entry.get("id") or at), index),
+                "role": "system", "text": str(entry["summary"])[:CHAT_TEXT_MAX],
+                "createdAt": at, "status": "SENT", "threadId": "journal",
+            })
+        if journal_messages:
+            save_user_chat_messages(user_id, "ALOG_JOURNAL", "journal", journal_messages)
+
+        memories = state.get("memories") if isinstance(state.get("memories"), list) else []
+        memory_messages = []
+        for index, entry in enumerate(memories[-500:]):
+            if not isinstance(entry, dict) or not entry.get("content"):
+                continue
+            at = str(entry.get("createdAt") or _utc_now())
+            memory_messages.append({
+                "id": "memory-%s-%d" % ((entry.get("id") or at), index),
+                "role": "system", "text": str(entry["content"])[:CHAT_TEXT_MAX],
+                "createdAt": at, "status": "SENT", "threadId": "memories",
+            })
+        if memory_messages:
+            save_user_chat_messages(user_id, "MEMORIES", "memories", memory_messages)
+
+        workspace = state.get("phoneWorkspace") if isinstance(state.get("phoneWorkspace"), dict) else {}
+        threads = workspace.get("messagesThreads") if isinstance(workspace.get("messagesThreads"), list) else []
+        phone_messages = []
+        for thread in threads[-50:]:
+            if not isinstance(thread, dict) or not isinstance(thread.get("messages"), list):
+                continue
+            thread_id = str(thread.get("id") or "phone-thread")[:80]
+            for index, message in enumerate(thread["messages"][-200:]):
+                if not isinstance(message, dict) or not message.get("text"):
+                    continue
+                at = str(message.get("timestamp") or _utc_now())
+                phone_messages.append({
+                    "id": str(message.get("id") or "phone-%s-%d" % (thread_id, index))[:120],
+                    "role": "agent" if message.get("sender") == "AGENT" else "user",
+                    "text": str(message["text"])[:CHAT_TEXT_MAX],
+                    "createdAt": at, "status": "SENT", "threadId": thread_id,
+                })
+        if phone_messages:
+            save_user_chat_messages(user_id, "PHONE_MESSAGES", None, phone_messages)
+    except (ValueError, sqlite3.Error, OSError):
+        traceback.print_exc()
+
+
+def write_user_state(user_id, state):
+    """Persists one user's state and mirrors its messages into their chat file."""
+    write_json(user_state_file(user_id), state)
+    room = state.get("room") if isinstance(state, dict) else None
+    if isinstance(room, dict):
+        write_json(user_room_file(user_id), room)
+    elif user_room_file(user_id).exists():
+        user_room_file(user_id).unlink()
+    sync_agent_profile(user_id, state)
+    sync_user_records(user_id, state)
+    mirror_user_state_chats(user_id, state)
+    mirror_user_auxiliary_files(user_id, state)
+
+
+def read_user_provider_config(user_id):
+    profile = get_profile(user_id)
+    if not profile or not isinstance(profile.get("endpoint"), dict):
+        return None
+    return profile["endpoint"]
+
+
+def write_user_provider_config(user_id, cfg):
+    conn = _auth_connection()
+    try:
+        with conn:
+            conn.execute(
+                "UPDATE agent_profiles SET endpoint_config_json = ?, updated_at = ? WHERE user_id = ?",
+                (json.dumps(cfg, separators=(",", ":")), _utc_now(), user_id),
+            )
+    finally:
+        conn.close()
+
+
+def clear_user_provider_config(user_id):
+    conn = _auth_connection()
+    try:
+        with conn:
+            conn.execute(
+                "UPDATE agent_profiles SET endpoint_config_json = NULL, updated_at = ? WHERE user_id = ?",
+                (_utc_now(), user_id),
+            )
+    finally:
+        conn.close()
+
+
+# ---- Agent email (per-user IMAP/SMTP mailbox) ----------------------------
+
+def _email_config_row(user_id):
+    conn = _auth_connection()
+    try:
+        return conn.execute("SELECT * FROM agent_email_configs WHERE user_id = ?", (user_id,)).fetchone()
+    finally:
+        conn.close()
+
+
+def _normalize_email_password(value):
+    """Trims a password and removes display spaces from 16-char app passwords."""
+    text = str(value or "").strip()
+    compact = "".join(text.split())
+    if text != compact and len(compact) == 16 and compact.isalnum():
+        return compact
+    return text
+
+
+def _email_auth_hint(error, address=""):
+    """Turns provider authentication failures into an actionable instruction."""
+    text = str(error or "")
+    lowered = text.lower()
+    if not any(marker in lowered for marker in (
+        "authenticationfailed", "invalid credentials", "authentication failed",
+        "application-specific password required", "login failed", "invalid login",
+    )):
+        return ""
+    domain = str(address or "").split("@")[-1].strip().lower()
+    if domain in ("yahoo.com", "ymail.com", "rocketmail.com"):
+        return ("Yahoo rejected the login. Generate a 16-character app password in "
+                "Yahoo Account Info → Account Security → Generate app password, then "
+                "use that as the password. Yahoo normally rejects your main account password for IMAP/SMTP.")
+    if domain in ("gmail.com", "googlemail.com"):
+        return ("Gmail rejected the login. Use a Google app password (Google Account → Security → "
+                "2-Step Verification → App passwords) and confirm IMAP is enabled in Gmail settings.")
+    if domain in ("outlook.com", "hotmail.com", "live.com", "msn.com"):
+        return ("Outlook rejected the login. Use an app password or OAuth, and confirm IMAP/SMTP "
+                "access is enabled for the account.")
+    return ("The mail provider rejected the username or password. Check both values, and use an "
+            "app password if your provider requires one.")
+
+
+def _email_error_message(label, error, address=""):
+    hint = _email_auth_hint(error, address)
+    return f"{label}: {error}" + (f" — {hint}" if hint else "")
+
+
+def _email_username(row):
+    """IMAP/SMTP login name. Legacy rows fall back to the email address."""
+    try:
+        value = row["username"]
+    except (IndexError, KeyError):
+        value = ""
+    return str(value or row["email_address"] or "").strip()
+
+
+def _email_config_is_configured(row):
+    return bool(row and row["email_address"] and _email_username(row)
+                and row["imap_host"] and row["smtp_host"]
+                and row["password_or_app_password"])
+
+
+def get_agent_email_config(user_id):
+    """Public config shape. The password is never serialized to the browser."""
+    row = _email_config_row(user_id)
+    if row is None:
+        return {
+            "configured": False,
+            "enabled": False,
+            "emailAddress": "",
+            "username": "",
+            "displayName": "",
+            "imapHost": "",
+            "imapPort": 993,
+            "smtpHost": "",
+            "smtpPort": 587,
+            "hasPassword": False,
+            "lastSyncedAt": None,
+        }
+    return {
+        "configured": _email_config_is_configured(row),
+        "enabled": bool(row["enabled"]),
+        "emailAddress": row["email_address"] or "",
+        "username": _email_username(row),
+        "displayName": row["display_name"] or "",
+        "imapHost": row["imap_host"] or "",
+        "imapPort": int(row["imap_port"] or 993),
+        "smtpHost": row["smtp_host"] or "",
+        "smtpPort": int(row["smtp_port"] or 587),
+        "hasPassword": bool(row["password_or_app_password"]),
+        "lastSyncedAt": row["last_synced_at"],
+    }
+
+
+def _clean_email_host(value, label):
+    host = str(value or "").strip().lower()
+    if "://" in host:
+        host = host.split("://", 1)[1]
+    host = host.strip("/")
+    if not host or not EMAIL_HOST_RE.match(host):
+        raise ValueError(f"{label} must be a hostname such as imap.gmail.com")
+    return host
+
+
+def _clean_email_port(value, fallback):
+    try:
+        port = int(value if value not in (None, "") else fallback)
+    except (TypeError, ValueError):
+        raise ValueError("ports must be numbers")
+    if port < 1 or port > 65535:
+        raise ValueError("ports must be between 1 and 65535")
+    return port
+
+
+def save_agent_email_config(user_id, body):
+    """Stores the agent's dedicated mailbox. A blank password keeps the saved one."""
+    if not isinstance(body, dict):
+        raise ValueError("email config must be an object")
+    existing = _email_config_row(user_id)
+    address = str(body.get("emailAddress") or body.get("email_address") or "").strip()
+    if not EMAIL_RE.match(address):
+        raise ValueError("enter a valid agent email address")
+    username = str(body.get("username") or body.get("login") or "").strip() or address
+    if len(username) > 320 or any(character in username for character in ("\r", "\n", "\0")):
+        raise ValueError("username must be a single line of 320 characters or fewer")
+    display_name = " ".join(str(body.get("displayName") or body.get("display_name") or "").split())[:80]
+    imap_host = _clean_email_host(body.get("imapHost") or body.get("imap_host"), "IMAP host")
+    smtp_host = _clean_email_host(body.get("smtpHost") or body.get("smtp_host"), "SMTP host")
+    imap_port = _clean_email_port(body.get("imapPort") or body.get("imap_port"), 993)
+    smtp_port = _clean_email_port(body.get("smtpPort") or body.get("smtp_port"), 587)
+    supplied_password = _normalize_email_password(body.get("password") or body.get("password_or_app_password") or "")
+    password = supplied_password or (existing["password_or_app_password"] if existing else "")
+    if not password:
+        raise ValueError("an account password or app password is required to connect IMAP/SMTP")
+    enabled = body.get("enabled", True)
+    enabled = 0 if enabled in (False, 0, "0", "false", "False", "off", "") else 1
+    now = _utc_now()
+    conn = _auth_connection()
+    try:
+        with conn:
+            conn.execute(
+                """INSERT INTO agent_email_configs (
+                       user_id, email_address, username, display_name, imap_host, imap_port,
+                       smtp_host, smtp_port, password_or_app_password, enabled, last_synced_at, updated_at
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(user_id) DO UPDATE SET
+                       email_address = excluded.email_address,
+                       username = excluded.username,
+                       display_name = excluded.display_name,
+                       imap_host = excluded.imap_host,
+                       imap_port = excluded.imap_port,
+                       smtp_host = excluded.smtp_host,
+                       smtp_port = excluded.smtp_port,
+                       password_or_app_password = excluded.password_or_app_password,
+                       enabled = excluded.enabled,
+                       updated_at = excluded.updated_at""",
+                (user_id, address, username, display_name, imap_host, imap_port, smtp_host, smtp_port,
+                 password, enabled, existing["last_synced_at"] if existing else None, now),
+            )
+    finally:
+        conn.close()
+    return get_agent_email_config(user_id)
+
+
+def clear_agent_email_config(user_id):
+    """Disconnects the mailbox and removes every cached message (strict zero state)."""
+    conn = _auth_connection()
+    try:
+        with conn:
+            conn.execute("DELETE FROM agent_email_configs WHERE user_id = ?", (user_id,))
+            conn.execute("DELETE FROM agent_emails WHERE user_id = ?", (user_id,))
+    finally:
+        conn.close()
+    return {"ok": True, "configured": False}
+
+
+def _decode_header_value(value):
+    if not value:
+        return ""
+    try:
+        fragments = decode_header(str(value))
+    except (ValueError, LookupError):
+        return " ".join(str(value).split())
+    parts = []
+    for fragment, charset in fragments:
+        if isinstance(fragment, bytes):
+            try:
+                parts.append(fragment.decode(charset or "utf-8", errors="replace"))
+            except LookupError:
+                parts.append(fragment.decode("utf-8", errors="replace"))
+        else:
+            parts.append(str(fragment))
+    return " ".join("".join(parts).split())
+
+
+def _decode_part_payload(part):
+    try:
+        payload = part.get_payload(decode=True)
+    except (ValueError, LookupError):
+        payload = None
+    if payload is None:
+        raw = part.get_payload()
+        return str(raw) if isinstance(raw, str) else ""
+    charset = part.get_content_charset() or "utf-8"
+    try:
+        return payload.decode(charset, errors="replace")
+    except LookupError:
+        return payload.decode("utf-8", errors="replace")
+
+
+class EmailTextParser(HTMLParser):
+    """Turns a mail HTML body into readable text without keeping markup."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.parts = []
+        self._skip = 0
+        self._block = False
+
+    def handle_starttag(self, tag, attrs):
+        if tag in ("script", "style", "noscript", "template", "head"):
+            self._skip += 1
+        elif tag in ("p", "div", "br", "li", "tr", "h1", "h2", "h3", "h4", "blockquote"):
+            self._block = True
+
+    def handle_endtag(self, tag):
+        if tag in ("script", "style", "noscript", "template", "head") and self._skip:
+            self._skip -= 1
+        elif tag in ("p", "div", "li", "tr", "h1", "h2", "h3", "h4", "blockquote"):
+            self._block = True
+
+    def handle_data(self, data):
+        if self._skip:
+            return
+        text = " ".join(data.split())
+        if text:
+            if self._block and self.parts:
+                self.parts.append("\n")
+            elif self.parts and not self.parts[-1].endswith("\n"):
+                self.parts.append(" ")
+            self.parts.append(text)
+            self._block = False
+
+
+def _html_email_text(markup):
+    parser = EmailTextParser()
+    try:
+        parser.feed(markup or "")
+        parser.close()
+    except (ValueError, AssertionError):
+        return " ".join(str(markup or "").split())
+    return "\n".join(line.strip() for line in "".join(parser.parts).splitlines() if line.strip())
+
+
+def _message_text_body(message):
+    plain = []
+    html = []
+    if message.is_multipart():
+        for part in message.walk():
+            if part.is_multipart():
+                continue
+            disposition = str(part.get("Content-Disposition") or "").lower()
+            if "attachment" in disposition:
+                continue
+            content_type = part.get_content_type()
+            if content_type == "text/plain":
+                plain.append(_decode_part_payload(part))
+            elif content_type == "text/html":
+                html.append(_decode_part_payload(part))
+    else:
+        content_type = message.get_content_type()
+        text = _decode_part_payload(message)
+        if content_type == "text/html":
+            html.append(text)
+        else:
+            plain.append(text)
+    if plain:
+        return "\n\n".join(chunk.strip() for chunk in plain if chunk and chunk.strip())
+    if html:
+        return _html_email_text("\n".join(html))
+    return ""
+
+
+def _email_timestamp(message):
+    raw = message.get("Date")
+    if not raw:
+        return _utc_now()
+    try:
+        parsed = parsedate_to_datetime(str(raw))
+    except (TypeError, ValueError, IndexError):
+        return _utc_now()
+    if parsed is None:
+        return _utc_now()
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+
+
+def _email_recipients(message):
+    addresses = []
+    for header in ("To", "Cc"):
+        for name, address in getaddresses([str(message.get(header) or "")]):
+            if not address:
+                continue
+            entry = name.strip() or address
+            if entry not in addresses:
+                addresses.append(entry)
+    return addresses
+
+
+def _parse_email_message(raw_bytes, folder, uid):
+    message = email.message_from_bytes(raw_bytes)
+    from_name, from_addr = parseaddr(_decode_header_value(message.get("From")))
+    body = _message_text_body(message)[:EMAIL_BODY_LIMIT]
+    snippet = " ".join(body.split())[:200]
+    uid_text = uid.decode("ascii", errors="ignore") if isinstance(uid, bytes) else str(uid)
+    return {
+        "message_uid": uid_text or str(uuid.uuid4()),
+        "rfc_message_id": str(message.get("Message-ID") or "").strip() or None,
+        "folder": folder,
+        "from_addr": (from_addr or "").strip()[:320],
+        "from_name": (from_name or "").strip()[:200],
+        "to_addrs_json": json.dumps(_email_recipients(message), separators=(",", ":")),
+        "subject": _decode_header_value(message.get("Subject"))[:300] or "(no subject)",
+        "snippet": snippet,
+        "body_text": body,
+        "timestamp": _email_timestamp(message),
+    }
+
+
+def _store_email_row(user_id, parsed, is_read=False, is_starred=False):
+    now = _utc_now()
+    row_id = str(uuid.uuid4())
+    conn = _auth_connection()
+    try:
+        with conn:
+            existing = None
+            if parsed.get("rfc_message_id"):
+                existing = conn.execute(
+                    """SELECT id FROM agent_emails
+                       WHERE user_id = ? AND folder = ? AND rfc_message_id = ?""",
+                    (user_id, parsed["folder"], parsed["rfc_message_id"]),
+                ).fetchone()
+            if existing is not None:
+                conn.execute(
+                    """UPDATE agent_emails SET
+                           from_addr = ?, from_name = ?, to_addrs_json = ?, subject = ?,
+                           snippet = ?, body_text = ?, timestamp = ?, is_read = ?, is_starred = ?
+                       WHERE id = ?""",
+                    (parsed["from_addr"], parsed["from_name"], parsed["to_addrs_json"], parsed["subject"],
+                     parsed["snippet"], parsed["body_text"], parsed["timestamp"],
+                     1 if is_read else 0, 1 if is_starred else 0, existing["id"]),
+                )
+                return existing["id"]
+            conn.execute(
+                """INSERT INTO agent_emails (
+                       id, user_id, message_uid, rfc_message_id, folder, from_addr, from_name,
+                       to_addrs_json, subject, snippet, body_text, timestamp, is_read, is_starred, created_at
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(user_id, folder, message_uid) DO UPDATE SET
+                       rfc_message_id = excluded.rfc_message_id,
+                       from_addr = excluded.from_addr,
+                       from_name = excluded.from_name,
+                       to_addrs_json = excluded.to_addrs_json,
+                       subject = excluded.subject,
+                       snippet = excluded.snippet,
+                       body_text = excluded.body_text,
+                       timestamp = excluded.timestamp,
+                       is_read = excluded.is_read,
+                       is_starred = excluded.is_starred""",
+                (row_id, user_id, parsed["message_uid"], parsed["rfc_message_id"], parsed["folder"],
+                 parsed["from_addr"], parsed["from_name"], parsed["to_addrs_json"], parsed["subject"],
+                 parsed["snippet"], parsed["body_text"], parsed["timestamp"],
+                 1 if is_read else 0, 1 if is_starred else 0, now),
+            )
+    finally:
+        conn.close()
+    return row_id
+
+
+def _email_row_to_dict(row, include_body=False):
+    try:
+        recipients = json.loads(row["to_addrs_json"] or "[]")
+    except (TypeError, ValueError):
+        recipients = []
+    item = {
+        "id": row["id"],
+        "messageId": row["message_uid"],
+        "folder": row["folder"],
+        "folderLabel": EMAIL_FOLDER_LABELS.get(row["folder"], row["folder"]),
+        "fromAddr": row["from_addr"] or "",
+        "fromName": row["from_name"] or "",
+        "to": [entry for entry in recipients if isinstance(entry, str)],
+        "subject": row["subject"] or "(no subject)",
+        "snippet": row["snippet"] or "",
+        "timestamp": row["timestamp"],
+        "isRead": bool(row["is_read"]),
+        "isStarred": bool(row["is_starred"]),
+    }
+    if include_body:
+        item["bodyText"] = row["body_text"] or ""
+    return item
+
+
+def _normalize_email_folder(value):
+    key = " ".join(str(value or "inbox").strip().lower().replace("_", " ").split())
+    return EMAIL_FOLDER_ALIASES.get(key, "inbox")
+
+
+def list_agent_email_messages(user_id, folder="inbox", unread_only=False, limit=50, query=""):
+    canonical = _normalize_email_folder(folder)
+    try:
+        limit = max(1, min(200, int(limit or 50)))
+    except (TypeError, ValueError):
+        limit = 50
+    clauses = ["user_id = ?"]
+    params = [user_id]
+    if canonical == "starred":
+        clauses.append("is_starred = 1")
+    elif canonical != "all":
+        clauses.append("folder = ?")
+        params.append(canonical)
+    if unread_only:
+        clauses.append("is_read = 0")
+    needle = " ".join(str(query or "").split())[:120]
+    if needle:
+        clauses.append("(from_name LIKE ? OR from_addr LIKE ? OR subject LIKE ? OR snippet LIKE ? OR body_text LIKE ?)")
+        like = f"%{needle}%"
+        params.extend([like, like, like, like, like])
+    params.append(limit)
+    conn = _auth_connection()
+    try:
+        rows = conn.execute(
+            f"""SELECT * FROM agent_emails WHERE {' AND '.join(clauses)}
+                ORDER BY COALESCE(timestamp, created_at) DESC, created_at DESC LIMIT ?""",
+            tuple(params),
+        ).fetchall()
+    finally:
+        conn.close()
+    return [_email_row_to_dict(row) for row in rows]
+
+
+def get_agent_email_message(user_id, message_id):
+    conn = _auth_connection()
+    try:
+        row = conn.execute(
+            "SELECT * FROM agent_emails WHERE user_id = ? AND id = ?", (user_id, str(message_id or ""))
+        ).fetchone()
+    finally:
+        conn.close()
+    if row is None:
+        raise ValueError("email not found")
+    return _email_row_to_dict(row, include_body=True)
+
+
+def _email_requires_config(user_id):
+    row = _email_config_row(user_id)
+    if not _email_config_is_configured(row):
+        raise ValueError("no email account connected for ALander yet. Configure IMAP/SMTP in Me → aEmail.")
+    if not row["enabled"]:
+        raise ValueError("the agent email account is disabled")
+    return row
+
+
+def _imap_connect(row):
+    host = row["imap_host"]
+    port = int(row["imap_port"] or 993)
+    context = ssl.create_default_context()
+    if port == 143:
+        mail = imaplib.IMAP4(host, port, timeout=20)
+        try:
+            mail.starttls(context)
+        except (imaplib.IMAP4.error, OSError):
+            mail.shutdown()
+            raise
+    else:
+        mail = imaplib.IMAP4_SSL(host, port, timeout=20, ssl_context=context)
+    mail.login(_email_username(row), _normalize_email_password(row["password_or_app_password"]))
+    return mail
+
+
+def _smtp_connect(row):
+    host = row["smtp_host"]
+    port = int(row["smtp_port"] or 587)
+    if port == 465:
+        client = smtplib.SMTP_SSL(host, port, timeout=20, context=ssl.create_default_context())
+    else:
+        client = smtplib.SMTP(host, port, timeout=20)
+        client.ehlo()
+        if port != 25:
+            client.starttls(context=ssl.create_default_context())
+            client.ehlo()
+    client.login(_email_username(row), _normalize_email_password(row["password_or_app_password"]))
+    return client
+
+
+def _imap_mailbox_names(mail):
+    names = []
+    try:
+        status, data = mail.list()
+    except (imaplib.IMAP4.error, OSError):
+        return names
+    if status != "OK":
+        return names
+    for line in data or []:
+        text = line.decode("utf-8", errors="replace") if isinstance(line, bytes) else str(line)
+        match = re.match(r'\((?P<flags>[^)]*)\)\s+(?P<delim>"[^"]*"|NIL)\s+(?P<name>.+)$', text)
+        if not match:
+            continue
+        name = match.group("name").strip()
+        if len(name) >= 2 and name.startswith('"') and name.endswith('"'):
+            name = name[1:-1]
+        if name:
+            names.append(name)
+    return names
+
+
+def _resolve_mailbox(names, candidates, keyword=None):
+    lookup = {name.lower(): name for name in names}
+    for candidate in candidates:
+        if candidate.lower() in lookup:
+            return lookup[candidate.lower()]
+    if keyword:
+        for name in names:
+            if keyword in name.lower():
+                return name
+    return None
+
+
+def _imap_mailbox_arg(name):
+    """Quotes mailbox names such as [Gmail]/Sent Mail for SELECT."""
+    value = str(name or "")
+    if re.search(r'[\s()\[\]{}"\\]', value):
+        escaped = value.replace("\\", "\\\\").replace('"', '\\"')
+        return f'"{escaped}"'
+    return value
+
+
+def _sync_imap_folder(mail, user_id, folder, mailbox, limit):
+    status, _ = mail.select(_imap_mailbox_arg(mailbox), readonly=True)
+    if status != "OK":
+        return 0
+    status, data = mail.uid("SEARCH", None, "ALL")
+    if status != "OK":
+        return 0
+    uids = data[0].split() if data and data[0] else []
+    uids = uids[-limit:]
+    stored = 0
+    for uid in reversed(uids):
+        try:
+            status, fetched = mail.uid("FETCH", uid, "(BODY.PEEK[] FLAGS)")
+        except (imaplib.IMAP4.error, OSError):
+            continue
+        if status != "OK":
+            continue
+        raw = None
+        flags = ""
+        for part in fetched or []:
+            if isinstance(part, tuple):
+                header = part[0].decode("utf-8", errors="replace") if isinstance(part[0], bytes) else str(part[0])
+                flags += " " + header
+                if isinstance(part[1], bytes) and part[1]:
+                    raw = part[1]
+            elif isinstance(part, bytes):
+                flags += " " + part.decode("utf-8", errors="replace")
+        if not raw:
+            continue
+        flag_text = flags.lower()
+        parsed = _parse_email_message(raw, folder, uid)
+        _store_email_row(user_id, parsed, is_read="\\seen" in flag_text, is_starred="\\flagged" in flag_text)
+        stored += 1
+    return stored
+
+
+def sync_agent_email(user_id, limit=EMAIL_SYNC_LIMIT):
+    row = _email_requires_config(user_id)
+    try:
+        limit = max(1, min(EMAIL_SYNC_LIMIT, int(limit or EMAIL_SYNC_LIMIT)))
+    except (TypeError, ValueError):
+        limit = EMAIL_SYNC_LIMIT
+    try:
+        mail = _imap_connect(row)
+    except (imaplib.IMAP4.error, OSError, ssl.SSLError) as error:
+        raise ValueError(_email_error_message("IMAP connection failed", error, row["email_address"]))
+    counts = {}
+    errors = {}
+    try:
+        names = _imap_mailbox_names(mail)
+        targets = (
+            ("inbox", ["INBOX"], None),
+            ("sent", ["Sent", "Sent Items", "Sent Mail", "[Gmail]/Sent Mail"], "sent"),
+            ("drafts", ["Drafts", "[Gmail]/Drafts"], "draft"),
+            ("trash", ["Trash", "Deleted Items", "[Gmail]/Trash"], "trash"),
+        )
+        for folder, candidates, keyword in targets:
+            mailbox = _resolve_mailbox(names, candidates, keyword)
+            if not mailbox:
+                continue
+            try:
+                counts[folder] = _sync_imap_folder(mail, user_id, folder, mailbox, limit)
+            except (imaplib.IMAP4.error, OSError) as error:
+                counts[folder] = counts.get(folder, 0)
+                errors[folder] = str(error)
+    finally:
+        try:
+            mail.logout()
+        except (imaplib.IMAP4.error, OSError, AttributeError):
+            pass
+    synced_at = _utc_now()
+    conn = _auth_connection()
+    try:
+        with conn:
+            conn.execute(
+                "UPDATE agent_email_configs SET last_synced_at = ?, updated_at = ? WHERE user_id = ?",
+                (synced_at, synced_at, user_id),
+            )
+    finally:
+        conn.close()
+    return {"ok": True, "syncedAt": synced_at, "folders": counts, "errors": errors}
+
+
+def test_agent_email_connection(user_id):
+    row = _email_requires_config(user_id)
+    result = {"ok": True, "imap": False, "smtp": False, "emailAddress": row["email_address"], "username": _email_username(row)}
+    try:
+        mail = _imap_connect(row)
+        try:
+            status, _ = mail.noop()
+            result["imap"] = status == "OK"
+        finally:
+            try:
+                mail.logout()
+            except (imaplib.IMAP4.error, OSError, AttributeError):
+                pass
+    except (imaplib.IMAP4.error, OSError, ssl.SSLError) as error:
+        raise ValueError(_email_error_message("IMAP connection failed", error, row["email_address"]))
+    try:
+        client = _smtp_connect(row)
+        try:
+            code, _ = client.noop()
+            result["smtp"] = code == 250
+        finally:
+            try:
+                client.quit()
+            except (smtplib.SMTPException, OSError):
+                pass
+    except (smtplib.SMTPException, OSError, ssl.SSLError) as error:
+        raise ValueError(_email_error_message("SMTP connection failed", error, row["email_address"]))
+    result["ok"] = bool(result["imap"] and result["smtp"])
+    return result
+
+
+def send_agent_email(user_id, to, subject, body, reply_to_message_id=None):
+    """Agent-only write path. The human-facing UI never calls this function."""
+    row = _email_requires_config(user_id)
+    recipient = " ".join(str(to or "").split())[:320]
+    if not recipient or not EMAIL_RE.match(recipient):
+        raise ValueError("enter a valid recipient email address")
+    subject_text = " ".join(str(subject or "").split())[:200] or "(no subject)"
+    body_text = str(body or "").strip()
+    if not body_text:
+        raise ValueError("email body is required")
+    if len(body_text) > 20000:
+        raise ValueError("email body is too long")
+    reply_row = None
+    if reply_to_message_id:
+        conn = _auth_connection()
+        try:
+            reply_row = conn.execute(
+                "SELECT * FROM agent_emails WHERE user_id = ? AND id = ?",
+                (user_id, str(reply_to_message_id)),
+            ).fetchone()
+        finally:
+            conn.close()
+        if reply_row is None:
+            raise ValueError("the email being replied to was not found")
+    message = EmailMessage()
+    display_name = row["display_name"] or row["email_address"]
+    message["From"] = f"{display_name} <{row['email_address']}>"
+    message["To"] = recipient
+    message["Subject"] = subject_text
+    message["Date"] = formatdate(localtime=False)
+    message["Message-ID"] = make_msgid(domain=row["email_address"].split("@")[-1] or None)
+    if reply_row is not None:
+        previous = reply_row["rfc_message_id"] or reply_row["message_uid"]
+        if previous:
+            reference = previous if str(previous).startswith("<") else f"<{previous}>"
+            message["In-Reply-To"] = reference
+            message["References"] = reference
+    message.set_content(body_text)
+    try:
+        client = _smtp_connect(row)
+        try:
+            client.send_message(message)
+        finally:
+            try:
+                client.quit()
+            except (smtplib.SMTPException, OSError):
+                pass
+    except (smtplib.SMTPException, OSError, ssl.SSLError) as error:
+        raise ValueError(_email_error_message("SMTP send failed", error, row["email_address"]))
+    stored = _parse_email_message(message.as_bytes(), "sent", f"sent-{uuid.uuid4()}")
+    stored["from_addr"] = row["email_address"]
+    stored["from_name"] = row["display_name"] or row["email_address"]
+    stored["to_addrs_json"] = json.dumps([recipient], separators=(",", ":"))
+    stored["subject"] = subject_text
+    stored["timestamp"] = _utc_now()
+    row_id = _store_email_row(user_id, stored, is_read=True, is_starred=False)
+    return {"ok": True, "id": row_id, "to": recipient, "subject": subject_text}
+
+
+# ---- Per-user chat JSONL files -------------------------------------------
+
+def _chat_row_to_message(row):
+    message = {
+        "id": row[0],
+        "role": row[3],
+        "text": row[4],
+        "createdAt": row[5],
+        "status": row[6],
+        "threadId": row[2],
+    }
+    if row[7]:
+        message["replyTo"] = row[7]
+    if row[8] is not None:
+        message["tokens"] = row[8]
+    if row[9]:
+        message["tokenSource"] = row[9]
+    if row[12]:
+        message["revealAt"] = row[12]
+    if row[13]:
+        message["unread"] = True
+    for key, raw in (("quote", row[10]), ("attachment", row[11])):
+        if raw:
+            try:
+                message[key] = json.loads(raw)
+            except json.JSONDecodeError:
+                pass
+    return message
+
+
+def _read_chat_lines(user_id, channel):
+    path = user_chat_file(user_id, channel)
+    messages = []
+    try:
+        with path.open("r", encoding="utf-8") as handle:
+            for line in handle:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    entry = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(entry, dict) and entry.get("id"):
+                    messages.append(entry)
+    except FileNotFoundError:
+        pass
+    return messages
+
+
+def _write_chat_lines(user_id, channel, messages):
+    path = user_chat_file(user_id, channel)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            for message in messages[-CHAT_FILE_MESSAGE_LIMIT:]:
+                handle.write(json.dumps(message, separators=(",", ":"), ensure_ascii=False) + "\n")
+        os.replace(tmp, path)
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _update_chat_record(user_id, channel, count, last_message_at=None):
+    conn = _auth_connection()
+    try:
+        with conn:
+            conn.execute(
+                """UPDATE chat_records SET message_count = ?, last_message_at = ?, updated_at = ?
+                   WHERE user_id = ? AND channel = ?""",
+                (max(0, int(count)), last_message_at, _utc_now(), user_id, channel),
+            )
+    finally:
+        conn.close()
+
+
+def get_chat_record(user_id, channel):
+    conn = _auth_connection()
+    try:
+        row = conn.execute(
+            "SELECT * FROM chat_records WHERE user_id = ? AND channel = ?", (user_id, channel)
+        ).fetchone()
+    finally:
+        conn.close()
+    return dict(row) if row is not None else None
+
+
+def save_user_chat_messages(user_id, channel, thread_id, raw_messages):
+    """Appends/upserts normalized messages in the user's channel JSONL file."""
+    channel = str(channel or "HOME_CHAT").upper()
+    if channel not in CHAT_CHANNELS:
+        raise ValueError("unknown chat channel")
+    thread_id = _chat_label(thread_id, CHAT_DEFAULT_THREAD)
+    if isinstance(raw_messages, dict):
+        raw_messages = [raw_messages]
+    if not isinstance(raw_messages, list) or not raw_messages:
+        raise ValueError("messages must be a non-empty array")
+    if len(raw_messages) > CHAT_MESSAGE_LIMIT:
+        raise ValueError("too many messages in one request")
+    saved_at = _utc_now()
+    normalized = []
+    for message in raw_messages:
+        message_thread = thread_id
+        if isinstance(message, dict):
+            source_thread = message.get("threadId") or message.get("thread_id")
+            if isinstance(source_thread, str) and source_thread.strip():
+                message_thread = source_thread
+        row = _normalize_chat_row(message, user_id, message_thread, saved_at)
+        if row is not None:
+            normalized.append(_chat_row_to_message(row))
+    if not normalized:
+        raise ValueError("no valid chat messages")
+    ensure_user_chat_files(user_id)
+    existing = _read_chat_lines(user_id, channel)
+    by_id = {entry.get("id"): entry for entry in existing}
+    for message in normalized:
+        by_id[message["id"]] = message
+    merged = list(by_id.values())
+    merged.sort(key=lambda entry: (str(entry.get("createdAt") or ""), str(entry.get("id") or "")))
+    _write_chat_lines(user_id, channel, merged)
+    last_at = str(merged[-1].get("createdAt") or saved_at) if merged else None
+    _update_chat_record(user_id, channel, len(merged), last_at)
+    return {"ok": True, "userId": user_id, "threadId": thread_id, "channel": channel,
+            "saved": len(normalized), "messageCount": len(merged)}
+
+
+def list_user_chat_messages(user_id, channel="HOME_CHAT", thread_id=None, limit=100):
+    channel = str(channel or "HOME_CHAT").upper()
+    if channel not in CHAT_CHANNELS:
+        raise ValueError("unknown chat channel")
+    try:
+        limit = int(limit)
+    except (TypeError, ValueError):
+        limit = 100
+    limit = max(1, min(limit, CHAT_MESSAGE_LIMIT))
+    all_messages = _read_chat_lines(user_id, channel)
+    if thread_id:
+        all_messages = [entry for entry in all_messages if entry.get("threadId", CHAT_DEFAULT_THREAD) == thread_id]
+    return {
+        "messages": all_messages[-limit:],
+        "userId": user_id,
+        "threadId": _chat_label(thread_id, CHAT_DEFAULT_THREAD),
+        "channel": channel,
+    }
+
+
+def delete_user_chat_messages(user_id, channel=None, thread_id=None):
+    """Truncates a channel, or removes just one thread from it."""
+    channels = [channel.upper()] if channel else list(CHAT_CHANNELS)
+    removed = 0
+    for name in channels:
+        if name not in CHAT_CHANNELS:
+            raise ValueError("unknown chat channel")
+        existing = _read_chat_lines(user_id, name)
+        if thread_id:
+            kept = [entry for entry in existing if entry.get("threadId", CHAT_DEFAULT_THREAD) != thread_id]
+        else:
+            kept = []
+        removed += len(existing) - len(kept)
+        _write_chat_lines(user_id, name, kept)
+        last_at = str(kept[-1].get("createdAt")) if kept and kept[-1].get("createdAt") else None
+        _update_chat_record(user_id, name, len(kept), last_at)
+    return {"ok": True, "removed": removed}
+
+
+def mirror_user_state_chats(user_id, state):
+    """Mirrors state.messages into the user's HOME_CHAT JSONL file."""
+    if not isinstance(state, dict):
+        return
+    messages = state.get("messages")
+    if not isinstance(messages, list) or not messages:
+        return
+    if not any(
+        isinstance(message, dict)
+        and ((isinstance(message.get("text"), str) and message.get("text").strip())
+             or isinstance(message.get("attachment"), dict))
+        for message in messages
+    ):
+        return
+    try:
+        save_user_chat_messages(
+            user_id,
+            "HOME_CHAT",
+            state.get("threadId") or CHAT_DEFAULT_THREAD,
+            messages[-CHAT_MESSAGE_LIMIT:],
+        )
+    except (ValueError, sqlite3.Error, OSError):
+        traceback.print_exc()
+
+
+def reset_user_account(user_id):
+    """Restores one account to its strict zero state, leaving credentials intact."""
+    now = _utc_now()
+    room_json = json.dumps(_load_starter_room(), separators=(",", ":"))
+    try:
+        web_tools_service.configure(DATA)
+        web_tools_service.reset_user_web_data(user_id)
+    except (ValueError, OSError):
+        pass
+    conn = _auth_connection()
+    try:
+        with conn:
+            conn.execute(
+                """UPDATE agent_profiles SET
+                       agent_name = 'ALander', level = 0, xp = 0, acash_balance = 0, token_balance = 0,
+                       provider_tokens_used = 0, heartbeat_state = 'DEEP_SLEEP',
+                       room_state_json = ?, updated_at = ?
+                   WHERE user_id = ?""",
+                (room_json, now, user_id),
+            )
+            conn.execute("DELETE FROM inventory_items WHERE user_id = ?", (user_id,))
+            conn.execute("DELETE FROM memories WHERE user_id = ?", (user_id,))
+            conn.execute("DELETE FROM agent_emails WHERE user_id = ?", (user_id,))
+            conn.execute("DELETE FROM agent_email_configs WHERE user_id = ?", (user_id,))
+            conn.execute(
+                "UPDATE chat_records SET message_count = 0, last_message_at = NULL, updated_at = ? WHERE user_id = ?",
+                (now, user_id),
+            )
+    finally:
+        conn.close()
+    for channel in CHAT_CHANNELS:
+        _write_chat_lines(user_id, channel, [])
+    user_state_file(user_id).unlink(missing_ok=True)
+    user_room_file(user_id).unlink(missing_ok=True)
+    return {"ok": True, "userId": user_id, "room": _load_starter_room()}
+
+
+def delete_user_account(user_id):
+    """Deletes the authenticated account, its database rows, and its files."""
+    directory = user_dir(user_id)
+    try:
+        web_tools_service.configure(DATA)
+        web_tools_service.reset_user_web_data(user_id)
+    except (ValueError, OSError):
+        pass
+    conn = _auth_connection()
+    try:
+        with conn:
+            removed = conn.execute("DELETE FROM users WHERE id = ?", (user_id,)).rowcount
+    finally:
+        conn.close()
+    if not removed:
+        raise ValueError("account not found")
+    try:
+        shutil.rmtree(directory)
+    except FileNotFoundError:
+        pass
+    return {"ok": True, "deleted": True}
+
+
+def save_inventory_item(user_id, item_id, name, category=None):
+    conn = _auth_connection()
+    try:
+        with conn:
+            conn.execute(
+                "INSERT INTO inventory_items (id, user_id, item_id, name, category, purchased_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (str(uuid.uuid4()), user_id, str(item_id)[:120], str(name)[:120],
+                 (str(category)[:60] if category else None), _utc_now()),
+            )
+    finally:
+        conn.close()
+
+
+def save_memory(user_id, topic, content, importance=0, tags=None):
+    conn = _auth_connection()
+    try:
+        with conn:
+            conn.execute(
+                """INSERT INTO memories (id, user_id, topic, content, importance, tags_json, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (str(uuid.uuid4()), user_id, str(topic)[:200], str(content)[:8000],
+                 int(_profile_number(importance)), json.dumps(tags or [], separators=(",", ":")), _utc_now()),
+            )
+    finally:
+        conn.close()
+
+
+def account_snapshot(user_id):
+    """Structured account data for /api/auth/me."""
+    user = get_user_by_id(user_id)
+    if not user:
+        return None
+    profile = get_profile(user_id) or {}
+    conn = _auth_connection()
+    try:
+        inventory = [dict(row) for row in conn.execute(
+            "SELECT item_id, name, category, purchased_at FROM inventory_items WHERE user_id = ? ORDER BY purchased_at",
+            (user_id,),
+        ).fetchall()]
+        memories = [dict(row) for row in conn.execute(
+            "SELECT topic, content, importance, tags_json, created_at FROM memories WHERE user_id = ? ORDER BY created_at",
+            (user_id,),
+        ).fetchall()]
+        records = [dict(row) for row in conn.execute(
+            "SELECT channel, file_path, message_count, last_message_at, updated_at FROM chat_records WHERE user_id = ? ORDER BY channel",
+            (user_id,),
+        ).fetchall()]
+    finally:
+        conn.close()
+    user["profile"] = {
+        "agentName": profile.get("agent_name", "ALander"),
+        "level": profile.get("level", 0),
+        "xp": profile.get("xp", 0),
+        "acashBalance": profile.get("acash_balance", 0),
+        "tokenBalance": profile.get("token_balance", 0),
+        "providerTokensUsed": profile.get("provider_tokens_used", 0),
+        "heartbeatState": profile.get("heartbeat_state", "DEEP_SLEEP"),
+        "traits": profile.get("traits", []),
+        "onboardingCompleted": bool(profile.get("onboarding_completed")),
+        "room": profile.get("room") or _load_starter_room(),
+    }
+    user["providerConfigured"] = bool(isinstance(profile.get("endpoint"), dict) and profile["endpoint"].get("baseUrl") and profile["endpoint"].get("model"))
+    user["inventory"] = inventory
+    user["memories"] = memories
+    user["chatRecords"] = records
+    return user
+
+
+def complete_onboarding(user_id, body):
+    """Saves the first-login setup: companion name, balances, traits, provider."""
+    if not isinstance(body, dict):
+        raise ValueError("setup payload must be an object")
+    agent_name = " ".join(str(body.get("agentName") or "").split())[:28]
+    if not agent_name:
+        raise ValueError("give your companion a name")
+    tokens = int(_profile_number(body.get("tokenBalance")))
+    cash = _profile_number(body.get("acashBalance"))
+    tokens = max(0, min(tokens, 1000000000))
+    cash = max(0, min(cash, 1000000000))
+    raw_traits = body.get("traits")
+    traits = []
+    if raw_traits is not None:
+        if not isinstance(raw_traits, list):
+            raise ValueError("traits must be a list")
+        for trait in raw_traits:
+            if trait in PERSONALITY_TRAITS and trait not in traits:
+                traits.append(trait)
+        if len(traits) > MAX_TRAITS:
+            raise ValueError("choose at most %d traits" % MAX_TRAITS)
+    profile = get_profile(user_id) or {}
+    provider = body.get("provider")
+    if isinstance(provider, dict) and (str(provider.get("baseUrl") or "").strip() or str(provider.get("model") or "").strip()):
+        cfg = resolve_provider_config(provider, read_user_provider_config(user_id))
+        write_user_provider_config(user_id, cfg)
+
+    now = _utc_now()
+    conn = _auth_connection()
+    try:
+        with conn:
+            conn.execute(
+                """UPDATE agent_profiles SET
+                       agent_name = ?, token_balance = ?, acash_balance = ?, traits_json = ?,
+                       onboarding_completed = 1, updated_at = ?
+                   WHERE user_id = ?""",
+                (agent_name, tokens, cash, json.dumps(traits, separators=(",", ":")), now, user_id),
+            )
+    finally:
+        conn.close()
+
+    state = read_user_state(user_id)
+    if not isinstance(state, dict):
+        state = {
+            "userId": user_id,
+            "threadId": "default",
+            "agent": {
+                "name": agent_name, "level": 0, "xp": 0,
+                "walletBalance": 0, "cashBalance": 0,
+                "status": profile.get("heartbeat_state") or "DEEP_SLEEP",
+            },
+            "room": profile.get("room") or _load_starter_room(),
+            "messages": [],
+        }
+    agent = state.get("agent") if isinstance(state.get("agent"), dict) else {}
+    agent.update({
+        "name": agent_name,
+        "walletBalance": tokens,
+        "cashBalance": cash,
+        "traits": traits,
+        "systemPromptSentAt": None,
+        "systemPromptSignature": "",
+    })
+    state["agent"] = agent
+    state["userId"] = user_id
+    state.setdefault("threadId", "default")
+    state.setdefault("room", profile.get("room") or _load_starter_room())
+    state["savedAt"] = int(time.time() * 1000)
+    write_user_state(user_id, state)
+    return account_snapshot(user_id)
+
+
+def read_json(path):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, json.JSONDecodeError):
+        return None
+
+
+def write_json(path, obj):
+    """Atomic write; mkstemp creates the file 0600, so the saved key is owner-only."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(obj, f)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def read_saved_state():
+    """Read state, falling back to the dedicated room snapshot if needed."""
+    state = read_json(DATA / "state.json")
+    if isinstance(state, dict) and isinstance(state.get("room"), dict):
+        return state
+    room = read_json(DATA / "room.json")
+    if isinstance(room, dict):
+        merged = dict(state) if isinstance(state, dict) else {}
+        merged["room"] = room
+        return merged
+    return state
+
+
+def write_saved_state(state):
+    """Persist state and mirror the 3D room into its own server-side file."""
+    write_json(DATA / "state.json", state)
+    room = state.get("room") if isinstance(state, dict) else None
+    room_file = DATA / "room.json"
+    if isinstance(room, dict):
+        write_json(room_file, room)
+    else:
+        room_file.unlink(missing_ok=True)
+    mirror_state_chats(state)
+
+
+# ---- Chat persistence (SQLite) -------------------------------------------
+# Chats live in DATA/chats.db with user_id/thread_id columns already in place
+# for the upcoming multi-user work. The default installation uses one user and
+# one thread until accounts are added.
+
+CHAT_SCHEMA = """
+CREATE TABLE IF NOT EXISTS chat_messages (
+    id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    thread_id TEXT NOT NULL,
+    role TEXT NOT NULL,
+    text TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    status TEXT NOT NULL,
+    reply_to TEXT,
+    tokens INTEGER,
+    token_source TEXT,
+    quote_json TEXT,
+    attachment_json TEXT,
+    reveal_at TEXT,
+    unread INTEGER NOT NULL DEFAULT 0,
+    saved_at TEXT NOT NULL,
+    PRIMARY KEY (user_id, thread_id, id)
+);
+CREATE INDEX IF NOT EXISTS idx_chat_messages_thread
+    ON chat_messages (user_id, thread_id, created_at);
+"""
+
+CHAT_UPSERT = """
+INSERT INTO chat_messages (
+    id, user_id, thread_id, role, text, created_at, status, reply_to,
+    tokens, token_source, quote_json, attachment_json, reveal_at, unread, saved_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(user_id, thread_id, id) DO UPDATE SET
+    role = excluded.role,
+    text = excluded.text,
+    created_at = excluded.created_at,
+    status = excluded.status,
+    reply_to = excluded.reply_to,
+    tokens = excluded.tokens,
+    token_source = excluded.token_source,
+    quote_json = excluded.quote_json,
+    attachment_json = excluded.attachment_json,
+    reveal_at = excluded.reveal_at,
+    unread = excluded.unread,
+    saved_at = excluded.saved_at
+"""
+
+
+def _chat_label(value, fallback):
+    text = str(value or "").strip()
+    return text[:80] if text else fallback
+
+
+def _chat_connection():
+    path = DATA / CHAT_DB_NAME
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(path), timeout=15)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.executescript(CHAT_SCHEMA)
+    return conn
+
+
+def _json_column(value):
+    if not isinstance(value, dict):
+        return None
+    try:
+        encoded = json.dumps(value, separators=(",", ":"), ensure_ascii=False)
+    except (TypeError, ValueError):
+        return None
+    return encoded[:200000]
+
+
+def _normalize_chat_row(message, user_id, thread_id, saved_at):
+    if not isinstance(message, dict):
+        return None
+    message_id = str(message.get("id") or "").strip()[:120]
+    role = str(message.get("role") or "").strip().lower()
+    text = message.get("text")
+    if not message_id or role not in ("user", "agent", "system") or not isinstance(text, str):
+        return None
+    text = text.strip()[:CHAT_TEXT_MAX]
+    attachment = message.get("attachment") if isinstance(message.get("attachment"), dict) else None
+    if not text and not attachment:
+        return None
+    created_at = message.get("createdAt") or message.get("created_at")
+    if not isinstance(created_at, str) or not created_at.strip():
+        created_at = saved_at
+    status = str(message.get("status") or "SENT").strip()[:24] or "SENT"
+    reply_to = message.get("replyTo") or message.get("reply_to")
+    reply_to = str(reply_to).strip()[:120] if reply_to else None
+    tokens = message.get("tokens")
+    if isinstance(tokens, bool) or not isinstance(tokens, int) or tokens < 0:
+        tokens = None
+    token_source = message.get("tokenSource") or message.get("token_source")
+    token_source = str(token_source).strip()[:40] if token_source else None
+    reveal_at = message.get("revealAt") or message.get("reveal_at")
+    reveal_at = str(reveal_at).strip()[:80] if reveal_at else None
+    unread = 1 if message.get("unread") is True else 0
+    return (
+        message_id,
+        user_id,
+        thread_id,
+        role,
+        text,
+        created_at,
+        status,
+        reply_to,
+        tokens,
+        token_source,
+        _json_column(message.get("quote")),
+        _json_column(attachment),
+        reveal_at,
+        unread,
+        saved_at,
+    )
+
+
+def save_chat_messages(payload):
+    """Upserts one or more chat messages. Returns a small save summary."""
+    if not isinstance(payload, dict):
+        raise ValueError("chat payload must be an object")
+    user_id = _chat_label(payload.get("userId") or payload.get("user_id"), CHAT_DEFAULT_USER)
+    thread_id = _chat_label(payload.get("threadId") or payload.get("thread_id"), CHAT_DEFAULT_THREAD)
+    raw_messages = payload.get("messages")
+    if isinstance(raw_messages, dict):
+        raw_messages = [raw_messages]
+    if not isinstance(raw_messages, list) or not raw_messages:
+        raise ValueError("messages must be a non-empty array")
+    if len(raw_messages) > CHAT_MESSAGE_LIMIT:
+        raise ValueError("too many messages in one request")
+    saved_at = _utc_now()
+    rows = [
+        row for row in (
+            _normalize_chat_row(message, user_id, thread_id, saved_at)
+            for message in raw_messages
+        )
+        if row is not None
+    ]
+    if not rows:
+        raise ValueError("no valid chat messages")
+    conn = _chat_connection()
+    try:
+        with conn:
+            conn.executemany(CHAT_UPSERT, rows)
+    finally:
+        conn.close()
+    return {"ok": True, "userId": user_id, "threadId": thread_id, "saved": len(rows)}
+
+
+def list_chat_messages(user_id=CHAT_DEFAULT_USER, thread_id=CHAT_DEFAULT_THREAD, limit=100):
+    user_id = _chat_label(user_id, CHAT_DEFAULT_USER)
+    thread_id = _chat_label(thread_id, CHAT_DEFAULT_THREAD)
+    try:
+        limit = int(limit)
+    except (TypeError, ValueError):
+        limit = 100
+    limit = max(1, min(limit, CHAT_MESSAGE_LIMIT))
+    conn = _chat_connection()
+    try:
+        rows = conn.execute(
+            """SELECT id, role, text, created_at, status, reply_to, tokens,
+                      token_source, quote_json, attachment_json, reveal_at, unread
+               FROM chat_messages
+               WHERE user_id = ? AND thread_id = ?
+               ORDER BY created_at DESC, id DESC
+               LIMIT ?""",
+            (user_id, thread_id, limit),
+        ).fetchall()
+    finally:
+        conn.close()
+    messages = []
+    for row in reversed(rows):
+        message = {
+            "id": row["id"],
+            "role": row["role"],
+            "text": row["text"],
+            "createdAt": row["created_at"],
+            "status": row["status"],
+        }
+        if row["reply_to"]:
+            message["replyTo"] = row["reply_to"]
+        if row["tokens"] is not None:
+            message["tokens"] = row["tokens"]
+        if row["token_source"]:
+            message["tokenSource"] = row["token_source"]
+        if row["reveal_at"]:
+            message["revealAt"] = row["reveal_at"]
+        if row["unread"]:
+            message["unread"] = True
+        for key, column in (("quote", "quote_json"), ("attachment", "attachment_json")):
+            if row[column]:
+                try:
+                    message[key] = json.loads(row[column])
+                except json.JSONDecodeError:
+                    pass
+        messages.append(message)
+    return {"messages": messages, "userId": user_id, "threadId": thread_id}
+
+
+def delete_chat_messages(user_id=CHAT_DEFAULT_USER, thread_id=None):
+    user_id = _chat_label(user_id, CHAT_DEFAULT_USER)
+    sql = "DELETE FROM chat_messages WHERE user_id = ?"
+    params = [user_id]
+    if thread_id:
+        sql += " AND thread_id = ?"
+        params.append(_chat_label(thread_id, CHAT_DEFAULT_THREAD))
+    conn = _chat_connection()
+    try:
+        with conn:
+            removed = conn.execute(sql, params).rowcount
+    finally:
+        conn.close()
+    return {"ok": True, "removed": max(0, removed)}
+
+
+def mirror_state_chats(state):
+    """Mirrors state.messages into the chat DB so every state save is durable."""
+    if not isinstance(state, dict):
+        return
+    messages = state.get("messages")
+    if not isinstance(messages, list) or not messages:
+        return
+    if not any(
+        isinstance(message, dict)
+        and ((isinstance(message.get("text"), str) and message.get("text").strip())
+             or isinstance(message.get("attachment"), dict))
+        for message in messages
+    ):
+        return
+    try:
+        save_chat_messages({
+            "userId": state.get("userId") or CHAT_DEFAULT_USER,
+            "threadId": state.get("threadId") or CHAT_DEFAULT_THREAD,
+            "messages": messages[-CHAT_MESSAGE_LIMIT:],
+        })
+    except (ValueError, sqlite3.Error):
+        # Chat mirroring must never break the main state save.
+        traceback.print_exc()
+
+
+def provider_options():
+    """Public provider catalog for the settings sheet. Never includes keys."""
+    return [
+        {
+            "id": provider_id,
+            "label": preset["label"],
+            "protocol": preset["protocol"],
+            "baseUrl": preset["baseUrl"],
+            "model": preset["model"],
+            "requiresKey": preset["requiresKey"],
+            "keyHint": preset.get("keyHint", ""),
+            "note": preset.get("note", ""),
+        }
+        for provider_id in PROVIDER_ORDER
+        for preset in (PROVIDERS[provider_id],)
+    ]
+
+
+def as_bool(value, default=False):
+    """Accepts JSON booleans plus the strings form fields send."""
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    return str(value).strip().lower() not in ("", "0", "false", "no", "off", "none")
+
+
+def canonical_provider_id(provider_id=None, kind=None, base_url=None):
+    """Maps new ids, legacy kind/base URLs, and aliases to a catalog id."""
+    aliases = {
+        "local": "ollama", "lmstudio": "ollama", "lm-studio": "ollama",
+        "google": "gemini", "google-gemini": "gemini", "hf": "huggingface",
+        "github-models": "github", "githubmodels": "github",
+        "together-ai": "together", "togetherai": "together",
+        "deep-seek": "deepseek",
+    }
+    requested = aliases.get(str(provider_id or "").strip().lower(), str(provider_id or "").strip().lower())
+    if requested in PROVIDERS:
+        return requested
+    if requested:
+        raise ValueError("unknown provider: %s" % requested)
+    base = str(base_url or "").lower()
+    if base:
+        for candidate in PROVIDER_ORDER:
+            if candidate == "custom":
+                continue
+            host = urlsplit(PROVIDERS[candidate]["baseUrl"]).hostname
+            if host and host in base:
+                return candidate
+    kind_value = str(kind or "").strip().lower()
+    if kind_value in ("anthropic", "gemini"):
+        return kind_value
+    if kind_value == "openai":
+        return "openai" if "api.openai.com" in base else "custom"
+    return "gemini"
+
+
+def config_requires_key(cfg):
+    provider_id = canonical_provider_id((cfg or {}).get("provider"), (cfg or {}).get("kind"), (cfg or {}).get("baseUrl"))
+    if provider_id == "custom":
+        return as_bool((cfg or {}).get("requiresKey"), True)
+    return PROVIDERS[provider_id]["requiresKey"]
+
+
+def resolve_provider_config(body, existing=None):
+    """Validates a provider form payload and returns the durable config."""
+    if not isinstance(body, dict):
+        raise ValueError("provider settings must be an object")
+    provider_id = canonical_provider_id(body.get("provider"), body.get("kind"), body.get("baseUrl"))
+    preset = PROVIDERS[provider_id]
+    protocol = preset["protocol"]
+    if provider_id == "custom" and body.get("kind") in ("anthropic", "openai", "gemini"):
+        protocol = body["kind"]
+    base = str(body.get("baseUrl") or preset["baseUrl"] or "").strip().rstrip("/")
+    model = str(body.get("model") or preset["model"] or "").strip()[:200]
+    parts = urlsplit(base)
+    if parts.scheme not in ("http", "https") or not parts.netloc:
+        raise ValueError("base URL must start with http:// or https://")
+    if parts.username or parts.password:
+        raise ValueError("base URL must not contain credentials")
+    if not model:
+        raise ValueError("model is required")
+    requires_key = preset["requiresKey"]
+    if provider_id == "custom":
+        requires_key = as_bool(body.get("requiresKey"), True)
+    key = str(body.get("apiKey") or "").strip()
+    prior = existing if isinstance(existing, dict) else {}
+    if not key and prior.get("apiKey"):
+        prior_id = canonical_provider_id(prior.get("provider"), prior.get("kind"), prior.get("baseUrl"))
+        if prior_id == provider_id:
+            key = str(prior["apiKey"])
+    if requires_key and not key:
+        raise ValueError("API key is required for %s" % preset["label"])
+    return {
+        "provider": provider_id,
+        "protocol": protocol,
+        "kind": protocol,  # legacy field kept for older clients
+        "baseUrl": base,
+        "model": model,
+        "apiKey": key,
+        "requiresKey": requires_key,
+    }
+
+
+def prompt_texts(body):
+    """Returns bounded system/user text without cutting off tool schemas."""
+    body = body if isinstance(body, dict) else {}
+    return (
+        str(body.get("system", ""))[:MAX_SYSTEM_CHARS],
+        str(body.get("user", ""))[:MAX_USER_CHARS],
+    )
+
+
+def build_provider_request(cfg, system, user):
+    """Builds the upstream URL, headers, and payload for the chosen provider."""
+    protocol = str(cfg.get("protocol") or cfg.get("kind") or "openai").lower()
+    base = str(cfg.get("baseUrl") or "").rstrip("/")
+    model = str(cfg.get("model") or "")
+    key = str(cfg.get("apiKey") or "")
+    provider_id = canonical_provider_id(cfg.get("provider"), cfg.get("kind"), cfg.get("baseUrl"))
+    if not base or not model:
+        raise ValueError("provider base URL and model are required")
+    headers = {"content-type": JSON_TYPE}
+    has_system = bool(str(system or "").strip())
+    if protocol == "anthropic":
+        url = base + "/v1/messages"
+        headers["x-api-key"] = key
+        headers["anthropic-version"] = "2023-06-01"
+        payload = {"model": model, "max_tokens": 600, "messages": [{"role": "user", "content": user}]}
+        if has_system:
+            payload["system"] = system
+    elif protocol == "gemini":
+        model_name = model[len("models/"):] if model.startswith("models/") else model
+        # Accept either the API root or the versioned root in the base URL.
+        if "googleapis.com" in base and not base.rstrip("/").endswith(("/v1", "/v1beta", "/v1alpha")):
+            base += "/v1beta"
+        url = base + "/models/" + quote(model_name, safe="") + ":generateContent"
+        headers["x-goog-api-key"] = key
+        payload = {
+            "contents": [{"role": "user", "parts": [{"text": user}]}],
+            "generationConfig": {"maxOutputTokens": 600},
+        }
+        if has_system:
+            payload["systemInstruction"] = {"parts": [{"text": system}]}
+    else:
+        url = base + "/chat/completions"
+        if key:
+            headers["authorization"] = "Bearer " + key
+        if provider_id == "openrouter" or "openrouter.ai" in base:
+            headers["HTTP-Referer"] = "https://aland.local"
+            headers["X-Title"] = "ALand"
+        preset = PROVIDERS.get(provider_id, {})
+        messages = []
+        if has_system:
+            messages.append({"role": "system", "content": system})
+        messages.append({"role": "user", "content": user})
+        payload = {"model": model, "max_tokens": preset.get("maxTokens", 600), "messages": messages}
+        if preset.get("thinking"):
+            payload["thinking"] = {"type": "enabled"}
+        if preset.get("reasoningEffort"):
+            payload["reasoning_effort"] = preset["reasoningEffort"]
+    return url, headers, payload
+
+
+def provider_error_details(error):
+    """Turns an upstream HTTPError into an app-facing error payload.
+
+    Reads the provider's JSON error body so the UI can explain *why* a call
+    failed (for example an empty provider balance) instead of only the status
+    code. Never includes request headers, so the API key cannot leak here.
+    """
+    status = int(getattr(error, "code", 0) or 0)
+    raw = b""
+    try:
+        raw = error.read() or b""
+    except (OSError, AttributeError):
+        raw = b""
+    finally:
+        close = getattr(error, "close", None)
+        if callable(close):
+            close()
+    detail = ""
+    if raw:
+        try:
+            body = json.loads(raw)
+        except (ValueError, UnicodeDecodeError):
+            body = None
+        if isinstance(body, dict):
+            upstream = body.get("error")
+            if isinstance(upstream, dict):
+                detail = str(upstream.get("message") or upstream.get("type") or "")
+            elif isinstance(upstream, str):
+                detail = upstream
+            if not detail:
+                detail = str(body.get("message") or body.get("detail") or "")
+        elif isinstance(body, str):
+            detail = body
+        if not detail:
+            detail = raw.decode("utf-8", errors="replace")
+    detail = " ".join(detail.split())[:300]
+    labels = {
+        400: ("PROVIDER_BAD_REQUEST", "provider rejected the request"),
+        401: ("PROVIDER_AUTH", "provider rejected the API key"),
+        402: ("PROVIDER_PAYMENT_REQUIRED", "provider balance is empty"),
+        403: ("PROVIDER_FORBIDDEN", "provider refused the request"),
+        404: ("PROVIDER_NOT_FOUND", "provider rejected the model or endpoint"),
+        429: ("PROVIDER_RATE_LIMITED", "provider rate limit reached"),
+    }
+    code, label = labels.get(status, ("PROVIDER_ERROR", "provider error"))
+    message = "%s (%d)" % (label, status)
+    if detail:
+        message += ": " + detail
+    return {"code": code, "message": message, "status": status}
+
+
+def extract_provider_usage(cfg, data):
+    """Returns provider-reported token usage, or None when the API omits it.
+
+    Only upstream usage fields are accepted here. Local tokenizer estimates are
+    intentionally never used for billing or counters.
+    """
+    if not isinstance(data, dict):
+        return None
+
+    def count(value):
+        if isinstance(value, bool):
+            return None
+        if isinstance(value, int):
+            return max(0, value)
+        if isinstance(value, float):
+            if value != value or value in (float("inf"), float("-inf")):
+                return None
+            return max(0, int(round(value)))
+        if isinstance(value, str):
+            try:
+                return max(0, int(round(float(value))))
+            except ValueError:
+                return None
+        return None
+
+    protocol = str(cfg.get("protocol") or cfg.get("kind") or "openai").lower()
+    usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+    prompt = completion = total = None
+
+    if protocol == "anthropic":
+        prompt = count(usage.get("input_tokens"))
+        completion = count(usage.get("output_tokens"))
+        total = count(usage.get("total_tokens"))
+    elif protocol == "gemini":
+        metadata = data.get("usageMetadata") if isinstance(data.get("usageMetadata"), dict) else {}
+        prompt = count(metadata.get("promptTokenCount"))
+        candidates = count(metadata.get("candidatesTokenCount"))
+        thoughts = count(metadata.get("thoughtsTokenCount"))
+        if candidates is not None or thoughts is not None:
+            completion = (candidates or 0) + (thoughts or 0)
+        total = count(metadata.get("totalTokenCount"))
+    else:
+        prompt = count(usage.get("prompt_tokens", usage.get("promptTokens")))
+        completion = count(usage.get("completion_tokens", usage.get("completionTokens")))
+        total = count(usage.get("total_tokens", usage.get("totalTokens")))
+        # Some local OpenAI-compatible servers report Ollama-style fields.
+        if prompt is None:
+            prompt = count(data.get("prompt_eval_count"))
+        if completion is None:
+            completion = count(data.get("eval_count"))
+
+    if prompt is None and completion is None and total is None:
+        return None
+    prompt = prompt or 0
+    completion = completion or 0
+    if total is None:
+        total = prompt + completion
+    return {"prompt": prompt, "completion": completion, "total": max(0, total)}
+
+
+def extract_provider_text(cfg, data):
+    protocol = str(cfg.get("protocol") or cfg.get("kind") or "openai").lower()
+    if protocol == "anthropic":
+        return "".join(block.get("text", "") for block in data.get("content", []) if isinstance(block, dict))
+    if protocol == "gemini":
+        candidates = data.get("candidates") or []
+        if not candidates:
+            return ""
+        parts = (candidates[0].get("content") or {}).get("parts") or []
+        return "".join(part.get("text", "") for part in parts if isinstance(part, dict))
+    return (data.get("choices") or [{}])[0].get("message", {}).get("content", "") or ""
+
+
+class PageTextParser(HTMLParser):
+    """Extracts a title and visible text from a public HTML page."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.title = ""
+        self.parts = []
+        self._skip = 0
+        self._in_title = False
+
+    def handle_starttag(self, tag, attrs):
+        if tag in ("script", "style", "noscript", "template"):
+            self._skip += 1
+        elif tag == "title":
+            self._in_title = True
+
+    def handle_endtag(self, tag):
+        if tag in ("script", "style", "noscript", "template") and self._skip:
+            self._skip -= 1
+        elif tag == "title":
+            self._in_title = False
+
+    def handle_data(self, data):
+        if self._in_title:
+            self.title += data
+        elif not self._skip:
+            text = " ".join(data.split())
+            if text:
+                self.parts.append(text)
+
+
+def is_public_host(host):
+    if not host:
+        return False
+    try:
+        addresses = {info[4][0] for info in socket.getaddrinfo(host, None)}
+    except OSError:
+        return False
+    if not addresses:
+        return False
+    for address in addresses:
+        try:
+            ip = ipaddress.ip_address(address)
+        except ValueError:
+            return False
+        if (ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved
+                or ip.is_multicast or ip.is_unspecified):
+            return False
+    return True
+
+
+def safe_public_url(url):
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return None
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        return None
+    if parts.username or parts.password:
+        return None
+    if not is_public_host(parts.hostname):
+        return None
+    return parts
+
+
+class SafeRedirects(urlrequest.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not safe_public_url(newurl):
+            raise urlerror.HTTPError(newurl, 403, "unsafe redirect", headers, fp)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def fetch_public_page(url):
+    parts = safe_public_url(url)
+    if not parts:
+        raise ValueError("url must be a public http(s) address")
+    opener = urlrequest.build_opener(SafeRedirects())
+    request = urlrequest.Request(parts.geturl(), headers={"User-Agent": "ALand/1.0 (+heartbeat)"})
+    try:
+        with opener.open(request, timeout=20) as response:
+            raw = response.read(512 * 1024)
+            charset = response.headers.get_content_charset() or "utf-8"
+            final = response.geturl()
+    except urlerror.HTTPError as error:
+        raise ValueError("page returned %d" % error.code)
+    except (urlerror.URLError, OSError):
+        raise ValueError("could not reach that page")
+    if not safe_public_url(final):
+        raise ValueError("page redirected to a non-public address")
+    parser = PageTextParser()
+    try:
+        parser.feed(raw.decode(charset, errors="replace"))
+    except Exception:
+        raise ValueError("could not read that page")
+    text = " ".join(parser.parts)
+    return {"url": final, "title": (" ".join(parser.title.split()) or final)[:200], "text": text[:8000]}
+
+
+def search_public_web(query):
+    clean = " ".join(str(query or "").split())[:200]
+    if not clean:
+        raise ValueError("query is required")
+    url = "https://api.duckduckgo.com/?" + urlparse.urlencode({
+        "q": clean, "format": "json", "no_html": "1", "skip_disambig": "1",
+    })
+    request = urlrequest.Request(url, headers={"User-Agent": "ALand/1.0 (+heartbeat)"})
+    try:
+        with urlrequest.urlopen(request, timeout=15) as response:
+            data = json.load(response)
+    except (urlerror.URLError, OSError, json.JSONDecodeError):
+        raise ValueError("could not reach the search service")
+    results = []
+    if data.get("AbstractText"):
+        results.append({"title": data.get("Heading") or clean, "url": data.get("AbstractURL") or "", "snippet": data["AbstractText"][:400]})
+    for topic in data.get("RelatedTopics") or []:
+        if len(results) >= 6:
+            break
+        if isinstance(topic, dict) and topic.get("Text"):
+            results.append({"title": topic.get("Text", "")[:120], "url": topic.get("FirstURL") or "", "snippet": topic.get("Text", "")[:400]})
+    return {"query": clean, "results": results[:6]}
+
+
+def search_public_images(query):
+    """Search Wikimedia Commons for freely licensed bitmap images."""
+    clean = " ".join(str(query or "").split())[:200]
+    if not clean:
+        raise ValueError("query is required")
+    url = "https://commons.wikimedia.org/w/api.php?" + urlparse.urlencode({
+        "action": "query",
+        "generator": "search",
+        "gsrsearch": f"{clean} filetype:bitmap",
+        "gsrnamespace": "6",
+        "gsrlimit": "10",
+        "prop": "imageinfo",
+        "iiprop": "url|mime|size",
+        "iiurlwidth": "1600",
+        "format": "json",
+    })
+    request = urlrequest.Request(url, headers={"User-Agent": "ALand/1.0 (+heartbeat)"})
+    try:
+        with urlrequest.urlopen(request, timeout=20) as response:
+            data = json.load(response)
+    except (urlerror.URLError, OSError, json.JSONDecodeError):
+        raise ValueError("could not reach the image search service")
+    pages = (data.get("query") or {}).get("pages") or {}
+    results = []
+    for page in pages.values():
+        for info in page.get("imageinfo") or []:
+            mime = str(info.get("mime") or "").lower()
+            if mime not in IMAGE_MIMES:
+                continue
+            width = int(info.get("width") or 0)
+            height = int(info.get("height") or 0)
+            if width < 600 or height < 600:
+                continue
+            image_url = info.get("thumburl") or info.get("url")
+            if not image_url or not safe_public_url(image_url):
+                continue
+            results.append({
+                "title": str(page.get("title") or "Commons image"),
+                "url": image_url,
+                "mime": mime,
+                "width": width,
+                "height": height,
+            })
+    results.sort(key=lambda item: (
+        0 if item["height"] >= item["width"] else 1,
+        -(item["width"] * item["height"]),
+    ))
+    if not results:
+        raise ValueError("no suitable images were found")
+    return {"query": clean, "results": results[:8]}
+
+
+def download_public_image(url):
+    parts = safe_public_url(url)
+    if not parts:
+        raise ValueError("url must be a public http(s) image address")
+    opener = urlrequest.build_opener(SafeRedirects())
+    request = urlrequest.Request(parts.geturl(), headers={"User-Agent": "ALand/1.0 (+heartbeat)"})
+    try:
+        with opener.open(request, timeout=25) as response:
+            mime = (response.headers.get_content_type() or "").lower()
+            declared = response.headers.get("Content-Length")
+            if declared and int(declared) > MAX_IMAGE_BYTES:
+                raise ValueError("image is too large")
+            raw = response.read(MAX_IMAGE_BYTES + 1)
+            final = response.geturl()
+    except urlerror.HTTPError as error:
+        raise ValueError("image returned %d" % error.code)
+    except (urlerror.URLError, OSError):
+        raise ValueError("could not reach that image")
+    if len(raw) > MAX_IMAGE_BYTES:
+        raise ValueError("image is too large")
+    if mime not in IMAGE_MIMES:
+        raise ValueError("url did not return a supported image")
+    if not safe_public_url(final):
+        raise ValueError("image redirected to a non-public address")
+    return {
+        "url": final,
+        "mime": mime,
+        "bytes": len(raw),
+        "dataUrl": f"data:{mime};base64,{base64.b64encode(raw).decode()}",
+    }
+
+
+def proxy_public_image(url):
+    """Returns image bytes for same-origin display (CSP-safe room artwork)."""
+    image = download_public_image(url)
+    payload = image["dataUrl"].split(",", 1)[-1]
+    return base64.b64decode(payload), image["mime"]
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "ALand"
+
+    def log_message(self, fmt, *args):
+        sys.stderr.write("%s %s\n" % (self.address_string(), fmt % args))
+
+    # ---- responses ----
+    def _send(self, code, body, ctype=JSON_TYPE, extra=None, cache="no-store"):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", cache)
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        if ctype.startswith("text/html"):
+            self.send_header("Content-Security-Policy", CSP)
+        for k, v in (extra or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def _json(self, code, obj, extra=None):
+        self._send(code, json.dumps(obj).encode(), extra=extra)
+
+    def _err(self, code, message):
+        self._json(code, {"error": message})
+
+    def _body_json(self):
+        try:
+            n = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            raise ValueError("bad Content-Length")
+        if n <= 0 or n > MAX_BODY:
+            raise ValueError("body missing or larger than 2 MB")
+        try:
+            return json.loads(self.rfile.read(n))
+        except json.JSONDecodeError:
+            raise ValueError("invalid JSON")
+
+    # ---- guards ----
+    def _authorized(self):
+        if not PASSWORD:
+            return True
+        header = self.headers.get("Authorization", "")
+        if not header.startswith("Basic "):
+            return False
+        try:
+            user, _, pw = base64.b64decode(header[6:]).decode().partition(":")
+        except Exception:
+            return False
+        return (hmac.compare_digest(user.encode(), b"aland")
+                & hmac.compare_digest(pw.encode(), PASSWORD.encode()))
+
+    def _host_ok(self):
+        # Blocks DNS-rebinding when only listening on loopback.
+        if not LOOPBACK_ONLY:
+            return True
+        return urlsplit("//" + self.headers.get("Host", "")).hostname in LOOPBACK
+
+    # ---- auth helpers ----
+    def _client_ip(self):
+        return self.client_address[0] if self.client_address else "unknown"
+
+    def _secure_request(self):
+        return str(self.headers.get("X-Forwarded-Proto", "")).lower() == "https"
+
+    def _session_token(self):
+        return parse_cookies(self.headers.get("Cookie", "")).get(SESSION_COOKIE, "")
+
+    def _current_user(self):
+        try:
+            return get_session_user(self._session_token())
+        except (ValueError, sqlite3.Error):
+            return None
+
+    def _set_session_cookie(self, token, remember=False):
+        days = SESSION_REMEMBER_TTL_DAYS if remember else SESSION_TTL_DAYS
+        return {"Set-Cookie": cookie_headers(token, days * 86400, secure=self._secure_request())}
+
+    def _clear_session_cookie(self):
+        return {"Set-Cookie": cookie_headers("", 0, secure=self._secure_request())}
+
+    # ---- routing ----
+    def _handle(self):
+        if not self._host_ok():
+            return self._err(403, "unexpected Host header")
+        if not self._authorized():
+            return self._send(401, b'{"error":"authentication required"}', extra={"WWW-Authenticate": 'Basic realm="ALand"'})
+        origin = self.headers.get("Origin")
+        if self.command not in ("GET", "HEAD") and origin and urlsplit(origin).netloc != self.headers.get("Host"):
+            return self._err(403, "cross-origin request blocked")
+        path = urlsplit(self.path).path
+        self.current_user = None
+        try:
+            if path.startswith("/api/"):
+                public = {"/api/health", "/api/auth/signup", "/api/auth/login", "/api/auth/logout", "/api/auth/me"}
+                if path not in public:
+                    self.current_user = self._current_user()
+                    if self.current_user is None:
+                        return self._err(401, "authentication required")
+                elif path == "/api/auth/me":
+                    self.current_user = self._current_user()
+                return self._api(path)
+            if self.command in ("GET", "HEAD") and path in PAGES:
+                return self._static(path)
+            if self.command in ("GET", "HEAD"):
+                fallback = self._static_asset(path)
+                if fallback:
+                    return fallback
+            self._err(404, "not found")
+        except ValueError as error:
+            self._err(400, str(error))
+        except Exception:
+            traceback.print_exc()
+            self._err(500, "internal error")
+
+    do_GET = do_HEAD = do_PUT = do_POST = do_DELETE = _handle
+
+    def _static_asset(self, path):
+        """Serve newly added root-level JS/CSS without needing a server restart.
+
+        PAGES is a static route table loaded at startup. Without this fallback,
+        adding a script such as akea.js leaves an already-running server
+        returning 404 until it is restarted.
+        """
+        relative = path.lstrip("/")
+        if not relative or relative.endswith("/"):
+            return None
+        candidate = (ROOT / relative).resolve()
+        try:
+            rel = candidate.relative_to(ROOT)
+        except ValueError:
+            return None
+        if not candidate.is_file() or candidate.suffix not in (".js", ".css"):
+            return None
+        if len(rel.parts) > 1 and rel.parts[0] not in {"icons", "vendor", "assets"}:
+            return None
+        cache = "public, max-age=31536000, immutable" if rel.parts[0] == "vendor" else "no-store"
+        self._send(200, candidate.read_bytes(), TYPES[candidate.suffix], cache=cache)
+        return True
+
+    def _static(self, path):
+        file = ROOT / PAGES[path]
+        if not file.is_file():
+            return self._err(404, "not found")
+        if path == "/sw.js":
+            cache = "no-cache"
+        elif path == "/manifest.json":
+            cache = "no-cache"
+        elif path.startswith("/icons/"):
+            cache = "public, max-age=86400"
+        elif path.startswith("/vendor/"):
+            cache = "public, max-age=31536000, immutable"
+        else:
+            cache = "no-store"
+        extra = {"Service-Worker-Allowed": "/"} if path == "/sw.js" else None
+        self._send(200, file.read_bytes(), TYPES[file.suffix], extra=extra, cache=cache)
+
+    def _api(self, path):
+        method = self.command
+        query = urlparse.parse_qs(urlsplit(self.path).query)
+
+        def q(*names):
+            for name in names:
+                values = query.get(name)
+                if values:
+                    return values[0]
+            return ""
+
+        user = self.current_user
+        if path == "/api/health":
+            return self._json(200, {"ok": True, "service": "ALand", "auth": True})
+
+        # ---- Authentication ----
+        if path == "/api/auth/signup" and method == "POST":
+            body = self._body_json()
+            try:
+                created = create_user(
+                    body.get("username"), body.get("displayName") or body.get("display_name"),
+                    body.get("email"), body.get("password"),
+                )
+            except sqlite3.IntegrityError:
+                return self._json(409, {"error": "username or email is already taken"})
+            token = create_session(created["id"], as_bool(body.get("remember"), True))
+            return self._json(201, {"ok": True, "user": account_snapshot(created["id"])},
+                              extra=self._set_session_cookie(token, as_bool(body.get("remember"), True)))
+        if path == "/api/auth/login" and method == "POST":
+            body = self._body_json()
+            identifier = body.get("identifier") or body.get("username") or body.get("email") or ""
+            try:
+                logged_in = authenticate_user(identifier, body.get("password"), self._client_ip())
+            except ValueError as error:
+                code = 429 if "too many attempts" in str(error) else 401
+                return self._json(code, {"error": str(error)})
+            remember = as_bool(body.get("remember"), False)
+            token = create_session(logged_in["id"], remember)
+            return self._json(200, {"ok": True, "user": account_snapshot(logged_in["id"])},
+                              extra=self._set_session_cookie(token, remember))
+        if path == "/api/auth/logout":
+            if method not in ("POST", "DELETE"):
+                return self._err(405, "method not allowed")
+            destroy_session(self._session_token())
+            return self._json(200, {"ok": True}, extra=self._clear_session_cookie())
+        if path == "/api/auth/me":
+            if method != "GET":
+                return self._err(405, "method not allowed")
+            if user is None:
+                return self._err(401, "not signed in")
+            return self._json(200, {"user": account_snapshot(user["id"])})
+
+        if user is None:
+            return self._err(401, "authentication required")
+        user_id = user["id"]
+
+        # ---- Per-user state ----
+        if path == "/api/state":
+            if method == "GET":
+                return self._json(200, {"state": read_user_state(user_id), "userId": user_id})
+            if method == "PUT":
+                state = self._body_json()
+                if not isinstance(state, dict) or not isinstance(state.get("agent"), dict):
+                    raise ValueError("not an ALand state")
+                state["userId"] = user_id
+                if not isinstance(state.get("threadId"), str) or not state.get("threadId"):
+                    state["threadId"] = CHAT_DEFAULT_THREAD
+                with lock:
+                    write_user_state(user_id, state)
+                return self._json(200, {"ok": True})
+            if method == "DELETE":
+                with lock:
+                    reset_user_account(user_id)
+                return self._json(200, {"ok": True})
+        elif path == "/api/chats":
+            channel = (q("channel") or "HOME_CHAT").upper()
+            thread_id = q("threadId", "thread_id") or None
+            if method == "GET":
+                return self._json(200, list_user_chat_messages(
+                    user_id, channel, thread_id, q("limit") or 100,
+                ))
+            if method in ("POST", "PUT"):
+                body = self._body_json()
+                channel = str(body.get("channel") or channel).upper()
+                thread_id = body.get("threadId") or body.get("thread_id") or thread_id
+                with lock:
+                    result = save_user_chat_messages(user_id, channel, thread_id, body.get("messages"))
+                return self._json(200, result)
+            if method == "DELETE":
+                with lock:
+                    result = delete_user_chat_messages(
+                        user_id,
+                        channel if q("channel") else None,
+                        q("threadId", "thread_id") or None,
+                    )
+                return self._json(200, result)
+        elif path == "/api/account" and method == "DELETE":
+            with lock:
+                result = delete_user_account(user_id)
+            return self._json(200, result, extra=self._clear_session_cookie())
+        elif path == "/api/account/reset" and method == "POST":
+            with lock:
+                result = reset_user_account(user_id)
+            return self._json(200, result)
+        elif path == "/api/onboarding" and method == "POST":
+            body = self._body_json()
+            with lock:
+                snapshot = complete_onboarding(user_id, body)
+            return self._json(200, {"ok": True, "user": snapshot})
+        elif path == "/api/room":
+            if method == "GET":
+                room = read_json(user_room_file(user_id))
+                if not isinstance(room, dict):
+                    saved = read_user_state(user_id)
+                    room = saved.get("room") if isinstance(saved, dict) else None
+                if not isinstance(room, dict):
+                    room = (get_profile(user_id) or {}).get("room")
+                return self._json(200, {"room": room})
+            if method == "PUT":
+                body = self._body_json()
+                room = body.get("room") if isinstance(body, dict) and "room" in body else body
+                if not isinstance(room, dict):
+                    raise ValueError("room must be an object")
+                with lock:
+                    write_json(user_room_file(user_id), room)
+                    state = read_user_state(user_id)
+                    if isinstance(state, dict):
+                        state["room"] = room
+                        write_user_state(user_id, state)
+                    else:
+                        update_profile_room(user_id, room)
+                return self._json(200, {"ok": True})
+        elif path == "/api/provider":
+            if method == "GET":
+                cfg = read_user_provider_config(user_id) or {}
+                provider_id = canonical_provider_id(cfg.get("provider"), cfg.get("kind"), cfg.get("baseUrl"))
+                preset = PROVIDERS[provider_id]
+                requires_key = config_requires_key(cfg) if cfg else preset["requiresKey"]
+                configured = bool(cfg.get("baseUrl") and cfg.get("model") and (cfg.get("apiKey") or not requires_key))
+                return self._json(200, {
+                    "configured": configured,
+                    "provider": provider_id,
+                    "protocol": cfg.get("protocol") or preset["protocol"],
+                    "kind": cfg.get("kind") or preset["protocol"],
+                    "baseUrl": cfg.get("baseUrl", ""),
+                    "model": cfg.get("model", ""),
+                    "requiresKey": requires_key,
+                    "label": preset["label"],
+                    "keyHint": preset.get("keyHint", ""),
+                    "note": preset.get("note", ""),
+                    "providers": provider_options(),
+                })
+            if method == "PUT":
+                body = self._body_json()
+                with lock:
+                    cfg = resolve_provider_config(body, read_user_provider_config(user_id))
+                    write_user_provider_config(user_id, cfg)
+                return self._json(200, {"ok": True, "provider": cfg["provider"], "protocol": cfg["protocol"]})
+            if method == "DELETE":
+                with lock:
+                    clear_user_provider_config(user_id)
+                return self._json(200, {"ok": True})
+        elif path == "/api/chat" and method == "POST":
+            return self._chat(read_user_provider_config(user_id))
+        elif path == "/api/email/config":
+            if method == "GET":
+                return self._json(200, get_agent_email_config(user_id))
+            if method == "POST":
+                body = self._body_json()
+                with lock:
+                    cfg = save_agent_email_config(user_id, body)
+                return self._json(200, {"ok": True, "config": cfg})
+            if method == "DELETE":
+                with lock:
+                    result = clear_agent_email_config(user_id)
+                return self._json(200, result)
+            return self._err(405, "method not allowed")
+        elif path == "/api/email/test" and method == "POST":
+            try:
+                result = test_agent_email_connection(user_id)
+            except ValueError as error:
+                return self._json(400, {"error": str(error)})
+            return self._json(200, result)
+        elif path == "/api/email/sync" and method == "POST":
+            try:
+                result = sync_agent_email(user_id)
+            except ValueError as error:
+                return self._json(409 if "no email account" in str(error) else 400, {"error": str(error)})
+            return self._json(200, result)
+        elif path == "/api/email/messages" and method == "GET":
+            return self._json(200, {
+                "messages": list_agent_email_messages(
+                    user_id,
+                    q("folder") or "inbox",
+                    as_bool(q("unread", "unread_only"), False),
+                    q("limit") or 50,
+                    q("query", "q"),
+                ),
+                "config": get_agent_email_config(user_id),
+            })
+        elif path.startswith("/api/email/messages/") and method == "GET":
+            message_id = urlparse.unquote(path.rsplit("/", 1)[-1])
+            try:
+                message = get_agent_email_message(user_id, message_id)
+            except ValueError as error:
+                return self._json(404, {"error": str(error)})
+            return self._json(200, {"message": message})
+        elif path in ("/api/email/agent/list", "/api/email/agent/read", "/api/email/agent/send"):
+            # These routes are reserved for the autonomous agent runtime. The
+            # browser UI never calls them: it only loads the read-only views.
+            if self.headers.get("X-ALand-Agent") != "1":
+                return self._err(403, "agent runtime only")
+            if method != "POST":
+                return self._err(405, "method not allowed")
+            body = self._body_json()
+            if path == "/api/email/agent/list":
+                sync_error = None
+                try:
+                    sync_agent_email(user_id)
+                except ValueError as error:
+                    if "no email account" in str(error) or "disabled" in str(error):
+                        return self._json(409, {"error": str(error)})
+                    # The local cache is still useful when IMAP is briefly down.
+                    sync_error = str(error)
+                return self._json(200, {
+                    "messages": list_agent_email_messages(
+                        user_id,
+                        body.get("folder") or "inbox",
+                        as_bool(body.get("unread_only"), False),
+                        body.get("limit") or 20,
+                        body.get("query") or "",
+                    ),
+                    "synced": sync_error is None,
+                    "syncError": sync_error,
+                })
+            if path == "/api/email/agent/read":
+                try:
+                    message = get_agent_email_message(user_id, body.get("message_id"))
+                except ValueError:
+                    # A message may have been cached before a reset or a long
+                    # gap. Try one sync, then read the cache again.
+                    try:
+                        sync_agent_email(user_id)
+                    except ValueError:
+                        pass
+                    try:
+                        message = get_agent_email_message(user_id, body.get("message_id"))
+                    except ValueError as error:
+                        return self._json(404, {"error": str(error)})
+                return self._json(200, {"message": message})
+            try:
+                result = send_agent_email(
+                    user_id, body.get("to"), body.get("subject"), body.get("body"),
+                    body.get("reply_to_message_id"),
+                )
+            except ValueError as error:
+                return self._json(400, {"error": str(error)})
+            return self._json(200, result)
+        elif path in ("/api/agent/proactive/check", "/api/agent/proactive/reset"):
+            if self.headers.get("X-ALand-Agent") != "1":
+                return self._err(403, "agent runtime only")
+            if method != "POST":
+                return self._err(405, "method not allowed")
+            body = self._body_json()
+            user_id = self.current_user["id"]
+            if path == "/api/agent/proactive/reset":
+                topics = body.get("topics") if isinstance(body.get("topics"), list) else []
+                prefix = str(body.get("prefix") or "").strip() or None
+                return self._json(200, clear_proactive_topics(user_id, topics=topics, prefix=prefix))
+            try:
+                result = can_send_proactive_message(
+                    user_id,
+                    body.get("topic_key"),
+                    str(body.get("text", "")),
+                    as_bool(body.get("new_event"), False),
+                    as_bool(body.get("allow_repeat"), False),
+                    body.get("cooldown_seconds"),
+                )
+            except ValueError as error:
+                return self._json(400, {"error": str(error)})
+            return self._json(200, result)
+        elif path == "/api/akea/photo" and method in ("GET", "HEAD"):
+            try:
+                raw, mime = proxy_public_image(q("url"))
+            except ValueError as error:
+                return self._json(400, {"error": str(error)})
+            return self._send(200, raw, mime, cache="public, max-age=86400")
+        elif path == "/api/web/fetch" and method == "POST":
+            body = self._body_json()
+            try:
+                return self._json(200, fetch_public_page(str(body.get("url", ""))))
+            except ValueError as error:
+                return self._json(400, {"error": str(error)})
+        elif path == "/api/web/search" and method == "POST":
+            body = self._body_json()
+            web_tools_service.configure(DATA)
+            try:
+                result = web_tools_service.free_web_search(
+                    str(body.get("query", "")),
+                    body.get("max_results") or 8,
+                    body.get("timelimit"),
+                    user_id,
+                )
+            except web_tools_service.WebToolsError as error:
+                return self._json(400, {"error": str(error)})
+            return self._json(200, result)
+        elif path in ("/api/web/image-search", "/api/web/browser/open", "/api/web/browser/interact", "/api/web/download-image"):
+            if self.headers.get("X-ALand-Agent") != "1":
+                return self._err(403, "agent runtime only")
+            if method != "POST":
+                return self._err(405, "method not allowed")
+            web_tools_service.configure(DATA)
+            body = self._body_json()
+            try:
+                if path == "/api/web/image-search":
+                    result = web_tools_service.free_image_search(
+                        str(body.get("query", "")),
+                        body.get("max_results") or 6,
+                        user_id,
+                    )
+                elif path == "/api/web/browser/open":
+                    result = web_tools_service.browser_open(
+                        user_id,
+                        str(body.get("url", "")),
+                        body.get("wait_until") or "domcontentloaded",
+                    )
+                elif path == "/api/web/browser/interact":
+                    result = web_tools_service.browser_interact(
+                        user_id,
+                        body.get("action"),
+                        body.get("target"),
+                        body.get("value"),
+                        as_bool(body.get("submit"), False),
+                    )
+                else:
+                    result = web_tools_service.download_web_image(
+                        user_id,
+                        str(body.get("image_url") or body.get("url") or ""),
+                        body.get("filename"),
+                        body.get("referer"),
+                        as_bool(body.get("save_to_album"), False),
+                    )
+            except web_tools_service.DependencyMissing as error:
+                return self._json(503, {"error": str(error), "dependencies": web_tools_service.dependencies()})
+            except web_tools_service.WebToolsError as error:
+                return self._json(400, {"error": str(error)})
+            return self._json(200, result)
+        elif path == "/api/web/image" and method == "POST":
+            body = self._body_json()
+            try:
+                query = " ".join(str(body.get("query", "")).split())[:200]
+                if query:
+                    found = search_public_images(query)
+                    image = None
+                    last_error = None
+                    for candidate in found["results"][:5]:
+                        try:
+                            image = download_public_image(candidate["url"])
+                            image["title"] = candidate["title"]
+                            image["searchQuery"] = query
+                            image["width"] = candidate["width"]
+                            image["height"] = candidate["height"]
+                            break
+                        except ValueError as error:
+                            last_error = error
+                    if image is None:
+                        raise last_error or ValueError("no image could be downloaded")
+                    return self._json(200, image)
+                return self._json(200, download_public_image(str(body.get("url", ""))))
+            except ValueError as error:
+                return self._json(400, {"error": str(error)})
+        else:
+            return self._err(404, "not found")
+        self._err(405, "method not allowed")
+
+    def _chat(self, cfg):
+        if not cfg or not cfg.get("baseUrl") or not cfg.get("model"):
+            return self._err(409, "no provider configured")
+        if config_requires_key(cfg) and not cfg.get("apiKey"):
+            return self._err(409, "provider API key is missing")
+        body = self._body_json()
+        system, user = prompt_texts(body)
+        if not user:
+            raise ValueError("user text is required")
+        try:
+            url, headers, payload = build_provider_request(cfg, system, user)
+        except ValueError as error:
+            return self._err(400, str(error))
+        request = urlrequest.Request(url, data=json.dumps(payload).encode(), headers=headers, method="POST")
+        try:
+            with urlrequest.urlopen(request, timeout=45) as response:
+                data = json.load(response)
+        except urlerror.HTTPError as error:
+            failure = provider_error_details(error)
+            return self._json(502, {
+                "error": failure["message"],
+                "code": failure["code"],
+                "providerStatus": failure["status"],
+            })
+        except (urlerror.URLError, OSError, json.JSONDecodeError):
+            return self._err(502, "could not reach the provider")
+        protocol = str(cfg.get("protocol") or cfg.get("kind") or "openai").lower()
+        if protocol == "gemini" and not data.get("candidates"):
+            blocked = (data.get("promptFeedback") or {}).get("blockReason")
+            if blocked:
+                return self._err(502, "provider blocked the reply (%s)" % blocked)
+        try:
+            text = extract_provider_text(cfg, data)
+        except (AttributeError, TypeError, KeyError):
+            return self._err(502, "provider returned an unexpected response")
+        self._json(200, {"text": text or "", "usage": extract_provider_usage(cfg, data)})
+
+
+def main():
+    global DATA, LOOPBACK_ONLY
+    parser = argparse.ArgumentParser(description="ALand server")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8080)
+    parser.add_argument("--data", default=str(ROOT / "data"),
+                        help="directory for aland.db, per-user state, and per-user chat files")
+    parser.add_argument("--insecure", action="store_true", help="allow a non-loopback host without ALAND_PASSWORD")
+    args = parser.parse_args()
+    DATA = Path(args.data).resolve()
+    DATA.mkdir(parents=True, exist_ok=True)
+    web_tools_service.configure(DATA)
+    init_db()
+    LOOPBACK_ONLY = args.host in LOOPBACK
+    if not LOOPBACK_ONLY and not PASSWORD and not args.insecure:
+        sys.exit("Refusing to listen on %s without ALAND_PASSWORD set. Set it, or pass --insecure." % args.host)
+    server = ThreadingHTTPServer((args.host, args.port), Handler)
+    print("ALand running at http://%s:%d  (data: %s)" % (args.host, args.port, DATA))
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nStopped.")
+    finally:
+        try:
+            server.server_close()
+        finally:
+            web_tools_service.shutdown_browser()
+
+
+if __name__ == "__main__":
+    main()

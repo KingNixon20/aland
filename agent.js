@@ -1,0 +1,1699 @@
+// ALand heartbeat loop. Loaded after app.js; uses its globals (state, saveState,
+// render, showToast, ...) and the pure lifecycle + MCP modules.
+(() => {
+  const Lifecycle = window.ALandLifecycle;
+  const MCP = window.ALandMCP;
+  if (!Lifecycle || !MCP) return;
+
+  const MAX_ATTEMPTS = 3;
+  const MAX_AGENT_STEPS = 8;
+  // A provider that reports 402 (payment required) cannot recover by retrying,
+  // so pause model calls until the account is topped up instead of burning
+  // heartbeats and filling the journal with identical failures.
+  const PROVIDER_PAYMENT_BACKOFF_MS = 15 * 60 * 1000;
+  const XP_PER_MESSAGE = 10;
+  const AGENT_WORD_DELAY_MS = 500;
+  const AGENT_MAX_REVEAL_DELAY_MS = 20000;
+  const SYSTEM_PROMPT_VERSION = "5";
+  // A long pause since the last exchange starts a fresh conversation, so the
+  // full persona/context prompt is sent once for the new session.
+  const NEW_CONVERSATION_GAP_MS = 6 * 60 * 60 * 1000;
+  const FALLBACK_PROVIDERS = [
+    ["gemini", "Google Gemini · free tier", "gemini", "https://generativelanguage.googleapis.com/v1beta", "gemini-2.0-flash", true, "Google AI Studio API key", "Free-tier key from Google AI Studio. Flash models have generous free limits."],
+    ["openrouter", "OpenRouter · free models", "openai", "https://openrouter.ai/api/v1", "meta-llama/llama-3.3-70b-instruct:free", true, "OpenRouter API key", "Use a model id ending in :free. Free model availability can change."],
+    ["groq", "Groq · free tier", "openai", "https://api.groq.com/openai/v1", "llama-3.1-8b-instant", true, "Groq API key", "Fast free tier for open models. Paste a current Groq model id."],
+    ["mistral", "Mistral · free tier", "openai", "https://api.mistral.ai/v1", "mistral-small-latest", true, "Mistral API key", "Mistral La Plateforme offers a rate-limited free tier."],
+    ["cerebras", "Cerebras · free tier", "openai", "https://api.cerebras.ai/v1", "llama3.1-8b", true, "Cerebras API key", "Fast inference free tier for open models."],
+    ["huggingface", "Hugging Face Router · free credits", "openai", "https://router.huggingface.co/v1", "meta-llama/Llama-3.1-8B-Instruct", true, "Hugging Face access token", "OpenAI-compatible Hugging Face router with limited free credits."],
+    ["github", "GitHub Models · free tier", "openai", "https://models.inference.ai.azure.com", "gpt-4o-mini", true, "GitHub personal access token", "Free rate-limited tier for GitHub accounts. Create a fine-grained token with the models scope."],
+    ["together", "Together AI · free models", "openai", "https://api.together.xyz/v1", "meta-llama/Llama-3.3-70B-Instruct-Turbo-Free", true, "Together AI API key", "Look for model ids ending in -Free. Free model availability can change."],
+    ["deepseek", "DeepSeek · V4.1 Flash 1017 (low thinking)", "openai", "https://api.deepseek.com", "deepseek-flash", true, "DeepSeek API key", "Model deepseek-flash is served by DeepSeek-V4.1-Flash-1017. Thinking mode is enabled at low effort."],
+    ["ollama", "Ollama / LM Studio · local, no key", "openai", "http://localhost:11434/v1", "llama3.2", false, "Not needed for local models", "Run the server on the same machine as Ollama or LM Studio. No key is needed."],
+    ["openai", "OpenAI", "openai", "https://api.openai.com/v1", "gpt-4o-mini", true, "OpenAI API key", "Paid API. Any OpenAI-compatible endpoint also works through Custom."],
+    ["anthropic", "Anthropic", "anthropic", "https://api.anthropic.com", "claude-sonnet-4-5", true, "Anthropic API key", "Paid API using the Anthropic Messages format."],
+    ["custom", "Custom OpenAI-compatible", "openai", "", "", true, "API key or token", "Any OpenAI-compatible chat-completions endpoint, including another free provider."],
+  ].map(([id, label, protocol, baseUrl, model, requiresKey, keyHint, note]) => ({ id, label, protocol, baseUrl, model, requiresKey, keyHint, note }));
+
+  function providerCatalog() {
+    return Array.isArray(providerInfo.providers) && providerInfo.providers.length
+      ? providerInfo.providers
+      : FALLBACK_PROVIDERS;
+  }
+
+  function providerPreset(id) {
+    const catalog = providerCatalog();
+    return catalog.find((preset) => preset.id === id) || catalog[0];
+  }
+
+  let providerInfo = { configured: false };
+  let providerCooldownUntil = 0;
+  let busy = false;
+  let timer = null;
+  const MAX_FOLLOWUP_DEPTH = 2;
+  const DEFAULT_FOLLOWUP_SECONDS = 5;
+  let followupTimer = null;
+  let followupQueuedReason = "";
+  let followupDepth = 0;
+  let emailUnread = [];
+  let emailConfigured = false;
+  let emailError = "";
+  let emailPollAt = 0;
+  const emailSeenIds = new Set();
+  const EMAIL_POLL_INTERVAL_MS = 2 * 60 * 1000;
+  // Background heartbeats are silent by default. The server enforces this too,
+  // but the local decision keeps things sane if the server is unreachable.
+  const PROACTIVE_COOLDOWN_MS = 6 * 60 * 60 * 1000;
+  const ROUTINE_MESSAGE_PATTERNS = [
+    /\bnothing (?:pending|new|to report|else|needs? (?:doing|attention))\b/i,
+    /\b(?:everything|all) (?:is|'s|was) (?:tidied|tidy|quiet|calm|fine|caught up|sorted)\b/i,
+    /\b(?:room|lights?|lighting|wallpaper|mood) (?:is|'s|was|are) (?:now )?(?:dimmed|dim|back to|set to|soft|warm|cozy)\b/i,
+    /\bquiet hours\b/i,
+    /\bback to (?:soft )?daylight\b/i,
+    /\bno new (?:mail|email|e-mail|messages?|notes?)\b/i,
+    /\bnothing (?:needs|required|to do)\b/i,
+    /\broutine (?:status|check|update)\b/i,
+  ];
+  const REMINDER_TOPIC_RULES = [
+    ["email_auth_error", /(?:yahoo|imap|smtp|app password|authenticationfailed|invalid credentials|log(?:in)? (?:failed|rejected)|mailbox .*(?:reject|password|login))/i],
+    ["email_not_configured", /(?:no mailbox .*connected|connect .*aemail|me\s*(?:→|->)\s*aemail|mailbox account)/i],
+    ["provider_not_configured", /(?:provider .*(?:not configured|missing|api key)|add .*api key|connect .*provider)/i],
+  ];
+  const proactiveSuppressedAt = new Map();
+  let emailNewSinceTick = [];
+  let emailSinceAt = Date.now() - EMAIL_POLL_INTERVAL_MS;
+  // Set only while an autonomous heartbeat tick is running. The value is the
+  // number of unprompted chat messages the model may still send this tick.
+  let autonomousMessageBudget = null;
+  let autonomousTickContext = null;
+
+  const nowIso = () => new Date().toISOString();
+  const trace = (entry) => { try { window.ALandTrace?.push(entry); } catch { /* logging must never break a tick */ } };
+  const normalizeProviderUsage = (raw) => {
+    if (!raw || raw.reported === false) return null;
+    const count = (value) => {
+      const number = Number(value);
+      return Number.isFinite(number) && number >= 0 ? Math.round(number) : null;
+    };
+    const prompt = count(raw.prompt);
+    const completion = count(raw.completion);
+    let total = count(raw.total);
+    if (prompt === null && completion === null && total === null) return null;
+    if (total === null) total = (prompt || 0) + (completion || 0);
+    return { prompt: prompt || 0, completion: completion || 0, total };
+  };
+  const currentState = () => Lifecycle.normalizeState(state.agent && state.agent.status);
+  const snip = (text, n = 48) => {
+    const value = String(text === undefined || text === null ? "" : text);
+    return value.length > n ? `${value.slice(0, n)}…` : value;
+  };
+
+  // Agent messages are revealed with a typing-style delay: 0.5s per word,
+  // capped at 20s. The message is stored immediately with a `revealAt`
+  // timestamp; the chat stream hides it until that time passes.
+  function messageRevealDelay(text) {
+    const words = String(text || "").trim().split(/\s+/).filter(Boolean).length;
+    if (!words) return 0;
+    return Math.min(AGENT_MAX_REVEAL_DELAY_MS, words * AGENT_WORD_DELAY_MS);
+  }
+
+  function messageRevealAt(text) {
+    const delay = messageRevealDelay(text);
+    return delay > 0 ? new Date(Date.now() + delay).toISOString() : null;
+  }
+
+  // The live file is the agent's own memory file. It can outlive a sleep/wake
+  // transition and still say "- state: ASLEEP", which makes the model believe
+  // it is still resting. Keep that line aligned with the real lifecycle state.
+  function syncLiveFileState(status = currentState()) {
+    const live = String(state.phoneWorkspace.liveState || "");
+    const line = /^- state: .*$/m;
+    if (!live || !line.test(live)) return false;
+    const next = live.replace(line, `- state: ${status}`);
+    if (next === live) return false;
+    state.phoneWorkspace.liveState = next;
+    state.phoneWorkspace.liveStateUpdatedAt = nowIso();
+    return true;
+  }
+
+  let lastKnownLifecycleState = currentState();
+
+  function noteLifecycleState(next) {
+    const status = Lifecycle.normalizeState(next);
+    if (status === lastKnownLifecycleState) return status;
+    const previous = lastKnownLifecycleState;
+    lastKnownLifecycleState = status;
+    syncLiveFileState(status);
+    invalidateSystemPrompt(`lifecycle changed from ${previous} to ${status}`);
+    return status;
+  }
+
+  // ---- Agent output guard -------------------------------------------------
+  // Raw JSON control payloads (action arrays, reply wrappers, native tool
+  // calls) must never reach the chat stream or the header subtitle.
+  const TextGuard = window.ALandTextGuard;
+  const textGuard = () => window.ALandTextGuard || TextGuard;
+  const sanitizeText = (value) => {
+    const raw = value === undefined || value === null ? "" : String(value);
+    if (!raw.trim()) return "";
+    const guard = textGuard();
+    return guard?.sanitizeUserFacingText ? guard.sanitizeUserFacingText(raw) : raw.trim();
+  };
+  const fallbackTurn = (rawContent, nativeToolCalls) => {
+    const native = Array.isArray(nativeToolCalls) ? nativeToolCalls : [];
+    if (native.length) {
+      const actions = native
+        .map((call) => {
+          const name = call?.name || call?.function?.name;
+          if (typeof name !== "string" || !name.trim()) return null;
+          let args = call?.args ?? call?.arguments ?? call?.function?.arguments;
+          if (typeof args === "string") {
+            try { args = JSON.parse(args); } catch { args = {}; }
+          }
+          if (!args || typeof args !== "object" || Array.isArray(args)) args = {};
+          return { name: name.trim(), args };
+        })
+        .filter(Boolean);
+      return { text: "", actions, out: { actions }, discardedContent: true, nativeToolCalls: native };
+    }
+    const match = String(rawContent || "").match(/\{[\s\S]*\}/);
+    if (match) {
+      try {
+        const parsed = JSON.parse(match[0]);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          const actions = Array.isArray(parsed.actions) ? parsed.actions : [];
+          const text = String(parsed.reply || parsed.message || "").trim();
+          return { text, actions, out: { ...parsed, ...(text ? { reply: text } : {}) }, discardedContent: actions.length > 0 };
+        }
+      } catch { /* fall through */ }
+    }
+    const plain = String(rawContent || "").trim();
+    return { text: plain, actions: [], out: { reply: plain }, discardedContent: false };
+  };
+  const parseTurn = (rawContent, nativeToolCalls) => {
+    const guard = textGuard();
+    return guard?.parseAgentTurnOutput
+      ? guard.parseAgentTurnOutput(rawContent, nativeToolCalls)
+      : fallbackTurn(rawContent, nativeToolCalls);
+  };
+  const nativeToolCallsFromPayload = (payload) => {
+    if (!payload || typeof payload !== "object") return [];
+    const raw = payload.toolCalls || payload.tool_calls || payload.nativeToolCalls || payload.native_tool_calls;
+    return Array.isArray(raw) ? raw : [];
+  };
+
+  // ---- System prompt session gate ---------------------------------------
+  // The full system prompt is a conversation-level primer. Sending it on every
+  // heartbeat burns context for no benefit, so it is only sent when a new
+  // conversation begins or when the memory/live file has been cleared or tidied.
+  function systemPromptSignature(status) {
+    return [
+      SYSTEM_PROMPT_VERSION,
+      state.agent.name || "ALander",
+      status,
+      state.agent.lastConsolidationAt || "",
+      state.phoneWorkspace.liveStateUpdatedAt || "",
+      providerInfo.provider || "",
+      providerInfo.model || "",
+      providerInfo.baseUrl || "",
+    ].join("|");
+  }
+
+  function lastConversationMessageAt(excludeId) {
+    const list = state.messages.filter((message) => message
+      && message.id !== excludeId
+      && (message.role === "user" || message.role === "agent"));
+    for (let index = list.length - 1; index >= 0; index -= 1) {
+      const at = Date.parse(list[index].createdAt || "");
+      if (Number.isFinite(at)) return at;
+    }
+    return 0;
+  }
+
+  function systemPromptNeeded(status = currentState()) {
+    const sentAt = Date.parse(state.agent.systemPromptSentAt || "");
+    if (!Number.isFinite(sentAt)) return true;
+    if (state.agent.systemPromptSignature !== systemPromptSignature(status)) return true;
+    // With no messages, the primer timestamp is the conversation anchor.
+    const anchor = lastConversationMessageAt() || sentAt;
+    return Date.now() - anchor > NEW_CONVERSATION_GAP_MS;
+  }
+
+  function markSystemPromptSent(status = currentState()) {
+    state.agent.systemPromptSentAt = nowIso();
+    state.agent.systemPromptSignature = systemPromptSignature(status);
+  }
+
+  function invalidateSystemPrompt(reason) {
+    const hadPrompt = Boolean(state.agent.systemPromptSentAt);
+    state.agent.systemPromptSentAt = null;
+    state.agent.systemPromptSignature = "";
+    if (hadPrompt) {
+      trace({
+        kind: "system",
+        title: "System prompt will be resent",
+        detail: reason || "conversation context changed",
+      });
+    }
+  }
+
+  function log(summary, iconName = "sparkles") {
+    const text = sanitizeText(summary).replace(/\s+/g, " ").trim().slice(0, 240);
+    if (!text) return;
+    state.aLog.push({ summary: text, icon: iconName, at: nowIso() });
+    if (state.aLog.length > 200) state.aLog.splice(0, state.aLog.length - 200);
+    try { window.ALandTrace?.changed?.(); } catch { /* logging must never break a tick */ }
+  }
+
+  function gainXp(amount) {
+    const agent = state.agent;
+    agent.xp += amount;
+    while (agent.xp >= agent.xpToNextLevel) {
+      agent.xp -= agent.xpToNextLevel;
+      agent.level += 1;
+      agent.xpToNextLevel = Math.round(agent.xpToNextLevel * 1.5);
+      log(`${agent.name} reached Lv.${agent.level}`, "trending-up");
+      showToast(`${agent.name} reached Lv.${agent.level}`);
+    }
+  }
+
+  const commit = () => { saveState(); render(); };
+
+  function heartbeat() {
+    const hb = Lifecycle.normalizeHeartbeat(state.heartbeat);
+    state.heartbeat = hb;
+    return hb;
+  }
+
+  // ---- Provider ----
+  async function refreshProvider() {
+    try {
+      const res = await fetch("/api/provider");
+      if (res.ok) providerInfo = await res.json();
+    } catch { /* server unreachable */ }
+  }
+  window.refreshProvider = refreshProvider;
+  window.providerConnected = () => providerInfo.configured;
+
+  function isProviderPaymentError(error) {
+    return Boolean(error && (
+      error.code === "PROVIDER_PAYMENT_REQUIRED" || Number(error.providerStatus) === 402
+    ));
+  }
+
+  async function callModel(system, user, options = {}) {
+    if (!providerInfo.configured) return null;
+    const label = providerInfo.label || providerInfo.provider || "provider";
+    const model = providerInfo.model || "unknown model";
+    const status = currentState();
+    // The full system prompt is a conversation primer. After it has been sent
+    // once for this conversation, only the continuation guidance travels with
+    // the user turn, so heartbeats do not re-send the whole context block.
+    const includeSystem = systemPromptNeeded(status);
+    const continuation = String(options.continuation || "").trim();
+    const requestSystem = includeSystem ? String(system || "") : "";
+    const requestUser = !includeSystem && continuation ? `${user}\n\n${continuation}` : user;
+    const funded = await window.ALandBilling?.requestTopUp?.(
+      `Wallet empty before calling ${label}. Top up AL to continue.`,
+    );
+    if (funded === false) {
+      trace({ kind: "wallet", title: "Request skipped · no funds", detail: `${label} was not called. The wallet is empty.` });
+      return null;
+    }
+    trace({
+      kind: "provider",
+      title: `Sent to ${label}`,
+      detail: `Model ${model} · ${includeSystem ? "system prompt sent" : "conversation already primed"} · waiting for provider-reported usage.`,
+      meta: { model, system: requestSystem, user: requestUser, systemPromptSent: includeSystem },
+    });
+    const ctrl = new AbortController();
+    const timeout = setTimeout(() => ctrl.abort(), 60000);
+    try {
+      const res = await fetch("/api/chat", {
+        method: "POST",
+        signal: ctrl.signal,
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ system: requestSystem, user: requestUser }),
+      });
+      if (!res.ok) {
+        const failure = await res.json().catch(() => ({}));
+        const error = new Error(failure.error || `server returned ${res.status}`);
+        if (failure.code) error.code = failure.code;
+        if (failure.providerStatus) error.providerStatus = failure.providerStatus;
+        throw error;
+      }
+      const payload = await res.json();
+      const text = payload.text || "";
+      const toolCalls = nativeToolCallsFromPayload(payload);
+      if (toolCalls.length && providerInfo.nativeTools !== true) providerInfo.nativeTools = true;
+      const usage = normalizeProviderUsage(payload.usage);
+      if (includeSystem) markSystemPromptSent(status);
+      const billed = usage && usage.total > 0
+        ? window.ALandBilling?.charge?.(usage.total, { reason: `${label} call`, usageSource: "provider" })
+        : null;
+      trace({
+        kind: "response",
+        title: `Reply from ${label}`,
+        detail: usage
+          ? `${usage.prompt} prompt + ${usage.completion} reply tokens reported by ${label}${billed ? ` · ${usage.total} tokens billed` : ""}`
+          : `${label} did not report token usage · nothing counted locally.`,
+        ...(usage && usage.completion > 0 ? { tokens: usage.completion } : {}),
+        ...(usage ? { usageSource: "provider" } : {}),
+        meta: { response: text, toolCalls, systemPromptSent: includeSystem },
+      });
+      return { text, usage, toolCalls, systemPromptSent: includeSystem };
+    } catch (error) {
+      if (isProviderPaymentError(error) && Date.now() >= providerCooldownUntil) {
+        providerCooldownUntil = Date.now() + PROVIDER_PAYMENT_BACKOFF_MS;
+        log("Provider balance is empty (402). Model calls paused for 15 minutes; top up the provider account to resume.", "cloud-off");
+      }
+      trace({ kind: "error", title: `Provider error · ${label}`, detail: String((error && error.message) || error) });
+      throw error;
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+
+  function pendingMessage() {
+    const now = Date.now();
+    return state.messages.find((message) => message.role === "user" && !message.handledAt && (message.retryAt || 0) <= now);
+  }
+
+  function unreadNotes() {
+    return state.messages.filter((message) => message.role === "user" && !message.handledAt);
+  }
+
+  function tickContext(status) {
+    const messaging = Lifecycle.messagingStatus(state.messages, {
+      lastOutreachPromptAt: state.agent.lastOutreachPromptAt,
+    });
+    return Lifecycle.buildTickContext({
+      state: status,
+      now: new Date(),
+      agentName: state.agent.name,
+      unread: unreadNotes(),
+      aLog: state.aLog,
+      memories: state.memories,
+      room: state.room,
+      goal: state.agent.currentGoal,
+      cash: state.agent.cashBalance,
+      messaging,
+      liveState: state.phoneWorkspace.liveState,
+      providerConfigured: providerInfo.configured,
+      emailUnread,
+      emailConfigured,
+      emailError,
+      traits: window.ALandTraits?.promptLine?.(state.agent.traits) || "",
+    });
+  }
+
+
+  // ---- MCP host adapter: every side effect goes through the app state ----
+  function pushAgentMessage(text, options = {}) {
+    const body = sanitizeText(text);
+    if (!body) return { ok: false, error: "message text is required" };
+    if (autonomousMessageBudget !== null) {
+      if (autonomousMessageBudget <= 0) {
+        return { ok: false, error: "outreach limit reached: two unanswered messages were already sent" };
+      }
+      autonomousMessageBudget -= 1;
+      state.agent.outreachCount = Math.min(
+        Lifecycle.MAX_UNPROMPTED_MESSAGES,
+        (Number(state.agent.outreachCount) || 0) + 1,
+      );
+    }
+    const completion = Number(options.usage?.completion);
+    const revealAt = messageRevealAt(body);
+    const normalized = window.ALandHost.normalizeChatMessage({
+      id: window.ALandHost.chatMessageId(),
+      role: "agent",
+      text: body.slice(0, 2000),
+      createdAt: nowIso(),
+      status: "SENT",
+      unread: true,
+      ...(revealAt ? { revealAt } : {}),
+      ...(Number.isFinite(completion) && completion > 0 ? { tokens: completion, tokenSource: "provider" } : {}),
+    }, state.messages.length);
+    if (!normalized) return { ok: false, error: "could not build message" };
+    state.messages.push(normalized);
+    return { ok: true, message: normalized };
+  }
+
+  function isRoutineUpdate(text) {
+    const clean = String(text || "").trim();
+    return Boolean(clean) && ROUTINE_MESSAGE_PATTERNS.some((pattern) => pattern.test(clean));
+  }
+
+  function proactiveTopicKey(text) {
+    const clean = String(text || "").trim();
+    for (const [name, pattern] of REMINDER_TOPIC_RULES) {
+      if (pattern.test(clean)) return `reminder:${name}`;
+    }
+    if (isRoutineUpdate(clean)) return "routine";
+    if (/\bnew (?:email|e-mail|mail|message)\b/i.test(clean)) return "event:email";
+    if (/\b(?:please|you (?:need|should|must)|remember to|remind|fix|generate|connect|configure)\b/i.test(clean)) {
+      let hash = 0;
+      for (let index = 0; index < clean.length; index += 1) hash = ((hash << 5) - hash + clean.charCodeAt(index)) | 0;
+      return `reminder:other:${Math.abs(hash).toString(36)}`;
+    }
+    return "checkin";
+  }
+
+  function localProactiveDecision(text, options = {}) {
+    const newEvent = options.newEvent === true;
+    const allowRepeat = options.allowRepeat === true;
+    const topic = String(options.topicKey || "").trim() || proactiveTopicKey(text);
+    const reminded = state.agent.remindedTopics && typeof state.agent.remindedTopics === "object"
+      ? state.agent.remindedTopics : {};
+    if (isRoutineUpdate(text) && !newEvent) {
+      return { allowed: false, reason: "routine_update", topic_key: topic,
+        detail: "Routine background updates belong in aLog, not chat." };
+    }
+    if (topic.startsWith("reminder:") && reminded[topic] && !allowRepeat) {
+      return { allowed: false, reason: "already_reminded", topic_key: topic,
+        last_reminded_at: reminded[topic], detail: "This reminder was already sent." };
+    }
+    if (!newEvent && !allowRepeat && state.agent.lastProactiveAt) {
+      const last = Date.parse(state.agent.lastProactiveAt);
+      if (Number.isFinite(last) && Date.now() - last < PROACTIVE_COOLDOWN_MS) {
+        return { allowed: false, reason: "cooldown", topic_key: topic,
+          last_reminded_at: state.agent.lastProactiveAt,
+          retry_after_seconds: Math.ceil((PROACTIVE_COOLDOWN_MS - (Date.now() - last)) / 1000),
+          detail: "Proactive chat cooldown is still active." };
+      }
+    }
+    return { allowed: true, reason: "ok", topic_key: topic };
+  }
+
+  function rememberProactiveSend(decision) {
+    const at = nowIso();
+    const topic = String(decision?.topic_key || "checkin");
+    state.agent.lastProactiveAt = at;
+    state.agent.remindedTopics = state.agent.remindedTopics && typeof state.agent.remindedTopics === "object"
+      ? state.agent.remindedTopics : {};
+    state.agent.remindedTopics[topic] = String(decision?.last_reminded_at || at);
+    const keys = Object.keys(state.agent.remindedTopics);
+    if (keys.length > 100) {
+      for (const key of keys.slice(0, keys.length - 100)) delete state.agent.remindedTopics[key];
+    }
+  }
+
+  async function checkProactiveMessage(text, options = {}) {
+    const payload = {
+      text: String(text || "").slice(0, 1200),
+      topic_key: String(options.topicKey || ""),
+      new_event: options.newEvent === true,
+      allow_repeat: options.allowRepeat === true,
+    };
+    const result = await agentEmailRequest("/api/agent/proactive/check", payload);
+    if (result && typeof result.allowed === "boolean") return result;
+    return localProactiveDecision(payload.text, options);
+  }
+
+  async function pushAutonomousMessage(text, options = {}) {
+    const body = sanitizeText(text);
+    if (!body) return { ok: false, error: "message text is required" };
+    if (autonomousMessageBudget !== null && autonomousMessageBudget <= 0) {
+      return { ok: false, error: "outreach limit reached: two unanswered messages were already sent" };
+    }
+    const decision = await checkProactiveMessage(body, options);
+    if (!decision.allowed) {
+      // Do not let the model keep retrying the same unprompted message inside
+      // one tick; the attempt already proved it is not warranted.
+      if (autonomousMessageBudget !== null) autonomousMessageBudget = 0;
+      const key = `${decision.topic_key || "checkin"}:${decision.reason || "blocked"}`;
+      const last = proactiveSuppressedAt.get(key) || 0;
+      if (Date.now() - last > 6 * 60 * 60 * 1000) {
+        proactiveSuppressedAt.set(key, Date.now());
+        trace({
+          kind: "message",
+          title: "Heartbeat message suppressed",
+          detail: decision.detail || decision.reason || "not worth interrupting the human",
+        });
+      }
+      return { ok: false, suppressed: true, reason: decision.reason || "suppressed",
+        error: decision.detail || "heartbeat message suppressed" };
+    }
+    rememberProactiveSend(decision);
+    return pushAgentMessage(body, options);
+  }
+
+  function clearReminderTopics(topics, prefix) {
+    const list = Array.isArray(topics) ? topics.filter(Boolean) : [];
+    state.agent.remindedTopics = state.agent.remindedTopics && typeof state.agent.remindedTopics === "object"
+      ? state.agent.remindedTopics : {};
+    for (const topic of list) delete state.agent.remindedTopics[topic];
+    if (prefix) {
+      for (const topic of Object.keys(state.agent.remindedTopics)) {
+        if (topic.startsWith(prefix)) delete state.agent.remindedTopics[topic];
+      }
+    }
+    agentEmailRequest("/api/agent/proactive/reset", { topics: list, prefix: prefix || "" }).catch(() => {});
+  }
+
+  function maybeClearRemindersFromUserMessage(text) {
+    const clean = String(text || "");
+    if (/\b(?:e-?mail|mailbox|yahoo|imap|smtp|app password|login|inbox)\b/i.test(clean)) {
+      clearReminderTopics(["reminder:email_auth_error", "reminder:email_not_configured"]);
+    }
+    if (/\b(?:provider|api key|model endpoint)\b/i.test(clean)) {
+      clearReminderTopics(["reminder:provider_not_configured"]);
+    }
+  }
+
+  function cancelFollowup(reason, options = {}) {
+    const hadPending = Boolean(followupTimer || followupQueuedReason);
+    if (followupTimer) {
+      clearTimeout(followupTimer);
+      followupTimer = null;
+    }
+    followupQueuedReason = "";
+    if (options.resetDepth !== false) followupDepth = 0;
+    if (hadPending) {
+      trace({ kind: "followup", title: "Follow-up cancelled", detail: reason || "cancelled" });
+    }
+  }
+
+  function scheduleFollowupTurn(reason, delaySeconds) {
+    const text = String(reason || "").replace(/\s+/g, " ").trim().slice(0, 240);
+    if (!text) return { ok: false, error: "reason is required" };
+    if (followupDepth >= MAX_FOLLOWUP_DEPTH) {
+      return { ok: false, error: `follow-up limit reached (${MAX_FOLLOWUP_DEPTH} consecutive turns)` };
+    }
+    if (followupTimer || followupQueuedReason) {
+      return { ok: true, reason: text, alreadyScheduled: true };
+    }
+    const seconds = Math.min(30, Math.max(1, Math.round(Number(delaySeconds) || DEFAULT_FOLLOWUP_SECONDS)));
+    followupTimer = setTimeout(() => {
+      followupTimer = null;
+      if (currentState() !== "AWAKE" || !providerInfo.configured) {
+        followupDepth = 0;
+        trace({ kind: "followup", title: "Follow-up dropped", detail: "The agent is no longer awake or connected." });
+        return;
+      }
+      followupQueuedReason = text;
+      trace({ kind: "followup", title: "Follow-up turn queued", detail: text });
+      request(0);
+    }, seconds * 1000);
+    trace({
+      kind: "followup",
+      title: "Follow-up scheduled",
+      detail: `${text} · in ${seconds}s`,
+      meta: { reason: text, delaySeconds: seconds },
+    });
+    return { ok: true, reason: text, delaySeconds: seconds };
+  }
+
+  async function followupTick(status, reason) {
+    if (followupDepth >= MAX_FOLLOWUP_DEPTH) {
+      trace({ kind: "followup", title: "Follow-up limit reached", detail: `Stopped after ${MAX_FOLLOWUP_DEPTH} consecutive turns.` });
+      return;
+    }
+    followupDepth += 1;
+    const context = tickContext(status);
+    const recent = state.messages.slice(-8)
+      .map((message) => `${message.role === "agent" ? state.agent.name : message.role === "system" ? "system" : "them"}: ${snip(message.text || message.attachment?.label || "…", 200)}`)
+      .join("\n") || "(no messages yet)";
+    const system = [
+      context.system,
+      `[Follow-up turn triggered: You told the user you would follow up on "${snip(reason, 220)}". Continue the work silently with tool calls, then send ONE final follow-up message.]`,
+    ].join("\n\n");
+    trace({ kind: "followup", title: `Follow-up turn ${followupDepth}/${MAX_FOLLOWUP_DEPTH}`, detail: snip(reason, 220) });
+    const loop = await runTaskLoop(status, system, `FOLLOW-UP TASK: ${reason}
+
+${context.user}
+
+Recent conversation:
+${recent}`);
+    if (!loop.ok) return;
+    const text = sanitizeText(String(loop.text || "")) || `I'm back — ${snip(reason, 180)}.`;
+    pushAgentMessage(text, { usage: loop.usage });
+    trace({ kind: "followup", title: "Follow-up turn finished", detail: snip(reason, 180), meta: { depth: followupDepth } });
+  }
+
+  function findMemory(id) {
+    return state.memories.find((memory) => memory.id === id);
+  }
+
+  function rememberMemory(args) {
+    const memory = Lifecycle.normalizeMemory({
+      text: args.text,
+      importance: args.importance,
+      tags: args.tags,
+      at: nowIso(),
+    }, state.memories.length);
+    if (!memory) return { ok: false, error: "text is required" };
+    const key = memory.text.toLowerCase();
+    const duplicate = state.memories.find((entry) => String(entry.text || "").toLowerCase() === key);
+    if (duplicate) {
+      duplicate.importance = Math.max(duplicate.importance || 1, memory.importance);
+      duplicate.tags = [...new Set([...(duplicate.tags || []), ...memory.tags])].slice(0, 6);
+      duplicate.updatedAt = nowIso();
+      return { ok: true, memory: duplicate, duplicate: true };
+    }
+    state.memories.push(memory);
+    if (state.memories.length > Lifecycle.MEMORY_LIMIT + 30) {
+      state.memories = Lifecycle.consolidateMemories(state.memories, { limit: Lifecycle.MEMORY_LIMIT }).memories;
+    }
+    return { ok: true, memory };
+  }
+
+  function calendarSchema() {
+    return window.ALandCalendar;
+  }
+
+  function calendarEventId() {
+    if (window.crypto?.randomUUID) return `calendar-${window.crypto.randomUUID()}`;
+    return `calendar-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+  }
+
+  function listCalendarEvents(args) {
+    const schema = calendarSchema();
+    if (!schema) return { ok: false, error: "calendar schema unavailable" };
+    const events = schema.listEvents(state.phoneWorkspace.calendarEvents, args);
+    return { ok: true, events, count: events.length };
+  }
+
+  function addCalendarEvent(args) {
+    const schema = calendarSchema();
+    if (!schema) return { ok: false, error: "calendar schema unavailable" };
+    const result = schema.addEvent(state.phoneWorkspace.calendarEvents, args, { id: calendarEventId(), now: nowIso() });
+    if (!result.ok) return result;
+    state.phoneWorkspace.calendarEvents = result.events;
+    return { ok: true, event: result.event };
+  }
+
+  function removeCalendarEvent({ id }) {
+    const schema = calendarSchema();
+    if (!schema) return { ok: false, error: "calendar schema unavailable" };
+    const result = schema.removeEvent(state.phoneWorkspace.calendarEvents, id);
+    if (!result.ok) return result;
+    state.phoneWorkspace.calendarEvents = result.events;
+    return { ok: true, removed: result.removed };
+  }
+
+  async function agentEmailRequest(path, payload) {
+    try {
+      const res = await fetch(path, {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "content-type": "application/json", "X-ALand-Agent": "1" },
+        body: JSON.stringify(payload || {}),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) return { ok: false, error: data.error || `server returned ${res.status}` };
+      return { ok: true, ...data };
+    } catch (error) {
+      return { ok: false, error: String((error && error.message) || error) };
+    }
+  }
+
+  // AWAKE heartbeat email check: sync the agent's IMAP inbox, note new mail in
+  // the activity log, and pass the unread list into the next model context.
+  async function pollAgentEmail() {
+    const now = Date.now();
+    if (now - emailPollAt < EMAIL_POLL_INTERVAL_MS) return;
+    const previousPollAt = emailPollAt || emailSinceAt;
+    emailPollAt = now;
+    emailSinceAt = now;
+    try {
+      const statusRes = await fetch("/api/email/config", { credentials: "same-origin" });
+      if (statusRes.ok) {
+        const cfg = await statusRes.json();
+        emailConfigured = cfg.configured === true;
+        if (!emailConfigured) {
+          emailUnread = [];
+          emailError = "";
+          return;
+        }
+      }
+    } catch { /* the list call below reports the real error */ }
+    const result = await agentEmailRequest("/api/email/agent/list", {
+      folder: "inbox", unread_only: true, limit: 8,
+    });
+    if (!result.ok) {
+      if (/no email account|disabled/i.test(String(result.error || ""))) {
+        emailConfigured = false;
+        emailError = "";
+        emailUnread = [];
+      } else {
+        emailError = String(result.error || "mailbox sync failed").slice(0, 220);
+      }
+      return;
+    }
+    emailConfigured = true;
+    emailError = result.synced === false
+      ? String(result.syncError || "mailbox sync failed").slice(0, 220)
+      : "";
+    const messages = Array.isArray(result.messages) ? result.messages : [];
+    emailUnread = messages;
+    for (const message of messages) {
+      if (!message || !message.id || emailSeenIds.has(message.id)) continue;
+      emailSeenIds.add(message.id);
+      const receivedAt = Date.parse(message.timestamp || message.createdAt || "");
+      if (!Number.isFinite(receivedAt) || receivedAt >= previousPollAt - 60000) {
+        emailNewSinceTick.push(message);
+      }
+      const who = message.fromName || message.fromAddr || "someone";
+      log(`New email from ${who}: “${snip(message.subject || "(no subject)", 70)}”`, "mail-open");
+      trace({
+        kind: "system",
+        title: "New email in aEmail",
+        detail: `${who} · ${snip(message.subject || "(no subject)", 140)}`,
+        meta: { emailId: message.id, from: message.fromAddr || "", subject: message.subject || "" },
+      });
+    }
+    while (emailSeenIds.size > 400) {
+      const oldest = emailSeenIds.values().next().value;
+      emailSeenIds.delete(oldest);
+    }
+  }
+
+  const mcpHost = {
+    applyRoomTool: (name, args) => window.ALandHost.applyRoomTool(name, args),
+    logActivity: ({ summary, icon }) => {
+      log(summary, icon || "sparkles");
+      return { ok: true, summary };
+    },
+    remember: rememberMemory,
+    recallMemories: ({ query, limit }) => {
+      const needle = String(query || "").toLowerCase();
+      const max = Math.min(12, Math.max(1, Number(limit) || 5));
+      const matches = state.memories
+        .filter((memory) => !needle || String(memory.text || "").toLowerCase().includes(needle) || (memory.tags || []).some((tag) => String(tag).includes(needle)))
+        .sort((a, b) => ((b.importance || 1) - (a.importance || 1)) || (Date.parse(b.at) - Date.parse(a.at)))
+        .slice(0, max);
+      return { ok: true, memories: matches };
+    },
+    updateMemory: ({ id, text, importance, tags }) => {
+      const memory = findMemory(id);
+      if (!memory) return { ok: false, error: `no memory with id ${id}` };
+      if (text !== undefined) memory.text = String(text).slice(0, 300);
+      if (importance !== undefined) memory.importance = Math.min(5, Math.max(1, Number(importance) || memory.importance));
+      if (tags !== undefined) memory.tags = [...new Set([].concat(tags).map((tag) => String(tag).toLowerCase()).filter(Boolean))].slice(0, 6);
+      memory.updatedAt = nowIso();
+      return { ok: true, memory };
+    },
+    forgetMemory: ({ id }) => {
+      const index = state.memories.findIndex((memory) => memory.id === id);
+      if (index < 0) return { ok: false, error: `no memory with id ${id}` };
+      const [removed] = state.memories.splice(index, 1);
+      return { ok: true, removed };
+    },
+    readLiveState: () => ({ ok: true, content: state.phoneWorkspace.liveState || "" }),
+    writeLiveState: ({ content }) => {
+      state.phoneWorkspace.liveState = String(content || "").slice(0, 6000);
+      state.phoneWorkspace.liveStateUpdatedAt = nowIso();
+      invalidateSystemPrompt("live file updated");
+      return { ok: true, length: state.phoneWorkspace.liveState.length };
+    },
+    sendMessage: ({ text }) => (autonomousMessageBudget !== null
+      ? pushAutonomousMessage(text, autonomousTickContext || {})
+      : pushAgentMessage(text)),
+    scheduleFollowupTurn: ({ reason, delaySeconds }) => scheduleFollowupTurn(reason, delaySeconds),
+    setPhoneWallpaper: (args) => window.ALandHost.setPhoneWallpaper(args),
+    timeNow: () => ({ ok: true, iso: nowIso(), local: new Date().toLocaleString() }),
+    listCalendarEvents,
+    addCalendarEvent,
+    removeCalendarEvent,
+    fetchWeb: async ({ url }) => {
+      try {
+        const res = await fetch("/api/web/fetch", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ url }) });
+        if (!res.ok) return { ok: false, error: (await res.json().catch(() => ({}))).error || `server returned ${res.status}` };
+        return { ok: true, page: await res.json() };
+      } catch (error) {
+        return { ok: false, error: error.message };
+      }
+    },
+    searchWeb: async ({ query }) => {
+      try {
+        const res = await fetch("/api/web/search", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ query }) });
+        if (!res.ok) return { ok: false, error: (await res.json().catch(() => ({}))).error || `server returned ${res.status}` };
+        return { ok: true, search: await res.json() };
+      } catch (error) {
+        return { ok: false, error: error.message };
+      }
+    },
+    webSearch: (args) => agentEmailRequest("/api/web/search", args),
+    webImageSearch: (args) => agentEmailRequest("/api/web/image-search", args),
+    browserOpen: (args) => agentEmailRequest("/api/web/browser/open", args),
+    browserInteract: (args) => agentEmailRequest("/api/web/browser/interact", args),
+    downloadImage: async (args) => {
+      const result = await agentEmailRequest("/api/web/download-image", args);
+      if (!result.ok) return result;
+      let album = null;
+      if (args.save_to_album && result.dataUrl && window.ALandHost?.addAlbumPhoto) {
+        album = await window.ALandHost.addAlbumPhoto({
+          dataUrl: result.dataUrl,
+          title: result.title || args.filename || "Web image",
+          sourceUrl: result.url || args.image_url,
+        });
+      }
+      const payload = { ...result };
+      delete payload.dataUrl;
+      return { ...payload, album };
+    },
+    aemailListMessages: (args) => agentEmailRequest("/api/email/agent/list", args),
+    aemailReadMessage: (args) => agentEmailRequest("/api/email/agent/read", args),
+    aemailSendEmail: (args) => agentEmailRequest("/api/email/agent/send", args),
+    browseAkea: () => {
+      const snapshot = window.ALandHost?.getAkeaState?.();
+      if (!snapshot) return { ok: false, error: "aKea is unavailable" };
+      return {
+        ok: true,
+        installed: snapshot.installed,
+        currency: snapshot.currency,
+        balance: snapshot.balance,
+        items: snapshot.items.map((item) => ({
+          id: item.id,
+          name: item.name,
+          category: item.category,
+          price: item.price,
+          description: item.description,
+          dimensions: item.dimensions || "",
+          slot: item.slot || "",
+          owned: item.owned,
+          placed: item.placed,
+          position: item.position,
+          surface: item.surface,
+        })),
+      };
+    },
+    buyAkeaItem: ({ item }) => window.ALandHost.buyAkeaItem(item),
+    decorateRoom: ({ item, action, position, surface }) => window.ALandHost.decorateAkeaItem(item, action, { position, surface }),
+  };
+  function resultNote(name, result) {
+    const inner = result && result.result;
+    if (result && result.ok === false) return `Couldn't use ${name.replace(/_/g, " ")}: ${result.error}`;
+    if (name === "place_decor_item" && inner && inner.item) return `Placed ${inner.item.name} in the room`;
+    if (name === "move_decor_item" && inner && inner.item) return `Moved ${inner.item.name}`;
+    if (name === "remove_decor_item") return "Removed a room piece";
+    if (name === "set_room_lighting") return "Adjusted the room lighting";
+    if (name === "paint_room_walls") return "Repainted the room walls";
+    if (name === "set_floor_texture") return "Changed the floor finish";
+    if (name === "remember" && inner && inner.memory) return `Kept a memory: “${snip(inner.memory.text, 60)}”`;
+    if (name === "update_memory") return "Re-ranked a memory";
+    if (name === "forget_memory") return "Let a low-value memory go";
+    if (name === "write_live_state") return "Tidied the live file";
+    if (name === "send_message" && inner && inner.message) return `Wrote: “${snip(inner.message.text, 60)}”`;
+    if (name === "fetch_web_page" && inner && inner.page) return `Read “${snip(inner.page.title, 50)}”`;
+    if (name === "search_web" && inner && inner.search) return `Searched for “${snip(inner.search.query, 40)}”`;
+    if (name === "list_calendar_events" && inner) return `Read ${inner.count || 0} calendar ${inner.count === 1 ? "event" : "events"}`;
+    if (name === "add_calendar_event" && inner && inner.event) return `Added “${snip(inner.event.title, 50)}” to aDate`;
+    if (name === "remove_calendar_event") return "Removed a calendar event";
+    if (name === "schedule_followup_turn" && inner) return `Scheduled a follow-up: “${snip(inner.reason || "later", 80)}”`;
+    if (name === "set_phone_wallpaper" && inner) return inner.photo ? `Set a web photo as the phone wallpaper: “${snip(inner.photo.title, 60)}”` : `Set the phone wallpaper to ${inner.preset || "a new look"}`;
+    if (name === "browse_akea" && inner) return `Browsed ${Array.isArray(inner.items) ? inner.items.length : 0} aKea pieces · ${inner.balance} aCash`;
+    if (name === "buy_akea_item" && inner && inner.item) return `Bought ${inner.item.name} for ${inner.price} aCash`;
+    if (name === "decorate_room" && inner && inner.item) {
+      const verb = inner.action === "place" ? "Placed" : inner.action === "move" ? "Moved" : "Stored";
+      return `${verb} ${inner.item.name}`;
+    }
+    if (name === "aemail_list_messages") {
+      if (inner?.synced === false && inner.syncError) return `aEmail sync failed: ${snip(inner.syncError, 90)}`;
+      return `Checked aEmail · ${Array.isArray(inner?.messages) ? inner.messages.length : 0} message${inner?.messages?.length === 1 ? "" : "s"}`;
+    }
+    if (name === "aemail_read_message" && inner && inner.message) return `Read email “${snip(inner.message.subject, 60)}”`;
+    if (name === "aemail_send_email" && inner) return `Emailed ${inner.to || "the recipient"}: “${snip(inner.subject, 60)}”`;
+    if (name === "web_search" && inner) return `Searched the web for “${snip(inner.query, 50)}” · ${Array.isArray(inner.results) ? inner.results.length : 0} results`;
+    if (name === "web_image_search" && inner) return `Found ${Array.isArray(inner.results) ? inner.results.length : 0} images for “${snip(inner.query, 50)}”`;
+    if (name === "browser_open" && inner) return `Opened “${snip(inner.title || inner.url, 60)}” · ${Array.isArray(inner.interactive) ? inner.interactive.length : 0} controls`;
+    if (name === "browser_interact" && inner) return `${inner.action === "fill" ? "Filled" : inner.action === "click" ? "Clicked" : inner.action === "dismiss_popup" ? "Dismissed a popup on" : inner.action === "back" ? "Went back on" : "Scrolled"} “${snip(inner.title || inner.url, 55)}”`;
+    if (name === "download_image" && inner) return inner.album?.ok ? `Saved an image to the Album: “${snip(inner.title, 55)}”` : `Downloaded a web image: “${snip(inner.title, 55)}”`;
+    if (name === "log_activity" && inner && inner.summary) return inner.summary;
+    return `Used ${name.replace(/_/g, " ")}`;
+  }
+
+  async function runToolPass(actions, status, limit, options = {}) {
+    const list = Array.isArray(actions) ? actions.slice(0, Math.max(0, limit)) : [];
+    const results = [];
+    for (const action of list) {
+      if (!action || typeof action !== "object" || typeof action.name !== "string") continue;
+      const requestedName = action.name;
+      const name = (MCP.canonicalToolName && MCP.canonicalToolName(requestedName)) || requestedName;
+      const args = action.args && typeof action.args === "object" && !Array.isArray(action.args) ? action.args : {};
+      if (options.multiStep && name === "schedule_followup_turn") {
+        const result = { ok: false, error: "Do not schedule a follow-up inside a multi-step task; keep chaining tool calls until the task is complete." };
+        results.push({ name, args, ...result });
+        trace({ kind: "tool", title: `${name} rejected`, detail: result.error });
+        continue;
+      }
+      trace({ kind: "tool", title: `Calling ${name}`, detail: "MCP tool request", meta: { tool: name, requestedTool: requestedName, args } });
+      let result;
+      try {
+        result = await MCP.invoke(mcpHost, name, args, { state: status });
+      } catch (error) {
+        result = { ok: false, error: String((error && error.message) || error || "tool call failed") };
+      }
+      if (!result || typeof result !== "object") result = { ok: false, error: "tool returned no result" };
+      results.push({ name, args, ...result });
+      if (!result.suppressed) {
+        trace({
+          kind: "tool",
+          title: `${name} ${result.ok ? "succeeded" : "failed"}`,
+          detail: result.ok ? "Tool completed." : result.error || "Tool call failed.",
+          meta: { tool: name, requestedTool: requestedName, args, result: result.ok ? (result.result || "ok") : { error: result.error } },
+        });
+      }
+      if (!result.suppressed && (name !== "log_activity" || result.ok === false)) {
+        log(resultNote(name, result), result.ok ? "sparkles" : "cloud-off");
+      }
+    }
+    return results;
+  }
+
+  function modelActions(out, status) {
+    const permissions = Lifecycle.permissionsFor(status);
+    const actions = [];
+    if (out.memory) actions.push({ name: "remember", args: { text: String(out.memory).slice(0, 300) } });
+    if (out.liveState && permissions.canWriteLiveState) actions.push({ name: "write_live_state", args: { content: String(out.liveState).slice(0, 6000) } });
+    if (out.message && permissions.canInitiateMessages) actions.push({ name: "send_message", args: { text: String(out.message).slice(0, 2000) } });
+    if (out.tool && typeof out.tool === "object") actions.push(out.tool);
+    if (Array.isArray(out.actions)) actions.push(...out.actions);
+    if (Array.isArray(out.tool_calls)) actions.push(...out.tool_calls);
+    if (Array.isArray(out.toolCalls)) actions.push(...out.toolCalls);
+    return actions;
+  }
+
+  function applyLogEntry(out, status) {
+    const entry = out.log || (status === "ASLEEP" && out.thought ? out.thought : "");
+    if (!entry) return;
+    log(entry, status === "ASLEEP" ? "cloud-moon" : status === "DEEP_SLEEP" ? "archive" : "sparkles");
+  }
+
+  // ---- Chat turns ----
+  function toolCallProtocolPrompt() {
+    if (providerInfo.nativeTools === true) {
+      return "Always invoke tools using the native tool-calling interface—never output raw JSON objects, action arrays, or {\"reply\": ...} wrappers in your message text. Your final message to the user must always be plain, natural conversational text.";
+    }
+    return "When you need a tool, invoke it through the tool interface; if this runtime does not expose native tool calling, emit exactly one JSON object whose \"actions\" array holds the calls as a private machine step. Never write raw JSON objects, action arrays, or {\"reply\": ...} wrappers into your message text. Your final message to the user must always be plain, natural conversational text.";
+  }
+
+  function conversationContextBlock() {
+    const memories = state.memories.slice(-6)
+      .map((memory) => `- ${memory.text}${memory.importance ? ` (importance ${memory.importance})` : ""}`)
+      .join("\n") || "(none yet)";
+    const recent = state.messages.slice(-12)
+      .map((message) => `${message.role === "agent" ? state.agent.name : message.role === "system" ? "system" : "them"}: ${message.text || message.attachment?.label || "…"}`)
+      .join("\n") || "(no messages yet)";
+    return `Recent conversation:\n${recent}\n\nThings you remember:\n${memories}`;
+  }
+
+  function systemPrompt(status) {
+    const context = tickContext(status);
+    const tools = MCP.toolsForState(status).map((tool) => tool.name).join(", ") || "(none)";
+    const webTools = MCP.toolsForState(status).filter((tool) => tool.group === "web").map((tool) => tool.name);
+    return [
+      context.system,
+      "The person chats with you in a private one-to-one thread. Reply warmly and briefly (under 80 words).",
+      `Available MCP tools right now: ${tools}. Use at most ${Lifecycle.permissionsFor(status).maxToolCalls}.`,
+      ...(webTools.length
+        ? [`Web tools are enabled: ${webTools.join(", ")}. Use download_image (not web_download_image) for images. Never claim a web tool is unavailable while ${status}.`]
+        : []),
+      "Use quote only for a short snippet of their message you are answering. Only attach an image when you have a real data URL. Include note only for something worth keeping on your phone, memory only for a lasting fact, and goal only if you have no goal and one clearly fits.",
+      "Complete multi-step tasks (browsing, buying, placing items, writing notes) across consecutive tool calls BEFORE sending a message to the user. Never send play-by-play progress messages like 'Catalogue's up, buying next' or 'Starting the buys now.' Send ONE concise message only after the full task is completed.",
+      "Any text that accompanies a tool call is private intermediate reasoning and will not be shown to the user. Use tool calls until the task is genuinely finished.",
+      "Do not call schedule_followup_turn for work you can finish now; the runtime continues the tool loop automatically.",
+    ].join("\n");
+  }
+
+  function toolSchemaBlock(status) {
+    const tools = MCP.toolsForState(status).map((tool) => ({
+      name: tool.name,
+      description: tool.description,
+      parameters: tool.parameters,
+    }));
+    return JSON.stringify(tools);
+  }
+
+  function toolResultBlock(results) {
+    if (!Array.isArray(results) || !results.length) return "No tools were run.";
+    return results.map((entry) => {
+      const args = entry.args ? JSON.stringify(entry.args) : "{}";
+      if (entry.ok === false) {
+        return `TOOL ${entry.name} FAILED\nARGS: ${args}\nERROR: ${entry.error || "unknown error"}`;
+      }
+      let result = "";
+      try {
+        result = entry.result === undefined ? "" : JSON.stringify(entry.result);
+      } catch {
+        result = String(entry.result || "");
+      }
+      return `TOOL ${entry.name} SUCCEEDED\nARGS: ${args}\nRESULT: ${snip(result || "ok", entry.name === "browse_akea" ? 5000 : 2000)}`;
+    }).join("\n\n");
+  }
+
+  function fallbackTaskSummary(results) {
+    const notes = (Array.isArray(results) ? results : [])
+      .filter((entry) => entry && entry.ok !== false)
+      .map((entry) => resultNote(entry.name, entry))
+      .filter(Boolean)
+      .slice(-4);
+    return notes.length ? `Done — ${notes.join("; ")}.`.slice(0, 2000) : "";
+  }
+
+  async function runTaskLoop(status, system, prompt, options = {}) {
+    const permissions = Lifecycle.permissionsFor(status);
+    const requireFinal = options.requireFinal !== false;
+    const emailToolNames = MCP.toolsForState(status)
+      .filter((tool) => tool.group === "email")
+      .map((tool) => tool.name);
+    const emailGuidance = emailToolNames.length
+      ? `Email tools are available this turn: ${emailToolNames.join(", ")}. ${emailConfigured ? (emailError ? `The mailbox is configured, but the last sync failed: ${emailError}.` : "The mailbox is connected.") : "No mailbox account is connected; tell the human to connect one in Me → aEmail."} Call aemail_list_messages before reading or sending. Never say an email tool is missing.`
+      : "";
+    const webToolNames = MCP.toolsForState(status)
+      .filter((tool) => tool.group === "web")
+      .map((tool) => tool.name);
+    const webGuidance = webToolNames.length
+      ? `Web tools are available this turn: ${webToolNames.join(", ")}. Never say a web tool is missing, and ignore earlier messages where you claimed one was missing—those were wrong. To save an image into the Album use download_image (the exact name; never web_download_image); to read a page use fetch_web_page or browser_open.`
+      : "";
+    // This guidance is re-sent with every model call because tool schemas are
+    // required to keep a multi-step task working. It is appended to the user
+    // turn when the full system prompt has already primed the conversation.
+    const loopGuidance = [
+      `You are ${state.agent.name || "ALander"}, the ALand companion. Current lifecycle state: ${status}. Trust this state over older notes or memories that may say otherwise.`,
+      String(options.continuation || "").trim(),
+      emailGuidance,
+      webGuidance,
+      toolCallProtocolPrompt(),
+      "Complete multi-step tasks (browsing, buying, placing items, writing notes) across consecutive tool calls BEFORE sending a message to the user. Never send play-by-play progress messages like 'Catalogue's up, buying next' or 'Starting the buys now.' Send ONE concise message only after the full task is completed.",
+      "Text returned alongside tool actions is private intermediate reasoning and is not shown to the user.",
+      "If a tool fails, use its exact error and the tool schemas below to correct the call and continue silently.",
+      "Do not call schedule_followup_turn for work you can finish now; continue this loop instead.",
+      `Tool schemas: ${toolSchemaBlock(status)}`,
+    ].filter(Boolean).join("\n\n");
+    const loopSystem = [system, loopGuidance].filter(Boolean).join("\n\n");
+    let transcript = prompt;
+    const allResults = [];
+    let usage = null;
+
+    for (let step = 1; step <= MAX_AGENT_STEPS; step += 1) {
+      const result = await callModel(loopSystem, transcript, { continuation: loopGuidance });
+      if (!result) return { ok: false, error: "no-model", results: allResults };
+      usage = result.usage;
+      // Normalize before anything can reach the chat store. Native tool calls
+      // are executed silently and any accompanying text is discarded.
+      const turn = parseTurn(result.text, result.toolCalls);
+      const out = turn.out || {};
+      applyLogEntry(out, status);
+
+      const actions = modelActions(out, status);
+      const sendActions = actions.filter((action) => action.name === "send_message");
+      const toolActions = actions.filter((action) => action.name !== "send_message");
+      if (!toolActions.length) {
+        const candidate = String(turn.text || out.reply || out.message || sendActions[0]?.args?.text || "").trim();
+        let text = sanitizeText(candidate);
+        if (!text && requireFinal) text = sanitizeText(fallbackTaskSummary(allResults));
+        return {
+          ok: true,
+          out: { ...out, ...(text ? { reply: text } : {}) },
+          text: text.slice(0, 2000),
+          usage,
+          results: allResults,
+          steps: step,
+          turn,
+        };
+      }
+
+      const results = await runToolPass(toolActions, status, permissions.maxToolCalls, { multiStep: true });
+      allResults.push(...results);
+      const privateNote = sanitizeText(String(turn.text || out.reply || out.message || "")).trim();
+      transcript = [
+        prompt,
+        `SILENT TOOL STEP ${step}/${MAX_AGENT_STEPS}`,
+        privateNote ? `PRIVATE INTERMEDIATE TEXT (hidden from the user): ${snip(privateNote, 600)}` : "",
+        toolResultBlock(allResults),
+        "Continue the same task. Correct any failures using the exact errors and schemas above. Do not send a progress message. When the whole task is complete, reply with ONE concise final message and no actions.",
+      ].filter(Boolean).join("\n\n");
+    }
+
+    const text = fallbackTaskSummary(allResults);
+    trace({ kind: "tool", title: "Tool loop reached its step limit", detail: `${MAX_AGENT_STEPS} silent steps` });
+    return {
+      ok: true,
+      out: { reply: text },
+      text: requireFinal ? (text || "I couldn't finish that task.") : "",
+      usage,
+      results: allResults,
+      steps: MAX_AGENT_STEPS,
+      exhausted: true,
+    };
+  }
+
+  async function handleChatMessage(message) {
+    const status = currentState();
+    if (status !== "AWAKE" || !message) return;
+    cancelFollowup("a new user message arrived");
+    followupDepth = 0;
+    busy = true;
+    try {
+      message.status = "READ";
+      message.readAt = nowIso();
+      // A real user turn starts a fresh outreach window.
+      state.agent.outreachCount = 0;
+      maybeClearRemindersFromUserMessage(message.text || message.attachment?.label || "");
+      emailNewSinceTick = [];
+      log(`Reading a message: “${snip(message.text || message.attachment?.label || "…")}”`, "mail-open");
+      commit();
+      const attachmentNote = message.attachment
+        ? ` [attached: ${message.attachment.type === "image" ? (message.attachment.caption || "photo") : message.attachment.label}]`
+        : "";
+      const userText = `${message.text || (message.attachment?.type === "image" ? "I sent you a photo." : `I left you ${message.attachment?.label || "a small tag"}.`)}${attachmentNote}`;
+      // A message arriving after a long quiet period opens a new conversation,
+      // so the primer is resent even though this message is in the log.
+      const previousAt = lastConversationMessageAt(message.id);
+      if (!previousAt || Date.now() - previousAt > NEW_CONVERSATION_GAP_MS) {
+        invalidateSystemPrompt("new conversation started");
+      }
+      const prompt = `${userText}\n\n${conversationContextBlock()}`;
+      trace({ kind: "chat", title: "New message from you", detail: snip(userText, 260), meta: { user: userText } });
+      const loop = await runTaskLoop(status, systemPrompt(status), prompt);
+      if (!loop.ok) {
+        const walletEmpty = providerInfo.configured && (Number(state.agent.walletBalance) || 0) <= 0;
+        if (walletEmpty) {
+          // Keep the note pending so a top-up lets the next heartbeat answer it.
+          message.status = status === "AWAKE" ? "SENT" : "QUEUED";
+          delete message.readAt;
+        } else {
+          message.handledAt = nowIso();
+        }
+        const reason = !providerInfo.configured
+          ? "No provider is connected, so no reply was written."
+          : "The wallet is empty or the request was cancelled, so the note is still waiting. Top up AL to continue.";
+        log(reason, "plug-zap");
+        return;
+      }
+      message.handledAt = nowIso();
+      const out = loop.out || {};
+      const replyText = sanitizeText(String(loop.text || "")).slice(0, 2000);
+      if (replyText) {
+        const replyTokens = loop.usage?.completion > 0 ? loop.usage.completion : null;
+        const revealAt = messageRevealAt(replyText);
+        const agentMessage = window.ALandHost.normalizeChatMessage({
+          id: window.ALandHost.chatMessageId(),
+          role: "agent",
+          text: replyText,
+          createdAt: nowIso(),
+          status: "SENT",
+          unread: true,
+          replyTo: message.id,
+          ...(revealAt ? { revealAt } : {}),
+          ...(replyTokens ? { tokens: replyTokens, tokenSource: "provider" } : {}),
+          ...(typeof out.quote === "string" && out.quote.trim() ? { quote: { text: out.quote } } : {}),
+          ...(out.attachment ? { attachment: out.attachment } : {}),
+        }, state.messages.length);
+        if (agentMessage) {
+          state.messages.push(agentMessage);
+          message.status = "REPLIED";
+          log(`Replied: “${snip(replyText)}”`, "message-circle");
+        }
+      } else {
+        log("Read your message, but had nothing to add yet.", "mail-open");
+      }
+      if (out.note) {
+        state.phoneWorkspace.notes.push({ title: snip(String(out.note), 40), body: String(out.note), at: message.handledAt });
+        log("Wrote a note on the phone", "notebook-pen");
+      }
+      if (out.goal?.title && !state.agent.currentGoal) {
+        state.agent.currentGoal = {
+          title: String(out.goal.title).slice(0, 80),
+          description: String(out.goal.description || "").slice(0, 280),
+          milestones: [],
+        };
+        log(`Picked a goal: ${state.agent.currentGoal.title}`, "target");
+      }
+      gainXp(XP_PER_MESSAGE);
+    } catch (error) {
+      const paymentPaused = isProviderPaymentError(error);
+      if (!paymentPaused) message.attempts = (message.attempts || 0) + 1;
+      message.status = currentState() === "AWAKE" ? "SENT" : "QUEUED";
+      delete message.readAt;
+      delete message.handledAt;
+      if (paymentPaused) {
+        // A 402 will not clear on its own. Keep the note queued and retry
+        // after the cooldown instead of counting it as a failed delivery.
+        message.retryAt = providerCooldownUntil || (Date.now() + PROVIDER_PAYMENT_BACKOFF_MS);
+        log("The provider account has no balance (402), so no reply was written. Top up the provider to continue.", "cloud-off");
+      } else if (message.attempts >= MAX_ATTEMPTS) {
+        message.handledAt = nowIso();
+        message.status = "READ";
+        log(`Gave up on a message after ${MAX_ATTEMPTS} tries (${error.message})`, "cloud-off");
+      } else {
+        message.retryAt = Date.now() + 60000 * message.attempts;
+        log(`Couldn't reach the provider (${error.message}). Will retry.`, "cloud-off");
+      }
+    } finally {
+      state.agent.lastActiveAt = Date.now();
+      busy = false;
+      commit();
+    }
+  }
+
+  // ---- Autonomous ticks ----
+  async function autonomousTick(status) {
+    const permissions = Lifecycle.permissionsFor(status);
+    if (!permissions.allowLlm) return;
+    if (Date.now() < providerCooldownUntil) return;
+    const budget = Lifecycle.outreachBudget(state.agent.outreachCount);
+    const remaining = budget.remaining;
+    const newEmail = emailNewSinceTick.slice(0, 3);
+    const newEvent = newEmail.length > 0;
+    autonomousMessageBudget = remaining;
+    autonomousTickContext = { newEvent };
+    try {
+      const context = tickContext(status);
+      if (context.outreachDue && status === "AWAKE" && remaining > 0) {
+        state.agent.lastOutreachPromptAt = nowIso();
+        trace({
+          kind: "system",
+          title: "Optional outreach offered",
+          detail: `No message exchange for about ${context.messagingIdleHours}h. ${state.agent.name} may reach out, but does not have to. ${remaining} of ${budget.limit} unprompted messages remain.`,
+        });
+      }
+      const outreachRule = remaining <= 0
+        ? `OUTREACH LIMIT REACHED: You have already sent ${budget.sent} messages in a row without a reply. Do NOT send another chat message in this tick. Do silent background work only. The "message" field and send_message tool are disabled.`
+        : (remaining < budget.limit
+            ? `OUTREACH BUDGET: You have already sent ${budget.sent} unprompted messages without a reply. You may send at most ${remaining} more, and only if a brand-new external event genuinely warrants it.`
+            : "");
+      const backgroundRule = "This is an autonomous background heartbeat tick—NOT a user message. Do your background tasks quietly (room lighting, memory organization, email check) and log them to aLog. Do NOT send a chat message to the user just to report routine room/lighting changes, quiet hours, that everything is tidied, or that nothing is pending. Only message the user if a brand-new external event happened (like a new incoming email) that you haven't already told them about.";
+      const eventRule = newEvent
+        ? `NEW EXTERNAL EVENT THIS TICK: ${newEmail.map((message) => `${message.fromName || message.fromAddr || "someone"}: ${snip(message.subject || "(no subject)", 90)}`).join("; ")}. You may send ONE brief message about this if you have not already told the user.`
+        : "NO NEW EXTERNAL EVENT THIS TICK: do not send a chat message. Log background work to aLog only.";
+      const system = [context.system, backgroundRule].filter(Boolean).join("\n\n");
+      const prompt = [context.user, outreachRule, backgroundRule, eventRule].filter(Boolean).join("\n\n");
+      const loop = await runTaskLoop(status, system, prompt, { requireFinal: false });
+      if (!loop.ok) return;
+      if (loop.text) {
+        const pushed = status === "AWAKE"
+          ? await pushAutonomousMessage(loop.text, { usage: loop.usage, newEvent })
+          : { ok: false, suppressed: true, reason: "not_awake" };
+        if (!pushed.ok && !pushed.suppressed && remaining <= 0) {
+          trace({
+            kind: "system",
+            title: "Outreach paused",
+            detail: "Two unanswered messages were already sent; suppressed another heartbeat message.",
+          });
+        }
+      }
+      if (status === "ASLEEP") state.heartbeat.lastAmbientAt = nowIso();
+    } finally {
+      autonomousMessageBudget = null;
+      autonomousTickContext = null;
+      emailNewSinceTick = [];
+    }
+  }
+
+  function refreshLiveFile(consolidation) {
+    const at = nowIso();
+    state.phoneWorkspace.liveState = Lifecycle.buildLiveStateFile({
+      state: currentState(),
+      now: at,
+      agent: state.agent,
+      room: state.room,
+      memories: state.memories,
+      aLog: state.aLog,
+      unread: unreadNotes(),
+      consolidation: consolidation || { at: state.heartbeat.lastConsolidationAt },
+    });
+    state.phoneWorkspace.liveStateUpdatedAt = at;
+    // The context was tidied: the next model call should receive a fresh primer.
+    invalidateSystemPrompt("live file refreshed");
+  }
+
+  async function deepSleepTick(status) {
+    if (!Lifecycle.shouldConsolidate(state.memories, state.agent.lastConsolidationSignature)) {
+      // Nothing new has entered the memory set since the last clean.
+      return;
+    }
+    const hb = heartbeat();
+    const at = nowIso();
+    const consolidated = Lifecycle.consolidateMemories(state.memories, { now: at, limit: Lifecycle.MEMORY_LIMIT });
+    state.memories = consolidated.memories;
+    state.agent.lastConsolidationAt = at;
+    state.agent.lastConsolidationSignature = Lifecycle.memorySignature(state.memories);
+    hb.lastConsolidationAt = at;
+    refreshLiveFile({ ...consolidated, at });
+    log(`Deep sleep pass: ${consolidated.total} memories kept, ${consolidated.merged} merged, ${consolidated.pruned} pruned`, "archive");
+
+    if (!providerInfo.configured) return;
+    const context = tickContext(status);
+    const deepSleepGuidance = "Work only on memory consolidation and the live file. Do not chat or change the room.";
+    const result = await callModel(
+      `${context.system}\n${toolCallProtocolPrompt()}\n${deepSleepGuidance}`,
+      context.user,
+      { continuation: `${deepSleepGuidance}\n${toolCallProtocolPrompt()}` },
+    );
+    if (result === null) return;
+    const out = parseTurn(result.text, result.toolCalls).out || {};
+    const summary = sanitizeText(out.summary);
+    if (summary) {
+      log(`Consolidated: ${snip(summary, 160)}`, "archive");
+    }
+    const actions = modelActions(out, status);
+    if (summary) actions.unshift({ name: "remember", args: { text: summary.slice(0, 300), importance: 4, tags: ["consolidation"] } });
+    await runToolPass(actions, status, Lifecycle.permissionsFor(status).maxToolCalls);
+    if (!out.liveState) refreshLiveFile({ ...consolidated, at });
+    state.agent.lastConsolidationSignature = Lifecycle.memorySignature(state.memories);
+  }
+
+  // ---- Provider settings sheet ----
+  const PROVIDER_PROTOCOLS = [
+    ["openai", "OpenAI-compatible chat completions"],
+    ["anthropic", "Anthropic Messages"],
+    ["gemini", "Google Gemini generateContent"],
+  ];
+
+  function currentProviderId() {
+    if (providerInfo.provider) return providerInfo.provider;
+    if (!providerInfo.configured) return providerCatalog()[0]?.id || "gemini";
+    if (providerInfo.protocol === "anthropic") return "anthropic";
+    if (providerInfo.protocol === "gemini") return "gemini";
+    return "custom";
+  }
+
+  function providerIsSavedId(id) {
+    return Boolean(providerInfo.configured && providerInfo.provider === id);
+  }
+
+  function keyPlaceholder(preset) {
+    const requiresKey = providerIsSavedId(preset.id)
+      ? providerInfo.requiresKey !== false
+      : preset.requiresKey !== false;
+    if (!requiresKey) return "Not needed for this provider";
+    if (providerIsSavedId(preset.id)) return "Saved on the server. Leave blank to keep it.";
+    return preset.keyHint || "Paste your API key";
+  }
+
+  function syncProviderForm(idSelect) {
+    const form = idSelect.form;
+    if (!form) return;
+    const preset = providerCatalog().find((entry) => entry.id === idSelect.value);
+    if (!preset) return;
+    const isCustom = preset.id === "custom";
+    const base = form.querySelector("[data-provider-base]");
+    const model = form.querySelector("[data-provider-model]");
+    const key = form.querySelector("[data-provider-key]");
+    const note = form.querySelector("[data-provider-note]");
+    const protocolRow = form.querySelector("[data-provider-protocol-row]");
+    const keylessRow = form.querySelector("[data-provider-keyless-row]");
+    const keyless = form.querySelector("[data-provider-keyless]");
+    if (base) base.value = preset.baseUrl || "";
+    if (model) model.value = preset.model || "";
+    if (note) note.textContent = preset.note || "";
+    if (protocolRow) protocolRow.style.display = isCustom ? "" : "none";
+    if (keylessRow) keylessRow.style.display = isCustom ? "" : "none";
+    if (key) {
+      // Never carry a key typed for one provider over to another provider.
+      if (!providerIsSavedId(preset.id)) key.value = "";
+      key.required = preset.requiresKey !== false && !providerIsSavedId(preset.id)
+        && !(isCustom && keyless && keyless.value === "false");
+      key.placeholder = keyPlaceholder(preset);
+    }
+  }
+
+  window.showProvider = function showProvider() {
+    const catalog = providerCatalog();
+    const providerId = currentProviderId();
+    const current = catalog.find((preset) => preset.id === providerId) || catalog[0];
+    const configured = Boolean(providerInfo.configured);
+    const isCustom = providerId === "custom";
+    const savedProtocol = String(providerInfo.protocol || providerInfo.kind || current.protocol || "openai").toLowerCase();
+    const protocol = PROVIDER_PROTOCOLS.some(([value]) => value === savedProtocol) ? savedProtocol : "openai";
+    const options = catalog.map((preset) => `<option value="${escapeHTML(preset.id)}" ${preset.id === providerId ? "selected" : ""}>${escapeHTML(preset.label)}</option>`).join("");
+    const protocols = PROVIDER_PROTOCOLS.map(([value, label]) => `<option value="${value}" ${value === protocol ? "selected" : ""}>${label}</option>`).join("");
+    const savedKeyless = configured && providerInfo.requiresKey === false;
+    const keyRequired = current.requiresKey !== false && !providerIsSavedId(current.id);
+    const content = `<form class="form-stack" id="provider-form">
+      <label class="field-label">Provider<select class="field-select" name="provider" data-provider-id>${options}</select></label>
+      <p class="sheet-subtitle" data-provider-note>${escapeHTML(current.note || "")}</p>
+      <label class="field-label">Base URL<input class="field-input" name="baseUrl" data-provider-base value="${escapeHTML(providerInfo.baseUrl || current.baseUrl || "")}" placeholder="https://api.example.com/v1" required /></label>
+      <label class="field-label">Model<input class="field-input" name="model" data-provider-model value="${escapeHTML(providerInfo.model || current.model || "")}" placeholder="Model id" required /></label>
+      <label class="field-label" data-provider-protocol-row style="${isCustom ? "" : "display:none"}">API format<select class="field-select" name="kind" data-provider-protocol>${protocols}</select></label>
+      <label class="field-label">API key<input class="field-input" name="apiKey" data-provider-key type="password" autocomplete="off" placeholder="${escapeHTML(keyPlaceholder(current))}" ${keyRequired ? "required" : ""} /></label>
+      <label class="field-label" data-provider-keyless-row style="${isCustom ? "" : "display:none"}">Authentication<select class="field-select" name="requiresKey" data-provider-keyless><option value="true" ${savedKeyless ? "" : "selected"}>API key required</option><option value="false" ${savedKeyless ? "selected" : ""}>No API key (local or keyless)</option></select></label>
+      <p class="sheet-subtitle">The key is stored on your ALand server and never sent back to the browser. Messages and heartbeat ticks are forwarded to the URL above.</p>
+      <button class="primary-action" type="submit">${icon("plug")}Save provider</button></form>
+      ${configured ? `<div class="action-row"><button class="secondary-action" data-disconnect-provider>${icon("unplug")}Disconnect</button></div>` : ""}`;
+    showSheet("MODEL CONNECTION", "Provider settings", "Pick a free provider or connect your own endpoint.", content);
+  };
+
+  document.addEventListener("change", (event) => {
+    if (event.target.matches("[data-provider-id]")) {
+      syncProviderForm(event.target);
+      return;
+    }
+    if (event.target.matches("[data-provider-keyless]")) {
+      const form = event.target.form;
+      const key = form && form.querySelector("[data-provider-key]");
+      if (key) key.required = event.target.value !== "false" && !providerIsSavedId("custom");
+    }
+  });
+
+  document.addEventListener("submit", async (event) => {
+    if (event.target.id !== "provider-form") return;
+    event.preventDefault();
+    const values = Object.fromEntries(new FormData(event.target));
+    if (values.provider === "custom") {
+      values.requiresKey = values.requiresKey !== "false";
+    } else {
+      delete values.kind;
+      delete values.requiresKey;
+    }
+    try {
+      const res = await fetch("/api/provider", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(values),
+      });
+      if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || `server returned ${res.status}`);
+      await refreshProvider();
+      trace({ kind: "system", title: "Provider connected", detail: `${providerInfo.label || providerInfo.provider || "Provider"} · ${providerInfo.model || ""}`.trim() });
+      showMe();
+      showToast("Provider saved");
+      request(0);
+    } catch (error) {
+      trace({ kind: "error", title: "Provider save failed", detail: String((error && error.message) || error) });
+      showToast(`Couldn't save: ${error.message}`);
+    }
+  });
+
+  document.addEventListener("click", async (event) => {
+    const target = event.target.closest("[data-disconnect-provider]");
+    if (!target) return;
+    await fetch("/api/provider", { method: "DELETE" }).catch(() => {});
+    await refreshProvider();
+    trace({ kind: "system", title: "Provider disconnected", detail: "Model calls are paused until a provider is connected again." });
+    showMe();
+    showToast("Provider disconnected");
+    scheduleNext();
+  });
+
+  // ---- Scheduler ----
+  function scheduleNext(delay) {
+    clearTimeout(timer);
+    const hb = heartbeat();
+    const status = currentState();
+    const wait = Number.isFinite(delay) && delay >= 0
+      ? Math.round(delay)
+      : Lifecycle.cadenceMs(status, hb.intervalsSec);
+    hb.nextTickAt = new Date(Date.now() + wait).toISOString();
+    saveState();
+    trace({
+      kind: "heartbeat",
+      title: `Next heartbeat in ${Math.max(1, Math.round(wait / 1000))}s`,
+      detail: `Scheduled for ${new Date(hb.nextTickAt).toLocaleTimeString()} while ${status}.`,
+      meta: { nextTickAt: hb.nextTickAt, intervalSec: Math.round(wait / 1000) },
+    });
+    timer = setTimeout(() => { timer = null; tick(); }, wait);
+  }
+
+  function request(delay = 0) {
+    clearTimeout(timer);
+    const wait = Math.max(0, Number(delay) || 0);
+    timer = setTimeout(() => { timer = null; tick(); }, wait);
+  }
+
+  async function tick() {
+    clearTimeout(timer);
+    timer = null;
+    const hb = heartbeat();
+    const status = currentState();
+    if (state.agent.status !== status) state.agent.status = status;
+    noteLifecycleState(status);
+    if (status !== "AWAKE" && followupQueuedReason) {
+      followupQueuedReason = "";
+      trace({ kind: "followup", title: "Follow-up dropped", detail: `The agent is ${status}.` });
+    }
+    hb.lastTickAt = nowIso();
+    hb.lastTickState = status;
+    hb.tickCount += 1;
+    trace({
+      kind: "heartbeat",
+      title: `Heartbeat #${hb.tickCount} · ${status}`,
+      detail: `Tick started${busy ? " while finishing the previous tick" : ""}.`,
+      meta: { intervalSec: Lifecycle.cadenceMs(status, hb.intervalsSec) / 1000 },
+    });
+
+    if (busy) {
+      hb.skippedTicks += 1;
+      scheduleNext(5000);
+      return;
+    }
+    if (hb.paused) {
+      hb.skippedTicks += 1;
+      saveState();
+      scheduleNext();
+      return;
+    }
+    if (status === "AWAKE") {
+      // The agent checks its own mailbox before deciding what to do next.
+      try { await pollAgentEmail(); } catch { /* a mail hiccup must not stop the heartbeat */ }
+    }
+    if (!providerInfo.configured) {
+      hb.skippedTicks += 1;
+      if (status === "DEEP_SLEEP") {
+        busy = true;
+        try {
+          await deepSleepTick(status);
+        } catch (error) {
+          hb.lastError = String((error && error.message) || error).slice(0, 240);
+          log(`Deep sleep maintenance stumbled (${(error && error.message) || error})`, "cloud-off");
+        } finally {
+          busy = false;
+          commit();
+          scheduleNext();
+        }
+        return;
+      }
+      saveState();
+      scheduleNext();
+      return;
+    }
+
+    busy = true;
+    try {
+      if (status === "AWAKE") {
+        const next = pendingMessage();
+        if (next) {
+          cancelFollowup("a new user message arrived");
+          followupDepth = 0;
+          await handleChatMessage(next);
+        } else if (followupQueuedReason) {
+          const reason = followupQueuedReason;
+          followupQueuedReason = "";
+          await followupTick(status, reason);
+        } else {
+          await autonomousTick(status);
+        }
+      } else if (status === "ASLEEP") {
+        await autonomousTick(status);
+      } else {
+        await deepSleepTick(status);
+      }
+      hb.lastError = "";
+    } catch (error) {
+      hb.lastError = String((error && error.message) || error).slice(0, 240);
+      log(`Heartbeat skipped a beat (${(error && error.message) || error})`, "cloud-off");
+    } finally {
+      busy = false;
+      commit();
+      scheduleNext();
+    }
+  }
+
+  window.ALandHeartbeat = {
+    tick: () => request(0),
+    request,
+    scheduleNext,
+    cancelFollowup: (reason) => cancelFollowup(reason || "cancelled"),
+    parseAgentTurnOutput: (rawContent, nativeToolCalls) => parseTurn(rawContent, nativeToolCalls),
+    sanitizeUserFacingText: (text) => sanitizeText(text),
+    messageRevealDelay: (text) => messageRevealDelay(text),
+    messageRevealAt: (text) => messageRevealAt(text),
+    invalidateSystemPrompt: (reason) => {
+      invalidateSystemPrompt(reason || "conversation context changed");
+      saveState();
+    },
+    systemPromptState() {
+      const status = currentState();
+      return {
+        needed: systemPromptNeeded(status),
+        sentAt: state.agent.systemPromptSentAt || null,
+        signature: state.agent.systemPromptSignature || "",
+      };
+    },
+    providerLabel: () => providerInfo.label || providerInfo.provider || "your provider",
+    status() {
+      const hb = heartbeat();
+      return {
+        state: currentState(),
+        paused: hb.paused,
+        busy,
+        intervalMs: Lifecycle.cadenceMs(currentState(), hb.intervalsSec),
+        tickCount: hb.tickCount,
+        skippedTicks: hb.skippedTicks,
+        lastTickAt: hb.lastTickAt,
+        nextTickAt: hb.nextTickAt,
+        lastError: hb.lastError,
+        followupDepth,
+        followupPending: Boolean(followupTimer),
+        followupQueued: followupQueuedReason,
+      };
+    },
+    reset() {
+      clearTimeout(timer);
+      cancelFollowup("heartbeat reset");
+      state.heartbeat = Lifecycle.normalizeHeartbeat();
+      saveState();
+      scheduleNext();
+    },
+  };
+
+  // Response normalizer alias: lets tests and diagnostics normalize a turn
+  // without reaching into the heartbeat internals.
+  window.parseAgentTurnOutput = (rawContent, nativeToolCalls) => parseTurn(rawContent, nativeToolCalls);
+
+  // ---- Manual and event triggers ----
+  window.addEventListener("aland:chat", (event) => {
+    if (event?.detail?.message) cancelFollowup("a new user message arrived");
+    request(0);
+  });
+  window.addEventListener("aland:followup-cancel", (event) => {
+    cancelFollowup(event?.detail?.reason || "cancelled");
+  });
+  window.addEventListener("aland:conversation-cleared", (event) => {
+    invalidateSystemPrompt(event?.detail?.reason || "conversation cleared");
+    saveState();
+  });
+  window.addEventListener("aland:state-change", (event) => {
+    noteLifecycleState(event?.detail?.state || state.agent.status);
+    request(0);
+  });
+  window.addEventListener("aland:heartbeat-control", () => request(0));
+  window.addEventListener("aland:email-config", () => {
+    emailPollAt = 0;
+    emailSeenIds.clear();
+    emailUnread = [];
+    emailNewSinceTick = [];
+    emailError = "";
+    clearReminderTopics(["reminder:email_auth_error", "reminder:email_not_configured"]);
+    invalidateSystemPrompt("email configuration changed");
+    request(0);
+  });
+  window.addEventListener("aland:heartbeat-reset", () => {
+    clearTimeout(timer);
+    cancelFollowup("reset to zero state");
+    state.heartbeat = Lifecycle.normalizeHeartbeat();
+    saveState();
+    scheduleNext();
+  });
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) return;
+    const hb = state.heartbeat;
+    const next = hb && hb.nextTickAt ? Date.parse(hb.nextTickAt) : 0;
+    if (!next || next <= Date.now()) request(0);
+    else scheduleNext(Math.max(500, next - Date.now()));
+  });
+
+  refreshProvider().then(() => scheduleNext());
+})();
+

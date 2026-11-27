@@ -1,0 +1,730 @@
+// ALand full-screen agent chat.
+// Loaded after app.js; uses its globals (state, saveState, render, icon, ...).
+(() => {
+  const screen = document.querySelector("#chat-screen");
+  if (!screen) return;
+  const el = {
+    screen,
+    back: document.querySelector("#chat-back"),
+    name: document.querySelector("#chat-name"),
+    subtitle: document.querySelector("#chat-subtitle"),
+    banner: document.querySelector("#chat-banner"),
+    bannerTitle: document.querySelector("#chat-banner-title"),
+    bannerText: document.querySelector("#chat-banner-text"),
+    wake: document.querySelector("#chat-wake"),
+    stream: document.querySelector("#chat-stream"),
+    latest: document.querySelector("#chat-latest"),
+    form: document.querySelector("#chat-form"),
+    input: document.querySelector("#chat-input"),
+    attach: document.querySelector("#chat-attach"),
+    mic: document.querySelector("#chat-mic"),
+    send: document.querySelector("#chat-send"),
+    draftRow: document.querySelector("#chat-draft-row"),
+    popover: document.querySelector("#chat-popover"),
+    file: document.querySelector("#chat-file"),
+    listening: document.querySelector("#chat-listening"),
+    hint: document.querySelector("#chat-hint"),
+    tokenCount: document.querySelector("#chat-token-count"),
+    call: document.querySelector("#chat-call"),
+    menu: document.querySelector("#chat-menu"),
+  };
+  const VIBES = ["Cozy", "Quiet", "Hopeful", "Tired", "Playful", "Curious"];
+  const reduceMotion = Boolean(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+  const homeSections = [".topbar", "#room-area", "#dashboard", ".interaction-dock"];
+
+  let chatOpen = false;
+  let chatDraft = "";
+  let chatAttachment = null;
+  let chatPopoverPane = "menu";
+  let chatSignature = "";
+  let chatRenderedIds = new Set();
+  let recognition = null;
+
+  // Last line of defense: no raw JSON reply wrappers or action payloads may
+  // ever be rendered as chat text or as the header subtitle.
+  function safeText(text) {
+    if (typeof text !== "string" || !text.trim()) return "";
+    const guard = window.ALandTextGuard;
+    return guard?.sanitizeUserFacingText ? guard.sanitizeUserFacingText(text) : text.trim();
+  }
+
+  function isRevealed(message, now = Date.now()) {
+    if (!message || !message.revealAt) return true;
+    const at = Date.parse(message.revealAt);
+    return !Number.isFinite(at) || at <= now;
+  }
+
+  function visibleMessages(now = Date.now()) {
+    return state.messages.filter((message) => isRevealed(message, now));
+  }
+
+  function pendingTyping(now = Date.now()) {
+    return state.messages.some((message) => message.role === "agent" && !isRevealed(message, now));
+  }
+
+  function statusMeta() {
+    const agentName = state.agent.name;
+    const status = state.agent.status;
+    const thought = safeText(state.aLog.at(-1)?.summary);
+    const map = {
+      ASLEEP: { subtitle: "Resting quietly…", title: `${agentName} is asleep.`, text: "Wake them to chat.", resting: true, wake: true },
+      DEEP_SLEEP: { subtitle: "Deep in sleep, sorting memories…", title: `${agentName} is in deep sleep.`, text: "Wake them to chat.", resting: true, wake: true },
+      AWAKE: { subtitle: thought || "Awake and listening…", title: `${agentName} is awake.`, text: "Say hello — replies land here.", resting: false, wake: false },
+    };
+    return map[status] || map.ASLEEP;
+  }
+
+  function setHomeInert(value) {
+    for (const selector of homeSections) {
+      const section = document.querySelector(selector);
+      if (section) section.toggleAttribute("inert", value);
+    }
+  }
+
+  function formatTime(iso) {
+    const date = new Date(iso);
+    if (Number.isNaN(date.getTime())) return "";
+    const sameDay = date.toDateString() === new Date().toDateString();
+    return new Intl.DateTimeFormat(undefined, sameDay
+      ? { hour: "numeric", minute: "2-digit" }
+      : { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }).format(date);
+  }
+
+  function safeImageUrl(url) {
+    return typeof url === "string" && /^data:image\/(png|jpe?g|webp|gif);base64,/i.test(url) ? url : "";
+  }
+
+  function attachmentMarkup(attachment) {
+    if (!attachment) return "";
+    if (attachment.type === "image") {
+      const url = safeImageUrl(attachment.url);
+      if (!url) return "";
+      const caption = attachment.caption || "Image";
+      return `<span class="chat-attachment"><img src="${escapeHTML(url)}" alt="${escapeHTML(caption)}" loading="lazy" /><span><strong>${escapeHTML(caption)}</strong><small>Photo</small></span></span>`;
+    }
+    if (attachment.type === "card" && attachment.label) {
+      return `<span class="chat-chip">${icon("tag")}<span>${escapeHTML(attachment.label)}</span></span>`;
+    }
+    return "";
+  }
+
+  function quoteMarkup(quote) {
+    if (!quote || !quote.text) return "";
+    return `<blockquote class="chat-quote">${escapeHTML(quote.text)}</blockquote>`;
+  }
+
+  function tickMarkup(message) {
+    if (message.role !== "user") return "";
+    const name = state.agent.name;
+    const states = {
+      QUEUED: ["○", "Queued for the next heartbeat"],
+      SENT: ["✓", "Sent"],
+      READ: ["✓✓", `Read by ${name}`],
+      REPLIED: ["✓✓", "Replied"],
+    };
+    const [glyph, label] = states[message.status] || states.SENT;
+    return `<span class="chat-tick" data-state="${escapeHTML(message.status)}" title="${escapeHTML(label)}" aria-label="${escapeHTML(label)}">${glyph}</span>`;
+  }
+
+  function messageMarkup(message, fresh) {
+    const safeFresh = fresh ? ' data-fresh="true"' : "";
+    const agentText = message.role === "agent" || message.role === "system" ? safeText(message.text) : "";
+    if (message.role === "system") {
+      return `<div class="chat-msg system"${safeFresh}><div class="chat-bubble">${escapeHTML(agentText)}</div></div>`;
+    }
+    const isAgent = message.role === "agent";
+    const time = formatTime(message.createdAt);
+    const meta = isAgent
+      ? `<div class="chat-meta"><span>${escapeHTML(state.agent.name)}</span><span>·</span><time datetime="${escapeHTML(message.createdAt)}">${escapeHTML(time)}</time>${message.tokens ? `<span>·</span><span>${message.tokens} tok</span>` : ""}</div>`
+      : `<div class="chat-meta"><time datetime="${escapeHTML(message.createdAt)}">${escapeHTML(time)}</time>${tickMarkup(message)}</div>`;
+    const body = isAgent ? agentText : (typeof message.text === "string" ? message.text : "");
+    const text = body ? `<span class="chat-text">${escapeHTML(body)}</span>` : "";
+    return `<article class="chat-msg ${isAgent ? "agent" : "user"}"${safeFresh}>
+      <div class="chat-bubble">${quoteMarkup(message.quote)}${text}${attachmentMarkup(message.attachment)}</div>
+      ${meta}
+    </article>`;
+  }
+
+  function emptyMarkup() {
+    return `<div class="chat-empty"><span class="chat-empty-orbit">${icon("message-circle")}</span><strong>No messages yet.</strong><p>Wake your agent or type below to start.</p></div>`;
+  }
+
+  function typingMarkup() {
+    return `<div class="chat-msg agent chat-typing" data-fresh="true"><div class="chat-bubble chat-typing-bubble" role="status" aria-label="${escapeHTML(state.agent.name)} is typing"><span></span><span></span><span></span></div></div>`;
+  }
+
+  function renderHeader() {
+    const meta = statusMeta();
+    const agentName = state.agent.name;
+    el.name.textContent = agentName;
+    el.subtitle.textContent = meta.subtitle;
+    el.banner.dataset.state = state.agent.status;
+    el.bannerTitle.textContent = meta.title;
+    el.bannerText.textContent = meta.text;
+    el.wake.hidden = !meta.wake;
+    el.input.placeholder = `Say something to ${agentName}...`;
+    el.hint.textContent = meta.resting ? "Messages wait for a heartbeat while they rest." : meta.wake ? "Wake them to start a conversation." : "Enter to send. Shift+Enter for a new line.";
+    el.call.setAttribute("aria-label", `Call ${agentName}`);
+    el.menu.setAttribute("aria-label", `Chat options for ${agentName}`);
+  }
+
+
+  function updateLatest() {
+    const distance = el.stream.scrollHeight - el.stream.scrollTop - el.stream.clientHeight;
+    el.latest.hidden = !(visibleMessages().length > 0 && distance > 90);
+  }
+
+  function scrollToBottom(smooth = false) {
+    if (smooth && typeof el.stream.scrollTo === "function") {
+      el.stream.scrollTo({ top: el.stream.scrollHeight, behavior: "smooth" });
+    } else {
+      el.stream.scrollTop = el.stream.scrollHeight;
+    }
+    updateLatest();
+  }
+
+  function scrollToBottomSoon(smooth = false) {
+    if (!chatOpen) return;
+    window.requestAnimationFrame(() => scrollToBottom(smooth));
+    window.setTimeout(() => scrollToBottom(smooth), 140);
+    window.setTimeout(() => scrollToBottom(smooth), 320);
+  }
+
+  function syncChatKeyboard() {
+    if (!chatOpen) return 0;
+    const viewport = window.visualViewport;
+    if (!viewport) {
+      screen.style.setProperty("--chat-keyboard", "0px");
+      return 0;
+    }
+    const layoutHeight = window.innerHeight || document.documentElement.clientHeight || 0;
+    const visibleBottom = viewport.offsetTop + viewport.height;
+    const rawOverlap = Math.max(0, Math.round(layoutHeight - visibleBottom));
+    // Ignore small browser-chrome differences; only lift the composer for a real keyboard.
+    const overlap = rawOverlap > 120 ? rawOverlap : 0;
+    screen.style.setProperty("--chat-keyboard", `${overlap}px`);
+    return overlap;
+  }
+
+  function renderStream({ force = false, scrollToEnd = false } = {}) {
+    const visible = visibleMessages();
+    const typing = pendingTyping();
+    const signature = `${visible.map((message) => `${message.id}:${message.status}`).join("|")}${typing ? "|typing" : ""}`;
+    if (signature === chatSignature && !force) {
+      updateLatest();
+      return;
+    }
+    const atBottom = el.stream.scrollHeight - el.stream.scrollTop - el.stream.clientHeight < 80;
+    const previousScroll = el.stream.scrollTop;
+    el.stream.innerHTML = visible.length || typing
+      ? `${visible.map((message) => messageMarkup(message, !chatRenderedIds.has(message.id))).join("")}${typing ? typingMarkup() : ""}`
+      : emptyMarkup();
+    chatRenderedIds = new Set(visible.map((message) => message.id));
+    chatSignature = signature;
+    refreshIcons();
+    if (scrollToEnd || atBottom) scrollToBottom();
+    else el.stream.scrollTop = previousScroll;
+    updateLatest();
+  }
+
+  function autoResize() {
+    el.input.style.height = "auto";
+    el.input.style.height = `${Math.max(36, Math.min(el.input.scrollHeight || 36, 108))}px`;
+  }
+
+  function syncComposer() {
+    if (el.input.value !== chatDraft) el.input.value = chatDraft;
+    el.form.classList.toggle("has-text", Boolean(chatDraft.trim() || chatAttachment));
+    autoResize();
+    if (el.tokenCount) {
+      const billing = state.billing || {};
+      const tokens = Math.max(0, Math.round(Number(billing.totalTokens) || 0));
+      const format = window.ALandBilling?.formatAL || ((value) => String(value));
+      el.tokenCount.textContent = tokens
+        ? `${tokens} provider tokens · ${format(billing.totalSpent || 0)} AL`
+        : "";
+    }
+  }
+
+  function renderDraft() {
+    if (!chatAttachment) {
+      el.draftRow.innerHTML = "";
+      el.draftRow.hidden = true;
+      syncComposer();
+      return;
+    }
+    const preview = chatAttachment.type === "image" && safeImageUrl(chatAttachment.url)
+      ? `<img src="${escapeHTML(chatAttachment.url)}" alt="" />`
+      : icon("tag");
+    const label = chatAttachment.type === "image" ? (chatAttachment.caption || "Photo attached") : chatAttachment.label;
+    el.draftRow.innerHTML = `<span class="chat-draft">${preview}<span>${escapeHTML(label)}</span><button type="button" data-chat-draft-clear aria-label="Remove attachment">${icon("x")}</button></span>`;
+    el.draftRow.hidden = false;
+    refreshIcons();
+    syncComposer();
+  }
+
+  function renderChat({ scrollToEnd = false, force = false } = {}) {
+    renderHeader();
+    renderStream({ force, scrollToEnd });
+    renderDraft();
+    syncComposer();
+  }
+
+  function open(options = {}) {
+    const { attach = false, draft = "" } = options;
+    if (chatOpen) {
+      if (draft) {
+        chatDraft = draft;
+        syncComposer();
+      }
+      if (attach) openPopover("menu");
+      el.input.focus({ preventScroll: true });
+      return;
+    }
+    const homeInput = document.querySelector("#message-input");
+    const carry = String(draft || (homeInput && homeInput.value) || (typeof visitDraft !== "undefined" ? visitDraft : "") || "");
+    if (carry.trim()) chatDraft = carry;
+    if (homeInput) homeInput.value = "";
+    if (typeof visitDraft !== "undefined") visitDraft = "";
+    if (typeof syncDockDraft === "function") syncDockDraft();
+    chatOpen = true;
+    chatSignature = "";
+    chatRenderedIds = new Set();
+    markAgentMessagesRead();
+    screen.classList.add("is-open");
+    screen.removeAttribute("inert");
+    screen.setAttribute("aria-hidden", "false");
+    setHomeInert(true);
+    window.dispatchEvent(new CustomEvent("aland:chat-visibility", { detail: { open: true } }));
+    renderChat({ scrollToEnd: true, force: true });
+    el.latest.hidden = true;
+    refreshIcons();
+    syncChatKeyboard();
+    scrollToBottomSoon();
+    const delay = reduceMotion ? 0 : 260;
+    window.setTimeout(() => {
+      if (!chatOpen) return;
+      el.input.focus({ preventScroll: true });
+      el.input.setSelectionRange(el.input.value.length, el.input.value.length);
+      syncChatKeyboard();
+      scrollToBottomSoon();
+    }, delay);
+    if (attach) window.setTimeout(() => { if (chatOpen) openPopover("menu"); }, reduceMotion ? 0 : 320);
+  }
+
+  function close() {
+    if (!chatOpen) return;
+    chatOpen = false;
+    stopDictation();
+    closePopover();
+    screen.classList.remove("is-open");
+    screen.setAttribute("aria-hidden", "true");
+    screen.setAttribute("inert", "");
+    setHomeInert(false);
+    window.dispatchEvent(new CustomEvent("aland:chat-visibility", { detail: { open: false } }));
+    el.input.blur();
+    el.latest.hidden = true;
+    screen.style.setProperty("--chat-keyboard", "0px");
+    if (document.activeElement && typeof document.activeElement.blur === "function") document.activeElement.blur();
+  }
+
+  function send(text, attachment = chatAttachment) {
+    const clean = String(text !== undefined ? text : el.input.value || "").trim();
+    const att = attachment || null;
+    if (!clean && !att) {
+      el.input.focus({ preventScroll: true });
+      return false;
+    }
+    if (!chatOpen) open();
+    const roomState = state.agent.status;
+    const queued = roomState !== "AWAKE";
+    const message = normalizeChatMessage({
+      id: chatMessageId(),
+      role: "user",
+      text: clean,
+      createdAt: new Date().toISOString(),
+      status: queued ? "QUEUED" : "SENT",
+      roomStateAtSend: roomState,
+      ...(att ? { attachment: att } : {}),
+    }, state.messages.length);
+    if (!message) return false;
+    state.messages.push(message);
+    chatDraft = "";
+    chatAttachment = null;
+    el.input.value = "";
+    closePopover();
+    saveState();
+    render();
+    scrollToBottomSoon();
+    if (!window.providerConnected?.()) showToast("Saved. Connect a model in Me for replies.");
+    window.dispatchEvent(new CustomEvent("aland:chat", { detail: { message } }));
+    el.input.focus({ preventScroll: true });
+    return true;
+  }
+
+  function wake() {
+    if (state.agent.status === "AWAKE") return;
+    window.ALandHost.setAgentStatus("AWAKE");
+    saveState();
+    render();
+    window.ALandHost.requestHeartbeat(0);
+    window.dispatchEvent(new CustomEvent("aland:chat"));
+    showToast(`${state.agent.name} is awake`);
+  }
+
+
+  function popoverMarkup() {
+    if (chatPopoverPane === "vibes") {
+      return `<div class="chat-popover-label">Pick a vibe</div><div class="chat-mood-grid">${VIBES.map((vibe) => `<button class="chat-mood" type="button" data-chat-mood="${vibe}">${vibe}</button>`).join("")}</div>`;
+    }
+    return `<button class="chat-popover-row" type="button" data-chat-action="photo">${icon("image")}<span><strong>Attach a photo</strong><small>A small image for your ALander</small></span></button>
+      <button class="chat-popover-row" type="button" data-chat-action="vibe">${icon("sparkles")}<span><strong>Send a quick vibe</strong><small>A mood tag with your message</small></span></button>
+      <button class="chat-popover-row" type="button" data-chat-action="room">${icon("home")}<span><strong>Ask about the room</strong><small>Start a note about their space</small></span></button>`;
+  }
+
+  function openPopover(pane = "menu") {
+    chatPopoverPane = pane;
+    el.popover.innerHTML = popoverMarkup();
+    el.popover.hidden = false;
+    el.attach.setAttribute("aria-expanded", "true");
+    refreshIcons();
+  }
+
+  function closePopover() {
+    el.popover.hidden = true;
+    el.attach.setAttribute("aria-expanded", "false");
+  }
+
+  function handleAction(action) {
+    if (action === "photo") {
+      closePopover();
+      el.file.click();
+      return;
+    }
+    if (action === "vibe") {
+      openPopover("vibes");
+      return;
+    }
+    if (action === "room") {
+      closePopover();
+      chatDraft = "How is your room feeling right now?";
+      syncComposer();
+      el.input.focus({ preventScroll: true });
+    }
+  }
+
+  function readPhoto(file) {
+    if (!file || !String(file.type).startsWith("image/")) {
+      showToast("That file isn't an image.");
+      return;
+    }
+    const reader = new FileReader();
+    reader.onerror = () => showToast("Couldn't read that image.");
+    reader.onload = () => {
+      const image = new Image();
+      image.onerror = () => showToast("Couldn't read that image.");
+      image.onload = () => {
+        const max = 640;
+        const scale = Math.min(1, max / Math.max(image.width, image.height));
+        const canvas = document.createElement("canvas");
+        canvas.width = Math.max(1, Math.round(image.width * scale));
+        canvas.height = Math.max(1, Math.round(image.height * scale));
+        const context = canvas.getContext("2d");
+        if (!context) {
+          showToast("Couldn't read that image.");
+          return;
+        }
+        context.drawImage(image, 0, 0, canvas.width, canvas.height);
+        const attachment = normalizeChatAttachment({ type: "image", url: canvas.toDataURL("image/jpeg", 0.82), caption: file.name });
+        if (!attachment) {
+          showToast("That image is too large to keep.");
+          return;
+        }
+        chatAttachment = attachment;
+        renderDraft();
+        el.input.focus({ preventScroll: true });
+      };
+      image.src = reader.result;
+    };
+    reader.readAsDataURL(file);
+  }
+
+
+  function setListening(value) {
+    el.mic.classList.toggle("listening", value);
+    el.mic.setAttribute("aria-pressed", String(value));
+    el.mic.setAttribute("aria-label", value ? "Stop dictating" : "Dictate a message");
+    el.listening.hidden = !value;
+  }
+
+  function stopDictation() {
+    if (!recognition) return;
+    const active = recognition;
+    recognition = null;
+    try { active.stop(); } catch { /* already stopped */ }
+    setListening(false);
+  }
+
+  function toggleDictation() {
+    if (recognition) {
+      stopDictation();
+      return;
+    }
+    const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!Recognition) {
+      showToast("Voice dictation isn't available here. Type instead.");
+      return;
+    }
+    const base = chatDraft ? chatDraft.replace(/\s+$/, " ") : "";
+    let finalText = "";
+    const instance = new Recognition();
+    recognition = instance;
+    instance.lang = navigator.language || "en-US";
+    instance.interimResults = true;
+    instance.continuous = false;
+    instance.onresult = (event) => {
+      let interim = "";
+      for (let index = event.resultIndex; index < event.results.length; index += 1) {
+        const result = event.results[index];
+        if (result.isFinal) finalText += result[0].transcript;
+        else interim += result[0].transcript;
+      }
+      chatDraft = `${base}${finalText}${interim}`.slice(0, 2000);
+      syncComposer();
+    };
+    instance.onerror = (event) => {
+      showToast(event.error === "not-allowed" ? "Microphone permission was not granted." : "Dictation stopped unexpectedly.");
+    };
+    instance.onend = () => {
+      if (recognition === instance) {
+        recognition = null;
+        setListening(false);
+      }
+    };
+    try {
+      instance.start();
+      setListening(true);
+    } catch {
+      recognition = null;
+      setListening(false);
+      showToast("Couldn't start dictation in this browser.");
+    }
+  }
+
+  function syncMicSupport() {
+    const supported = Boolean(window.SpeechRecognition || window.webkitSpeechRecognition);
+    el.mic.classList.toggle("unavailable", !supported);
+    el.mic.setAttribute("aria-disabled", String(!supported));
+    el.mic.title = supported ? "Dictate a message" : "Voice dictation isn't available in this browser";
+  }
+
+
+  function showChatMenu() {
+    stopDictation();
+    closePopover();
+    const provider = window.providerConnected?.() ? "Connected" : "Not connected";
+    const visibleCount = visibleMessages().length;
+    const content = `<div class="setting-row" style="border-top:0"><span class="setting-label"><strong>${visibleCount} ${visibleCount === 1 ? "message" : "messages"}</strong><small>Model provider: ${escapeHTML(provider)}</small></span>${icon("messages-square")}</div>
+      <div class="action-row"><button class="secondary-action" data-chat-menu-action="provider">${icon("settings-2")}Provider settings</button></div>
+      <div class="action-row"><button class="secondary-action" data-chat-menu-action="clear">${icon("eraser")}Clear conversation</button></div>
+      <div class="action-row"><button class="secondary-action danger-action" data-chat-menu-action="reset">${icon("rotate-ccw")}Reset to zero state</button></div>
+      <p class="sheet-subtitle">Clearing removes the conversation. Reset returns messages, stats, logs, memories, the wallet, and the room to their first-launch state.</p>`;
+    showSheet("CHAT & DATA", "Conversation options", "Only the two of you here.", content);
+  }
+
+  function showChatConfirm(kind) {
+    const reset = kind === "reset";
+    showSheet(
+      reset ? "RESET ALAND" : "CLEAR CHAT",
+      reset ? "Reset to zero state?" : "Clear every message?",
+      reset ? "This removes messages, stats, logs, memories, the wallet balance, and returns the room to its starter chair and lamp. This cannot be undone." : "This removes the conversation only. Stats and room decor stay.",
+      `<div class="action-row"><button class="secondary-action" data-close>${reset ? "Keep everything" : "Keep messages"}</button><button class="primary-action ${reset ? "danger-action-solid" : ""}" data-chat-confirm="${reset ? "reset" : "clear"}">${reset ? "Reset everything" : "Clear conversation"}</button></div>`,
+    );
+  }
+
+  function showProviderSafe() {
+    if (typeof window.showProvider === "function") window.showProvider();
+    else showToast("Provider settings are unavailable.");
+  }
+
+  function markAgentMessagesRead() {
+    if (!chatOpen) return false;
+    let changed = false;
+    for (const message of state.messages) {
+      if (message.role === "agent" && message.unread && isRevealed(message)) {
+        delete message.unread;
+        changed = true;
+      }
+    }
+    if (changed) {
+      saveState();
+      window.ALandHost?.refreshUnread?.();
+    }
+    return changed;
+  }
+
+  function refresh() {
+    if (!chatOpen) return;
+    markAgentMessagesRead();
+    renderChat();
+  }
+
+  el.back.addEventListener("click", close);
+  el.call.addEventListener("click", () => { stopDictation(); showCall(); });
+  el.menu.addEventListener("click", showChatMenu);
+  el.wake.addEventListener("click", wake);
+  el.latest.addEventListener("click", () => scrollToBottom(true));
+  el.attach.addEventListener("click", () => {
+    if (el.popover.hidden) openPopover("menu");
+    else closePopover();
+  });
+  el.mic.addEventListener("click", toggleDictation);
+
+  el.form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    if (send()) {
+      closePopover();
+      scrollToBottom();
+    }
+  });
+
+  el.input.addEventListener("input", () => {
+    chatDraft = el.input.value;
+    syncComposer();
+  });
+
+  el.input.addEventListener("focus", () => {
+    window.setTimeout(() => {
+      if (!chatOpen) return;
+      syncChatKeyboard();
+      scrollToBottomSoon();
+    }, 280);
+  });
+
+  el.input.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" && !event.shiftKey) {
+      event.preventDefault();
+      el.form.requestSubmit();
+    }
+  });
+
+  el.file.addEventListener("change", (event) => {
+    const file = event.target.files?.[0];
+    if (file) readPhoto(file);
+    event.target.value = "";
+  });
+
+  el.stream.addEventListener("scroll", updateLatest, { passive: true });
+
+  const onViewportChange = () => {
+    if (!chatOpen) return;
+    const overlap = syncChatKeyboard();
+    if (overlap > 0) scrollToBottomSoon();
+  };
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener("resize", onViewportChange);
+    window.visualViewport.addEventListener("scroll", onViewportChange);
+  }
+  window.addEventListener("resize", () => {
+    if (!chatOpen) return;
+    syncChatKeyboard();
+    scrollToBottomSoon();
+  });
+
+  window.addEventListener("aland:open-chat", () => open());
+
+
+  document.addEventListener("click", (event) => {
+    const action = event.target.closest("[data-chat-action]");
+    if (action) {
+      handleAction(action.dataset.chatAction);
+      return;
+    }
+    const mood = event.target.closest("[data-chat-mood]");
+    if (mood) {
+      chatAttachment = { type: "card", label: `Vibe · ${mood.dataset.chatMood}` };
+      closePopover();
+      renderDraft();
+      el.input.focus({ preventScroll: true });
+      return;
+    }
+    const clearDraft = event.target.closest("[data-chat-draft-clear]");
+    if (clearDraft) {
+      chatAttachment = null;
+      renderDraft();
+      return;
+    }
+    const menuAction = event.target.closest("[data-chat-menu-action]");
+    if (menuAction) {
+      const actionName = menuAction.dataset.chatMenuAction;
+      if (actionName === "provider") { showProviderSafe(); return; }
+      if (actionName === "clear" || actionName === "reset") { showChatConfirm(actionName); return; }
+      if (actionName === "clear-confirm") {
+        window.ALandHost.clearConversation();
+        chatDraft = "";
+        chatAttachment = null;
+        closeSheet();
+        renderChat({ force: true });
+        showToast("Conversation cleared");
+        return;
+      }
+      if (actionName === "reset-confirm") {
+        window.ALandHost.resetZeroState();
+        chatDraft = "";
+        chatAttachment = null;
+        closeSheet();
+        chatSignature = "";
+        chatRenderedIds = new Set();
+        renderChat({ force: true, scrollToEnd: true });
+        showToast("Back to zero");
+        return;
+      }
+    }
+    const confirm = event.target.closest("[data-chat-confirm]");
+    if (confirm) {
+      if (confirm.dataset.chatConfirm === "reset") {
+        window.ALandHost.resetZeroState();
+        chatDraft = "";
+        chatAttachment = null;
+        closeSheet();
+        chatSignature = "";
+        chatRenderedIds = new Set();
+        renderChat({ force: true, scrollToEnd: true });
+        showToast("Back to zero");
+      } else {
+        window.ALandHost.clearConversation();
+        chatDraft = "";
+        chatAttachment = null;
+        closeSheet();
+        renderChat({ force: true });
+        showToast("Conversation cleared");
+      }
+      return;
+    }
+    if (!event.target.closest("#chat-popover") && !event.target.closest("#chat-attach")) closePopover();
+  });
+
+  document.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape") return;
+    if (document.querySelector("[data-overlay]")) return;
+    if (!el.popover.hidden) {
+      closePopover();
+      return;
+    }
+    if (chatOpen) close();
+  }, true);
+
+  window.ALandChat = {
+    open,
+    close,
+    refresh,
+    send,
+    isOpen: () => chatOpen,
+  };
+
+  syncMicSupport();
+  renderHeader();
+  renderDraft();
+  syncComposer();
+})();
+

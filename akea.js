@@ -1,0 +1,616 @@
+/* ALand aKea decor store.
+ *
+ * Pure, dependency-free catalog and purchase/decor logic for the aKea app. It
+ * owns the furniture sold for aCash and places owned pieces into the room
+ * through the room schema. Purchases and decoration are intentionally separate
+ * so only aLander's tool loop can equip or arrange items.
+ *
+ * In the browser it is loaded after room-schema.js and exposed as
+ * window.ALandAKea. In Node it is require()-able for tests.
+ */
+(function (root, factory) {
+  const commonJs = typeof module === "object" && module.exports && typeof require === "function" && typeof window === "undefined";
+  if (commonJs) module.exports = factory(require("./room-schema.js"));
+  else root.ALandAKea = factory(root.ALandRoomSchema);
+})(typeof globalThis !== "undefined" ? globalThis : this, function (RoomSchema) {
+  "use strict";
+
+  if (!RoomSchema) throw new Error("ALandAKea requires ALandRoomSchema");
+
+  const CURRENCY = "aCash";
+
+  const CATALOG = Object.freeze([
+    {
+      id: "rug-ember-weave",
+      name: "Ember Weave Rug",
+      category: "rug",
+      description: "A warm terracotta rug with a soft sand border.",
+      price: 8,
+      type: "RUG",
+      surface: "FLOOR",
+      position: [-0.25, 0, 0.55],
+      rotation: [0, 0.04, 0],
+      scale: [1.08, 1, 1.08],
+      palette: { primary: "#a9503c", accent: "#e7c28a" },
+      dimensions: "1.9 × 1.3 m",
+      slot: "Floor · center",
+    },
+    {
+      id: "rug-moss-loop",
+      name: "Moss Loop Rug",
+      category: "rug",
+      description: "A quiet green loop pile that softens the floor.",
+      price: 12,
+      type: "RUG",
+      surface: "FLOOR",
+      position: [1.2, 0, 0.95],
+      rotation: [0, -0.16, 0],
+      scale: [0.95, 1, 1.02],
+      palette: { primary: "#4d6652", accent: "#9db38a" },
+      dimensions: "1.7 × 1.2 m",
+      slot: "Floor · right",
+    },
+    {
+      id: "rug-cloud-pile",
+      name: "Cloud Pile Rug",
+      category: "rug",
+      description: "A pale, plush rug with a cool blue edge.",
+      price: 16,
+      type: "RUG",
+      surface: "FLOOR",
+      position: [-1.75, 0, -1.05],
+      rotation: [0, 0.22, 0],
+      scale: [1.16, 1, 1.12],
+      palette: { primary: "#cbc5bb", accent: "#8fa7c9" },
+      dimensions: "2.0 × 1.4 m",
+      slot: "Floor · left corner",
+    },
+    {
+      id: "light-halo-pendant",
+      name: "Halo Pendant",
+      category: "light",
+      description: "A small ceiling pendant with a warm halo.",
+      price: 10,
+      type: "LIGHT_FIXTURE",
+      surface: "CEILING",
+      position: [0.35, 3.06, 0.15],
+      rotation: [0, 0, 0],
+      scale: [1.15, 1.15, 1.15],
+      palette: { primary: "#2f2c31", accent: "#f3d7ad", emissive: "#ffd9a3" },
+      dimensions: "Ø 0.35 m",
+      slot: "Ceiling · center",
+    },
+    {
+      id: "light-paper-lantern",
+      name: "Paper Lantern",
+      category: "light",
+      description: "A soft paper lantern that spreads even light.",
+      price: 14,
+      type: "LIGHT_FIXTURE",
+      surface: "CEILING",
+      position: [-1.55, 3.06, 0.65],
+      rotation: [0, 0, 0],
+      scale: [1.35, 1.2, 1.35],
+      palette: { primary: "#d9cbb5", accent: "#f8e6c2", emissive: "#ffe9c8" },
+      dimensions: "Ø 0.45 m",
+      slot: "Ceiling · left",
+    },
+    {
+      id: "light-blue-hour-sconce",
+      name: "Blue Hour Sconce",
+      category: "light",
+      description: "A wall sconce that casts a cool evening glow.",
+      price: 18,
+      type: "LIGHT_FIXTURE",
+      surface: "WALL_BACK",
+      position: [2.9, 2.05, -2.27],
+      rotation: [0, 0, 0],
+      scale: [1.1, 1.1, 1.1],
+      palette: { primary: "#26374d", accent: "#9fc4e8", emissive: "#bcd8ff" },
+      dimensions: "0.3 × 0.4 m",
+      slot: "Back wall · right corner",
+    },
+    {
+      id: "light-amber-floor",
+      name: "Amber Floor Lamp",
+      category: "light",
+      description: "A standing lamp with a warm amber shade.",
+      price: 22,
+      type: "LAMP",
+      surface: "FLOOR",
+      position: [2.2, 0, -1.15],
+      rotation: [0, -0.3, 0],
+      scale: [1, 1, 1],
+      palette: { primary: "#3b3330", accent: "#e8c79a", emissive: "#ffcf96" },
+      dimensions: "1.8 m tall",
+      slot: "Floor · right corner",
+    },
+    {
+      id: "shelf-bara",
+      name: "BÄRA Modular Shelf",
+      category: "furniture",
+      description: "Four cubbies, zero instructions, one very smug shelf.",
+      price: 20,
+      type: "SHELF",
+      surface: "WALL_BACK",
+      position: [-0.6, 1.55, -2.27],
+      rotation: [0, 0, 0],
+      scale: [1.35, 1.25, 1],
+      palette: { primary: "#6a513c", accent: "#c7a375" },
+      dimensions: "1.1 × 0.35 × 0.35 m",
+      slot: "Back wall · left-center",
+    },
+    {
+      id: "plant-gronska",
+      name: "GRÖNSKA Monstera",
+      category: "decor",
+      description: "A leafy roommate that never asks for the aux cord.",
+      price: 14,
+      type: "PLANT",
+      surface: "FLOOR",
+      position: [-2.45, 0, 1.15],
+      rotation: [0, 0.35, 0],
+      scale: [1.25, 1.3, 1.25],
+      palette: { primary: "#3f6b4b", accent: "#8fae7a" },
+      dimensions: "0.6 × 1.3 m",
+      slot: "Floor · left corner",
+    },
+    {
+      id: "chair-snurr",
+      name: "SNURR Desk Chair",
+      category: "furniture",
+      description: "Swivels dramatically between deep work and deep thoughts.",
+      price: 24,
+      type: "CHAIR",
+      surface: "FLOOR",
+      position: [2.05, 0, 0.95],
+      rotation: [0, -0.8, 0],
+      scale: [0.92, 0.92, 0.92],
+      palette: { primary: "#4b5563", accent: "#9aa8b8" },
+      dimensions: "1.0 × 0.9 × 1.0 m",
+      slot: "Floor · right side",
+    },
+    {
+      id: "art-ramfjall",
+      name: "RAMFJÄLL Poster",
+      category: "decor",
+      description: "A framed view of somewhere calmer. Hangs itself. Almost.",
+      price: 9,
+      type: "ARTWORK",
+      surface: "WALL_BACK",
+      position: [-1.85, 1.7, -2.27],
+      rotation: [0, 0, 0],
+      scale: [1.15, 1.15, 1],
+      palette: { primary: "#2f4766", accent: "#d7bf95" },
+      dimensions: "0.9 × 0.7 m",
+      slot: "Back wall · left",
+    },
+    {
+      id: "table-lisabo",
+      name: "LISABO Coffee Table",
+      category: "furniture",
+      description: "An oak table for mugs, books, and extremely important nothing.",
+      price: 32,
+      type: "TABLE",
+      surface: "FLOOR",
+      position: [0.65, 0, 1.35],
+      rotation: [0, 0.08, 0],
+      scale: [1.75, 1, 1.75],
+      palette: { primary: "#7a5a3e", accent: "#b68b61" },
+      dimensions: "1.2 × 0.6 m",
+      slot: "Floor · center front",
+    },
+    {
+      id: "chair-poang",
+      name: "POÄNG Armchair",
+      category: "furniture",
+      description: "A bentwood hug with a cushion that understands long novels.",
+      price: 28,
+      type: "CHAIR",
+      surface: "FLOOR",
+      position: [-2.35, 0, -0.2],
+      rotation: [0, 0.75, 0],
+      scale: [1.05, 1.05, 1.05],
+      palette: { primary: "#8a6246", accent: "#d3b48b" },
+      dimensions: "0.8 × 1.0 m",
+      slot: "Floor · left side",
+    },
+    {
+      id: "shelf-lack",
+      name: "LACK Wall Shelf",
+      category: "furniture",
+      description: "A slim black shelf for small treasures and one brave cactus.",
+      price: 15,
+      type: "SHELF",
+      surface: "WALL_BACK",
+      position: [1.9, 1.75, -2.27],
+      rotation: [0, 0, 0],
+      scale: [1.6, 1.05, 1],
+      palette: { primary: "#2e2a27", accent: "#d6c6a8" },
+      dimensions: "1.1 × 0.28 × 0.2 m",
+      slot: "Back wall · right",
+    },
+    {
+      id: "cabinet-hemnes",
+      name: "HEMNES Dresser",
+      category: "furniture",
+      description: "Three drawers of possibility, all of them slightly ajar.",
+      price: 34,
+      type: "CABINET",
+      surface: "FLOOR",
+      position: [-2.35, 0, -1.95],
+      rotation: [0, 0.18, 0],
+      scale: [1, 1, 1],
+      palette: { primary: "#e3ddd2", accent: "#b9a98f" },
+      dimensions: "1.0 × 0.9 × 0.5 m",
+      slot: "Floor · back left",
+    },
+    {
+      id: "plant-fiddle",
+      name: "FEJKA Fiddle Leaf Fig",
+      category: "decor",
+      description: "A tall leafy statement that never drops a single dramatic leaf.",
+      price: 17,
+      type: "PLANT",
+      surface: "FLOOR",
+      position: [2.85, 0, 1.55],
+      rotation: [0, -0.45, 0],
+      scale: [1.35, 1.55, 1.35],
+      palette: { primary: "#2f5a3c", accent: "#7fa36a" },
+      dimensions: "0.55 × 1.8 m",
+      slot: "Floor · front right corner",
+    },
+    {
+      id: "plant-kaktus",
+      name: "KAKTUS Cactus Trio",
+      category: "decor",
+      description: "Three tiny cacti doing big desert energy on a windowsill budget.",
+      price: 11,
+      type: "PLANT",
+      surface: "FLOOR",
+      position: [-0.95, 0, 1.95],
+      rotation: [0, 0.2, 0],
+      scale: [0.65, 0.6, 0.65],
+      palette: { primary: "#4f7a58", accent: "#a8c08a" },
+      dimensions: "0.3 × 0.45 m",
+      slot: "Floor · center front",
+    },
+    {
+      id: "object-vase-iris",
+      name: "IRIS Stoneware Vase",
+      category: "decor",
+      description: "A hand-thrown stoneware vase with a chalky sage glaze and one deliberate thumbprint.",
+      price: 7,
+      type: "VASE",
+      surface: "FLOOR",
+      position: [-2.9, 0, 0.5],
+      rotation: [0, 0.2, 0],
+      scale: [0.58, 0.64, 0.58],
+      palette: { primary: "#8a9a90", accent: "#d9cbb7" },
+      dimensions: "0.22 × 0.34 m",
+      slot: "Floor · left wall",
+    },
+    {
+      id: "object-clock-vacker",
+      name: "VÄCKER Wall Clock",
+      category: "decor",
+      description: "A quiet brass-rimmed wall clock for people who like knowing exactly how late they are.",
+      price: 9,
+      type: "CLOCK",
+      surface: "WALL_BACK",
+      position: [3.15, 2.5, -2.27],
+      rotation: [0, 0, 0],
+      scale: [0.72, 0.72, 0.72],
+      palette: { primary: "#343337", accent: "#c39a5e" },
+      dimensions: "Ø 0.28 m",
+      slot: "Back wall · right edge",
+    },
+    {
+      id: "object-candle-laga",
+      name: "LÅGA Brass Candle",
+      category: "decor",
+      description: "A low brass candle holder with a soft honey flame for slow evenings.",
+      price: 5,
+      type: "CANDLE",
+      surface: "FLOOR",
+      position: [1.2, 0, 1.95],
+      rotation: [0, 0, 0],
+      scale: [0.62, 0.62, 0.62],
+      palette: { primary: "#c6a46a", accent: "#f2dfb8", emissive: "#ffc477" },
+      dimensions: "0.16 × 0.26 m",
+      slot: "Floor · center front",
+    },
+    {
+      id: "object-books-stack",
+      name: "BOKSTACK Book Set",
+      category: "decor",
+      description: "Four clothbound books stacked with the confidence of someone who has read three of them.",
+      price: 8,
+      type: "BOOKS",
+      surface: "FLOOR",
+      position: [-1.15, 0, 1.65],
+      rotation: [0, 0.32, 0],
+      scale: [0.8, 0.8, 0.8],
+      palette: { primary: "#7a3f36", accent: "#c7a766" },
+      dimensions: "0.3 × 0.18 m",
+      slot: "Floor · center left",
+    },
+    {
+      id: "light-opal-globe",
+      name: "OPAL Globe Pendant",
+      category: "light",
+      description: "A milky glass globe on a slim brass stem, like a small indoor moon.",
+      price: 16,
+      type: "LIGHT_FIXTURE",
+      surface: "CEILING",
+      position: [1.7, 3.06, 1.35],
+      rotation: [0, 0, 0],
+      scale: [1.2, 1.2, 1.2],
+      palette: { primary: "#b98d54", accent: "#f2e8d6", emissive: "#ffe6b8" },
+      dimensions: "Ø 0.38 m",
+      slot: "Ceiling · right-center",
+    },
+    {
+      id: "light-arc-brass",
+      name: "BÅGE Arc Floor Lamp",
+      category: "light",
+      description: "A long brass arc that leans over the reading chair like a curious giraffe.",
+      price: 26,
+      type: "LAMP",
+      surface: "FLOOR",
+      position: [-2.6, 0, 2.15],
+      rotation: [0, 0.55, 0],
+      scale: [1.1, 1.1, 1.1],
+      palette: { primary: "#8f6c3f", accent: "#efe0c2", emissive: "#ffd39a" },
+      dimensions: "2.0 m tall · 0.9 m reach",
+      slot: "Floor · front left",
+    },
+    {
+      id: "light-film-sconce",
+      name: "FILM Picture Sconce",
+      category: "light",
+      description: "A picture-light sconce that makes even a grocery list look gallery-worthy.",
+      price: 19,
+      type: "LIGHT_FIXTURE",
+      surface: "WALL_BACK",
+      position: [0.95, 2.35, -2.27],
+      rotation: [0, 0, 0],
+      scale: [1, 1, 1],
+      palette: { primary: "#2b2a2e", accent: "#d9bd8b", emissive: "#ffd9a0" },
+      dimensions: "0.45 × 0.12 m",
+      slot: "Back wall · center",
+    },
+    {
+      id: "art-cola-1954",
+      name: "COOK-OUT 1954 Ad Print",
+      category: "decor",
+      description: "A real 1954 Coca-Cola cook-out advert, framed for maximum mid-century picnic energy.",
+      price: 15,
+      type: "ARTWORK",
+      surface: "WALL_BACK",
+      position: [-2.95, 1.8, -2.27],
+      rotation: [0, 0, 0],
+      scale: [1, 1, 1],
+      palette: { primary: "#7d2c2a", accent: "#d9c39a" },
+      imageUrl: "https://upload.wikimedia.org/wikipedia/commons/a/a0/Coke_Makes_a_Cook-Out_Meal_Happy_Eating_%281954%29.jpg",
+      imageAspect: 0.585,
+      imageCredit: "Public domain · Wikimedia Commons",
+      dimensions: "0.44 × 0.75 m (framed)",
+      slot: "Back wall · far left",
+    },
+    {
+      id: "art-dolomites-1928",
+      name: "VULPERA 1928 Travel Poster",
+      category: "decor",
+      description: "Emil Cardinaux's 1928 Swiss travel poster: mountains, sunlight, and absolutely no luggage fees.",
+      price: 16,
+      type: "ARTWORK",
+      surface: "WALL_LEFT",
+      position: [-3.4, 1.85, -0.2],
+      rotation: [0, 1.5708, 0],
+      scale: [1, 1, 1],
+      palette: { primary: "#2f4b6e", accent: "#d8c8a2" },
+      imageUrl: "https://upload.wikimedia.org/wikipedia/commons/6/66/Emil_Cardinaux_-_Poster_Vulpera_Tarasp%2C_Suisse.jpg",
+      imageAspect: 0.631,
+      imageCredit: "Public domain · Wikimedia Commons",
+      dimensions: "0.48 × 0.76 m (framed)",
+      slot: "Left wall · center",
+    },
+    {
+      id: "art-casino-1920",
+      name: "CASINO DE BOULOGNE 1920 Poster",
+      category: "decor",
+      description: "A Henri Gray casino poster from 1920, all ocean air and unreasonable optimism.",
+      price: 18,
+      type: "ARTWORK",
+      surface: "WALL_RIGHT",
+      position: [3.4, 1.85, -0.8],
+      rotation: [0, -1.5708, 0],
+      scale: [1, 1, 1],
+      palette: { primary: "#2e5b57", accent: "#e0c98f" },
+      imageUrl: "https://upload.wikimedia.org/wikipedia/commons/0/0b/Henri_Gray_-_Poster_Casino_de_Boulogne_s._Mer.jpg",
+      imageAspect: 0.692,
+      imageCredit: "Public domain · Wikimedia Commons",
+      dimensions: "0.52 × 0.76 m (framed)",
+      slot: "Right wall · center",
+    },
+  ]);
+
+  const BY_ID = new Map(CATALOG.map((item) => [item.id, item]));
+  const ACTIONS = Object.freeze(["place", "move", "store"]);
+
+
+  function roundCash(value) {
+    return Math.round((Number(value) || 0) * 100) / 100;
+  }
+
+  function formatCash(value) {
+    const amount = roundCash(Math.max(0, Number(value) || 0));
+    return Number.isInteger(amount) ? String(amount) : amount.toFixed(2);
+  }
+
+  function publicItem(item) {
+    return {
+      ...item,
+      position: item.position.slice(),
+      rotation: item.rotation.slice(),
+      scale: item.scale.slice(),
+      palette: { ...item.palette },
+    };
+  }
+
+  function catalog() {
+    return CATALOG.map(publicItem);
+  }
+
+  function find(itemId) {
+    const key = String(itemId || "").trim().toLowerCase();
+    if (!key) return null;
+    return BY_ID.get(key) || CATALOG.find((item) => item.id.toLowerCase() === key || item.name.toLowerCase() === key) || null;
+  }
+
+  function newId(item) {
+    const uuid = typeof crypto !== "undefined" && crypto.randomUUID ? crypto.randomUUID() : null;
+    return uuid
+      ? `akea-${uuid}`
+      : `akea-${item.id}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+  }
+
+  /**
+   * Buy one catalog piece. This only charges aCash and marks the item owned;
+   * placing or moving it is a separate agent-only decorate action.
+   * @returns {{ok: true, catalogId: string, item: object, price: number, balance: number}
+   *   | {ok: false, error: string}}
+   */
+  function purchase(itemId, cashBalance, options) {
+    const settings = options || {};
+    const item = find(itemId);
+    if (!item) return { ok: false, error: "unknown aKea item" };
+    const cash = Math.max(0, roundCash(cashBalance));
+    const owned = Array.isArray(settings.owned) ? settings.owned : [];
+    if (owned.includes(item.id)) {
+      return { ok: false, error: `${item.name} is already owned` };
+    }
+    if (cash < item.price) {
+      return { ok: false, error: `${item.name} costs ${item.price} aCash; balance is ${formatCash(cash)}` };
+    }
+    return {
+      ok: true,
+      catalogId: item.id,
+      item: publicItem(item),
+      price: item.price,
+      balance: roundCash(cash - item.price),
+    };
+  }
+
+  function buildRoomItem(item, settings) {
+    const surface = RoomSchema.ROOM_SURFACES.includes(settings.surface) ? settings.surface : item.surface;
+    const changingSurface = surface !== item.surface;
+    return {
+      id: typeof settings.id === "string" && settings.id.trim() ? settings.id.trim().slice(0, 80) : newId(item),
+      type: item.type,
+      name: item.name,
+      surface,
+      position: Array.isArray(settings.position) ? settings.position : item.position,
+      rotation: Array.isArray(settings.rotation)
+        ? settings.rotation
+        : (changingSurface ? (RoomSchema.SURFACE_ROTATION[surface] || [0, 0, 0]) : item.rotation),
+      scale: item.scale,
+      palette: item.palette,
+      ...(item.imageUrl ? { imageUrl: item.imageUrl } : {}),
+      ...(item.imageAspect ? { imageAspect: item.imageAspect } : {}),
+      locked: false,
+      placedBy: "AGENT",
+      createdAt: settings.now || new Date().toISOString(),
+    };
+  }
+
+  /**
+   * Place, move, or store one owned aKea item in the agent's room.
+   * @param {object} roomInput
+   * @param {string} itemId
+   * @param {"place"|"move"|"store"} action
+   * @param {{owned?: string[], placements?: object[], position?: number[], rotation?: number[],
+   *          surface?: string, status?: string, id?: string, now?: string}} options
+   */
+  function decorate(roomInput, itemId, action, options) {
+    const settings = options || {};
+    const item = find(itemId);
+    if (!item) return { ok: false, error: "unknown aKea item" };
+    const act = String(action || "").toLowerCase();
+    if (!ACTIONS.includes(act)) return { ok: false, error: `action must be one of ${ACTIONS.join(", ")}` };
+    const owned = Array.isArray(settings.owned) ? settings.owned : [];
+    if (!owned.includes(item.id)) return { ok: false, error: `${item.name} is not owned yet` };
+
+    const placements = Array.isArray(settings.placements) ? settings.placements : [];
+    const placement = placements.find((entry) => entry && entry.itemId === item.id) || null;
+    const room = RoomSchema.normalizeRoom(roomInput, { status: settings.status });
+    const placedItem = placement ? room.items.find((entry) => entry.id === placement.decorId) : null;
+
+    if (act === "place") {
+      if (placedItem) return { ok: false, error: `${item.name} is already placed` };
+      if (room.items.length >= RoomSchema.MAX_ITEMS) {
+        return { ok: false, error: `the room is full (${RoomSchema.MAX_ITEMS} pieces)` };
+      }
+      const candidate = buildRoomItem(item, settings);
+      const next = RoomSchema.normalizeRoom({ ...room, items: [...room.items, candidate] }, { status: settings.status });
+      const saved = next.items.find((entry) => entry.id === candidate.id);
+      if (!saved) return { ok: false, error: "could not place the aKea piece" };
+      return {
+        ok: true,
+        action: act,
+        catalogId: item.id,
+        item: saved,
+        room: next,
+        placement: { itemId: item.id, decorId: saved.id, at: settings.now || new Date().toISOString() },
+      };
+    }
+
+    if (!placement || !placedItem) {
+      return { ok: false, error: `${item.name} is not placed in the room` };
+    }
+
+    if (act === "move") {
+      const patch = { id: placement.decorId };
+      if (Array.isArray(settings.position)) patch.position = settings.position;
+      if (Array.isArray(settings.rotation)) patch.rotation = settings.rotation;
+      if (typeof settings.surface === "string") patch.surface = settings.surface;
+      if (!patch.position && !patch.rotation && !patch.surface) {
+        return { ok: false, error: "provide a position, rotation, or surface to move an item" };
+      }
+      const result = RoomSchema.applyTool(room, "move_decor_item", patch);
+      if (!result.ok) return result;
+      return {
+        ok: true,
+        action: act,
+        catalogId: item.id,
+        item: result.item,
+        room: result.room,
+        placement,
+      };
+    }
+
+    const result = RoomSchema.applyTool(room, "remove_decor_item", { id: placement.decorId });
+    if (!result.ok) return result;
+    return {
+      ok: true,
+      action: act,
+      catalogId: item.id,
+      item: publicItem(item),
+      room: result.room,
+      removed: placement.decorId,
+    };
+  }
+
+  return {
+    CURRENCY,
+    CATALOG,
+    ACTIONS,
+    catalog,
+    find,
+    purchase,
+    decorate,
+    formatCash,
+    roundCash,
+  };
+});

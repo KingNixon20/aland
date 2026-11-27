@@ -1,0 +1,377 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="theme-color" content="#121214" />
+    <meta name="description" content="A small place for an AI companion to live, rest, and leave messages for later." />
+    <meta name="application-name" content="ALand" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="ALand" />
+    <title>ALand · Your Home</title>
+    <link rel="manifest" href="/manifest.json" />
+    <link rel="icon" type="image/png" sizes="32x32" href="/icons/favicon-32.png" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/icons/apple-touch-icon-180.png" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;450;500;550;600;650;700&family=Space+Grotesk:wght@400;500;600;700&display=swap" rel="stylesheet" />
+    <link rel="stylesheet" href="styles.css?v=2" />
+    <script src="https://unpkg.com/lucide@0.468.0/dist/umd/lucide.min.js" defer></script>
+    <script src="room-schema.js?v=2" defer></script>
+    <script src="akea.js?v=2" defer></script>
+    <script src="calendar-schema.js" defer></script>
+    <script src="tokenizer.js" defer></script>
+    <script src="traits.js" defer></script>
+    <script src="lifecycle.js?v=3" defer></script>
+    <script src="mcp.js?v=3" defer></script>
+    <script src="text-guard.js" defer></script>
+    <script src="app.js?v=5" defer></script>
+    <script src="phone-os.js?v=3" defer></script>
+    <script src="chat.js" defer></script>
+    <script src="agent.js?v=5" defer></script>
+    <script src="auth.js?v=23" defer></script>
+    <script src="setup.js?v=22" defer></script>
+    <script src="sync.js" defer></script>
+    <script src="pwa.js" defer></script>
+    <script type="module" src="room3d.js?v=2"></script>
+  </head>
+  <body class="auth-locked">
+    <div class="auth-gate" id="auth-gate" role="dialog" aria-modal="true" aria-labelledby="auth-title">
+      <div class="auth-wall" aria-hidden="true">
+        <span class="auth-blob auth-blob-amber"></span>
+        <span class="auth-blob auth-blob-indigo"></span>
+        <span class="auth-blob auth-blob-slate"></span>
+        <span class="auth-grain"></span>
+      </div>
+      <header class="auth-menubar">
+        <span class="auth-brand"><span class="auth-brand-mark">✳</span><span>ALand</span></span>
+        <span class="auth-menubar-right">
+          <span class="auth-node" id="auth-node"><span class="auth-node-dot" id="auth-node-dot"></span><span id="auth-node-label">local node</span></span>
+          <span class="auth-wifi" aria-hidden="true"><i data-lucide="wifi"></i></span>
+          <span class="auth-clock" id="auth-clock">--:--</span>
+        </span>
+      </header>
+
+      <section class="auth-stage" aria-label="Sign in to ALand">
+        <div class="auth-avatar-pod" aria-hidden="true">
+          <span class="auth-avatar-ring"></span>
+          <span class="auth-avatar"><i data-lucide="user-round"></i></span>
+        </div>
+        <div class="auth-name-line">
+          <h1 class="auth-title" id="auth-title">ALand</h1>
+          <p class="auth-subtitle" id="auth-subtitle">Sign in to your little home</p>
+        </div>
+
+        <section class="auth-card" aria-label="Account access">
+          <div class="auth-mode-switch" role="tablist" aria-label="Sign in or create account">
+            <span class="auth-mode-pill" id="auth-mode-pill" aria-hidden="true"></span>
+            <button class="auth-mode active" type="button" role="tab" aria-selected="true" data-auth-mode="signin">Sign In</button>
+            <button class="auth-mode" type="button" role="tab" aria-selected="false" data-auth-mode="signup">Create Account</button>
+          </div>
+
+          <form class="auth-form" id="auth-signin-form" novalidate>
+            <label class="auth-field">
+              <span class="auth-field-label">Username or Email</span>
+              <input class="auth-input" name="identifier" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="254" placeholder="Your account" required />
+            </label>
+            <label class="auth-field auth-password-field">
+              <span class="auth-field-label">Password</span>
+              <input class="auth-input" name="password" type="password" autocomplete="current-password" maxlength="512" placeholder="Required" required />
+              <button class="auth-submit" type="submit" aria-label="Sign in"><i data-lucide="arrow-right"></i></button>
+            </label>
+            <div class="auth-form-row">
+              <label class="auth-check"><input type="checkbox" name="remember" checked /><span>Keep me signed in</span></label>
+              <span class="auth-enter-hint">Press <kbd>Enter</kbd></span>
+            </div>
+            <p class="auth-error" id="auth-signin-error" role="alert" aria-live="assertive"></p>
+          </form>
+
+          <form class="auth-form" id="auth-signup-form" novalidate hidden>
+            <div class="auth-signup-grid">
+              <label class="auth-field">
+                <span class="auth-field-label">Display Name</span>
+                <input class="auth-input" name="displayName" type="text" autocomplete="name" maxlength="60" placeholder="What should we call you?" required />
+              </label>
+              <label class="auth-field">
+                <span class="auth-field-label">Username</span>
+                <input class="auth-input" name="username" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="32" placeholder="letters, numbers, . _ -" required />
+              </label>
+            </div>
+            <label class="auth-field">
+              <span class="auth-field-label">Email <small>optional</small></span>
+              <input class="auth-input" name="email" type="email" autocomplete="email" maxlength="254" placeholder="you@example.com" />
+            </label>
+            <div class="auth-signup-grid">
+              <label class="auth-field">
+                <span class="auth-field-label">Password</span>
+                <input class="auth-input" name="password" type="password" autocomplete="new-password" maxlength="512" placeholder="At least 8 characters" required />
+              </label>
+              <label class="auth-field">
+                <span class="auth-field-label">Confirm Password</span>
+                <input class="auth-input" name="confirmPassword" type="password" autocomplete="new-password" maxlength="512" placeholder="Type it again" required />
+              </label>
+            </div>
+            <button class="auth-create" type="submit"><i data-lucide="sparkles"></i><span>Create Account</span></button>
+            <p class="auth-error" id="auth-signup-error" role="alert" aria-live="assertive"></p>
+          </form>
+        </section>
+
+        <p class="auth-zero-note">Every new account begins at zero: Lv.0 · 0 aCash · 0 tokens · a quiet starter room.</p>
+      </section>
+
+      <footer class="auth-footer">
+        <button class="auth-footer-button" type="button" id="auth-switch-user">Switch User</button>
+        <span class="auth-footer-status"><span class="auth-node-dot" id="auth-foot-dot"></span><span id="auth-foot-status">Checking local server…</span></span>
+        <button class="auth-footer-button" type="button" id="auth-retry">Retry</button>
+      </footer>
+    </div>
+    <section class="setup-screen" id="setup-screen" aria-labelledby="setup-title" aria-hidden="true" inert>
+      <div class="setup-wall" aria-hidden="true"><span></span><span></span><span></span></div>
+      <header class="setup-topbar">
+        <span class="auth-brand"><span class="auth-brand-mark">✳</span><span>ALand</span></span>
+        <span class="setup-topbar-note">FIRST-TIME SETUP</span>
+      </header>
+      <div class="setup-scroll">
+        <form class="setup-card" id="setup-form" novalidate>
+          <div class="setup-hero">
+            <span class="setup-avatar"><i data-lucide="sparkles"></i></span>
+            <div>
+              <p class="setup-eyebrow">WELCOME HOME</p>
+              <h1 class="setup-title" id="setup-title">Meet your ALander</h1>
+              <p class="setup-lede">A few choices and your companion can move in. Everything here can be changed later in <strong>Me</strong>.</p>
+            </div>
+          </div>
+
+          <section class="setup-section">
+            <div class="setup-section-head"><span class="setup-step">1</span><h2>Name your companion</h2></div>
+            <label class="field-label">Companion name
+              <input class="field-input" id="setup-agent-name" name="agentName" maxlength="28" placeholder="ALander" autocomplete="off" required />
+            </label>
+            <p class="setup-hint">This is the name they will use in chat, logs and the room.</p>
+          </section>
+
+          <section class="setup-section">
+            <div class="setup-section-head"><span class="setup-step">2</span><h2>Starting balance</h2></div>
+            <div class="setup-balance-grid">
+              <label class="field-label">AL tokens
+                <input class="field-input" id="setup-token-balance" name="tokenBalance" type="number" min="0" max="1000000000" step="1" value="0" inputmode="numeric" />
+              </label>
+              <label class="field-label">aCash
+                <input class="field-input" id="setup-acash-balance" name="acashBalance" type="number" min="0" max="1000000000" step="1" value="0" inputmode="numeric" />
+              </label>
+            </div>
+            <p class="setup-hint">Tokens pay for model calls. aCash is the decor budget for aKea. Both start at zero unless you give more.</p>
+          </section>
+
+          <section class="setup-section">
+            <div class="setup-section-head"><span class="setup-step">3</span><h2>Choose a personality</h2><span class="setup-count" id="setup-trait-count">0 / 4</span></div>
+            <p class="setup-hint">Pick up to four traits. They are passed to your companion's system prompt.</p>
+            <div class="setup-traits" id="setup-traits" role="group" aria-label="Companion traits"></div>
+          </section>
+
+          <section class="setup-section" id="setup-provider-section">
+            <div class="setup-section-head"><span class="setup-step">4</span><h2>Connect a model</h2></div>
+            <div class="setup-provider-connected" id="setup-provider-connected" hidden>
+              <span class="setup-provider-dot"></span>
+              <span><strong>Provider already connected</strong><small id="setup-provider-summary">Your saved endpoint is ready.</small></span>
+            </div>
+            <div id="setup-provider-fields">
+              <p class="setup-hint">No API key is saved yet. Add one now, or skip and connect later in <strong>Me → Connection</strong>.</p>
+              <label class="field-label">Provider
+                <select class="field-select" id="setup-provider-id" name="provider"></select>
+              </label>
+              <p class="setup-provider-note" id="setup-provider-note"></p>
+              <div class="setup-balance-grid">
+                <label class="field-label">Base URL<input class="field-input" id="setup-provider-base" name="baseUrl" placeholder="https://api.example.com/v1" autocomplete="off" /></label>
+                <label class="field-label">Model<input class="field-input" id="setup-provider-model" name="model" placeholder="model id" autocomplete="off" /></label>
+              </div>
+              <label class="field-label">API key
+                <input class="field-input" id="setup-provider-key" name="apiKey" type="password" autocomplete="off" placeholder="Paste your key" />
+              </label>
+            </div>
+          </section>
+
+          <p class="setup-error" id="setup-error" role="alert" aria-live="assertive"></p>
+          <div class="setup-actions">
+            <button class="setup-submit" type="submit" id="setup-submit"><i data-lucide="arrow-right"></i><span>Enter ALand</span></button>
+          </div>
+          <p class="setup-footnote">Your setup is stored only on this ALand server.</p>
+        </form>
+      </div>
+    </section>
+
+
+
+    <main class="app-shell" id="app">
+      <header class="topbar">
+        <button class="home-identity" data-view="home" aria-label="Go to home">
+          <span class="avatar-stack" aria-hidden="true"><span class="avatar avatar-you"><i data-lucide="user-round"></i></span><span class="avatar avatar-agent"><i data-lucide="sparkles"></i></span></span>
+          <span class="identity-copy"><span class="home-title">Your Home</span><span class="level-line"><span id="level-label">Lv.0</span><span class="xp-track"><span id="xp-fill"></span></span><span id="xp-label">0%</span><i data-lucide="chevron-right"></i></span></span>
+        </button>
+        <button class="decor-shortcut logout-shortcut" data-signout aria-label="Log out"><i data-lucide="log-out"></i><span>Log Out</span></button>
+      </header>
+
+      <section class="room-area" id="room-area" aria-label="ALander's room">
+        <div class="room-fallback" id="room-fallback" aria-hidden="true">
+          <div class="fallback-window"><span></span></div>
+          <div class="fallback-floor"></div>
+          <div class="fallback-lamp"><span></span></div>
+          <div class="fallback-chair"><span></span></div>
+          <div class="fallback-glow"></div>
+        </div>
+        <canvas class="room-canvas" id="room-canvas" aria-hidden="true"></canvas>
+        <div class="room-scrim" aria-hidden="true"></div>
+
+        <div class="room-overlay">
+          <div class="status-pill" aria-live="polite">
+            <span class="status-moon" id="status-icon"><i data-lucide="moon"></i></span>
+            <span class="status-copy"><strong id="status-name">ALander</strong><span id="status-text">is Asleep</span></span>
+            <button class="wake-button" id="wake-button"><i data-lucide="sunrise"></i><span>Wake</span></button>
+          </div>
+          <div class="room-orbs">
+            <button class="orb-action widget-orb" data-open="widget" aria-label="Open Widget settings"><span class="orb-icon"><i data-lucide="layout-dashboard"></i><span class="orb-dot"></span></span><span>Widget</span></button>
+            <button class="orb-action call-orb" data-open="call" aria-label="Open voice call"><span class="orb-icon"><i data-lucide="phone-call"></i><span class="call-spark">✳</span></span><span>CALL</span></button>
+          </div>
+          <button class="activity-pill" data-open="alog"><span class="live-dot"><span></span>LIVE</span><i data-lucide="notebook-pen"></i><span id="activity-label">No activity logs yet</span><i data-lucide="chevron-right"></i></button>
+        </div>
+      </section>
+
+      <section class="dashboard-scroll" id="dashboard" aria-label="Home dashboard">
+        <div class="dashboard-heading"><span>YOUR SPACE</span><span class="today-label" id="today-label"></span></div>
+        <div class="bento-grid">
+          <button class="bento-card goal-card" data-open="goal">
+            <span class="card-head"><span class="card-kicker">Goal</span><i data-lucide="arrow-up-right"></i></span>
+            <strong class="goal-title" id="goal-title">No Active Goal</strong>
+            <span class="goal-empty"><span class="empty-radio"></span><span id="goal-description">Set a goal or let your ALander discover one...</span></span>
+            <span class="goal-foot"><span id="milestone-count">0 milestones</span><span class="tiny-progress"><span id="goal-progress"></span></span></span>
+          </button>
+
+          <button class="bento-card wallet-card" data-open="wallet">
+            <span class="wallet-top"><span class="wallet-icon"><i data-lucide="wallet-cards"></i></span><span class="card-kicker">Wallet</span><i class="wallet-history" data-lucide="history"></i></span>
+            <span class="wallet-balance" id="wallet-balance">0 <small>AL</small></span>
+            <span class="wallet-foot">Available balance · <span id="wallet-cash-label">0 aCash</span></span>
+          </button>
+
+          <button class="bento-card phone-card" data-open="phone">
+            <span class="phone-graphic"><span class="phone-speaker"></span><span class="phone-screen"><i data-lucide="sparkles"></i></span><span class="phone-button"></span></span>
+            <span class="phone-label"><span class="card-kicker">ALander's</span><strong>Phone</strong></span>
+            <i class="phone-arrow" data-lucide="arrow-up-right"></i>
+          </button>
+
+          <button class="bento-card talent-card" data-open="talent">
+            <span class="card-head"><span class="card-kicker">Talent</span><i data-lucide="arrow-up-right"></i></span>
+            <span class="talent-slots"><span><i data-lucide="plus"></i></span><span><i data-lucide="lock-keyhole"></i></span><span><i data-lucide="lock-keyhole"></i></span></span>
+            <span class="card-foot" id="talent-count">0 unlocked</span>
+          </button>
+
+          <button class="bento-card collection-card" data-open="collections">
+            <span class="card-head"><span class="card-kicker">Collections</span><i data-lucide="arrow-up-right"></i></span>
+            <span class="collection-slots"><span><i data-lucide="shapes"></i></span><span><i data-lucide="sparkles"></i></span><span><i data-lucide="plus"></i></span></span>
+            <span class="card-foot" id="collection-count">0 items</span>
+          </button>
+
+          <button class="bento-card log-card" data-open="log">
+            <span class="card-head"><span class="card-kicker">Log</span><span class="log-card-live"><span class="live-dot"><span></span>LIVE</span></span></span>
+            <span class="log-card-title" id="log-last">Waiting for the first heartbeat</span>
+            <span class="card-foot" id="log-count">0 events · 0 tokens</span>
+          </button>
+        </div>
+        <div class="dashboard-endnote"><span class="endnote-star">✳</span> A little room to grow.</div>
+      </section>
+
+      <footer class="interaction-dock">
+        <form class="message-bar" id="message-form">
+          <button class="attach-button" type="button" id="attach-button" data-chat-open="attach" aria-label="Open chat attachments"><i data-lucide="plus"></i></button>
+          <input id="message-input" maxlength="2000" autocomplete="off" placeholder="Say something to ALander..." aria-label="Message your ALander" />
+          <button class="send-button" type="submit" aria-label="Open chat"><i data-lucide="arrow-up"></i></button>
+          <button class="mic-button" type="button" data-mic-toggle aria-label="Dictate a message"><i data-lucide="mic"></i></button>
+          <span class="message-bar-badge" id="chat-unread-badge" role="status" aria-live="polite" hidden>0</span>
+        </form>
+        <nav class="bottom-nav" aria-label="Main navigation">
+          <button class="nav-item" data-view="world"><i data-lucide="globe-2"></i><span>World</span></button>
+          <button class="nav-item" data-view="trade"><i data-lucide="compass"></i><span>Trade</span></button>
+          <button class="nav-item active" data-view="home" aria-current="page"><i data-lucide="palmtree"></i><span>Home</span></button>
+          <button class="nav-item" data-view="inbox"><i data-lucide="mail"></i><span>Inbox</span><span class="nav-badge" id="inbox-badge" hidden>0</span></button>
+          <button class="nav-item" data-view="me"><i data-lucide="smile"></i><span>Me</span></button>
+        </nav>
+      </footer>
+      <section class="chat-screen" id="chat-screen" aria-label="Chat with your ALander" aria-hidden="true" inert>
+        <header class="chat-header">
+          <button class="chat-back" id="chat-back" type="button" aria-label="Back to home"><i data-lucide="chevron-left"></i></button>
+          <span class="chat-avatar" aria-hidden="true"><i data-lucide="sparkles"></i></span>
+          <span class="chat-identity">
+            <span class="chat-name-line"><strong id="chat-name">ALander</strong><span class="chat-agent-badge">Agent</span></span>
+            <span class="chat-subtitle" id="chat-subtitle">Waiting to awaken…</span>
+          </span>
+          <span class="chat-header-actions">
+            <button class="chat-icon-button" id="chat-call" type="button" aria-label="Call your ALander"><i data-lucide="phone"></i></button>
+            <button class="chat-icon-button" id="chat-menu" type="button" aria-label="Chat options"><i data-lucide="archive"></i></button>
+          </span>
+        </header>
+
+        <div class="chat-rest-banner" id="chat-banner" data-state="ASLEEP">
+          <span class="chat-rest-copy"><strong id="chat-banner-title">ALander is asleep.</strong><span id="chat-banner-text">Wake them to chat.</span></span>
+          <button class="chat-wake" id="chat-wake" type="button"><i data-lucide="sunrise"></i><span>Wake</span></button>
+          <span class="chat-sheep" aria-hidden="true">
+            <svg viewBox="0 0 108 68" class="chat-sheep-svg">
+              <g fill="#f6f1e7" stroke="#d8d0c4" stroke-width="1">
+                <circle cx="44" cy="36" r="14"></circle>
+                <circle cx="58" cy="30" r="13"></circle>
+                <circle cx="67" cy="40" r="12"></circle>
+                <circle cx="52" cy="46" r="13"></circle>
+                <circle cx="34" cy="43" r="10"></circle>
+              </g>
+              <g fill="#6c6862">
+                <ellipse cx="26" cy="38" rx="9" ry="8"></ellipse>
+                <path d="M20 31c-3-4-1-7 2-8 1 3 2 5 4 6z"></path>
+                <path d="M32 31c2-4 5-5 7-3-1 3-3 4-5 5z"></path>
+                <rect x="38" y="52" width="4" height="11" rx="2"></rect>
+                <rect x="61" y="52" width="4" height="11" rx="2"></rect>
+              </g>
+              <g fill="#8a867f"><circle cx="23" cy="37" r="1.2"></circle><circle cx="29" cy="36" r="1.2"></circle></g>
+              <g class="chat-sheep-zz" fill="#7b7770" font-family="'Space Grotesk', sans-serif" font-weight="600">
+                <text x="78" y="24" font-size="11">z</text>
+                <text x="88" y="15" font-size="14">Z</text>
+              </g>
+            </svg>
+          </span>
+        </div>
+
+        <div class="chat-stream" id="chat-stream" role="log" aria-live="polite" aria-relevant="additions text"></div>
+        <button class="chat-latest" id="chat-latest" type="button" hidden><i data-lucide="arrow-down"></i><span>Latest</span></button>
+
+        <form class="chat-composer" id="chat-form">
+          <div class="chat-draft-row" id="chat-draft-row" hidden></div>
+          <div class="chat-composer-row">
+            <button class="chat-plus" id="chat-attach" type="button" aria-label="Attach or quick action" aria-expanded="false"><i data-lucide="plus"></i></button>
+            <textarea id="chat-input" rows="1" maxlength="2000" autocomplete="off" placeholder="Say something to ALander..." aria-label="Message your ALander"></textarea>
+            <button class="chat-mic" id="chat-mic" type="button" aria-label="Dictate a message"><i data-lucide="mic"></i></button>
+            <button class="chat-send" id="chat-send" type="submit" aria-label="Send message"><i data-lucide="arrow-up"></i></button>
+          </div>
+          <div class="chat-composer-foot"><span id="chat-hint">Messages wait for a heartbeat when resting.</span><span class="chat-token-meter" id="chat-token-count"></span><span class="chat-listening" id="chat-listening" hidden><i></i>Listening…</span></div>
+          <div class="chat-popover" id="chat-popover" hidden></div>
+          <input type="file" id="chat-file" accept="image/*" hidden />
+        </form>
+      </section>
+
+      <section class="me-screen" id="me-screen" aria-label="Me and settings" aria-hidden="true" inert>
+        <header class="me-header">
+          <button class="me-back" id="me-back" type="button" data-me-close aria-label="Back to home"><i data-lucide="chevron-left"></i></button>
+          <span class="me-identity"><strong>Me</strong><small>Your little corner</small></span>
+          <span class="me-avatar" aria-hidden="true"><i data-lucide="user-round"></i></span>
+        </header>
+        <div class="me-scroll">
+          <div class="me-body" id="me-body"></div>
+        </div>
+      </section>
+
+      <section class="phone-os" id="phone-os" aria-label="ALander's Phone" aria-hidden="true" inert></section>
+
+      <div class="toast" id="toast" role="status" aria-live="polite"></div>
+      <div id="overlay-root"></div>
+      <div id="topup-root"></div>
+    </main>
+  </body>
+</html>

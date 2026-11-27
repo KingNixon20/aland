@@ -1,0 +1,7 @@
+# Optional free web-search and browser-automation dependencies.
+# ALand works without these: DuckDuckGo HTML search, Wikimedia Commons +
+# Openverse image search, and a static HTML browser are built in.
+# Install for the richer DDGS results and JavaScript-capable browsing, then run:
+#   pip install -r requirements-web.txt && playwright install chromium
+duckduckgo-search>=6.0.0
+playwright>=1.40.0

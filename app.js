@@ -1,0 +1,2482 @@
+const STORAGE_KEY = "aland.state.v1";
+const TRACE_LIMIT = 200;
+const TOPUP_COOLDOWN_MS = 120000;
+const TRACE_KINDS = ["heartbeat", "provider", "response", "tool", "wallet", "chat", "activity", "system", "error"];
+
+/**
+ * Mirrors the Home Visit schema. Visit notes live only in `state.visitMessages`
+ * and never in `state.inbox` or `state.phoneWorkspace`.
+ *
+ * @typedef {"LEFT_WHILE_RESTING"|"QUEUED"|"READ"|"REPLIED"} VisitMessageStatus
+ * @typedef {"ASLEEP"|"AWAKE"|"DEEP_SLEEP"} RoomState
+ * @typedef {{ type: "note_tag"|"gift_attempt", label: string }} VisitAttachment
+ * @typedef {Object} VisitMessage
+ * @property {string} id
+ * @property {"user"|"agent"} sender
+ * @property {string} text
+ * @property {string} createdAt
+ * @property {VisitMessageStatus} status
+ * @property {RoomState} roomStateAtSend
+ * @property {VisitAttachment} [attachment]
+ * @property {string} [handledAt] processed during a heartbeat tick
+ * @property {string} [readAt] marked READ during a heartbeat tick
+ * @property {string} [replyTo] id of the visit note an agent reply answers
+ * @property {number} [retryAt] next retry after a provider error
+ * @property {number} [attempts] provider attempts so far
+ */
+
+// Room states shared by the visit interface and the autonomy loop.
+const ROOM_STATES = {
+  AWAKE: { label: "Awake", short: "Awake", glyph: "sun", copy: "The window is bright. {name} is up and about." },
+  ASLEEP: { label: "Asleep", short: "Asleep", glyph: "moon", copy: "The blinds are down. {name} is asleep in the quiet." },
+  DEEP_SLEEP: { label: "Deep sleep", short: "Deep sleep", glyph: "cloud-moon", copy: "{name} is deep in sleep, sorting the day into memory." },
+};
+const VISIT_STATUSES = ["LEFT_WHILE_RESTING", "QUEUED", "READ", "REPLIED"];
+const CHAT_STATUSES = ["QUEUED", "SENT", "READ", "REPLIED"];
+const PHONE_THREAD_ROLES = ["USER", "NPC", "AGENT", "CLIENT"];
+const PHONE_THREAD_SENDERS = ["AGENT", "CONTACT"];
+const VISIT_STATUS_META = {
+  LEFT_WHILE_RESTING: { label: "Left while resting", hint: "Waiting for next heartbeat", tone: "resting" },
+  QUEUED: { label: "Waiting for next heartbeat", hint: "Queued for the autonomy loop", tone: "queued" },
+  READ: { label: "Read", hint: "", tone: "read" },
+  REPLIED: { label: "Replied", hint: "", tone: "replied" },
+};
+
+const DEFAULT_STATE = {
+  userId: "default",
+  threadId: "default",
+  agent: {
+    name: "ALander",
+    level: 0,
+    xp: 0,
+    xpToNextLevel: 100,
+    status: "ASLEEP",
+    walletBalance: 0,
+    cashBalance: 0,
+    currentGoal: null,
+    talents: [],
+    collections: [],
+    traits: [],
+    decor: { theme: "default_charcoal", items: [] },
+    lastActiveAt: null,
+    lastConsolidationAt: null,
+    lastConsolidationSignature: "",
+    lastOutreachPromptAt: null,
+    outreachCount: 0,
+    lastProactiveAt: null,
+    remindedTopics: {},
+    systemPromptSentAt: null,
+    systemPromptSignature: "",
+  },
+  heartbeat: {
+    paused: false,
+    intervalsSec: { AWAKE: 45, ASLEEP: 180, DEEP_SLEEP: 300 },
+    lastTickAt: null,
+    nextTickAt: null,
+    lastTickState: null,
+    tickCount: 0,
+    skippedTicks: 0,
+    lastError: "",
+    lastConsolidationAt: null,
+    lastAmbientAt: null,
+  },
+  aLog: [],
+  traceLog: [],
+  billing: { totalTokens: 0, totalSpent: 0, calls: 0, accounting: "provider" },
+  inbox: [],
+  memories: [],
+  visitMessages: [],
+  messages: [],
+  room: null,
+  phoneWorkspace: { notes: [], drafts: [], contacts: [], messagesThreads: [], calendarEvents: [], liveState: "", liveStateUpdatedAt: null, installedApps: [], akeaPurchases: [], akeaOwned: [], akeaPlacements: [], wallpaper: { kind: "preset", preset: "sand", at: null }, albumPhotos: [] },
+  preferences: { widgetVisible: true, ambientSound: false, theme: "dark" },
+};
+
+let state = loadState();
+let toastTimer;
+let microphoneStream;
+let audioContext;
+let phoneTab = "notes";
+
+// Home visit UI state (kept out of the saved schema, apart from the messages themselves).
+let visitDraft = "";
+let visitDraftAttachment = null;
+let visitPopoverPane = "menu";
+let visitSheetOpen = false;
+let visitRenderedIds = new Set();
+let visitStreamSignature = null;
+
+function cloneDefault() {
+  const next = JSON.parse(JSON.stringify(DEFAULT_STATE));
+  const schema = window.ALandRoomSchema;
+  next.room = schema ? schema.createInitialRoom() : { moodLighting: "REST_DIM", lampOn: true, wallColor: "#222227", floorColor: "#141417", floorTexture: "POLISHED", lightColor: "#ffd29d", ambientColor: null, items: [] };
+  return next;
+}
+
+function statusForRoomState(roomState) {
+  return roomState === "AWAKE" ? "QUEUED" : "LEFT_WHILE_RESTING";
+}
+
+function roomStateOf() {
+  const status = state.agent.status;
+  if (ROOM_STATES[status]) return status;
+  return window.ALandLifecycle?.normalizeState(status) || "ASLEEP";
+}
+
+function roomCopy(room) {
+  return String(room.copy).replace("{name}", state.agent.name);
+}
+
+function normalizeVisitMessage(message, index) {
+  const sender = message?.sender === "agent" ? "agent" : "user";
+  const requestedRoomState = message?.roomStateAtSend;
+  const roomStateAtSend = ROOM_STATES[requestedRoomState]
+    ? requestedRoomState
+    : (window.ALandLifecycle?.normalizeState(requestedRoomState) || "ASLEEP");
+  const status = VISIT_STATUSES.includes(message?.status) ? message.status : statusForRoomState(roomStateAtSend);
+  const normalized = {
+    id: String(message?.id || `visit-${message?.createdAt || index}-${index}`),
+    sender,
+    text: sender === "agent"
+      ? sanitizeUserFacingText(typeof message?.text === "string" ? message.text : "")
+      : (typeof message?.text === "string" ? message.text : ""),
+    createdAt: message?.createdAt || new Date().toISOString(),
+    status,
+    roomStateAtSend,
+  };
+  if (message?.attachment && typeof message.attachment === "object") {
+    normalized.attachment = {
+      type: message.attachment.type === "gift_attempt" ? "gift_attempt" : "note_tag",
+      label: String(message.attachment.label || "A small tag"),
+    };
+  }
+  for (const key of ["handledAt", "readAt", "replyTo", "retryAt", "attempts"]) {
+    if (message?.[key] !== undefined && message[key] !== null) normalized[key] = message[key];
+  }
+  return normalized;
+}
+
+function chatMessageId() {
+  if (window.crypto?.randomUUID) return window.crypto.randomUUID();
+  return `chat-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function normalizeChatAttachment(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  if (raw.type === "image") {
+    const url = typeof raw.url === "string" ? raw.url : "";
+    if (!/^data:image\/(png|jpe?g|webp|gif);base64,/i.test(url) || url.length > 1600000) return null;
+    const caption = typeof raw.caption === "string" ? raw.caption.trim().slice(0, 120) : "";
+    return { type: "image", url, ...(caption ? { caption } : {}) };
+  }
+  const label = typeof raw.label === "string" ? raw.label.trim().slice(0, 80) : "";
+  const caption = typeof raw.caption === "string" ? raw.caption.trim().slice(0, 120) : "";
+  if (!label && !caption) return null;
+  return { type: "card", label: label || caption, ...(caption && caption !== label ? { caption } : {}) };
+}
+
+function sanitizeUserFacingText(text) {
+  const value = typeof text === "string" ? text : "";
+  if (!value.trim()) return "";
+  const guard = window.ALandTextGuard;
+  return guard?.sanitizeUserFacingText ? guard.sanitizeUserFacingText(value) : value.trim();
+}
+
+function normalizeChatMessage(message, index) {
+  if (!message || typeof message !== "object" || Array.isArray(message)) return null;
+  const role = message.role === "agent" || message.role === "user" || message.role === "system" ? message.role : null;
+  if (!role) return null;
+  const rawText = typeof message.text === "string" ? message.text.trim().slice(0, 2000) : "";
+  const text = role === "agent" || role === "system" ? sanitizeUserFacingText(rawText).slice(0, 2000) : rawText;
+  const attachment = normalizeChatAttachment(message.attachment);
+  if (!text && !attachment) return null;
+  const createdAt = typeof message.createdAt === "string" && !Number.isNaN(Date.parse(message.createdAt))
+    ? new Date(message.createdAt).toISOString()
+    : new Date().toISOString();
+  const status = CHAT_STATUSES.includes(message.status) ? message.status : "SENT";
+  const normalized = {
+    id: typeof message.id === "string" && message.id.trim() ? message.id.trim().slice(0, 80) : `chat-${createdAt}-${index}`,
+    role,
+    text,
+    createdAt,
+    status,
+  };
+  const normalizedRoomState = ROOM_STATES[message.roomStateAtSend]
+    ? message.roomStateAtSend
+    : window.ALandLifecycle?.normalizeState(message.roomStateAtSend);
+  if (normalizedRoomState) normalized.roomStateAtSend = normalizedRoomState;
+  if (message.quote && typeof message.quote === "object") {
+    const quoteText = typeof message.quote.text === "string" ? message.quote.text.trim().slice(0, 280) : "";
+    const quoteName = typeof message.quote.name === "string" ? message.quote.name.trim().slice(0, 40) : "";
+    if (quoteText) normalized.quote = { text: quoteText, ...(quoteName ? { name: quoteName } : {}) };
+  }
+  if (attachment) normalized.attachment = attachment;
+  for (const key of ["handledAt", "readAt", "replyTo", "retryAt", "attempts"]) {
+    if (message[key] !== undefined && message[key] !== null) normalized[key] = message[key];
+  }
+  if (Number.isFinite(message.tokens) && message.tokenSource === "provider") {
+    normalized.tokens = Math.max(0, Math.round(message.tokens));
+    normalized.tokenSource = "provider";
+  }
+  if (typeof message.revealAt === "string" && !Number.isNaN(Date.parse(message.revealAt))) {
+    normalized.revealAt = new Date(message.revealAt).toISOString();
+  }
+  if (message.unread === true) normalized.unread = true;
+  if (Number.isFinite(message.cost)) normalized.cost = Math.max(0, Math.round(message.cost * 1000) / 1000);
+  return normalized;
+}
+
+function chatMessageFromVisit(visit, index) {
+  const status = visit.sender === "agent"
+    ? "SENT"
+    : visit.status === "REPLIED" ? "REPLIED" : visit.status === "READ" ? "READ" : visit.status === "QUEUED" || visit.status === "LEFT_WHILE_RESTING" ? "QUEUED" : "SENT";
+  return normalizeChatMessage({
+    id: visit.id,
+    role: visit.sender === "agent" ? "agent" : "user",
+    text: visit.text,
+    createdAt: visit.createdAt,
+    status,
+    roomStateAtSend: visit.roomStateAtSend,
+    ...(visit.attachment ? { attachment: { type: "card", label: visit.attachment.label } } : {}),
+    ...(visit.replyTo ? { replyTo: visit.replyTo } : {}),
+    ...(visit.handledAt ? { handledAt: visit.handledAt } : {}),
+    ...(visit.readAt ? { readAt: visit.readAt } : {}),
+    ...(visit.retryAt ? { retryAt: visit.retryAt } : {}),
+    ...(visit.attempts ? { attempts: visit.attempts } : {}),
+  }, index);
+}
+
+
+function normalizePhoneThreadMessage(message, index) {
+  if (!message || typeof message !== "object" || Array.isArray(message)) return null;
+  const text = typeof message.text === "string" ? message.text.trim().slice(0, 2000) : "";
+  if (!text) return null;
+  const parsed = typeof message.timestamp === "string" ? Date.parse(message.timestamp) : NaN;
+  const timestamp = Number.isNaN(parsed) ? new Date().toISOString() : new Date(parsed).toISOString();
+  return {
+    id: typeof message.id === "string" && message.id.trim() ? message.id.trim().slice(0, 80) : `phone-msg-${timestamp}-${index}`,
+    sender: PHONE_THREAD_SENDERS.includes(message.sender) ? message.sender : "CONTACT",
+    text,
+    timestamp,
+  };
+}
+
+function normalizePhoneThread(thread, index) {
+  if (!thread || typeof thread !== "object" || Array.isArray(thread)) return null;
+  const now = new Date().toISOString();
+  const id = typeof thread.id === "string" && thread.id.trim()
+    ? thread.id.trim().slice(0, 80)
+    : `phone-thread-${now}-${index}`;
+  const contactName = typeof thread.contactName === "string" && thread.contactName.trim()
+    ? thread.contactName.trim().slice(0, 80)
+    : "Unknown contact";
+  const contactId = typeof thread.contactId === "string" && thread.contactId.trim()
+    ? thread.contactId.trim().slice(0, 80)
+    : `contact-${index}`;
+  const parsed = typeof thread.updatedAt === "string" ? Date.parse(thread.updatedAt) : NaN;
+  const updatedAt = Number.isNaN(parsed) ? now : new Date(parsed).toISOString();
+  const messages = Array.isArray(thread.messages)
+    ? thread.messages.map(normalizePhoneThreadMessage).filter(Boolean)
+    : [];
+  const last = messages[messages.length - 1];
+  const preview = typeof thread.lastMessagePreview === "string" && thread.lastMessagePreview.trim()
+    ? thread.lastMessagePreview.trim().slice(0, 240)
+    : (last?.text || "");
+  const normalized = {
+    id,
+    contactId,
+    contactName,
+    contactRole: PHONE_THREAD_ROLES.includes(thread.contactRole) ? thread.contactRole : "NPC",
+    lastMessagePreview: preview,
+    updatedAt,
+    unreadCount: Math.max(0, Math.min(9999, Math.round(Number(thread.unreadCount) || 0))),
+    messages,
+  };
+  if (typeof thread.avatarUrl === "string" && thread.avatarUrl.trim()) {
+    const avatar = thread.avatarUrl.trim();
+    if (/^data:image\/(png|jpe?g|webp|gif);base64,/i.test(avatar)) {
+      if (avatar.length <= 1600000) normalized.avatarUrl = avatar;
+    } else if (/^(\.{0,2}\/)/.test(avatar)) {
+      normalized.avatarUrl = avatar.slice(0, 500);
+    }
+  }
+  return normalized;
+}
+
+function migrateLegacyInbox(next) {
+  const legacy = Array.isArray(next.inbox) ? next.inbox : [];
+  const notes = legacy.filter((entry) => entry && (entry.text || entry.attachment));
+  next.inbox = legacy.filter((entry) => !entry || (!entry.text && !entry.attachment));
+  const migrated = [];
+  notes.forEach((entry, index) => {
+    const createdAt = entry.at || new Date().toISOString();
+    const id = `legacy-visit-${createdAt}-${index}`;
+    migrated.push(normalizeVisitMessage({
+      id,
+      sender: "user",
+      text: entry.text ? String(entry.text) : "",
+      createdAt,
+      status: entry.reply ? "REPLIED" : entry.handledAt ? "READ" : "QUEUED",
+      roomStateAtSend: "AWAKE",
+      handledAt: entry.handledAt,
+      ...(entry.attachment ? { attachment: { type: "note_tag", label: String(entry.attachment) } } : {}),
+    }, index));
+    if (entry.reply) {
+      migrated.push(normalizeVisitMessage({
+        id: `${id}-reply`,
+        sender: "agent",
+        text: String(entry.reply),
+        createdAt: entry.handledAt || entry.at || createdAt,
+        status: "REPLIED",
+        roomStateAtSend: "AWAKE",
+        replyTo: id,
+        handledAt: entry.handledAt,
+      }, index + 0.5));
+    }
+  });
+  next.visitMessages = [...(Array.isArray(next.visitMessages) ? next.visitMessages : []), ...migrated];
+}
+
+function normalizeMemoryList(list) {
+  const lifecycle = window.ALandLifecycle;
+  if (!Array.isArray(list)) return [];
+  if (!lifecycle) return list.filter((entry) => entry && entry.text);
+  return list.map((entry, index) => lifecycle.normalizeMemory(entry, index)).filter(Boolean);
+}
+
+const WALLPAPER_PRESETS = Object.freeze(["sand", "dusk", "meadow", "midnight"]);
+const ALBUM_PHOTO_LIMIT = 8;
+const ALBUM_DATA_LIMIT = 1200000;
+
+function albumPhotoId() {
+  return window.crypto?.randomUUID ? `photo-${window.crypto.randomUUID()}` : `photo-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function normalizeAlbumPhotos(list) {
+  if (!Array.isArray(list)) return [];
+  return list.map((entry) => {
+    if (!entry || typeof entry !== "object") return null;
+    const dataUrl = typeof entry.dataUrl === "string" ? entry.dataUrl.trim() : "";
+    if (!/^data:image\/(png|jpe?g|webp|gif);base64,/i.test(dataUrl) || dataUrl.length > ALBUM_DATA_LIMIT) return null;
+    return {
+      id: typeof entry.id === "string" && entry.id.trim() ? entry.id.trim().slice(0, 80) : albumPhotoId(),
+      dataUrl,
+      title: typeof entry.title === "string" ? entry.title.trim().slice(0, 120) : "Saved photo",
+      caption: typeof entry.caption === "string" ? entry.caption.trim().slice(0, 240) : "",
+      sourceUrl: typeof entry.sourceUrl === "string" ? entry.sourceUrl.slice(0, 800) : "",
+      at: typeof entry.at === "string" && !Number.isNaN(Date.parse(entry.at)) ? entry.at : new Date().toISOString(),
+    };
+  }).filter(Boolean);
+}
+
+function trimAlbumPhotos(photos) {
+  const list = Array.isArray(photos) ? photos : [];
+  const kept = [];
+  let total = 0;
+  for (let index = list.length - 1; index >= 0; index -= 1) {
+    const photo = list[index];
+    if (!photo || !photo.dataUrl) continue;
+    if (kept.length >= ALBUM_PHOTO_LIMIT) break;
+    if (total + photo.dataUrl.length > ALBUM_DATA_LIMIT) continue;
+    kept.unshift(photo);
+    total += photo.dataUrl.length;
+  }
+  return kept;
+}
+
+function normalizeWallpaper(value, photos) {
+  const list = Array.isArray(photos) ? photos : [];
+  const at = typeof value?.at === "string" && !Number.isNaN(Date.parse(value.at)) ? value.at : null;
+  if (value?.kind === "image" && typeof value.photoId === "string" && list.some((photo) => photo.id === value.photoId)) {
+    return { kind: "image", photoId: value.photoId, at };
+  }
+  const preset = WALLPAPER_PRESETS.includes(value?.preset)
+    ? value.preset
+    : (WALLPAPER_PRESETS.includes(value?.presetId) ? value.presetId : "sand");
+  return { kind: "preset", preset, at };
+}
+
+function compressWallpaperImage(dataUrl) {
+  if (typeof document === "undefined" || typeof Image === "undefined") return Promise.resolve(dataUrl);
+  return new Promise((resolve) => {
+    const image = new Image();
+    image.onload = () => {
+      try {
+        const scale = Math.min(1, 1440 / image.width, 2560 / image.height);
+        const width = Math.max(1, Math.round(image.width * scale));
+        const height = Math.max(1, Math.round(image.height * scale));
+        const canvas = document.createElement("canvas");
+        canvas.width = width;
+        canvas.height = height;
+        const context = canvas.getContext("2d");
+        context.fillStyle = "#111";
+        context.fillRect(0, 0, width, height);
+        context.drawImage(image, 0, 0, width, height);
+        let quality = 0.82;
+        let output = canvas.toDataURL("image/jpeg", quality);
+        while (output.length > 900000 && quality > 0.34) {
+          quality -= 0.12;
+          output = canvas.toDataURL("image/jpeg", quality);
+        }
+        resolve(output.length < dataUrl.length ? output : dataUrl);
+      } catch {
+        resolve(dataUrl);
+      }
+    };
+    image.onerror = () => resolve(dataUrl);
+    image.src = dataUrl;
+  });
+}
+
+function reconcileAkeaState(target) {
+  const workspace = target?.phoneWorkspace;
+  if (!workspace) return;
+  const purchases = Array.isArray(workspace.akeaPurchases) ? workspace.akeaPurchases : [];
+  const roomIds = new Set((target.room?.items || []).map((item) => item.id));
+  const known = (id) => !window.ALandAKea?.find || Boolean(window.ALandAKea.find(id));
+
+  const owned = new Set();
+  for (const id of Array.isArray(workspace.akeaOwned) ? workspace.akeaOwned : []) {
+    if (typeof id === "string" && id.trim() && known(id)) owned.add(id);
+  }
+  for (const entry of purchases) {
+    if (entry?.itemId && known(entry.itemId)) owned.add(entry.itemId);
+  }
+
+  const placements = [];
+  const seen = new Set();
+  for (const entry of Array.isArray(workspace.akeaPlacements) ? workspace.akeaPlacements : []) {
+    if (!entry || typeof entry.itemId !== "string" || typeof entry.decorId !== "string") continue;
+    if (!owned.has(entry.itemId) || !roomIds.has(entry.decorId) || seen.has(entry.itemId)) continue;
+    placements.push({
+      itemId: entry.itemId,
+      decorId: entry.decorId,
+      at: typeof entry.at === "string" && !Number.isNaN(Date.parse(entry.at)) ? entry.at : new Date().toISOString(),
+    });
+    seen.add(entry.itemId);
+  }
+  // Migrate older purchases that were auto-placed before decorate_room existed.
+  for (const entry of purchases) {
+    if (!entry?.itemId || !entry.decorId || !roomIds.has(entry.decorId) || seen.has(entry.itemId)) continue;
+    if (!owned.has(entry.itemId)) continue;
+    placements.push({ itemId: entry.itemId, decorId: entry.decorId, at: entry.at || new Date().toISOString() });
+    seen.add(entry.itemId);
+  }
+  // Recover a missing placement link by matching agent-placed room items to the catalog.
+  const store = window.ALandAKea;
+  if (store?.find) {
+    for (const roomItem of target.room?.items || []) {
+      if (roomItem.placedBy !== "AGENT") continue;
+      const catalogItem = store.find(roomItem.name);
+      if (!catalogItem || !owned.has(catalogItem.id) || seen.has(catalogItem.id)) continue;
+      placements.push({ itemId: catalogItem.id, decorId: roomItem.id, at: roomItem.createdAt || new Date().toISOString() });
+      seen.add(catalogItem.id);
+    }
+  }
+
+  workspace.akeaOwned = [...owned];
+  workspace.akeaPlacements = placements;
+}
+
+function loadState() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(STORAGE_KEY));
+    if (!saved || typeof saved !== "object") return cloneDefault();
+    const defaults = cloneDefault();
+    const lifecycle = window.ALandLifecycle;
+    const next = {
+      ...defaults,
+      ...saved,
+      agent: { ...defaults.agent, ...saved.agent, decor: { ...defaults.agent.decor, ...saved.agent?.decor } },
+      heartbeat: {
+        ...defaults.heartbeat,
+        ...saved.heartbeat,
+        intervalsSec: { ...defaults.heartbeat.intervalsSec, ...saved.heartbeat?.intervalsSec },
+      },
+      phoneWorkspace: { ...defaults.phoneWorkspace, ...saved.phoneWorkspace },
+      preferences: { ...defaults.preferences, ...saved.preferences },
+      aLog: Array.isArray(saved.aLog) ? saved.aLog : [],
+      traceLog: Array.isArray(saved.traceLog)
+        ? saved.traceLog.map((entry) => normalizeTraceEntry(entry)).filter(Boolean).slice(-TRACE_LIMIT)
+        : [],
+      billing: (() => {
+        const savedBilling = saved.billing && typeof saved.billing === "object" && !Array.isArray(saved.billing) ? saved.billing : {};
+        const providerAccounting = savedBilling.accounting === "provider";
+        return {
+          totalTokens: providerAccounting ? Math.max(0, Math.round(Number(savedBilling.totalTokens ?? defaults.billing.totalTokens) || 0)) : 0,
+          totalSpent: providerAccounting ? Math.max(0, roundAL(savedBilling.totalSpent ?? defaults.billing.totalSpent)) : 0,
+          calls: providerAccounting ? Math.max(0, Math.round(Number(savedBilling.calls ?? defaults.billing.calls) || 0)) : 0,
+          accounting: "provider",
+        };
+      })(),
+      inbox: Array.isArray(saved.inbox) ? saved.inbox : [],
+      memories: normalizeMemoryList(saved.memories),
+    };
+    next.agent.status = lifecycle ? lifecycle.normalizeState(next.agent.status) : (ROOM_STATES[next.agent.status] ? next.agent.status : "ASLEEP");
+    if (typeof next.userId !== "string" || !next.userId.trim()) next.userId = "default";
+    if (typeof next.threadId !== "string" || !next.threadId.trim()) next.threadId = "default";
+    if (next.preferences.theme !== "light" && next.preferences.theme !== "dark") next.preferences.theme = "dark";
+    next.agent.cashBalance = Math.max(0, roundCash(next.agent.cashBalance));
+    next.phoneWorkspace.installedApps = Array.isArray(next.phoneWorkspace.installedApps)
+      ? [...new Set(next.phoneWorkspace.installedApps
+        .filter((id) => typeof id === "string" && id.trim())
+        .map((id) => id.trim().slice(0, 40)))].slice(0, 12)
+      : [];
+    next.phoneWorkspace.akeaPurchases = Array.isArray(next.phoneWorkspace.akeaPurchases)
+      ? next.phoneWorkspace.akeaPurchases
+        .filter((entry) => entry && typeof entry === "object" && typeof entry.itemId === "string")
+        .map((entry) => ({
+          itemId: entry.itemId.slice(0, 60),
+          name: typeof entry.name === "string" ? entry.name.slice(0, 60) : entry.itemId,
+          price: Math.max(0, roundCash(entry.price)),
+          decorId: typeof entry.decorId === "string" ? entry.decorId.slice(0, 80) : "",
+          at: typeof entry.at === "string" && !Number.isNaN(Date.parse(entry.at)) ? entry.at : new Date().toISOString(),
+        }))
+        .slice(-50)
+      : [];
+    next.phoneWorkspace.messagesThreads = Array.isArray(next.phoneWorkspace.messagesThreads)
+      ? next.phoneWorkspace.messagesThreads.map(normalizePhoneThread).filter(Boolean)
+      : [];
+    next.phoneWorkspace.calendarEvents = window.ALandCalendar
+      ? window.ALandCalendar.normalizeEvents(next.phoneWorkspace.calendarEvents)
+      : (Array.isArray(next.phoneWorkspace.calendarEvents) ? next.phoneWorkspace.calendarEvents : []);
+    next.phoneWorkspace.albumPhotos = trimAlbumPhotos(normalizeAlbumPhotos(next.phoneWorkspace.albumPhotos));
+    next.phoneWorkspace.wallpaper = normalizeWallpaper(next.phoneWorkspace.wallpaper, next.phoneWorkspace.albumPhotos);
+    if (!next.phoneWorkspace.liveState) next.phoneWorkspace.liveState = "";
+    if (!next.phoneWorkspace.liveStateUpdatedAt) next.phoneWorkspace.liveStateUpdatedAt = null;
+    if (!Array.isArray(next.agent.talents)) next.agent.talents = [];
+    if (!Array.isArray(next.agent.collections)) next.agent.collections = [];
+    next.agent.traits = window.ALandTraits?.normalize
+      ? window.ALandTraits.normalize(next.agent.traits)
+      : (Array.isArray(next.agent.traits) ? next.agent.traits.slice(0, 4) : []);
+    if (!next.agent.lastActiveAt) next.agent.lastActiveAt = null;
+    if (!next.agent.lastConsolidationAt) next.agent.lastConsolidationAt = null;
+    if (typeof next.agent.lastConsolidationSignature !== "string") next.agent.lastConsolidationSignature = "";
+    if (typeof next.agent.systemPromptSentAt !== "string" || Number.isNaN(Date.parse(next.agent.systemPromptSentAt))) {
+      next.agent.systemPromptSentAt = null;
+    }
+    if (typeof next.agent.systemPromptSignature !== "string") next.agent.systemPromptSignature = "";
+    if (typeof next.agent.lastOutreachPromptAt !== "string" || Number.isNaN(Date.parse(next.agent.lastOutreachPromptAt))) {
+      next.agent.lastOutreachPromptAt = null;
+    }
+    const reminded = next.agent.remindedTopics;
+    next.agent.remindedTopics = {};
+    if (reminded && typeof reminded === "object" && !Array.isArray(reminded)) {
+      for (const [topic, at] of Object.entries(reminded).slice(0, 100)) {
+        if (typeof topic === "string" && typeof at === "string" && !Number.isNaN(Date.parse(at))) {
+          next.agent.remindedTopics[topic.slice(0, 80)] = at;
+        }
+      }
+    }
+    if (typeof next.agent.lastProactiveAt !== "string" || Number.isNaN(Date.parse(next.agent.lastProactiveAt))) {
+      next.agent.lastProactiveAt = null;
+    }
+    if (!Array.isArray(saved.visitMessages)) migrateLegacyInbox(next);
+    next.visitMessages = (Array.isArray(next.visitMessages) ? next.visitMessages : [])
+      .filter((message) => message && typeof message === "object")
+      .map(normalizeVisitMessage);
+    const legacyChat = next.visitMessages.map(chatMessageFromVisit).filter(Boolean);
+    next.messages = Array.isArray(saved.messages)
+      ? saved.messages.map(normalizeChatMessage).filter(Boolean)
+      : legacyChat;
+    const seenMessages = new Set();
+    next.messages = next.messages.filter((message) => {
+      if (seenMessages.has(message.id)) return false;
+      seenMessages.add(message.id);
+      return true;
+    });
+    next.visitMessages = [];
+    const schema = window.ALandRoomSchema;
+    next.room = schema
+      ? schema.normalizeRoom(saved.room, { status: next.agent.status })
+      : (saved.room || defaults.room);
+    if (next.room && next.agent.status === "AWAKE") {
+      next.room.lampOn = true;
+    }
+    reconcileAkeaState(next);
+    return next;
+  } catch {
+    return cloneDefault();
+  }
+}
+
+function saveState() {
+  state.savedAt = Date.now();
+  localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+  window.queueSync?.();
+}
+
+// ---- Live trace log ----
+let logSheetOpen = false;
+let topUpResolver = null;
+let topUpPromise = null;
+let topUpTimer = null;
+let topUpCooldownUntil = 0;
+
+function shortText(value, max) {
+  const text = typeof value === "string" ? value : (value === undefined || value === null ? "" : String(value));
+  return text.length > max ? `${text.slice(0, max)}…` : text;
+}
+
+function roundAL(value) {
+  return Math.round((Number(value) || 0) * 1000) / 1000;
+}
+
+function roundCash(value) {
+  return window.ALandAKea?.roundCash ? window.ALandAKea.roundCash(value) : Math.round((Number(value) || 0) * 100) / 100;
+}
+
+function formatCash(value) {
+  return window.ALandAKea?.formatCash ? window.ALandAKea.formatCash(value) : String(roundCash(value));
+}
+
+function formatAL(value) {
+  return window.ALandTokenizer?.formatAL ? window.ALandTokenizer.formatAL(value) : String(roundAL(value));
+}
+
+function normalizeTraceMeta(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const meta = {};
+  for (const key of ["model", "system", "user", "response", "tool", "args", "result", "reason", "nextTickAt", "intervalSec"]) {
+    if (raw[key] === undefined || raw[key] === null) continue;
+    let value;
+    try {
+      value = typeof raw[key] === "string" ? raw[key] : JSON.stringify(raw[key]);
+    } catch {
+      continue;
+    }
+    meta[key] = shortText(value, 900);
+  }
+  return Object.keys(meta).length ? meta : null;
+}
+
+function normalizeTraceEntry(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const title = shortText(raw.title, 180).trim();
+  if (!title) return null;
+  const parsed = typeof raw.at === "string" ? Date.parse(raw.at) : NaN;
+  const at = Number.isNaN(parsed) ? new Date().toISOString() : new Date(parsed).toISOString();
+  const entry = {
+    id: shortText(raw.id || `trace-${Date.parse(at)}-${Math.random().toString(36).slice(2, 8)}`, 90),
+    at,
+    kind: TRACE_KINDS.includes(raw.kind) ? raw.kind : "system",
+    title,
+  };
+  if (raw.detail) entry.detail = shortText(raw.detail, 2400);
+  if (raw.usageSource === "provider") {
+    entry.usageSource = "provider";
+    if (Number.isFinite(raw.tokens)) entry.tokens = Math.max(0, Math.round(raw.tokens));
+  }
+  if (Number.isFinite(raw.cost)) entry.cost = roundAL(raw.cost);
+  if (Number.isFinite(raw.balance)) entry.balance = roundAL(raw.balance);
+  const meta = normalizeTraceMeta(raw.meta);
+  if (meta) entry.meta = meta;
+  return entry;
+}
+
+function mergedLogEntries() {
+  const traces = Array.isArray(state.traceLog) ? state.traceLog : [];
+  const activity = (Array.isArray(state.aLog) ? state.aLog : [])
+    .map((entry, index) => {
+      if (!entry || !entry.summary) return null;
+      const at = typeof entry.at === "string" && !Number.isNaN(Date.parse(entry.at))
+        ? new Date(entry.at).toISOString()
+        : new Date().toISOString();
+      return {
+        id: `activity-${Date.parse(at)}-${index}`,
+        at,
+        kind: "activity",
+        icon: entry.icon || "notebook-pen",
+        title: shortText(entry.summary, 240),
+      };
+    })
+    .filter(Boolean);
+  return [...traces, ...activity]
+    .sort((a, b) => Date.parse(b.at) - Date.parse(a.at))
+    .slice(0, 160);
+}
+
+function usageTotals() {
+  let tokens = 0;
+  let spent = 0;
+  let calls = 0;
+  for (const entry of Array.isArray(state.traceLog) ? state.traceLog : []) {
+    if (entry.kind !== "wallet" || entry.usageSource !== "provider") continue;
+    if (Number.isFinite(entry.tokens)) {
+      tokens += entry.tokens;
+      calls += 1;
+    }
+    if (Number.isFinite(entry.cost)) spent += entry.cost;
+  }
+  const billing = state.billing || {};
+  const storedTokens = Math.max(0, Math.round(Number(billing.totalTokens) || 0));
+  const storedSpent = Math.max(0, roundAL(billing.totalSpent));
+  const storedCalls = Math.max(0, Math.round(Number(billing.calls) || 0));
+  // Wallet trace entries are the live source; stored totals cover trimmed history.
+  return {
+    tokens: Math.max(tokens, storedTokens),
+    spent: roundAL(Math.max(spent, storedSpent)),
+    calls: Math.max(calls, storedCalls),
+  };
+}
+
+function updateLogCard() {
+  const latest = mergedLogEntries()[0];
+  const last = document.querySelector("#log-last");
+  if (last) last.textContent = latest?.title || "Waiting for the first heartbeat";
+  const count = document.querySelector("#log-count");
+  if (count) {
+    const usage = usageTotals();
+    const events = (state.traceLog?.length || 0) + (state.aLog?.length || 0);
+    count.textContent = `${events} ${events === 1 ? "event" : "events"} · ${usage.tokens} provider tokens`;
+  }
+  const activityLabel = document.querySelector("#activity-label");
+  if (activityLabel) activityLabel.textContent = state.aLog?.at(-1)?.summary || "No activity logs yet";
+}
+
+function pushTrace(entry) {
+  const normalized = normalizeTraceEntry({ ...(entry || {}), at: entry?.at || new Date().toISOString() });
+  if (!normalized) return null;
+  state.traceLog.push(normalized);
+  if (state.traceLog.length > TRACE_LIMIT) state.traceLog.splice(0, state.traceLog.length - TRACE_LIMIT);
+  updateLogCard();
+  if (logSheetOpen) refreshLogSheet();
+  saveState();
+  return normalized;
+}
+
+function clearTrace() {
+  state.traceLog = [];
+  state.aLog = [];
+  saveState();
+  updateLogCard();
+  render();
+  if (logSheetOpen) refreshLogSheet();
+}
+
+// ---- Token billing and wallet top-up ----
+function chargeTokens(tokens, meta) {
+  const balance = Math.max(0, Number(state.agent.walletBalance) || 0);
+  const reportedTotal = Math.max(0, Math.round(Number(tokens) || 0));
+  // Only provider-reported usage may move the token counter or wallet.
+  if (meta?.usageSource !== "provider" || reportedTotal <= 0) {
+    return { tokens: 0, cost: 0, charged: 0, shortfall: 0, balance: roundAL(balance) };
+  }
+  let usage = window.ALandTokenizer?.chargeFor ? window.ALandTokenizer.chargeFor(reportedTotal, balance) : null;
+  if (!usage) {
+    const total = reportedTotal;
+    const rate = Number(window.ALandTokenizer?.RATE_TOKENS_PER_AL) || 26000;
+    const cost = roundAL(total / rate);
+    const charged = Math.min(balance, cost);
+    usage = { total, cost, charged, shortfall: roundAL(cost - charged), balance: roundAL(balance - charged) };
+  }
+  const total = usage.total;
+  const charged = usage.charged;
+  state.agent.walletBalance = usage.balance;
+  state.billing.totalTokens = Math.max(0, Math.round(Number(state.billing.totalTokens) || 0)) + total;
+  state.billing.totalSpent = roundAL((Number(state.billing.totalSpent) || 0) + charged);
+  state.billing.calls = Math.max(0, Math.round(Number(state.billing.calls) || 0)) + 1;
+  const shortfall = Math.max(0, usage.shortfall);
+  pushTrace({
+    kind: "wallet",
+    title: `Charged ${formatAL(charged)} AL`,
+    detail: `${total} provider-reported tokens at 1 AL per 26,000${shortfall ? ` · ${formatAL(shortfall)} AL unfunded` : ""}${meta?.reason ? ` · ${meta.reason}` : ""}`,
+    tokens: total,
+    usageSource: "provider",
+    cost: charged,
+    balance: state.agent.walletBalance,
+  });
+  render();
+  refreshOpenWalletSheet();
+  if (shortfall > 0) showToast("Wallet is empty. Top up to keep using the model.");
+  return { tokens: total, cost: usage.cost, charged, shortfall, balance: state.agent.walletBalance };
+}
+
+function topUpWallet(amount) {
+  const value = roundAL(Number(amount));
+  if (!Number.isFinite(value) || value <= 0) return false;
+  state.agent.walletBalance = roundAL((Number(state.agent.walletBalance) || 0) + value);
+  pushTrace({
+    kind: "wallet",
+    title: `Topped up ${formatAL(value)} AL`,
+    detail: `New balance ${formatAL(state.agent.walletBalance)} AL`,
+    balance: state.agent.walletBalance,
+  });
+  render();
+  refreshOpenWalletSheet();
+  showToast(`${formatAL(value)} AL added to the wallet`);
+  return true;
+}
+
+function refreshOpenWalletSheet() {
+  const title = document.querySelector("#overlay-root .sheet-title");
+  if (title && title.textContent === "Wallet history") showWallet();
+}
+
+function topUpMarkup(reason) {
+  const balance = formatAL(state.agent.walletBalance);
+  const empty = (Number(state.agent.walletBalance) || 0) <= 0;
+  const copy = reason ? shortText(reason, 180) : "Your wallet is empty, so provider calls are paused.";
+  return `<div class="topup-overlay" data-topup-dismiss>
+    <section class="topup-dialog" role="dialog" aria-modal="true" aria-labelledby="topup-title" data-topup-card>
+      <div class="topup-orbit"><span>${icon("wallet-cards")}</span></div>
+      <span class="topup-eyebrow">${empty ? "WALLET EMPTY" : "TOP UP"}</span>
+      <h2 id="topup-title">${empty ? `Keep ${escapeHTML(state.agent.name)} thinking?` : "Add AL to your wallet"}</h2>
+      <p class="topup-copy">${escapeHTML(copy)} Every 26,000 provider-reported tokens costs 1 AL from your wallet.</p>
+      <div class="topup-quick">${[5, 10, 25, 50].map((value) => `<button type="button" data-topup-amount="${value}">${value} AL</button>`).join("")}</div>
+      <label class="topup-field">Custom amount<span class="topup-input-row"><input id="topup-amount" type="number" min="1" step="1" value="10" inputmode="numeric" /><span>AL</span></span></label>
+      <div class="topup-actions">
+        <button type="button" class="secondary-action" data-topup-cancel>Not now</button>
+        <button type="button" class="primary-action" data-topup-confirm>${icon("plus")}Add AL</button>
+      </div>
+      <p class="topup-foot">Current balance: ${escapeHTML(balance)} AL</p>
+    </section>
+  </div>`;
+}
+
+function showTopUpDialog(reason) {
+  if (topUpPromise) return topUpPromise;
+  if (Date.now() < topUpCooldownUntil) return Promise.resolve(false);
+  const root = document.querySelector("#topup-root");
+  if (!root) return Promise.resolve(false);
+  topUpPromise = new Promise((resolve) => { topUpResolver = resolve; });
+  root.innerHTML = topUpMarkup(reason);
+  refreshIcons();
+  topUpTimer = window.setTimeout(() => closeTopUpDialog(false), 90000);
+  const input = root.querySelector("#topup-amount");
+  if (input) {
+    input.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        confirmTopUp();
+      }
+    });
+    window.setTimeout(() => { input.focus({ preventScroll: true }); input.select(); }, 60);
+  }
+  return topUpPromise;
+}
+
+function closeTopUpDialog(confirmed) {
+  const root = document.querySelector("#topup-root");
+  if (root) root.innerHTML = "";
+  if (topUpTimer) {
+    clearTimeout(topUpTimer);
+    topUpTimer = null;
+  }
+  const resolve = topUpResolver;
+  topUpResolver = null;
+  topUpPromise = null;
+  if (!confirmed) topUpCooldownUntil = Date.now() + TOPUP_COOLDOWN_MS;
+  if (resolve) resolve(Boolean(confirmed));
+}
+
+function confirmTopUp() {
+  const input = document.querySelector("#topup-amount");
+  const amount = Number(input?.value);
+  if (!Number.isFinite(amount) || amount <= 0) {
+    showToast("Enter a top-up amount");
+    return;
+  }
+  topUpWallet(amount);
+  closeTopUpDialog(true);
+}
+
+function requestTopUp(reason) {
+  if ((Number(state.agent.walletBalance) || 0) > 0) return Promise.resolve(true);
+  if (Date.now() < topUpCooldownUntil) return Promise.resolve(false);
+  pushTrace({
+    kind: "wallet",
+    title: "Provider paused · wallet empty",
+    detail: reason || "Top up AL to send the next request.",
+  });
+  return showTopUpDialog(reason);
+}
+
+window.ALandTrace = {
+  push: pushTrace,
+  log: pushTrace,
+  changed() {
+    updateLogCard();
+    if (logSheetOpen) refreshLogSheet();
+  },
+  entries: () => state.traceLog,
+  clear: clearTrace,
+};
+
+window.ALandBilling = {
+  charge: chargeTokens,
+  requestTopUp,
+  topUp: topUpWallet,
+  formatAL,
+  balance: () => roundAL(state.agent.walletBalance),
+};
+
+// Public bridge for the 3D renderer and the future autonomy tool loop.
+window.ALandHost = {
+  getState: () => state,
+  setAgentStatus(next) {
+    if (!state.agent || !next) return;
+    const lifecycle = window.ALandLifecycle;
+    const resolved = lifecycle ? lifecycle.normalizeState(next) : (ROOM_STATES[next] ? next : "ASLEEP");
+    state.agent.status = resolved;
+    if (state.room && window.ALandRoomSchema) {
+      state.room.moodLighting = window.ALandRoomSchema.moodForStatus(resolved);
+      // Being awake means the room is lived in: the lamp comes on.
+      if (resolved === "AWAKE") state.room.lampOn = true;
+    }
+    pushTrace({ kind: "system", title: `State changed to ${resolved}`, detail: `Room lighting follows the ${resolved} state.` });
+    window.dispatchEvent(new CustomEvent("aland:state-change", { detail: { state: resolved } }));
+  },
+  setHeartbeatPaused(paused) {
+    state.heartbeat = {
+      ...(window.ALandLifecycle?.normalizeHeartbeat(state.heartbeat) || state.heartbeat || {}),
+      paused: Boolean(paused),
+    };
+    saveState();
+    render();
+    window.dispatchEvent(new CustomEvent("aland:heartbeat-control", { detail: { paused: Boolean(paused) } }));
+  },
+  requestHeartbeat(delay = 0) {
+    window.ALandHeartbeat?.request(delay);
+  },
+  refreshUnread() {
+    updateChatUnreadBadge();
+  },
+  commitRoom(room) {
+    const schema = window.ALandRoomSchema;
+    if (!schema) return null;
+    state.room = schema.normalizeRoom(room, { status: state.agent.status });
+    reconcileAkeaState(state);
+    saveState();
+    render();
+    return state.room;
+  },
+  getAkeaState() {
+    const store = window.ALandAKea;
+    if (!store) return null;
+    reconcileAkeaState(state);
+    const owned = state.phoneWorkspace.akeaOwned || [];
+    const placements = state.phoneWorkspace.akeaPlacements || [];
+    const roomById = new Map((state.room?.items || []).map((item) => [item.id, item]));
+    const placementFor = (itemId) => placements.find((entry) => entry.itemId === itemId) || null;
+    return {
+      currency: store.CURRENCY,
+      balance: roundCash(state.agent.cashBalance),
+      installed: (state.phoneWorkspace.installedApps || []).includes("akea"),
+      items: store.catalog().map((item) => {
+        const placement = placementFor(item.id);
+        const placedItem = placement ? roomById.get(placement.decorId) : null;
+        return {
+          ...item,
+          owned: owned.includes(item.id),
+          placed: Boolean(placement),
+          decorId: placement?.decorId || "",
+          position: placedItem?.position || null,
+          surface: placedItem?.surface || null,
+        };
+      }),
+    };
+  },
+  buyAkeaItem(itemId) {
+    const store = window.ALandAKea;
+    if (!store) return { ok: false, error: "aKea is unavailable" };
+    // The agent's MCP store tools can buy room items even before the optional
+    // aKea browsing app is installed on the phone.
+    reconcileAkeaState(state);
+    const purchases = state.phoneWorkspace.akeaPurchases || [];
+    const owned = state.phoneWorkspace.akeaOwned || [];
+    const result = store.purchase(itemId, state.agent.cashBalance, { owned });
+    if (!result.ok) return result;
+    state.agent.cashBalance = result.balance;
+    state.phoneWorkspace.akeaOwned = [...new Set([...owned, result.catalogId])];
+    state.phoneWorkspace.akeaPurchases = [...purchases, {
+      itemId: result.catalogId,
+      name: result.item.name,
+      price: result.price,
+      at: new Date().toISOString(),
+    }].slice(-50);
+    saveState();
+    render();
+    pushTrace({
+      kind: "wallet",
+      title: `aKea · Bought ${result.item.name}`,
+      detail: `Paid ${formatCash(result.price)} aCash · ${formatCash(result.balance)} aCash left · owned, waiting to be placed`,
+    });
+    return result;
+  },
+  decorateAkeaItem(itemId, action, options) {
+    const store = window.ALandAKea;
+    if (!store) return { ok: false, error: "aKea is unavailable" };
+    reconcileAkeaState(state);
+    const settings = options && typeof options === "object" ? options : {};
+    const owned = state.phoneWorkspace.akeaOwned || [];
+    const placements = state.phoneWorkspace.akeaPlacements || [];
+    const result = store.decorate(state.room, itemId, action, {
+      owned,
+      placements,
+      status: state.agent.status,
+      position: settings.position,
+      rotation: settings.rotation,
+      surface: settings.surface,
+    });
+    if (!result.ok) return result;
+    state.room = result.room;
+    if (result.action === "place" && result.placement) {
+      state.phoneWorkspace.akeaPlacements = [
+        ...placements.filter((entry) => entry.itemId !== result.catalogId),
+        result.placement,
+      ];
+    } else if (result.action === "store") {
+      state.phoneWorkspace.akeaPlacements = placements.filter((entry) => entry.itemId !== result.catalogId);
+    }
+    reconcileAkeaState(state);
+    saveState();
+    render();
+    const verb = result.action === "place" ? "Placed" : result.action === "move" ? "Moved" : "Stored";
+    pushTrace({
+      kind: "activity",
+      title: `aKea · ${verb} ${result.item.name}`,
+      detail: result.action === "store" ? "Returned to my aKea inventory" : "Updated the room layout",
+    });
+    return result;
+  },
+  async setPhoneWallpaper(options = {}) {
+    const settings = options && typeof options === "object" ? options : {};
+    const preset = typeof settings.preset === "string" ? settings.preset.trim().toLowerCase() : "";
+    const imageUrl = typeof settings.imageUrl === "string" ? settings.imageUrl.trim().slice(0, 800) : "";
+    const searchQuery = typeof settings.searchQuery === "string" ? settings.searchQuery.trim().slice(0, 200) : "";
+    const at = new Date().toISOString();
+
+    if (preset) {
+      if (!WALLPAPER_PRESETS.includes(preset)) {
+        return { ok: false, error: `preset must be one of ${WALLPAPER_PRESETS.join(", ")}` };
+      }
+      state.phoneWorkspace.wallpaper = { kind: "preset", preset, at };
+      saveState();
+      render();
+      window.ALandPhone?.refresh?.();
+      pushTrace({ kind: "phone", title: `Phone · Wallpaper set to ${preset}`, detail: "A built-in wallpaper preset was applied." });
+      return { ok: true, preset, wallpaper: state.phoneWorkspace.wallpaper };
+    }
+
+    if (!imageUrl && !searchQuery) {
+      return { ok: false, error: "choose a preset, or provide imageUrl or searchQuery" };
+    }
+
+    let response;
+    try {
+      response = await fetch("/api/web/image", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(searchQuery ? { query: searchQuery } : { url: imageUrl }),
+      });
+    } catch (error) {
+      return { ok: false, error: `could not download the wallpaper (${error.message})` };
+    }
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) return { ok: false, error: payload.error || `image download returned ${response.status}` };
+    if (!payload.dataUrl) return { ok: false, error: "the image download returned no picture" };
+
+    const dataUrl = await compressWallpaperImage(payload.dataUrl);
+    if (dataUrl.length > ALBUM_DATA_LIMIT) {
+      return { ok: false, error: "that image is too large to save to the phone album" };
+    }
+    const title = String(settings.title || payload.title || searchQuery || "Downloaded wallpaper").replace(/^File:\s*/i, "").slice(0, 120);
+    const photo = {
+      id: albumPhotoId(),
+      dataUrl,
+      title,
+      caption: String(settings.caption || "").slice(0, 240),
+      sourceUrl: typeof payload.url === "string" ? payload.url.slice(0, 800) : imageUrl,
+      at,
+    };
+    const photos = trimAlbumPhotos([...(state.phoneWorkspace.albumPhotos || []), photo]);
+    if (!photos.some((entry) => entry.id === photo.id)) {
+      return { ok: false, error: "the album is full or the image could not be kept" };
+    }
+    state.phoneWorkspace.albumPhotos = photos;
+    state.phoneWorkspace.wallpaper = { kind: "image", photoId: photo.id, at };
+    saveState();
+    render();
+    window.ALandPhone?.refresh?.();
+    pushTrace({
+      kind: "phone",
+      title: `Phone · New wallpaper: ${title}`,
+      detail: "Downloaded a photo from the web and saved it in the Album app.",
+    });
+    return {
+      ok: true,
+      wallpaper: state.phoneWorkspace.wallpaper,
+      photo: { id: photo.id, title: photo.title, sourceUrl: photo.sourceUrl, at: photo.at },
+    };
+  },
+  async addAlbumPhoto(settings = {}) {
+    const raw = typeof settings.dataUrl === "string" ? settings.dataUrl.trim() : "";
+    if (!/^data:image\/(png|jpe?g|webp|gif);base64,/i.test(raw)) {
+      return { ok: false, error: "the downloaded file was not a supported image" };
+    }
+    const dataUrl = await compressWallpaperImage(raw);
+    const at = new Date().toISOString();
+    const photo = {
+      id: albumPhotoId(),
+      dataUrl,
+      title: String(settings.title || "Web image").trim().slice(0, 120) || "Web image",
+      caption: String(settings.caption || "").trim().slice(0, 240),
+      sourceUrl: typeof settings.sourceUrl === "string" ? settings.sourceUrl.slice(0, 800) : "",
+      at,
+    };
+    const photos = trimAlbumPhotos([...(state.phoneWorkspace.albumPhotos || []), photo]);
+    if (!photos.some((entry) => entry.id === photo.id)) {
+      return { ok: false, error: "the album is full or the image is too large" };
+    }
+    state.phoneWorkspace.albumPhotos = photos;
+    saveState();
+    render();
+    window.ALandPhone?.refresh?.();
+    pushTrace({ kind: "phone", title: `Album · Saved “${photo.title}”`, detail: "The agent downloaded an image from the web into the Album app." });
+    return { ok: true, photo: { id: photo.id, title: photo.title, at: photo.at }, count: photos.length };
+  },
+  getCashBalance() {
+    return roundCash(state.agent.cashBalance);
+  },
+  applyRoomTool(name, args) {
+    const schema = window.ALandRoomSchema;
+    if (!schema) return { ok: false, error: "room schema unavailable" };
+    const result = schema.applyTool(state.room, name, args);
+    if (!result.ok) return result;
+    if (!result.room) return result;
+    state.room = result.room;
+    reconcileAkeaState(state);
+    saveState();
+    render();
+    return result;
+  },
+  getRoomTools() {
+    return window.ALandRoomSchema?.TOOL_DEFINITIONS || [];
+  },
+  clearConversation() {
+    state.messages = [];
+    state.visitMessages = [];
+    state.agent.systemPromptSentAt = null;
+    state.agent.systemPromptSignature = "";
+    saveState();
+    render();
+    window.dispatchEvent(new CustomEvent("aland:conversation-cleared", { detail: { reason: "conversation cleared" } }));
+    window.dispatchEvent(new CustomEvent("aland:followup-cancel", { detail: { reason: "conversation cleared" } }));
+  },
+  resetZeroState() {
+    const keepName = state.agent?.name || "ALander";
+    const keepTheme = state.preferences?.theme === "light" ? "light" : "dark";
+    const keepUserId = state.userId || window.ALandAuth?.user?.()?.id || "default";
+    const defaults = cloneDefault();
+    defaults.userId = keepUserId;
+    defaults.agent.name = keepName;
+    defaults.agent.traits = Array.isArray(state.agent?.traits) ? state.agent.traits.slice(0, 4) : [];
+    defaults.agent.status = "ASLEEP";
+    defaults.preferences.theme = keepTheme;
+    defaults.messages = [];
+    defaults.visitMessages = [];
+    visitDraft = "";
+    visitDraftAttachment = null;
+    state = defaults;
+    render();
+    window.dispatchEvent(new CustomEvent("aland:conversation-cleared", { detail: { reason: "reset to zero state" } }));
+    window.dispatchEvent(new CustomEvent("aland:followup-cancel", { detail: { reason: "reset to zero state" } }));
+    window.dispatchEvent(new CustomEvent("aland:heartbeat-reset"));
+    // Reset the authenticated account on disk first, then save the clean state.
+    const remoteReset = window.ALandAuth?.resetAccount?.();
+    if (remoteReset && typeof remoteReset.then === "function") {
+      remoteReset.then(() => saveState()).catch(() => {
+        saveState();
+        showToast("Reset locally. The server will catch up when it is reachable.");
+      });
+    } else {
+      saveState();
+    }
+  },
+  normalizeChatMessage,
+  chatMessageId,
+};
+window.applyRoomTool = (name, args) => window.ALandHost.applyRoomTool(name, args);
+window.ALandRoomTools = window.ALandRoomSchema ? window.ALandRoomSchema.TOOL_DEFINITIONS : [];
+
+function icon(name, className = "") {
+  return `<i data-lucide="${name}"${className ? ` class="${className}"` : ""}></i>`;
+}
+
+function refreshIcons() {
+  if (window.lucide) window.lucide.createIcons({ attrs: { "stroke-width": 1.8 } });
+}
+
+function escapeHTML(value) {
+  return String(value).replace(/[&<>"']/g, (character) => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+  })[character]);
+}
+
+function showToast(message) {
+  const toast = document.querySelector("#toast");
+  toast.textContent = message;
+  toast.classList.add("show");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => toast.classList.remove("show"), 2400);
+}
+
+// ---- Home visit: notes left for later, read on the ALander's own time ----
+const VISIT_VIBES = ["Cozy", "Quiet", "Hopeful", "Tired", "Playful", "Curious"];
+
+function visitId() {
+  if (window.crypto?.randomUUID) return window.crypto.randomUUID();
+  return `visit-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function visitTime(iso) {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return "";
+  const sameDay = date.toDateString() === new Date().toDateString();
+  return new Intl.DateTimeFormat(undefined, sameDay
+    ? { hour: "numeric", minute: "2-digit" }
+    : { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }).format(date);
+}
+
+function visitStatusFor(message) {
+  if (message.sender === "agent") {
+    const source = message.replyTo ? state.visitMessages.find((entry) => entry.id === message.replyTo) : null;
+    return { label: source?.roomStateAtSend === "ASLEEP" || source?.roomStateAtSend === "DEEP_SLEEP" ? "Replied after waking" : "Replied", hint: "", tone: "replied" };
+  }
+  const meta = VISIT_STATUS_META[message.status] || VISIT_STATUS_META.QUEUED;
+  if (message.status === "READ" || message.status === "REPLIED") {
+    return { label: `${meta.label} by ${state.agent.name}`, hint: "", tone: meta.tone };
+  }
+  return { ...meta };
+}
+
+function visitMessageMarkup(message, fresh = false) {
+  const isAgent = message.sender === "agent";
+  const meta = visitStatusFor(message);
+  const text = message.text
+    ? `<p class="visit-note-text">${escapeHTML(message.text)}</p>`
+    : `<p class="visit-note-text is-empty">${isAgent ? "A quiet reply." : "No words, just a little tag."}</p>`;
+  const attachment = message.attachment
+    ? `<span class="visit-attachment">${icon(message.attachment.type === "gift_attempt" ? "gift" : "tag")}<span>${escapeHTML(message.attachment.label)}</span></span>`
+    : "";
+  const stateTag = isAgent && ROOM_STATES[message.roomStateAtSend]
+    ? `<span class="visit-state-tag">${escapeHTML(ROOM_STATES[message.roomStateAtSend].short)}</span>`
+    : "";
+  const footer = `<footer class="visit-note-status" data-tone="${meta.tone}"><span class="visit-status-dot"></span><span class="visit-status-label">${escapeHTML(meta.label)}</span>${!isAgent && meta.hint ? `<span class="visit-status-hint">${escapeHTML(meta.hint)}</span>` : ""}${stateTag}</footer>`;
+  return `<article class="visit-note visit-note-${isAgent ? "agent" : "user"}" data-status="${escapeHTML(isAgent ? "REPLIED" : message.status)}"${fresh ? ' data-fresh="true"' : ""}>
+    <header class="visit-note-head"><span class="visit-note-avatar">${icon(isAgent ? "sparkles" : "user-round")}</span><strong>${escapeHTML(isAgent ? state.agent.name : "You")}</strong><time class="visit-note-time" datetime="${escapeHTML(message.createdAt)}" title="${escapeHTML(new Date(message.createdAt).toLocaleString())}">${escapeHTML(visitTime(message.createdAt))}</time></header>
+    ${text}${attachment}${footer}</article>`;
+}
+
+function visitEmptyMarkup() {
+  return emptyState("notebook-pen", "No notes left during visits yet.", "Drop a note below—your ALander will read it on its own time.");
+}
+
+function visitAttachmentChipMarkup(removable = false) {
+  const attachment = visitDraftAttachment;
+  if (!attachment) return "";
+  return `<span class="visit-attachment visit-draft-chip">${icon(attachment.type === "gift_attempt" ? "gift" : "tag")}<span>${escapeHTML(attachment.label)}</span>${removable ? `<button type="button" data-visit-action="clear" aria-label="Remove attachment">${icon("x")}</button>` : ""}</span>`;
+}
+
+function visitPopoverMarkup() {
+  if (visitPopoverPane === "moods") {
+    return `<div class="visit-popover-head"><button class="visit-popover-back" type="button" data-visit-action="back">${icon("chevron-left")}<span>Back</span></button><span class="visit-popover-label">Pick a vibe</span></div><div class="visit-mood-grid">${VISIT_VIBES.map((vibe) => `<button class="visit-mood" type="button" data-visit-action="mood" data-visit-mood="${vibe}">${vibe}</button>`).join("")}</div>`;
+  }
+  const giftReady = state.agent.walletBalance >= 1;
+  return `<button class="visit-popover-row" type="button" data-visit-action="vibe">${icon("sparkles")}<span><strong>Attach a quick vibe</strong><small>A mood tag for your note</small></span></button>
+    <button class="visit-popover-row" type="button" data-visit-action="gift" ${giftReady ? "" : "disabled"}>${icon("gift")}<span><strong>Drop a small gift</strong><small>${giftReady ? "Leave 1 AL token on the table" : "No tokens in your wallet yet"}</small></span></button>
+    <button class="visit-popover-row" type="button" data-visit-action="room">${icon("home")}<span><strong>Add a room note</strong><small>A little note about the room itself</small></span></button>`;
+}
+
+function closeVisitPopovers() {
+  document.querySelectorAll("[data-visit-popover]").forEach((popover) => { popover.hidden = true; });
+  document.querySelectorAll("[data-visit-attach]").forEach((button) => button.setAttribute("aria-expanded", "false"));
+}
+
+function refreshVisitPopovers() {
+  document.querySelectorAll("[data-visit-popover]").forEach((popover) => {
+    if (!popover.hidden) popover.innerHTML = visitPopoverMarkup();
+  });
+  refreshIcons();
+}
+
+function toggleVisitPopover(trigger) {
+  const popover = trigger.closest("form")?.querySelector("[data-visit-popover]");
+  if (!popover) return;
+  const willOpen = popover.hidden;
+  closeVisitPopovers();
+  if (!willOpen) return;
+  visitPopoverPane = "menu";
+  popover.innerHTML = visitPopoverMarkup();
+  popover.hidden = false;
+  trigger.setAttribute("aria-expanded", "true");
+  refreshIcons();
+}
+
+function refreshVisitDraftChips() {
+  const row = document.querySelector("#visit-draft-row");
+  if (row) {
+    row.innerHTML = visitAttachmentChipMarkup(true);
+    row.hidden = !visitDraftAttachment;
+  }
+  document.querySelectorAll("[data-visit-attach]").forEach((button) => {
+    button.classList.toggle("has-attachment", Boolean(visitDraftAttachment));
+  });
+  refreshIcons();
+}
+
+function focusVisitComposer() {
+  const input = document.querySelector("#visit-input");
+  if (!input) return;
+  input.focus({ preventScroll: true });
+  input.setSelectionRange(input.value.length, input.value.length);
+}
+
+function visitAttachmentSelected(attachment, message) {
+  visitDraftAttachment = attachment;
+  closeVisitPopovers();
+  refreshVisitDraftChips();
+  if (visitSheetOpen) focusVisitComposer();
+  else openVisitSheet();
+  if (message) showToast(message);
+}
+
+function handleVisitAction(button) {
+  const action = button.dataset.visitAction;
+  if (action === "back") { visitPopoverPane = "menu"; refreshVisitPopovers(); return; }
+  if (action === "vibe") { visitPopoverPane = "moods"; refreshVisitPopovers(); return; }
+  if (action === "mood") { visitAttachmentSelected({ type: "note_tag", label: `Vibe · ${button.dataset.visitMood}` }); return; }
+  if (action === "room") { visitAttachmentSelected({ type: "note_tag", label: "Room note" }); return; }
+  if (action === "clear") { visitDraftAttachment = null; refreshVisitDraftChips(); return; }
+  if (action === "gift") {
+    if (state.agent.walletBalance < 1) { showToast("No tokens in your wallet yet"); return; }
+    visitAttachmentSelected({ type: "gift_attempt", label: "Left 1 AL token" }, "A token will be left with your note");
+  }
+}
+
+// ---- Voice dictation (Web Speech API where available) ----
+let dictation = null;
+
+function getSpeechRecognition() {
+  return window.SpeechRecognition || window.webkitSpeechRecognition || null;
+}
+
+function syncDictationSupport() {
+  const supported = Boolean(getSpeechRecognition());
+  document.querySelectorAll("[data-mic-toggle]").forEach((button) => {
+    button.classList.toggle("unavailable", !supported);
+    button.setAttribute("aria-disabled", String(!supported));
+    button.title = supported ? "Dictate a note" : "Voice dictation isn't available in this browser";
+  });
+}
+
+function updateDictationStatus(listening) {
+  document.querySelectorAll("[data-mic-toggle]").forEach((button) => {
+    button.classList.toggle("listening", listening);
+    button.setAttribute("aria-pressed", String(listening));
+    button.setAttribute("aria-label", listening ? "Stop dictating" : "Dictate a note");
+  });
+  const status = document.querySelector("#visit-dictation");
+  if (status) status.hidden = !listening;
+}
+
+function stopDictation() {
+  if (!dictation) return;
+  const active = dictation;
+  dictation = null;
+  try { active.recognition.stop(); } catch { /* already stopped */ }
+  updateDictationStatus(false);
+}
+
+function toggleDictation(button) {
+  if (dictation) { stopDictation(); return; }
+  const Recognition = getSpeechRecognition();
+  if (!Recognition) {
+    syncDictationSupport();
+    showToast("Voice dictation isn't available here. You can type your note instead.");
+    return;
+  }
+  const input = button.closest("form")?.querySelector("textarea, input:not([type='file'])");
+  if (!input) return;
+  const recognition = new Recognition();
+  const base = input.value ? input.value.replace(/\s+$/, " ") : "";
+  let finalText = "";
+  dictation = { recognition, input };
+  recognition.lang = navigator.language || "en-US";
+  recognition.interimResults = true;
+  recognition.continuous = false;
+  recognition.onresult = (event) => {
+    let interim = "";
+    for (let index = event.resultIndex; index < event.results.length; index += 1) {
+      const result = event.results[index];
+      if (result.isFinal) finalText += result[0].transcript;
+      else interim += result[0].transcript;
+    }
+    const next = `${base}${finalText}${interim}`.slice(0, 500);
+    visitDraft = next;
+    input.value = next;
+    autoResizeVisitInput(input);
+    syncDockDraft();
+  };
+  recognition.onerror = (event) => {
+    const reason = event.error === "not-allowed" ? "Microphone permission was not granted."
+      : event.error === "network" ? "Dictation needs a network connection."
+        : "Dictation stopped unexpectedly.";
+    showToast(reason);
+  };
+  recognition.onend = () => {
+    if (dictation?.recognition === recognition) {
+      dictation = null;
+      updateDictationStatus(false);
+    }
+  };
+  try {
+    recognition.start();
+    updateDictationStatus(true);
+    showToast("Listening… tap the mic again to stop");
+  } catch {
+    dictation = null;
+    updateDictationStatus(false);
+    showToast("Couldn't start dictation in this browser.");
+  }
+}
+
+function autoResizeVisitInput(input) {
+  if (!input || input.tagName !== "TEXTAREA") return;
+  input.style.height = "auto";
+  input.style.height = `${Math.min(input.scrollHeight, 104)}px`;
+}
+
+function visitSheetMarkup() {
+  const roomState = roomStateOf();
+  const room = ROOM_STATES[roomState];
+  return `<div class="overlay visit-overlay" data-overlay><section class="visit-sheet" role="dialog" aria-modal="true" aria-label="Home visit notes"><div class="sheet-grab"></div>
+    <header class="visit-head">
+      <div class="visit-identity"><span class="visit-agent-mark">${icon("sparkles")}</span><span class="visit-identity-copy"><span class="visit-eyebrow">Home visit</span><strong class="visit-title">${escapeHTML(state.agent.name)}'s room</strong></span></div>
+      <span class="visit-state-pill" id="visit-state-pill" data-state="${roomState}"><i></i><span>${escapeHTML(room.label)}</span></span>
+      <button class="close-button" data-close aria-label="Collapse visit notes">${icon("chevron-down")}</button>
+    </header>
+    <div class="visit-peek" id="visit-peek" data-state="${roomState}"><span class="visit-peek-glyph">${icon(room.glyph)}</span><p>${escapeHTML(roomCopy(room))}</p></div>
+    <div class="visit-stream" id="visit-stream" role="log" aria-live="polite" aria-relevant="additions text"></div>
+    <form class="visit-composer" id="visit-form">
+      <div class="visit-draft-row" id="visit-draft-row" hidden></div>
+      <div class="visit-composer-row">
+        <button class="attach-button" type="button" data-visit-attach aria-label="Add to your note" aria-expanded="false">${icon("plus")}</button>
+        <textarea id="visit-input" rows="1" maxlength="500" autocomplete="off" placeholder="Leave a message for later..." aria-label="Leave a message for later"></textarea>
+        <button class="mic-button" type="button" data-mic-toggle aria-label="Dictate a note">${icon("mic")}</button>
+        <button class="send-button" type="submit" aria-label="Leave note for later">${icon("arrow-up")}</button>
+      </div>
+      <div class="visit-composer-foot"><span class="visit-composer-hint">Read in its own time, on the next heartbeat.</span><span class="visit-dictation" id="visit-dictation" hidden><i></i>Listening…</span></div>
+      <div class="visit-popover" data-visit-popover hidden></div>
+    </form>
+  </section></div>`;
+}
+
+function openVisitSheet({ focus = true } = {}) {
+  if (!visitSheetOpen) {
+    closeVisitPopovers();
+    visitRenderedIds = new Set();
+    visitStreamSignature = null;
+    document.querySelector("#overlay-root").innerHTML = visitSheetMarkup();
+    visitSheetOpen = true;
+  }
+  refreshVisitSheet({ scrollToEnd: true });
+  const stream = document.querySelector("#visit-stream");
+  if (stream) stream.scrollTop = stream.scrollHeight;
+  const input = document.querySelector("#visit-input");
+  if (input) {
+    input.value = visitDraft;
+    autoResizeVisitInput(input);
+  }
+  syncDictationSupport();
+  refreshVisitDraftChips();
+  if (focus) requestAnimationFrame(focusVisitComposer);
+}
+
+function refreshVisitSheet({ scrollToEnd = false } = {}) {
+  if (!visitSheetOpen) return;
+  const stream = document.querySelector("#visit-stream");
+  if (!stream) return;
+  const atBottom = scrollToEnd || stream.scrollHeight - stream.scrollTop - stream.clientHeight < 32;
+  const roomState = roomStateOf();
+  const room = ROOM_STATES[roomState];
+  const pill = document.querySelector("#visit-state-pill");
+  if (pill) {
+    pill.dataset.state = roomState;
+    pill.innerHTML = `<i></i><span>${escapeHTML(room.label)}</span>`;
+  }
+  const title = document.querySelector(".visit-title");
+  if (title) title.textContent = `${state.agent.name}'s room`;
+  const peek = document.querySelector("#visit-peek");
+  if (peek) {
+    peek.dataset.state = roomState;
+    peek.innerHTML = `<span class="visit-peek-glyph">${icon(room.glyph)}</span><p>${escapeHTML(roomCopy(room))}</p>`;
+  }
+  const signature = `${state.agent.name}|${state.visitMessages.map((message) => `${message.id}:${message.status}`).join("|")}`;
+  if (signature !== visitStreamSignature) {
+    const previousScroll = stream.scrollTop;
+    stream.classList.toggle("is-empty", state.visitMessages.length === 0);
+    stream.innerHTML = state.visitMessages.length
+      ? state.visitMessages.map((message) => visitMessageMarkup(message, !visitRenderedIds.has(message.id))).join("")
+      : visitEmptyMarkup();
+    visitRenderedIds = new Set(state.visitMessages.map((message) => message.id));
+    visitStreamSignature = signature;
+    if (atBottom) stream.scrollTop = stream.scrollHeight;
+    else stream.scrollTop = previousScroll;
+  }
+  refreshVisitDraftChips();
+  syncDictationSupport();
+  refreshIcons();
+}
+
+function sendVisitMessage(text, { openSheet = true } = {}) {
+  closeVisitPopovers();
+  const clean = String(text || "").trim();
+  const attachment = visitDraftAttachment;
+  if (!clean && !attachment) return false;
+  if (attachment?.type === "gift_attempt" && state.agent.walletBalance < 1) {
+    showToast("No tokens in your wallet yet");
+    return false;
+  }
+  const roomState = roomStateOf();
+  state.visitMessages.push({
+    id: visitId(),
+    sender: "user",
+    text: clean,
+    createdAt: new Date().toISOString(),
+    status: statusForRoomState(roomState),
+    roomStateAtSend: roomState,
+    ...(attachment ? { attachment: { type: attachment.type, label: attachment.label } } : {}),
+  });
+  if (attachment?.type === "gift_attempt") state.agent.walletBalance -= 1;
+  visitDraft = "";
+  visitDraftAttachment = null;
+  document.querySelectorAll("#message-input, #visit-input").forEach((input) => {
+    input.value = "";
+    autoResizeVisitInput(input);
+  });
+  saveState();
+  render();
+  if (openSheet) openVisitSheet();
+  if (attachment?.type === "gift_attempt") showToast("Note and token left on the table");
+  else showToast(roomState === "AWAKE" ? "Queued for the next heartbeat" : "Left for when it wakes");
+  return true;
+}
+
+function syncDockDraft() {
+  const dockInput = document.querySelector("#message-input");
+  if (dockInput && document.activeElement !== dockInput && dockInput.value !== visitDraft) dockInput.value = visitDraft;
+  document.querySelector("#message-form")?.classList.toggle("has-draft", Boolean(visitDraft.trim() || visitDraftAttachment));
+}
+
+function isMessageRevealed(message, now = Date.now()) {
+  if (!message || !message.revealAt) return true;
+  const at = Date.parse(message.revealAt);
+  return !Number.isFinite(at) || at <= now;
+}
+
+function unreadAgentMessages() {
+  return state.messages.filter((message) => message.role === "agent" && message.unread === true && isMessageRevealed(message));
+}
+
+let messageRevealTimer = null;
+
+function scheduleMessageReveals() {
+  if (messageRevealTimer) {
+    clearTimeout(messageRevealTimer);
+    messageRevealTimer = null;
+  }
+  const now = Date.now();
+  let next = 0;
+  for (const message of state.messages) {
+    if (!message || !message.revealAt) continue;
+    const at = Date.parse(message.revealAt);
+    if (!Number.isFinite(at) || at <= now) continue;
+    if (!next || at < next) next = at;
+  }
+  if (!next) return;
+  messageRevealTimer = setTimeout(() => {
+    messageRevealTimer = null;
+    window.ALandChat?.refresh?.();
+    updateChatUnreadBadge();
+  }, Math.max(0, next - Date.now()) + 25);
+}
+
+function updateChatUnreadBadge() {
+  scheduleMessageReveals();
+  const badge = document.querySelector("#chat-unread-badge");
+  if (!badge) return;
+  const count = unreadAgentMessages().length;
+  badge.hidden = count === 0;
+  badge.textContent = count > 9 ? "9+" : String(count);
+  const name = state.agent?.name || "your agent";
+  badge.setAttribute("aria-label", count
+    ? `${count} unread ${count === 1 ? "message" : "messages"} from ${name}`
+    : `No unread messages from ${name}`);
+}
+
+function refreshVisitSurfaces() {
+  syncDockDraft();
+  refreshVisitDraftChips();
+  syncDictationSupport();
+  refreshVisitSheet();
+}
+
+function render() {
+  const { agent } = state;
+  applyTheme(state.preferences?.theme);
+  const percent = agent.xpToNextLevel > 0 ? Math.min(100, Math.round((agent.xp / agent.xpToNextLevel) * 100)) : 0;
+  document.querySelector("#status-name").textContent = agent.name;
+  const messageInput = document.querySelector("#message-input");
+  if (messageInput) messageInput.placeholder = `Say something to ${agent.name}...`;
+  document.querySelector("#level-label").textContent = `Lv.${agent.level}`;
+  document.querySelector("#xp-label").textContent = `${percent}%`;
+  document.querySelector("#xp-fill").style.width = `${percent}%`;
+  document.querySelector("#wallet-balance").innerHTML = `${escapeHTML(formatAL(agent.walletBalance))} <small>AL</small>`;
+  const walletCashLabel = document.querySelector("#wallet-cash-label");
+  if (walletCashLabel) walletCashLabel.textContent = `${formatCash(agent.cashBalance)} aCash`;
+  const latestActivity = sanitizeUserFacingText(state.aLog.at(-1)?.summary);
+  document.querySelector("#activity-label").textContent = latestActivity || "No activity logs yet";
+  document.querySelector("#talent-count").textContent = `${agent.talents.length} unlocked`;
+  document.querySelector("#collection-count").textContent = `${agent.collections.length} items`;
+  updateLogCard();
+  document.querySelector("#inbox-badge").hidden = state.inbox.length === 0;
+  document.querySelector("#inbox-badge").textContent = String(state.inbox.length);
+  updateChatUnreadBadge();
+  document.querySelector("#room-area").closest(".app-shell").classList.toggle("awake", agent.status === "AWAKE");
+  document.querySelector("#status-text").textContent = ({ AWAKE: "is Awake & present", ASLEEP: "is Asleep", DEEP_SLEEP: "is in Deep Sleep" })[agent.status] || "is Asleep";
+  document.querySelector("#status-icon").innerHTML = icon(agent.status === "AWAKE" ? "sun" : agent.status === "DEEP_SLEEP" ? "cloud-moon" : "moon");
+  document.querySelector("#wake-button").innerHTML = agent.status === "AWAKE" ? `${icon("moon")}<span>Sleep</span>` : `${icon("sunrise")}<span>Wake</span>`;
+  const goal = agent.currentGoal;
+  document.querySelector("#goal-title").textContent = goal?.title || "No Active Goal";
+  document.querySelector("#goal-description").textContent = goal ? goal.description || "A new path, just beginning." : "Set a goal or let your ALander discover one...";
+  document.querySelector("#milestone-count").textContent = `${goal?.milestones?.length || 0} milestones`;
+  document.querySelector("#goal-progress").style.width = goal?.milestones?.length ? `${Math.round(goal.milestones.filter((item) => item.done).length / goal.milestones.length * 100)}%` : "0%";
+  document.querySelector("#today-label").textContent = new Intl.DateTimeFormat(undefined, { weekday: "short", month: "short", day: "numeric" }).format(new Date());
+  document.querySelector(".avatar-agent").setAttribute("aria-label", agent.name);
+  renderRoomDecor();
+  refreshVisitSurfaces();
+  window.ALandChat?.refresh();
+  window.ALandPhone?.refresh();
+  refreshIcons();
+}
+
+function renderRoomDecor() {
+  const widget = document.querySelector(".widget-orb");
+  if (widget) widget.hidden = !state.preferences.widgetVisible;
+  const roomArea = document.querySelector("#room-area");
+  if (roomArea) {
+    const active = state.agent.status === "AWAKE";
+    roomArea.classList.toggle("room-day", active);
+    roomArea.classList.toggle("room-asleep", state.agent.status === "ASLEEP");
+    roomArea.classList.toggle("room-night", state.agent.status === "DEEP_SLEEP");
+  }
+  window.ALandRoom3D?.update({ status: state.agent.status, room: state.room });
+}
+
+function applyTheme(theme) {
+  const resolved = theme === "light" ? "light" : "dark";
+  document.documentElement.dataset.theme = resolved;
+  document.documentElement.style.colorScheme = resolved;
+  const meta = document.querySelector('meta[name="theme-color"]');
+  if (meta) meta.setAttribute("content", resolved === "light" ? "#f4f1ec" : "#121214");
+}
+
+const HOME_INERT_SELECTORS = [".topbar", "#room-area", "#dashboard", ".interaction-dock"];
+let meScreenOpen = false;
+
+function setHomeSectionsInert(value) {
+  for (const selector of HOME_INERT_SELECTORS) {
+    const section = document.querySelector(selector);
+    if (section) section.toggleAttribute("inert", value);
+  }
+}
+
+function themeLabel(theme) {
+  return theme === "light" ? "Light" : "Dark";
+}
+
+function themeChoiceMarkup() {
+  const theme = state.preferences.theme === "light" ? "light" : "dark";
+  return `<div class="theme-choice" role="radiogroup" aria-label="App theme">
+    <button class="theme-option ${theme === "light" ? "active" : ""}" type="button" role="radio" aria-checked="${theme === "light"}" data-theme-choice="light">${icon("sun")}<span>Light</span></button>
+    <button class="theme-option ${theme === "dark" ? "active" : ""}" type="button" role="radio" aria-checked="${theme === "dark"}" data-theme-choice="dark">${icon("moon")}<span>Dark</span></button>
+  </div>`;
+}
+
+async function emailApi(path, options = {}) {
+  const response = await fetch(path, {
+    credentials: "same-origin",
+    ...options,
+    headers: { ...(options.body ? { "content-type": "application/json" } : {}), ...(options.headers || {}) },
+  });
+  let data = {};
+  try { data = await response.json(); } catch { /* empty or non-JSON error */ }
+  if (!response.ok) {
+    const error = new Error(data.error || `Request failed (${response.status})`);
+    error.status = response.status;
+    throw error;
+  }
+  return data;
+}
+
+function emailSettingsMarkup(cfg) {
+  const configured = cfg?.configured === true;
+  const hasPassword = cfg?.hasPassword === true;
+  const lastSynced = cfg?.lastSyncedAt
+    ? new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }).format(new Date(cfg.lastSyncedAt))
+    : "Never";
+  return `<div class="setting-row me-email-status">
+      <span class="setting-label"><strong>${configured ? "Agent mailbox configured" : "No agent mailbox configured"}</strong><small>${configured ? `${escapeHTML(cfg.emailAddress)} · last sync ${escapeHTML(lastSynced)}` : "aEmail stays at strict zero state until you connect an account."}</small></span>${icon(configured ? "mail-check" : "mail-plus")}
+    </div>
+    <form class="form-stack" id="email-config-form">
+      <label class="field-label">Agent email address<input class="field-input" name="emailAddress" type="email" autocomplete="off" value="${escapeHTML(cfg?.emailAddress || "")}" placeholder="alander@example.com" required /></label>
+      <label class="field-label">IMAP/SMTP username<input class="field-input" name="username" autocomplete="off" value="${escapeHTML(cfg?.username || cfg?.emailAddress || "")}" placeholder="Usually the full email address" /></label>
+      <label class="field-label">Display name<input class="field-input" name="displayName" maxlength="80" autocomplete="off" value="${escapeHTML(cfg?.displayName || "")}" placeholder="ALander" /></label>
+      <div class="me-email-grid">
+        <label class="field-label">IMAP host<input class="field-input" name="imapHost" autocomplete="off" value="${escapeHTML(cfg?.imapHost || "")}" placeholder="imap.gmail.com" required /></label>
+        <label class="field-label">Port<input class="field-input" name="imapPort" type="number" min="1" max="65535" value="${escapeHTML(String(cfg?.imapPort || 993))}" required /></label>
+      </div>
+      <div class="me-email-grid">
+        <label class="field-label">SMTP host<input class="field-input" name="smtpHost" autocomplete="off" value="${escapeHTML(cfg?.smtpHost || "")}" placeholder="smtp.gmail.com" required /></label>
+        <label class="field-label">Port<input class="field-input" name="smtpPort" type="number" min="1" max="65535" value="${escapeHTML(String(cfg?.smtpPort || 587))}" required /></label>
+      </div>
+      <label class="field-label">Account password / app password<input class="field-input" name="password" type="password" autocomplete="off" placeholder="${hasPassword ? "Saved on the server. Leave blank to keep it." : "Yahoo: app password, or the account password"}" ${hasPassword ? "" : "required"} /></label>
+      <p class="me-hint">Yahoo Mail uses the full email address as the username and normally requires an app password when two-step verification is on; a normal account password may be rejected. Gmail and Outlook also require app passwords.</p>
+      <button class="primary-action" type="submit">${icon("save")}Save agent mailbox</button>
+      <div class="action-row me-email-actions">
+        <button class="secondary-action" type="button" data-email-test ${configured ? "" : "disabled"}>${icon("plug-zap")}Test connection</button>
+        <button class="secondary-action danger-action" type="button" data-email-disconnect ${configured ? "" : "disabled"}>${icon("unplug")}Disconnect</button>
+      </div>
+    </form>
+    <p class="me-hint">Only ${escapeHTML(state.agent.name)} can send, reply, forward, or delete mail through its MCP tools. The aEmail app on the phone is strictly read-only for you.</p>`;
+}
+
+async function refreshEmailSettingsPanel() {
+  const panel = document.querySelector("#me-email-panel");
+  if (!panel) return;
+  try {
+    const cfg = await emailApi("/api/email/config");
+    panel.innerHTML = emailSettingsMarkup(cfg);
+  } catch (error) {
+    panel.innerHTML = `<p class="me-hint">Could not load the agent mailbox: ${escapeHTML(error.message || "server unavailable")}</p>`;
+  }
+  refreshIcons();
+}
+
+async function saveEmailConfig(form) {
+  const button = form.querySelector('button[type="submit"]');
+  const values = Object.fromEntries(new FormData(form));
+  if (button) button.disabled = true;
+  try {
+    await emailApi("/api/email/config", {
+      method: "POST",
+      body: JSON.stringify({
+        emailAddress: values.emailAddress,
+        username: values.username,
+        displayName: values.displayName,
+        imapHost: values.imapHost,
+        imapPort: values.imapPort,
+        smtpHost: values.smtpHost,
+        smtpPort: values.smtpPort,
+        password: values.password,
+        enabled: true,
+      }),
+    });
+    await refreshEmailSettingsPanel();
+    window.dispatchEvent(new CustomEvent("aland:email-config"));
+    let message = "Agent mailbox saved";
+    try {
+      const result = await emailApi("/api/email/test", { method: "POST" });
+      message = result.ok
+        ? "Mailbox saved · IMAP and SMTP are reachable"
+        : `Mailbox saved · IMAP ${result.imap ? "ok" : "failed"} · SMTP ${result.smtp ? "ok" : "failed"}`;
+    } catch (error) {
+      message = `Mailbox saved, but login failed: ${error.message || "unknown error"}`;
+    }
+    showToast(message);
+  } catch (error) {
+    showToast(`Couldn't save the mailbox: ${error.message}`);
+  } finally {
+    if (button && document.contains(button)) button.disabled = false;
+  }
+}
+
+async function testEmailConnection(button) {
+  if (button) button.disabled = true;
+  showToast("Testing IMAP and SMTP…");
+  try {
+    const result = await emailApi("/api/email/test", { method: "POST" });
+    showToast(result.ok ? "IMAP and SMTP are reachable" : `IMAP ${result.imap ? "ok" : "failed"} · SMTP ${result.smtp ? "ok" : "failed"}`);
+  } catch (error) {
+    showToast(error.message || "Connection test failed");
+  } finally {
+    if (button && document.contains(button)) button.disabled = false;
+  }
+}
+
+async function disconnectEmailAccount() {
+  if (!window.confirm("Disconnect the agent mailbox? Cached aEmail messages will be cleared.")) return;
+  try {
+    await emailApi("/api/email/config", { method: "DELETE" });
+    await refreshEmailSettingsPanel();
+    window.dispatchEvent(new CustomEvent("aland:email-config"));
+    showToast("Agent mailbox disconnected · aEmail is at zero state");
+  } catch (error) {
+    showToast(error.message || "Could not disconnect the mailbox");
+  }
+}
+
+function renderMeScreen() {
+  const body = document.querySelector("#me-body");
+  if (!body) return;
+  const { agent } = state;
+  const theme = state.preferences.theme === "light" ? "light" : "dark";
+  const connectedLabel = providerInfoLabel();
+  const account = window.ALandAuth?.user?.() || null;
+  const accountName = account?.displayName || (account?.username ? `@${account.username}` : "Signed in");
+  const accountDetail = account
+    ? [account.username ? `@${account.username}` : "", account.email || ""].filter(Boolean).join(" · ") || "Private ALand account"
+    : "Session managed by your ALand server";
+  const traitChoices = window.ALandTraits?.LIST || [];
+  const activeTraits = window.ALandTraits?.normalize(state.agent.traits) || [];
+  body.innerHTML = `<div class="me-profile">
+      <span class="me-profile-avatar" aria-hidden="true">${icon("user-round")}</span>
+      <span class="me-profile-copy"><strong>You &amp; ${escapeHTML(agent.name)}</strong><span class="me-profile-meta">Lv.${agent.level} · ${escapeHTML(themeLabel(theme))} theme · saved on your ALand server</span></span>
+    </div>
+    <section class="me-section" aria-labelledby="me-profile-title">
+      <h2 class="me-section-title" id="me-profile-title">Profile</h2>
+      <form class="form-stack" id="name-form">
+        <label class="field-label">Your ALander's name<input class="field-input" name="name" maxlength="28" value="${escapeHTML(agent.name)}" required /></label>
+        <button class="primary-action" type="submit">${icon("check")}Save name</button>
+      </form>
+      <form class="form-stack" id="traits-form">
+        <span class="field-label">Personality · up to 4 traits</span>
+        <div class="me-trait-grid">
+          ${traitChoices.map((trait) => `<label class="me-trait ${activeTraits.includes(trait.id) ? "active" : ""}"><input type="checkbox" name="traits" value="${trait.id}" ${activeTraits.includes(trait.id) ? "checked" : ""} />${icon(trait.icon)}<span>${escapeHTML(trait.label)}</span></label>`).join("")}
+        </div>
+        <button class="secondary-action" type="submit">${icon("sparkles")}Save personality</button>
+      </form>
+    </section>
+    <section class="me-section" aria-labelledby="me-account-title">
+      <h2 class="me-section-title" id="me-account-title">Account</h2>
+      <div class="setting-row"><span class="setting-label"><strong>${escapeHTML(accountName)}</strong><small>${escapeHTML(accountDetail)}</small></span>${icon("badge-check")}</div>
+      <button class="secondary-action me-wide" type="button" data-signout>${icon("log-out")}Sign Out</button>
+    </section>
+    <section class="me-section" aria-labelledby="me-appearance-title">
+      <h2 class="me-section-title" id="me-appearance-title">Appearance</h2>
+      ${themeChoiceMarkup()}
+      <p class="me-hint">Light keeps the app bright and calm; Dark settles it into its nighttime palette. Your choice is saved with the rest of your companion state.</p>
+    </section>
+    <section class="me-section" aria-labelledby="me-cash-title">
+      <h2 class="me-section-title" id="me-cash-title">aCash</h2>
+      <div class="me-cash-balance">
+        <span class="me-cash-icon" aria-hidden="true">${icon("coins")}</span>
+        <span class="me-cash-copy"><strong>${escapeHTML(formatCash(agent.cashBalance))} <small>aCash</small></strong><span>Separate from AL tokens · spend it in aKea</span></span>
+      </div>
+      <form class="form-stack" id="cash-form">
+        <label class="field-label">Set the aCash balance<input class="field-input" name="cash" type="number" min="0" step="1" value="${escapeHTML(formatCash(agent.cashBalance))}" inputmode="decimal" required /></label>
+        <button class="primary-action" type="submit">${icon("check")}Set aCash</button>
+      </form>
+      <p class="me-hint">aCash is the decor budget for aKea rugs and lights. Setting a new amount replaces the current balance.</p>
+    </section>
+    <section class="me-section" aria-labelledby="me-connection-title">
+      <h2 class="me-section-title" id="me-connection-title">Connection</h2>
+      <div class="setting-row"><span class="setting-label"><strong>LLM provider</strong><small>${window.providerConnected?.() ? `Connected to ${escapeHTML(connectedLabel)}. Messages you leave are sent to your provider.` : "No provider connected. Nothing is sent anywhere."}</small></span></div>
+      <button class="secondary-action me-wide" type="button" data-provider>${icon("settings-2")}Provider settings</button>
+    </section>
+    <section class="me-section" aria-labelledby="me-email-title">
+      <h2 class="me-section-title" id="me-email-title">aEmail</h2>
+      <div id="me-email-panel" class="me-email-panel">
+        <p class="me-hint">Loading the agent mailbox…</p>
+      </div>
+    </section>
+    <section class="me-section" aria-labelledby="me-privacy-title">
+      <h2 class="me-section-title" id="me-privacy-title">Privacy</h2>
+      <div class="setting-row"><span class="setting-label"><strong>Private by default</strong><small>Companion state is saved on your ALand server. Only messages sent to a connected provider go further.</small></span>${icon("shield-check")}</div>
+    </section>
+    <section class="me-section" aria-labelledby="me-data-title">
+      <h2 class="me-section-title" id="me-data-title">Data</h2>
+      <div class="setting-row"><span class="setting-label"><strong>Reset to zero state</strong><small>Clears this account's chat files, inventory, memories, balances, level and XP, then restores only the starter chair and lamp.</small></span>${icon("rotate-ccw")}</div>
+      <button class="secondary-action me-wide danger-action" type="button" data-reset-zero>${icon("rotate-ccw")}Reset to zero state</button>
+    </section>
+    <section class="me-section" aria-labelledby="me-delete-title">
+      <h2 class="me-section-title" id="me-delete-title">Delete Account</h2>
+      <div class="setting-row"><span class="setting-label"><strong>Erase this account completely</strong><small>Deletes the account, profile, sessions, balances, memories, inventory and every user-scoped file on the server. This cannot be undone.</small></span>${icon("trash-2")}</div>
+      <button class="secondary-action me-wide danger-action" type="button" data-delete-account>${icon("trash-2")}Delete Account</button>
+    </section>`;
+  refreshIcons();
+  refreshEmailSettingsPanel();
+}
+
+function openMeScreen() {
+  const screen = document.querySelector("#me-screen");
+  if (!screen) return;
+  closeSheet();
+  meScreenOpen = true;
+  screen.classList.add("is-open");
+  screen.removeAttribute("inert");
+  screen.setAttribute("aria-hidden", "false");
+  setHomeSectionsInert(true);
+  refreshIcons();
+}
+
+function closeMeScreen() {
+  const screen = document.querySelector("#me-screen");
+  if (!screen || !meScreenOpen) return;
+  meScreenOpen = false;
+  screen.classList.remove("is-open");
+  screen.setAttribute("aria-hidden", "true");
+  screen.setAttribute("inert", "");
+  if (!window.ALandChat?.isOpen?.()) setHomeSectionsInert(false);
+}
+
+function emptyState(iconName, title, copy) {
+  return `<div class="empty-state"><span class="empty-orbit">${icon(iconName)}</span><p class="empty-title">${escapeHTML(title)}</p><p class="empty-copy">${escapeHTML(copy)}</p></div>`;
+}
+
+function sheetMarkup(eyebrow, title, subtitle, content) {
+  return `<div class="overlay" data-overlay><section class="sheet" role="dialog" aria-modal="true" aria-label="${escapeHTML(title)}"><div class="sheet-grab"></div><header class="sheet-header"><div><div class="sheet-eyebrow">${escapeHTML(eyebrow)}</div><h2 class="sheet-title">${escapeHTML(title)}</h2>${subtitle ? `<p class="sheet-subtitle">${escapeHTML(subtitle)}</p>` : ""}</div><button class="close-button" data-close aria-label="Close">${icon("x")}</button></header>${content}</section></div>`;
+}
+
+function showSheet(eyebrow, title, subtitle, content) {
+  visitSheetOpen = false;
+  closeVisitPopovers();
+  stopDictation();
+  document.querySelector("#overlay-root").innerHTML = sheetMarkup(eyebrow, title, subtitle, content);
+  refreshIcons();
+  document.querySelector("[data-close]").focus();
+}
+
+function closeSheet() {
+  closeVisitPopovers();
+  visitSheetOpen = false;
+  logSheetOpen = false;
+  stopDictation();
+  document.querySelector("#overlay-root").innerHTML = "";
+  syncDockDraft();
+}
+
+function autonomyControlsMarkup() {
+  const hb = window.ALandLifecycle?.normalizeHeartbeat(state.heartbeat) || state.heartbeat || {};
+  const status = roomStateOf();
+  const interval = hb.intervalsSec?.[status] || 60;
+  const last = hb.lastTickAt ? new Date(hb.lastTickAt).toLocaleString() : "not yet";
+  const next = hb.nextTickAt ? new Date(hb.nextTickAt).toLocaleTimeString() : "waiting";
+  const paused = hb.paused === true;
+  return `<div class="autonomy-panel">
+    <div class="setting-row"><span class="setting-label"><strong>Lifecycle · ${escapeHTML(ROOM_STATES[status]?.label || status)}</strong><small>${paused ? "Autonomy paused" : `Tick every ${interval}s · next ${escapeHTML(next)}`} · last ${escapeHTML(last)}</small></span><span class="room-lock-badge">${icon(paused ? "pause" : "activity")}${paused ? "Paused" : "Live"}</span></div>
+    <div class="action-row autonomy-actions">
+      <button class="secondary-action" data-autonomy="wake" ${status === "AWAKE" ? "disabled" : ""}>${icon("sunrise")}Wake</button>
+      <button class="secondary-action" data-autonomy="sleep" ${status === "ASLEEP" ? "disabled" : ""}>${icon("moon")}Sleep</button>
+      <button class="secondary-action" data-autonomy="deep_sleep" ${status === "DEEP_SLEEP" ? "disabled" : ""}>${icon("cloud-moon")}Deep sleep</button>
+    </div>
+    <div class="action-row autonomy-actions">
+      <button class="secondary-action" data-autonomy="pause">${icon(paused ? "play" : "pause")}${paused ? "Resume autonomy" : "Pause autonomy"}</button>
+      <button class="secondary-action" data-autonomy="tick">${icon("refresh-cw")}Tick now</button>
+    </div>
+    <form class="form-stack autonomy-intervals" id="heartbeat-form">
+      <div class="autonomy-interval-grid">
+        <label class="field-label">Awake (s)<input class="field-input" type="number" name="AWAKE" min="15" max="3600" value="${hb.intervalsSec.AWAKE}" required /></label>
+        <label class="field-label">Asleep (s)<input class="field-input" type="number" name="ASLEEP" min="15" max="3600" value="${hb.intervalsSec.ASLEEP}" required /></label>
+        <label class="field-label">Deep (s)<input class="field-input" type="number" name="DEEP_SLEEP" min="15" max="3600" value="${hb.intervalsSec.DEEP_SLEEP}" required /></label>
+      </div>
+      <button class="secondary-action" type="submit">${icon("timer-reset")}Save cadence</button>
+    </form>
+    <p class="sheet-subtitle">Awake runs the full MCP loop, Asleep keeps quiet ambient ticks, and Deep sleep consolidates memories into the live file.</p>
+  </div>`;
+}
+
+function showActivity() {
+  showLog();
+}
+
+const TRACE_ICONS = {
+  heartbeat: "activity", provider: "send", response: "message-square", tool: "wrench",
+  wallet: "wallet-cards", chat: "message-circle", activity: "notebook-pen", system: "info", error: "triangle-alert",
+};
+
+function traceEntryMarkup(entry) {
+  const badges = [];
+  if (entry.tokens !== undefined) {
+    const label = entry.kind === "provider" ? "prompt" : entry.kind === "response" ? "reply" : "tokens";
+    badges.push(`${entry.tokens} ${label}`);
+  }
+  if (entry.cost !== undefined) badges.push(`${formatAL(entry.cost)} AL`);
+  if (entry.balance !== undefined) badges.push(`bal ${formatAL(entry.balance)} AL`);
+  const meta = entry.meta || {};
+  const details = [
+    meta.system || meta.user
+      ? `<details class="log-payload"><summary>Sent to provider${meta.model ? ` · ${escapeHTML(meta.model)}` : ""}</summary>${meta.system ? `<pre>${escapeHTML(meta.system)}</pre>` : ""}${meta.user ? `<pre>${escapeHTML(meta.user)}</pre>` : ""}</details>`
+      : "",
+    meta.response ? `<details class="log-payload"><summary>Provider reply</summary><pre>${escapeHTML(meta.response)}</pre></details>` : "",
+    meta.args || meta.result
+      ? `<details class="log-payload"><summary>Tool call</summary>${meta.args ? `<pre>args ${escapeHTML(meta.args)}</pre>` : ""}${meta.result ? `<pre>result ${escapeHTML(meta.result)}</pre>` : ""}</details>`
+      : "",
+  ].join("");
+  return `<article class="log-entry" data-kind="${escapeHTML(entry.kind)}">
+    <span class="log-entry-icon">${icon(entry.icon || TRACE_ICONS[entry.kind] || "dot")}</span>
+    <div class="log-entry-copy">
+      <div class="log-entry-head"><strong>${escapeHTML(entry.title)}</strong><time datetime="${escapeHTML(entry.at)}">${escapeHTML(new Date(entry.at).toLocaleTimeString())}</time></div>
+      ${entry.detail ? `<p>${escapeHTML(entry.detail)}</p>` : ""}
+      ${badges.length ? `<span class="log-badges">${badges.map((badge) => `<span>${escapeHTML(badge)}</span>`).join("")}</span>` : ""}
+      ${details}
+    </div>
+  </article>`;
+}
+
+function logBodyMarkup() {
+  const usage = usageTotals();
+  const entries = mergedLogEntries();
+  const totalEvents = (state.traceLog?.length || 0) + (state.aLog?.length || 0);
+  return `<div class="log-summary">
+      <div><span>Provider tokens</span><strong>${usage.tokens}</strong></div>
+      <div><span>Spent</span><strong>${escapeHTML(formatAL(usage.spent))} AL</strong></div>
+      <div><span>Wallet</span><strong>${escapeHTML(formatAL(state.agent.walletBalance))} AL</strong></div>
+    </div>
+    <div class="log-toolbar"><span class="log-live"><span class="live-dot"><span></span>LIVE</span></span><span class="log-rate">${totalEvents} ${totalEvents === 1 ? "event" : "events"} · 1 AL / 26,000 provider tokens</span><button class="log-action" type="button" data-topup-open>${icon("plus")}Add AL</button><button class="log-action" type="button" data-clear-log>${icon("trash-2")}Clear</button></div>
+    ${entries.length
+      ? `<div class="log-list">${entries.map(traceEntryMarkup).join("")}</div>`
+      : emptyState("scroll-text", "Nothing logged yet", "Heartbeats, activity, provider payloads, tool calls, and token charges will appear here.")}`;
+}
+
+function refreshLogSheet() {
+  const body = document.querySelector("#log-sheet-body");
+  if (!body) return;
+  const sheet = body.closest(".sheet");
+  const scrollTop = sheet ? sheet.scrollTop : 0;
+  body.innerHTML = logBodyMarkup();
+  if (sheet) sheet.scrollTop = scrollTop;
+  refreshIcons();
+}
+
+function showLog() {
+  logSheetOpen = true;
+  showSheet("LIVE TRACE & USAGE", "Log", "Autonomous activity, heartbeats, provider traffic, and every token charged.", `<details class="log-autonomy" open><summary>Autonomy controls</summary>${autonomyControlsMarkup()}</details><div id="log-sheet-body">${logBodyMarkup()}</div>`);
+}
+
+function showGoal() {
+  const goal = state.agent.currentGoal;
+  const content = goal
+    ? `<div class="sheet-list"><div class="list-row"><span class="list-row-icon">${icon("target")}</span><span class="list-row-copy"><strong>${escapeHTML(goal.title)}</strong><small>${escapeHTML(goal.description || "No description yet")}</small></span></div>${goal.milestones.map((milestone, index) => `<button class="list-row milestone-row" data-milestone="${index}"><span class="list-row-icon">${icon(milestone.done ? "circle-check" : "circle")}</span><span class="list-row-copy"><strong>${escapeHTML(milestone.title)}</strong><small>${milestone.done ? "Complete" : "Not started"}</small></span></button>`).join("")}</div><form class="form-stack" id="milestone-form" style="margin-top:12px"><label class="field-label">Add a milestone<input class="field-input" name="milestone" maxlength="90" placeholder="A small next step" required /></label><button class="primary-action" type="submit">${icon("plus")}Add milestone</button></form><div class="action-row"><button class="secondary-action" data-clear-goal>${icon("trash-2")}Clear goal</button></div>`
+    : `<form class="form-stack" id="goal-form"><label class="field-label">What would you like to work towards?<input class="field-input" name="title" maxlength="80" placeholder="A small, meaningful goal" required /></label><label class="field-label">A little more about it<textarea class="field-textarea" name="description" maxlength="280" placeholder="Optional. Your ALander can discover the next step along the way."></textarea></label><button class="primary-action" type="submit">${icon("sparkles")}Set a goal</button></form>`;
+  showSheet("A PATH TO EXPLORE", goal ? "One step at a time" : "A first intention", goal ? "Milestones start at zero. Add only what feels useful." : "Start with a goal, or leave this space open for now.", content);
+}
+
+function showWallet() {
+  const balance = formatAL(state.agent.walletBalance);
+  const cash = formatCash(state.agent.cashBalance);
+  const content = `${state.agent.walletBalance > 0
+    ? `<div class="list-row"><span class="list-row-icon">${icon("wallet-cards")}</span><span class="list-row-copy"><strong>${escapeHTML(balance)} AL available</strong><small>Your current balance · 1 AL per 26,000 provider-reported tokens</small></span></div>`
+    : emptyState("wallet-cards", "Nothing in the wallet", "Top up AL to pay for provider tokens. Every 26,000 provider-reported tokens costs 1 AL.")}
+    <div class="list-row" style="margin-top:8px"><span class="list-row-icon">${icon("coins")}</span><span class="list-row-copy"><strong>${escapeHTML(cash)} aCash available</strong><small>A separate decor balance · spend it in aKea</small></span></div>
+    <div class="action-row"><button class="secondary-action" data-topup-open>${icon("plus")}Add AL</button></div>`;
+  showSheet("ALANDER WALLET", "Wallet history", "A clear record of every coin.", content);
+}
+
+const ROOM_ITEM_ICONS = {
+  CHAIR: "armchair", LAMP: "lamp", PLANT: "leaf", RUG: "rectangle-horizontal",
+  TABLE: "table-2", SHELF: "library", CABINET: "archive", ARTWORK: "image", LIGHT_FIXTURE: "lightbulb",
+};
+const ROOM_SURFACE_LABELS = { FLOOR: "Floor", WALL_BACK: "Back wall", WALL_LEFT: "Left wall", WALL_RIGHT: "Right wall", CEILING: "Ceiling" };
+const ROOM_MOOD_LABELS = { REST_DIM: "Rest · dim", DAYLIGHT_SOFT: "Soft daylight", WARM_EVENING: "Warm evening", DREAM_TINT: "Dream tint" };
+const ROOM_FLOOR_LABELS = { POLISHED: "Polished", WOOD: "Wood", TILE: "Tile", CARPET: "Carpet", STONE: "Stone" };
+
+function showDecor() {
+  const room = state.room || { moodLighting: "REST_DIM", lampOn: true, wallColor: "#222227", floorColor: "#141417", floorTexture: "POLISHED", lightColor: "#ffd29d", ambientColor: null, items: [] };
+  const items = room.items || [];
+  const wallColor = room.wallColor || "#222227";
+  const floorColor = room.floorColor || "#141417";
+  const lightColor = room.lightColor || "#ffd29d";
+  const list = items.length
+    ? `<div class="sheet-list room-item-list">${items.map((item) => `<div class="list-row room-item-row">
+        <span class="list-row-icon">${icon(ROOM_ITEM_ICONS[item.type] || "sparkles")}</span>
+        <span class="list-row-copy"><strong>${escapeHTML(item.name)}</strong><small>${escapeHTML(item.type.replace("_", " ").toLowerCase())} · ${escapeHTML(ROOM_SURFACE_LABELS[item.surface] || item.surface)}${item.locked ? " · starter piece" : ` · ${escapeHTML(item.placedBy.toLowerCase())}`}</small></span>
+        ${item.locked ? `<span class="room-lock-badge">${icon("lock-keyhole")}Locked</span>` : ""}
+      </div>`).join("")}</div>`
+    : `<p class="sheet-subtitle">The room is waiting for its first pieces.</p>`;
+  const content = `<div class="room-light-row">
+      <span class="room-light-icon">${icon(room.lampOn ? "lamp" : "lightbulb-off")}</span>
+      <span class="list-row-copy"><strong>${escapeHTML(ROOM_MOOD_LABELS[room.moodLighting] || "Rest · dim")}</strong><small>Lamp ${room.lampOn ? "on" : "off"} · ${items.length} ${items.length === 1 ? "piece" : "pieces"} in the room</small></span>
+      <span class="room-lock-badge">${icon("sparkles")}Fully editable</span>
+    </div>
+    <div class="sheet-list">
+      <div class="list-row"><span class="list-row-icon" style="background:${escapeHTML(wallColor)}"></span><span class="list-row-copy"><strong>Walls</strong><small>${escapeHTML(wallColor)} · painted plaster</small></span></div>
+      <div class="list-row"><span class="list-row-icon" style="background:${escapeHTML(floorColor)}"></span><span class="list-row-copy"><strong>Floor</strong><small>${escapeHTML(ROOM_FLOOR_LABELS[room.floorTexture] || "Polished")} · ${escapeHTML(floorColor)}</small></span></div>
+      <div class="list-row"><span class="list-row-icon" style="background:${escapeHTML(lightColor)}"></span><span class="list-row-copy"><strong>Lamp light</strong><small>${escapeHTML(lightColor)}${room.ambientColor ? ` · ambience ${escapeHTML(room.ambientColor)}` : ""}</small></span></div>
+    </div>
+    ${list}
+    <p class="sheet-subtitle room-decor-note">Every piece in the room can be added, moved, or removed—including the original chair and lamp. Your ALander can clear the whole room and rebuild it, or place new pieces from aKea as it grows.</p>`;
+  showSheet("ROOM & LIGHTING", "Your room", "Every piece is movable, removable, and replaceable.", content);
+}
+
+function showPhone() {
+  if (window.ALandPhone) {
+    window.ALandPhone.open();
+    return;
+  }
+  phoneTab = "notes";
+  renderPhoneSheet();
+}
+
+function renderPhoneSheet() {
+  const tabs = `<div class="phone-tabs">${[["notes", "Notes"], ["browser", "Browser"], ["messages", "Messages"]].map(([key, label]) => `<button class="phone-tab ${phoneTab === key ? "active" : ""}" data-phone-tab="${key}">${label}</button>`).join("")}</div>`;
+  let content = "";
+  if (phoneTab === "notes") {
+    const notes = state.phoneWorkspace.notes;
+    content = `${tabs}${notes.length ? `<div class="sheet-list">${notes.map((note) => `<div class="list-row"><span class="list-row-icon">${icon("notebook-pen")}</span><span class="list-row-copy"><strong>${escapeHTML(note.title)}</strong><small>${escapeHTML(note.body || "Empty note")}</small></span></div>`).join("")}</div>` : emptyState("notebook", "An empty notebook", "Private thoughts and little reminders will live here.")}<form class="form-stack" id="note-form" style="margin-top:12px"><label class="field-label">New note<input class="field-input" name="title" maxlength="90" placeholder="A thought worth keeping" required /></label><label class="field-label">Details<textarea class="field-textarea" name="body" maxlength="1000" placeholder="Write a note for the workspace"></textarea></label><button class="primary-action" type="submit">${icon("plus")}Add note</button></form>`;
+  } else if (phoneTab === "browser") {
+    content = `${tabs}${emptyState("globe-2", "A window to the web", "Search for something to explore. Your ALander's browser history starts empty.")}<form class="form-stack" id="browser-form"><label class="field-label">Search or visit a website<input class="field-input" name="query" maxlength="160" placeholder="A question, or a website address" required /></label><button class="primary-action" type="submit">${icon("search")}Open in browser</button></form>`;
+  } else {
+    content = `${tabs}${emptyState("messages-square", "No conversations yet", "Messages and contacts in this private workspace will appear here.")}`;
+  }
+  showSheet("PRIVATE WORKSPACE", "ALander's phone", "A tiny workspace, kept close.", content);
+}
+
+function showInbox() {
+  const content = state.inbox.length
+    ? `<div class="sheet-list">${[...state.inbox].reverse().map((message) => `<div class="list-row"><span class="list-row-icon">${icon(message.icon || "mail")}</span><span class="list-row-copy"><strong>${escapeHTML(message.text || message.attachment)}</strong><small>${escapeHTML(new Date(message.at).toLocaleString())}${message.kind ? ` · ${escapeHTML(message.kind)}` : ""}</small></span></div>`).join("")}</div>`
+    : emptyState("mail-open", "Nothing delivered yet", "Proactive dispatches and system alerts arrive here. Your private 1-on-1 chat stays on the Home screen, separate from this inbox.");
+  showSheet("DISPATCHES & ALERTS", "Inbox", state.inbox.length ? `${state.inbox.length} ${state.inbox.length === 1 ? "item" : "items"} waiting.` : "Separate from your private chat.", content);
+}
+
+function showTalent() {
+  const content = state.agent.talents.length
+    ? `<div class="sheet-list">${state.agent.talents.map((talent) => `<div class="list-row"><span class="list-row-icon">${icon("sparkles")}</span><span class="list-row-copy"><strong>${escapeHTML(talent.name || talent)}</strong><small>Discovered talent</small></span></div>`).join("")}</div>`
+    : emptyState("sparkles", "Room to discover", "No talents unlocked. Good things can take their time.");
+  showSheet("SKILLS & CURIOSITY", "Talent", "A collection of things your ALander learns.", content);
+}
+
+function showCollections() {
+  const content = state.agent.collections.length
+    ? `<div class="sheet-list">${state.agent.collections.map((item) => `<div class="list-row"><span class="list-row-icon">${icon("shapes")}</span><span class="list-row-copy"><strong>${escapeHTML(item.name || item)}</strong><small>Added to the collection</small></span></div>`).join("")}</div>`
+    : emptyState("shapes", "A shelf with space", "No keepsakes just yet. There is room for the first one.");
+  showSheet("THINGS TO KEEP", "Collections", "Little discoveries, saved along the way.", content);
+}
+
+function showWidget() {
+  const content = `<div class="setting-row"><span class="setting-label"><strong>Room widget</strong><small>Show the floating widget shortcut.</small></span><button class="toggle" role="switch" aria-checked="${state.preferences.widgetVisible}" data-toggle-widget aria-label="Toggle room widget"><span></span></button></div><div class="setting-row"><span class="setting-label"><strong>Ambient sound</strong><small>Soundscapes are not set up yet.</small></span><button class="toggle" role="switch" aria-checked="${state.preferences.ambientSound}" data-toggle-sound aria-label="Toggle ambient sound"><span></span></button></div>`;
+  showSheet("ROOM SETTINGS", "Your widgets", "A few quiet preferences.", content);
+}
+
+function showMe() {
+  renderMeScreen();
+  openMeScreen();
+}
+
+function providerInfoLabel() {
+  try {
+    return window.ALandHeartbeat?.providerLabel?.() || "your provider";
+  } catch {
+    return "your provider";
+  }
+}
+
+function showCall() {
+  const content = `${emptyState("phone-call", "A voice, when you're ready", "Connect a microphone to check your setup. A calling service is not configured, so audio stays on this device.")}<div class="call-status" id="call-status"><i></i><span>Microphone not connected</span></div><div class="action-row"><button class="primary-action" style="width:100%" data-mic>${icon("mic")}Check microphone</button></div>`;
+  showSheet("VOICE CONNECTION", "Call ALander", "No call server is connected.", content);
+}
+
+function showWorldOrTrade(view) {
+  const isWorld = view === "world";
+  const content = emptyState(isWorld ? "globe-2" : "compass", isWorld ? "A wide, quiet world" : "No listings just yet", isWorld ? "Community rooms, other ALanders, and bounties will find a home here." : "Skills and thoughtful little tasks will appear in the marketplace.");
+  showSheet(isWorld ? "OUT IN THE WORLD" : "SKILLS & LITTLE TASKS", isWorld ? "World" : "Trade", "A new place, still taking shape.", content);
+}
+
+function setView(view) {
+  document.querySelectorAll(".nav-item").forEach((item) => {
+    const active = item.dataset.view === view;
+    item.classList.toggle("active", active);
+    if (active) item.setAttribute("aria-current", "page");
+    else item.removeAttribute("aria-current");
+  });
+  if (view !== "me") closeMeScreen();
+  if (view === "home") closeSheet();
+  else if (view === "inbox") showInbox();
+  else if (view === "me") showMe();
+  else showWorldOrTrade(view);
+}
+
+function toggleStatus() {
+  const next = state.agent.status === "AWAKE" ? "ASLEEP" : "AWAKE";
+  window.ALandHost.setAgentStatus(next);
+  saveState();
+  render();
+  window.ALandHost.requestHeartbeat(0);
+  showToast(next === "AWAKE" ? `${state.agent.name} is awake` : `${state.agent.name} is asleep`);
+}
+
+function handleAutonomyAction(action) {
+  if (action === "pause") {
+    const paused = !(state.heartbeat?.paused === true);
+    window.ALandHost.setHeartbeatPaused(paused);
+    showActivity();
+    showToast(paused ? "Autonomy paused" : "Autonomy resumed");
+    return;
+  }
+  if (action === "tick") {
+    window.ALandHost.requestHeartbeat(0);
+    showToast("Heartbeat tick requested");
+    return;
+  }
+  const states = { wake: "AWAKE", sleep: "ASLEEP", deep_sleep: "DEEP_SLEEP" };
+  const next = states[action];
+  if (!next) return;
+  window.ALandHost.setAgentStatus(next);
+  saveState();
+  render();
+  window.ALandHost.requestHeartbeat(0);
+  showActivity();
+  showToast(next === "AWAKE" ? `${state.agent.name} is awake` : next === "ASLEEP" ? `${state.agent.name} is asleep` : `${state.agent.name} slipped into deep sleep`);
+}
+
+async function checkMicrophone(button) {
+  if (!navigator.mediaDevices?.getUserMedia) {
+    document.querySelector("#call-status span").textContent = "Microphone access needs HTTPS or localhost.";
+    return;
+  }
+  button.disabled = true;
+  try {
+    microphoneStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+    if (AudioContextClass) {
+      audioContext = new AudioContextClass();
+      const source = audioContext.createMediaStreamSource(microphoneStream);
+      const analyser = audioContext.createAnalyser();
+      analyser.fftSize = 256;
+      source.connect(analyser);
+      const data = new Uint8Array(analyser.frequencyBinCount);
+      const updateLevel = () => {
+        if (!microphoneStream?.active) return;
+        analyser.getByteFrequencyData(data);
+        const average = data.reduce((sum, value) => sum + value, 0) / data.length;
+        document.querySelector("#call-status span").textContent = `Microphone ready · level ${Math.round(average / 2.55)}% · audio stays here`;
+        requestAnimationFrame(updateLevel);
+      };
+      updateLevel();
+    } else {
+      document.querySelector("#call-status span").textContent = "Microphone ready · audio stays on this device";
+    }
+    document.querySelector("#call-status").classList.add("active");
+    button.textContent = "Microphone connected";
+    button.disabled = false;
+  } catch (error) {
+    document.querySelector("#call-status span").textContent = error.name === "NotAllowedError" ? "Microphone permission was not granted." : "Could not connect to a microphone.";
+    button.disabled = false;
+  }
+}
+
+function stopMicrophone() {
+  microphoneStream?.getTracks().forEach((track) => track.stop());
+  microphoneStream = undefined;
+  audioContext?.close();
+  audioContext = undefined;
+}
+
+document.addEventListener("click", (event) => {
+  if (event.target.matches("#message-input")) { window.ALandChat?.open(); return; }
+  const topupAmount = event.target.closest("[data-topup-amount]");
+  if (topupAmount) {
+    const input = document.querySelector("#topup-amount");
+    if (input) input.value = topupAmount.dataset.topupAmount;
+    return;
+  }
+  if (event.target.closest("[data-topup-confirm]")) { confirmTopUp(); return; }
+  if (event.target.closest("[data-topup-cancel]")) { closeTopUpDialog(false); return; }
+  if (event.target.matches("[data-topup-dismiss]")) { closeTopUpDialog(false); return; }
+  const target = event.target.closest("button");
+  if (!target) {
+    if (event.target.matches("[data-overlay]")) closeSheet();
+    return;
+  }
+  if (target.hasAttribute("data-close")) { closeSheet(); return; }
+  if (target.matches("[data-me-close]")) { setView("home"); return; }
+  if (target.matches("[data-theme-choice]")) {
+    const theme = target.dataset.themeChoice === "light" ? "light" : "dark";
+    if (state.preferences.theme !== theme) {
+      state.preferences.theme = theme;
+      applyTheme(theme);
+      saveState();
+      renderMeScreen();
+      showToast(`${themeLabel(theme)} theme applied`);
+    }
+    return;
+  }
+  if (target.matches("[data-chat-open]")) {
+    window.ALandChat?.open({ attach: target.dataset.chatOpen === "attach" });
+    return;
+  }
+  if (target.matches("[data-view]")) { setView(target.dataset.view); return; }
+  if (target.matches("[data-open]")) {
+    const actions = { alog: showActivity, log: showLog, goal: showGoal, wallet: showWallet, decor: showDecor, phone: showPhone, talent: showTalent, collections: showCollections, widget: showWidget, call: showCall };
+    actions[target.dataset.open]?.();
+    return;
+  }
+  if (target.matches("[data-topup-open]")) { showTopUpDialog("Add AL whenever you are ready. The log shows every charge."); return; }
+  if (target.matches("[data-clear-log]")) { clearTrace(); showToast("Log cleared"); return; }
+  if (target.id === "wake-button") { toggleStatus(); return; }
+  if (target.matches("[data-autonomy]")) { handleAutonomyAction(target.dataset.autonomy); return; }
+  if (target.matches("[data-phone-tab]")) { phoneTab = target.dataset.phoneTab; renderPhoneSheet(); return; }
+  if (target.matches("[data-toggle-widget]")) {
+    state.preferences.widgetVisible = !state.preferences.widgetVisible; saveState(); render(); showWidget(); return;
+  }
+  if (target.matches("[data-toggle-sound]")) {
+    state.preferences.ambientSound = !state.preferences.ambientSound; saveState(); showWidget(); showToast(state.preferences.ambientSound ? "Ambient sound preference saved" : "Ambient sound turned off"); return;
+  }
+  if (target.matches("[data-mic]")) { checkMicrophone(target); return; }
+  if (target.matches("[data-provider]")) { window.showProvider?.(); return; }
+  if (target.matches("[data-email-test]")) { testEmailConnection(target); return; }
+  if (target.matches("[data-email-disconnect]")) { disconnectEmailAccount(); return; }
+  if (target.matches("[data-signout]")) {
+    setView("home");
+    window.ALandAuth?.signOut?.();
+    return;
+  }
+  if (target.matches("[data-reset-zero]")) {
+    if (!window.confirm("Reset this account to zero state? This clears chats, inventory, memories, balances and the room.")) return;
+    setView("home");
+    window.ALandHost.resetZeroState();
+    showToast("Back to zero state");
+    return;
+  }
+  if (target.matches("[data-delete-account]")) {
+    if (!window.confirm("Delete this account permanently? This erases the profile, sessions, balances, memories, inventory, chats and all user files. This cannot be undone.")) return;
+    setView("home");
+    window.ALandAuth?.deleteAccount?.().catch((error) => showToast(error.message || "Could not delete the account"));
+    return;
+  }
+  if (target.matches("[data-clear-goal]")) { state.agent.currentGoal = null; saveState(); render(); showGoal(); return; }
+  if (target.matches("[data-milestone]")) {
+    const index = Number(target.dataset.milestone);
+    const milestone = state.agent.currentGoal?.milestones[index];
+    if (milestone) milestone.done = !milestone.done;
+    saveState(); render(); showGoal(); return;
+  }
+  if (target.matches("[data-visit-attach]")) { toggleVisitPopover(target); return; }
+  if (target.matches("[data-visit-action]")) { handleVisitAction(target); return; }
+  if (target.matches("[data-mic-toggle]")) { toggleDictation(target); return; }
+});
+
+// Tap-away closes the visit attachment popover.
+document.addEventListener("click", (event) => {
+  if (event.target.closest("[data-visit-popover]") || event.target.closest("[data-visit-attach]")) return;
+  closeVisitPopovers();
+});
+
+document.addEventListener("submit", (event) => {
+  event.preventDefault();
+  const form = event.target;
+  const values = new FormData(form);
+  if (form.id === "email-config-form") {
+    saveEmailConfig(form);
+    return;
+  }
+  if (form.id === "message-form") {
+    const input = form.querySelector("input:not([type='file'])");
+    const text = String(input?.value || visitDraft || "");
+    window.ALandChat?.open({ draft: text });
+    if (text.trim()) window.ALandChat?.send(text);
+    if (input) input.value = "";
+    visitDraft = "";
+    syncDockDraft();
+  } else if (form.id === "goal-form") {
+    state.agent.currentGoal = { title: String(values.get("title")).trim(), description: String(values.get("description") || "").trim(), milestones: [] };
+    saveState(); render(); showGoal(); showToast("A first goal is set");
+  } else if (form.id === "milestone-form") {
+    const title = String(values.get("milestone")).trim();
+    if (!title || !state.agent.currentGoal) return;
+    state.agent.currentGoal.milestones.push({ title, done: false });
+    saveState(); render(); showGoal();
+  } else if (form.id === "note-form") {
+    state.phoneWorkspace.notes.push({ title: String(values.get("title")).trim(), body: String(values.get("body") || "").trim(), at: new Date().toISOString() });
+    saveState(); renderPhoneSheet();
+  } else if (form.id === "name-form") {
+    state.agent.name = String(values.get("name")).trim() || "ALander";
+    state.agent.systemPromptSentAt = null;
+    state.agent.systemPromptSignature = "";
+    saveState(); render(); showMe(); showToast("Name updated");
+  } else if (form.id === "traits-form") {
+    const picks = values.getAll("traits").map(String);
+    if (picks.length > (window.ALandTraits?.MAX_TRAITS || 4)) {
+      showToast("Choose up to 4 traits");
+      return;
+    }
+    state.agent.traits = window.ALandTraits?.normalize(picks) || picks.slice(0, 4);
+    state.agent.systemPromptSentAt = null;
+    state.agent.systemPromptSignature = "";
+    saveState(); render(); showMe(); showToast("Personality updated");
+  } else if (form.id === "cash-form") {
+    const amount = Number(values.get("cash"));
+    if (!Number.isFinite(amount) || amount < 0) {
+      showToast("Enter an aCash amount of 0 or more");
+      return;
+    }
+    state.agent.cashBalance = roundCash(amount);
+    saveState(); render(); showMe();
+    showToast(`${formatCash(state.agent.cashBalance)} aCash available for aKea`);
+  } else if (form.id === "heartbeat-form") {
+    const lifecycle = window.ALandLifecycle;
+    if (!lifecycle) return;
+    const intervalsSec = lifecycle.normalizeIntervals({
+      AWAKE: Number(values.get("AWAKE")),
+      ASLEEP: Number(values.get("ASLEEP")),
+      DEEP_SLEEP: Number(values.get("DEEP_SLEEP")),
+    });
+    state.heartbeat = { ...lifecycle.normalizeHeartbeat(state.heartbeat), intervalsSec };
+    saveState();
+    render();
+    showActivity();
+    window.ALandHeartbeat?.scheduleNext?.();
+    showToast("Heartbeat cadence updated");
+  } else if (form.id === "browser-form") {
+    const query = String(values.get("query")).trim();
+    const destination = /^https?:\/\//i.test(query) ? query : `https://www.google.com/search?q=${encodeURIComponent(query)}`;
+    window.open(destination, "_blank", "noopener,noreferrer");
+    showToast("Opening in a new tab");
+  }
+});
+
+document.addEventListener("input", (event) => {
+  if (event.target.id !== "message-input" && event.target.id !== "visit-input") return;
+  visitDraft = event.target.value;
+  autoResizeVisitInput(event.target);
+  syncDockDraft();
+});
+
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape") {
+    if (topUpPromise) { closeTopUpDialog(false); return; }
+    if (window.ALandPhone?.isOpen?.()) { window.ALandPhone.close(); return; }
+    if (document.querySelector("[data-visit-popover]:not([hidden])")) { closeVisitPopovers(); return; }
+    if (document.querySelector("[data-overlay]")) { closeSheet(); return; }
+    if (meScreenOpen) { setView("home"); return; }
+    return;
+  }
+  if (event.key === "Enter" && !event.shiftKey && event.target.id === "visit-input") {
+    event.preventDefault();
+    event.target.closest("form")?.requestSubmit();
+  }
+});
+
+document.querySelector("#overlay-root").addEventListener("click", (event) => {
+  if (event.target.matches("[data-overlay]")) closeSheet();
+});
+
+// If the 3D module cannot start (no WebGL, blocked import), keep the CSS fallback.
+// A single module retry also recovers from a stale/transient module fetch.
+let room3dRetryQueued = false;
+window.setTimeout(() => {
+  if (window.ALandRoom3D?.ready) return;
+  document.querySelector("#room-area")?.classList.add("room-3d-fallback");
+  if (!room3dRetryQueued) {
+    room3dRetryQueued = true;
+    import(`./room3d.js?retry=${Date.now()}`).catch(() => {});
+  }
+}, 5000);
+
+new MutationObserver(() => { if (!document.querySelector("#overlay-root").children.length) stopMicrophone(); }).observe(document.querySelector("#overlay-root"), { childList: true });
+window.addEventListener("pagehide", () => { stopMicrophone(); stopDictation(); });
+
+render();
+refreshIcons();

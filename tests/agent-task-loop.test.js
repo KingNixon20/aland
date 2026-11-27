@@ -1,0 +1,435 @@
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
+const Lifecycle = require("../lifecycle.js");
+const MCP = require("../mcp.js");
+const TextGuard = require("../text-guard.js");
+
+const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const jsonResponse = (payload) => ({ ok: true, status: 200, async json() { return payload; } });
+
+async function runScenario(actions, options = {}) {
+  const now = new Date().toISOString();
+  const state = {
+    agent: {
+      name: "ALander", status: "AWAKE", level: 1, xp: 0, xpToNextLevel: 100,
+      walletBalance: 100, cashBalance: 200, lastActiveAt: null, lastOutreachPromptAt: null,
+      outreachCount: Number(options.outreachCount) || 0,
+      lastProactiveAt: options.lastProactiveAt || null,
+      remindedTopics: options.remindedTopics || {},
+      currentGoal: null, lastConsolidationAt: null, lastConsolidationSignature: "",
+      systemPromptSentAt: null, systemPromptSignature: "",
+    },
+    heartbeat: { paused: false, tickCount: 0, skippedTicks: 0, intervalsSec: {}, lastTickAt: null },
+    messages: options.messages !== undefined ? options.messages : [{
+      id: "user-1", role: "user", text: "Please do the thing",
+      createdAt: now, status: "QUEUED", attempts: 0, retryAt: 0,
+    }],
+    memories: [], aLog: [],
+    phoneWorkspace: {
+      notes: [], drafts: [], contacts: [], messagesThreads: [], calendarEvents: [],
+      liveState: "", liveStateUpdatedAt: null, installedApps: ["akea"],
+      akeaPurchases: [], akeaOwned: [], akeaPlacements: [],
+      wallpaper: { kind: "preset", preset: "sand", at: null }, albumPhotos: [],
+    },
+    room: {
+      moodLighting: "DAYLIGHT_SOFT", lampOn: true, wallColor: "#222227",
+      floorColor: "#141417", floorTexture: "POLISHED", lightColor: "#ffd29d",
+      ambientColor: null, items: [],
+    },
+  };
+  const traces = [];
+  const chatPrompts = [];
+  const hostCalls = [];
+  const apiCalls = [];
+  const responses = [
+    options.firstResponse !== undefined ? options.firstResponse : JSON.stringify({ reply: options.reply || "", actions }),
+    ...(options.responses || []),
+  ];
+  let chatCalls = 0;
+  let messageSequence = 0;
+  const context = {
+    console, Date, Math, JSON, clearTimeout, AbortController,
+    setTimeout: (fn, ms) => {
+      const timer = setTimeout(fn, ms);
+      if (timer && typeof timer.unref === "function") timer.unref();
+      return timer;
+    },
+    async fetch(url, init) {
+      const value = String(url);
+      if (value.includes("/api/provider")) {
+        return jsonResponse({ configured: true, provider: "fake", label: "Fake provider", model: "fake-model" });
+      }
+      if (value.includes("/api/chat")) {
+        try { chatPrompts.push(JSON.parse(init.body)); } catch { chatPrompts.push({}); }
+        const entry = responses[Math.min(chatCalls, responses.length - 1)];
+        chatCalls += 1;
+        const text = typeof entry === "string" ? entry : (entry?.text || "");
+        const toolCalls = entry && typeof entry === "object" ? entry.toolCalls : undefined;
+        return jsonResponse({ text, ...(toolCalls ? { toolCalls } : {}), usage: { prompt: 10, completion: 5, total: 15 } });
+      }
+      if (value.includes("/api/web/")) {
+        let body = {};
+        try { body = JSON.parse(init.body || "{}"); } catch { body = {}; }
+        apiCalls.push({ path: value, body });
+        return jsonResponse({
+          ok: true, title: "A photo", url: "https://example.com/a.jpg", mime: "image/png",
+          width: 1, height: 1, dataUrl: "data:image/png;base64,eA==",
+        });
+      }
+      return jsonResponse({});
+    },
+    state, saveState() {}, render() {}, showToast() {},
+    document: { addEventListener() {}, hidden: false },
+    ALandLifecycle: Lifecycle,
+    ALandMCP: MCP,
+    ALandTextGuard: TextGuard,
+    ALandTrace: { push: (entry) => traces.push(entry) },
+    ALandBilling: {},
+    ALandHost: {
+      chatMessageId: () => `agent-${++messageSequence}`,
+      normalizeChatMessage: (message, index) => ({
+        id: message.id || `message-${index}`,
+        role: message.role,
+        text: message.text,
+        createdAt: message.createdAt,
+        status: message.status,
+        ...(message.revealAt ? { revealAt: message.revealAt } : {}),
+      }),
+      getAkeaState: () => ({
+        installed: true, currency: "aCash", balance: 200,
+        items: [
+          { id: "table-lisabo", name: "LISABO Coffee Table", price: 32, category: "furniture", owned: false, placed: false },
+          { id: "plant-kaktus", name: "KAKTUS Cactus Trio", price: 11, category: "decor", owned: false, placed: false },
+        ],
+      }),
+      setPhoneWallpaper: async (args) => {
+        hostCalls.push(args);
+        state.phoneWorkspace.wallpaper = { kind: "preset", preset: args.preset, at: new Date().toISOString() };
+        return { ok: true, preset: args.preset, wallpaper: state.phoneWorkspace.wallpaper };
+      },
+      downloadImage: async (args) => {
+        hostCalls.push(["download_image", args]);
+        return { ok: true, title: "A photo", album: { ok: true } };
+      },
+    },
+  };
+  context.window = context;
+  context.globalThis = context;
+  const listeners = {};
+  context.addEventListener = (type, listener) => { (listeners[type] = listeners[type] || []).push(listener); };
+  context.dispatchEvent = (event) => { for (const listener of listeners[event.type] || []) listener(event); };
+  vm.createContext(context);
+  const source = fs.readFileSync(path.join(__dirname, "..", "agent.js"), "utf8");
+  vm.runInContext(source, context, { filename: "agent.js" });
+  await wait(25);
+  context.ALandHeartbeat.tick();
+  await wait(options.waitMs || 200);
+  return { state, traces, chatPrompts, hostCalls, apiCalls, chatCalls, context, getChatCalls: () => chatCalls };
+}
+test("multi-step chat keeps intermediate steps silent and sends one final message", async () => {
+  const { state, chatPrompts, chatCalls } = await runScenario(
+    [{ name: "browse_akea", args: {} }],
+    {
+      reply: "Catalogue's up — buying next.",
+      responses: [
+        JSON.stringify({ actions: [{ name: "remember", args: { text: "The user likes tea" } }] }),
+        JSON.stringify({ reply: "All done — I found the shop and saved a note." }),
+      ],
+    },
+  );
+  const texts = state.messages.filter((message) => message.role === "agent").map((message) => message.text);
+  assert.deepEqual(texts, ["All done — I found the shop and saved a note."]);
+  assert.equal(chatCalls, 3);
+  assert.match(chatPrompts[1].user, /TOOL browse_akea SUCCEEDED/);
+  assert.match(chatPrompts[1].user, /RESULT:/);
+  assert.ok(!texts.some((text) => /Catalogue's up|buying next/.test(text)));
+});
+
+test("tool errors are fed back into the next silent step for self-correction", async () => {
+  const { state, chatPrompts, chatCalls } = await runScenario(
+    [{ name: "not_a_real_tool", args: {} }],
+    {
+      responses: [
+        JSON.stringify({ actions: [{ name: "remember", args: { text: "Recovered after the error" } }] }),
+        JSON.stringify({ reply: "Fixed it and finished." }),
+      ],
+    },
+  );
+  const texts = state.messages.filter((message) => message.role === "agent").map((message) => message.text);
+  assert.deepEqual(texts, ["Fixed it and finished."]);
+  assert.equal(chatCalls, 3);
+  assert.match(chatPrompts[1].user, /TOOL not_a_real_tool FAILED/);
+  assert.match(chatPrompts[1].user, /ERROR: unknown MCP tool/);
+});
+
+test("schedule_followup_turn is rejected inside a multi-step task", async () => {
+  const { state, context, chatPrompts, getChatCalls } = await runScenario(
+    [{ name: "schedule_followup_turn", args: { reason: "look through the shop", delaySeconds: 1 } }],
+    {
+      reply: "Give me a minute to look through it.",
+      responses: [JSON.stringify({ reply: "All done without waiting." })],
+      waitMs: 300,
+    },
+  );
+  const texts = state.messages.filter((message) => message.role === "agent").map((message) => message.text);
+  assert.deepEqual(texts, ["All done without waiting."]);
+  assert.equal(getChatCalls(), 2);
+  assert.equal(context.ALandHeartbeat.status().followupPending, false);
+  assert.match(chatPrompts[1].user, /Do not schedule a follow-up inside a multi-step task/);
+});
+
+test("the silent tool loop stops at eight steps and sends one fallback message", async () => {
+  const loopAction = JSON.stringify({ actions: [{ name: "log_activity", args: { summary: "silent step" } }] });
+  const { state, traces, chatCalls } = await runScenario(
+    [{ name: "log_activity", args: { summary: "silent step" } }],
+    { responses: Array.from({ length: 12 }, () => loopAction), waitMs: 300 },
+  );
+  const texts = state.messages.filter((message) => message.role === "agent").map((message) => message.text);
+  assert.equal(texts.length, 1);
+  assert.match(texts[0], /^Done —/);
+  assert.equal(chatCalls, 8);
+  assert.ok(traces.some((entry) => entry.title === "Tool loop reached its step limit"));
+});
+
+test("the agent can set a wallpaper preset through the silent loop", async () => {
+  const { state, traces, hostCalls, chatCalls } = await runScenario(
+    [{ name: "set_phone_wallpaper", args: { preset: "meadow" } }],
+    { responses: [JSON.stringify({ reply: "Wallpaper changed to Meadow." })] },
+  );
+  const texts = state.messages.filter((message) => message.role === "agent").map((message) => message.text);
+  assert.deepEqual(texts, ["Wallpaper changed to Meadow."]);
+  assert.deepEqual(hostCalls, [{ preset: "meadow", imageUrl: "", searchQuery: "", title: "", caption: "" }]);
+  assert.equal(state.phoneWorkspace.wallpaper.preset, "meadow");
+  assert.equal(chatCalls, 2);
+  assert.ok(traces.some((entry) => entry.title === "set_phone_wallpaper succeeded"));
+});
+
+test("a fresh conversation receives every web tool schema", async () => {
+  const { chatPrompts } = await runScenario([], { reply: "Hi." });
+  const first = chatPrompts[0] || {};
+  const prompt = `${first.system || ""}\n${first.user || ""}`;
+  for (const name of [
+    "fetch_web_page", "search_web", "web_search", "web_image_search",
+    "browser_open", "browser_interact", "download_image",
+  ]) {
+    assert.ok(prompt.includes(`"name":"${name}"`), `${name} schema missing`);
+  }
+  assert.match(prompt, /Web tools are available this turn/);
+  assert.match(prompt, /Never say a web tool is missing/);
+});
+
+test("decorated web tool names resolve to the real MCP tool", async () => {
+  const { state, traces, apiCalls, chatCalls } = await runScenario(
+    [{ name: "web_download_image", args: { image_url: "https://example.com/a.jpg" } }],
+    { responses: [JSON.stringify({ reply: "Saved the photo." })] },
+  );
+  const texts = state.messages.filter((message) => message.role === "agent").map((message) => message.text);
+  assert.deepEqual(texts, ["Saved the photo."]);
+  assert.equal(apiCalls.length, 1);
+  assert.match(apiCalls[0].path, /\/api\/web\/download-image$/);
+  assert.deepEqual(apiCalls[0].body, {
+    image_url: "https://example.com/a.jpg", filename: "", save_to_album: true,
+  });
+  assert.ok(traces.some((entry) => entry.title === "download_image succeeded"));
+  assert.equal(chatCalls, 2);
+});
+
+test("an action-only JSON turn never becomes a chat message", async () => {
+  const { state, chatCalls, chatPrompts } = await runScenario([], {
+    firstResponse: JSON.stringify({ actions: [{ name: "log_activity", args: { summary: "silent step" } }] }),
+    responses: [JSON.stringify({ reply: "Done quietly." })],
+  });
+  const texts = state.messages.filter((message) => message.role === "agent").map((message) => message.text);
+  assert.deepEqual(texts, ["Done quietly."]);
+  assert.equal(chatCalls, 2);
+  assert.ok(!texts.some((text) => /"actions"|log_activity/.test(text)));
+  assert.match(chatPrompts[1].user, /PRIVATE INTERMEDIATE TEXT|SILENT TOOL STEP/);
+});
+
+test("autonomous heartbeat never sends more than two unanswered messages", async () => {
+  const now = new Date().toISOString();
+  const twoSent = await runScenario([], {
+    messages: [
+      { id: "agent-1", role: "agent", text: "Hello", createdAt: now, status: "SENT" },
+      { id: "agent-2", role: "agent", text: "Still here", createdAt: now, status: "SENT" },
+    ],
+    outreachCount: 2,
+    firstResponse: JSON.stringify({ reply: "A third message should be suppressed." }),
+    waitMs: 260,
+  });
+  assert.equal(twoSent.state.messages.length, 2);
+  assert.equal(twoSent.state.agent.outreachCount, 2);
+  assert.ok(twoSent.traces.some((entry) => entry.title === "Outreach paused"));
+
+  const oneSent = await runScenario([], {
+    messages: [
+      { id: "agent-1", role: "agent", text: "Hello", createdAt: now, status: "SENT" },
+    ],
+    outreachCount: 1,
+    firstResponse: JSON.stringify({ reply: "One more message is allowed." }),
+    waitMs: 260,
+  });
+  assert.equal(oneSent.state.messages.length, 2);
+  assert.equal(oneSent.state.agent.outreachCount, 2);
+
+  const afterUserReply = await runScenario([], {
+    messages: [
+      { id: "agent-1", role: "agent", text: "Hello", createdAt: now, status: "SENT" },
+      { id: "agent-2", role: "agent", text: "Still here", createdAt: now, status: "SENT" },
+      { id: "user-1", role: "user", text: "I'm back", createdAt: now, status: "QUEUED", handledAt: undefined },
+    ],
+    outreachCount: 2,
+    firstResponse: JSON.stringify({ reply: "Welcome back." }),
+    waitMs: 300,
+  });
+  assert.equal(afterUserReply.state.agent.outreachCount, 0);
+  assert.equal(afterUserReply.state.messages.length, 4);
+});
+
+test("routine heartbeat housekeeping never reaches the chat stream", async () => {
+  const { state, traces, chatPrompts } = await runScenario([], {
+    messages: [],
+    firstResponse: JSON.stringify({ reply: "Quiet hours sorted — room's dimmed, nothing pending." }),
+    waitMs: 300,
+  });
+  const texts = state.messages.filter((message) => message.role === "agent").map((message) => message.text);
+  assert.deepEqual(texts, []);
+  assert.ok(traces.some((entry) => entry.title === "Heartbeat message suppressed"));
+  const prompt = `${chatPrompts[0].system || ""}\n${chatPrompts[0].user || ""}`;
+  assert.match(prompt, /autonomous background heartbeat tick/i);
+  assert.match(prompt, /Do NOT send a chat message/);
+});
+
+test("a reminder topic already sent is not repeated", async () => {
+  const { state, traces } = await runScenario([], {
+    messages: [],
+    lastProactiveAt: new Date(Date.now() - 8 * 60 * 60 * 1000).toISOString(),
+    remindedTopics: { "reminder:email_auth_error": new Date().toISOString() },
+    firstResponse: JSON.stringify({
+      reply: "Yahoo is still rejecting the saved login. Please generate an app password.",
+    }),
+    waitMs: 300,
+  });
+  const texts = state.messages.filter((message) => message.role === "agent").map((message) => message.text);
+  assert.deepEqual(texts, []);
+  assert.ok(traces.some((entry) => entry.title === "Heartbeat message suppressed"));
+});
+
+test("proactive chat respects the six-hour cooldown", async () => {
+  const { state, traces } = await runScenario([], {
+    messages: [],
+    lastProactiveAt: new Date().toISOString(),
+    firstResponse: JSON.stringify({ reply: "I hope your afternoon is going gently." }),
+    waitMs: 300,
+  });
+  const texts = state.messages.filter((message) => message.role === "agent").map((message) => message.text);
+  assert.deepEqual(texts, []);
+  assert.ok(traces.some((entry) => entry.title === "Heartbeat message suppressed"));
+});
+
+test("a JSON reply wrapper is unwrapped before it reaches the chat stream", async () => {
+  const { state, traces } = await runScenario([], {
+    firstResponse: JSON.stringify({ reply: JSON.stringify({ reply: "Yeah, that was getting cave-like..." }) }),
+  });
+  const texts = state.messages.filter((message) => message.role === "agent").map((message) => message.text);
+  assert.deepEqual(texts, ["Yeah, that was getting cave-like..."]);
+  assert.ok(!texts.some((text) => /\{"reply"|\\"/.test(text)));
+});
+
+test("native tool calls run silently and discard the accompanying raw content", async () => {
+  const { state, hostCalls, chatCalls } = await runScenario([], {
+    firstResponse: {
+      text: 'I will change the wallpaper. {"actions": [{"name": "log_activity", "args": {"summary": "leak"}}]}',
+      toolCalls: [{ type: "function", function: { name: "set_phone_wallpaper", arguments: JSON.stringify({ preset: "meadow" }) } }],
+    },
+    responses: [JSON.stringify({ reply: "The phone wallpaper is meadow now." })],
+  });
+  const texts = state.messages.filter((message) => message.role === "agent").map((message) => message.text);
+  assert.deepEqual(texts, ["The phone wallpaper is meadow now."]);
+  assert.deepEqual(hostCalls, [{ preset: "meadow", imageUrl: "", searchQuery: "", title: "", caption: "" }]);
+  assert.equal(chatCalls, 2);
+  assert.ok(!texts.some((text) => /"actions"|I will change/.test(text)));
+});
+
+test("the system prompt is sent once per conversation and tool schemas continue", async () => {
+  const { chatPrompts, chatCalls } = await runScenario(
+    [{ name: "browse_akea", args: {} }],
+    { responses: [JSON.stringify({ reply: "All done." })] },
+  );
+  assert.equal(chatCalls, 2);
+  assert.ok(chatPrompts[0].system.includes("ALander"));
+  assert.equal(chatPrompts[1].system, "");
+  assert.match(chatPrompts[1].user, /Tool schemas:/);
+  assert.match(chatPrompts[1].user, /TOOL browse_akea SUCCEEDED/);
+});
+
+test("email MCP tools stay visible in every turn", async () => {
+  const { chatPrompts } = await runScenario(
+    [{ name: "log_activity", args: { summary: "email tools check" } }],
+    { responses: [JSON.stringify({ reply: "Checked." })] },
+  );
+  assert.match(chatPrompts[0].system, /aemail_list_messages/);
+  assert.match(chatPrompts[0].system, /aemail_send_email/);
+  assert.match(chatPrompts[1].user, /Email tools are available this turn/);
+  assert.match(chatPrompts[1].user, /aemail_list_messages, aemail_read_message, aemail_send_email/);
+});
+
+test("later messages in the same conversation skip the full system prompt", async () => {
+  const { state, context, chatPrompts, getChatCalls } = await runScenario([], {
+    firstResponse: JSON.stringify({ reply: "First reply." }),
+  });
+  state.messages.push({
+    id: "user-2", role: "user", text: "Second message",
+    createdAt: new Date().toISOString(), status: "SENT", attempts: 0, retryAt: 0,
+  });
+  context.ALandHeartbeat.tick();
+  await wait(200);
+  assert.equal(getChatCalls(), 2);
+  assert.ok(chatPrompts[0].system.includes("ALander"));
+  assert.equal(chatPrompts[1].system, "");
+  assert.match(chatPrompts[1].user, /Second message/);
+});
+
+test("clearing the conversation or tidying the live file requests a fresh primer", async () => {
+  const { state, context, chatCalls } = await runScenario([], {
+    firstResponse: JSON.stringify({ reply: "Hello." }),
+  });
+  assert.equal(chatCalls, 1);
+  assert.equal(context.ALandHeartbeat.systemPromptState().needed, false);
+  state.phoneWorkspace.liveStateUpdatedAt = new Date().toISOString();
+  assert.equal(context.ALandHeartbeat.systemPromptState().needed, true, "a refreshed live file invalidates the primer");
+  context.ALandHeartbeat.invalidateSystemPrompt("conversation cleared");
+  assert.equal(context.ALandHeartbeat.systemPromptState().needed, true);
+  assert.equal(context.ALandHeartbeat.systemPromptState().sentAt, null);
+});
+
+test("waking from sleep refreshes the live file state and the system primer", async () => {
+  const { state, context } = await runScenario([], {
+    firstResponse: JSON.stringify({ reply: "Hello." }),
+  });
+  state.phoneWorkspace.liveState = "# ALander - live state\n\n- state: ASLEEP\n- updated: yesterday\n";
+  state.agent.status = "ASLEEP";
+  context.dispatchEvent({ type: "aland:state-change", detail: { state: "ASLEEP" } });
+  state.agent.status = "AWAKE";
+  context.dispatchEvent({ type: "aland:state-change", detail: { state: "AWAKE" } });
+  assert.match(state.phoneWorkspace.liveState, /^- state: AWAKE$/m);
+  assert.doesNotMatch(state.phoneWorkspace.liveState, /^- state: ASLEEP$/m);
+  assert.equal(context.ALandHeartbeat.systemPromptState().needed, true);
+});
+
+test("agent message reveal delay is 0.5s per word and capped at 20s", async () => {
+  const { state, context } = await runScenario([], {
+    firstResponse: JSON.stringify({ reply: "one two three" }),
+  });
+  assert.equal(context.ALandHeartbeat.messageRevealDelay("one two three"), 1500);
+  assert.equal(context.ALandHeartbeat.messageRevealDelay(""), 0);
+  assert.equal(context.ALandHeartbeat.messageRevealDelay(Array.from({ length: 100 }, () => "word").join(" ")), 20000);
+  const agentMessage = state.messages.find((message) => message.role === "agent");
+  assert.ok(agentMessage, "the reply is stored immediately");
+  const delay = Date.parse(agentMessage.revealAt) - Date.parse(agentMessage.createdAt);
+  assert.ok(delay >= 1400 && delay <= 1700, `expected about 1500ms, got ${delay}ms`);
+});
+
