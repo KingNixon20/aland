@@ -74,6 +74,7 @@
     journal: ["log_activity"],
     memory: ["remember", "recall_memories", "update_memory", "forget_memory"],
     workspace: ["read_live_state", "write_live_state"],
+    code: ["list_code_files", "read_code_file", "write_code_file"],
     messaging: ["send_message"],
     followup: ["schedule_followup_turn"],
     phone: ["set_phone_wallpaper", "astore_install_app", "open_phone_app"],
@@ -95,7 +96,7 @@
       canUseWeb: true,
       canWriteLiveState: true,
       maxToolCalls: 3,
-      groups: Object.freeze(["room", "akea", "journal", "memory", "workspace", "messaging", "followup", "phone", "chess", "reddit", "time", "calendar", "calendarWrite", "web", "email"]),
+      groups: Object.freeze(["room", "akea", "journal", "memory", "workspace", "code", "messaging", "followup", "phone", "chess", "reddit", "time", "calendar", "calendarWrite", "web", "email"]),
     }),
     ASLEEP: Object.freeze({
       allowLlm: true,

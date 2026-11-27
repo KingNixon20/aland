@@ -2420,6 +2420,13 @@ function closeCodeScreen() {
   return true;
 }
 
+// The agent writes through the same server API. Refresh the visible workspace
+// when it does, unless the human has unsaved edits in the editor.
+window.addEventListener("aland:code-updated", () => {
+  if (!codeScreenOpen || codeLoading || codeIsDirty()) return;
+  void loadCodeFiles(codeActivePath);
+});
+
 
 function emptyState(iconName, title, copy) {
   return `<div class="empty-state"><span class="empty-orbit">${icon(iconName)}</span><p class="empty-title">${escapeHTML(title)}</p><p class="empty-copy">${escapeHTML(copy)}</p></div>`;

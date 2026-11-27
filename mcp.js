@@ -106,6 +106,37 @@
       },
     },
     {
+      name: "list_code_files",
+      group: "code",
+      description: "List the files in the agent's private coding workspace, with their relative paths, sizes, and modified times.",
+      parameters: { type: "object", additionalProperties: false, properties: {} },
+    },
+    {
+      name: "read_code_file",
+      group: "code",
+      description: "Read one UTF-8 text file from the agent's private coding workspace. path is relative to the workspace root, for example src/app.py.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        required: ["path"],
+        properties: { path: { type: "string", maxLength: 200 } },
+      },
+    },
+    {
+      name: "write_code_file",
+      group: "code",
+      description: "Create or replace one UTF-8 text file in the agent's private coding workspace. path is relative to the workspace root and parent folders are created automatically. The workspace is sandboxed: paths cannot leave it, hidden names are rejected, and each file is limited to 200 KB. Pass an empty content string to create an empty file.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        required: ["path"],
+        properties: {
+          path: { type: "string", maxLength: 200 },
+          content: { type: "string", maxLength: 200000 },
+        },
+      },
+    },
+    {
       name: "send_message",
       group: "messaging",
       description: "Send a short chat message to the person from the agent.",
@@ -614,6 +645,15 @@
         return host.readLiveState();
       case "write_live_state":
         return host.writeLiveState({ content: String(args.content || "").slice(0, 6000) });
+      case "list_code_files":
+        return host.listCodeFiles();
+      case "read_code_file":
+        return host.readCodeFile({ path: textOf(args, "path", 200) });
+      case "write_code_file":
+        return host.writeCodeFile({
+          path: textOf(args, "path", 200),
+          content: args.content === undefined ? "" : String(args.content).slice(0, 200000),
+        });
       case "send_message":
         return host.sendMessage({ text: textOf(args, "text", 2000) });
       case "schedule_followup_turn":

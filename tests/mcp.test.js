@@ -13,6 +13,9 @@ function fakeHost(overrides = {}) {
     forgetMemory(args) { this.calls.push(["forget_memory", args]); return { ok: true, removed: { id: args.id } }; },
     readLiveState() { return { ok: true, content: "# live" }; },
     writeLiveState(args) { this.calls.push(["write_live_state", args]); return { ok: true, length: args.content.length }; },
+    listCodeFiles() { this.calls.push(["list_code_files", {}]); return { ok: true, files: [{ path: "README.md", size: 10 }] }; },
+    readCodeFile(args) { this.calls.push(["read_code_file", args]); return { ok: true, file: { path: args.path, content: "# hi" } }; },
+    writeCodeFile(args) { this.calls.push(["write_code_file", args]); return { ok: true, file: { path: args.path, size: args.content.length } }; },
     sendMessage(args) { this.calls.push(["send_message", args]); return { ok: true, message: { text: args.text } }; },
     scheduleFollowupTurn(args) { this.calls.push(["schedule_followup_turn", args]); return { ok: true, reason: args.reason, delaySeconds: args.delaySeconds ?? 5 }; },
     setPhoneWallpaper(args) { this.calls.push(["set_phone_wallpaper", args]); return { ok: true, preset: args.preset || "", photo: args.imageUrl || args.searchQuery ? { id: "photo-1", title: "A photo" } : null }; },
@@ -54,6 +57,7 @@ test("the MCP registry exposes all lifecycle tool groups", () => {
     "move_decor_item", "remove_decor_item", "set_room_lighting", "paint_room_walls", "set_floor_texture",
     "log_activity", "remember", "recall_memories",
     "update_memory", "forget_memory", "read_live_state", "write_live_state", "send_message",
+    "list_code_files", "read_code_file", "write_code_file",
     "schedule_followup_turn",
     "set_phone_wallpaper",
     "open_phone_app",
@@ -336,5 +340,29 @@ test("open_phone_app is a stable AWAKE-only tool with a JSON app argument", asyn
   const invalid = await mcp.invoke(host, "open_phone_app", {}, { state: "AWAKE" });
   assert.equal(invalid.ok, false);
   assert.match(invalid.error, /app is required/);
+});
+
+
+test("coding workspace tools are awake-only and dispatch to the host", async () => {
+  const host = fakeHost();
+  const listed = await mcp.invoke(host, "list_code_files", {}, { state: "AWAKE" });
+  assert.equal(listed.ok, true);
+  assert.equal(listed.result.files[0].path, "README.md");
+  const read = await mcp.invoke(host, "read_code_file", { path: "src/app.py" }, { state: "AWAKE" });
+  assert.equal(read.ok, true);
+  assert.deepEqual(host.calls.at(-1), ["read_code_file", { path: "src/app.py" }]);
+  const wrote = await mcp.invoke(host, "write_code_file", { path: "notes.md", content: "hello" }, { state: "AWAKE" });
+  assert.equal(wrote.ok, true);
+  assert.deepEqual(host.calls.at(-1), ["write_code_file", { path: "notes.md", content: "hello" }]);
+  const empty = await mcp.invoke(host, "write_code_file", { path: "empty.txt" }, { state: "AWAKE" });
+  assert.equal(empty.ok, true);
+  assert.deepEqual(host.calls.at(-1), ["write_code_file", { path: "empty.txt", content: "" }]);
+  for (const name of ["list_code_files", "read_code_file", "write_code_file"]) {
+    const asleep = await mcp.invoke(host, name, { path: "a.txt" }, { state: "ASLEEP" });
+    assert.equal(asleep.ok, false, name);
+    assert.match(asleep.error, /not available while ASLEEP/, name);
+  }
+  const traversal = await mcp.invoke(host, "write_code_file", { path: "../escape.txt", content: "x" }, { state: "AWAKE" });
+  assert.equal(traversal.ok, true, "path safety belongs to the server workspace");
 });
 
