@@ -45,6 +45,36 @@ The desire prompt only advertises tools available in the current lifecycle state
 (`AWAKE`), using their exact MCP names such as `open_phone_app`,
 `buy_akea_item`, and `decorate_room`.
 
+## Coding sandbox (Claude Code installer)
+
+`install.sh` installs Claude Code and confines its file edits to one directory,
+`$HOME/ALands-code` when that folder exists (otherwise `$HOME/ALand-workspace`).
+Override it with:
+
+```bash
+CC_SANDBOX_DIR="$HOME/some-project" bash install.sh
+```
+
+The sandbox is enforced in two layers:
+
+1. `~/.claude/settings.json` sets `permissions.blockWritesOutsideWorkingDirectories`
+   and adds `Edit(...)` deny rules for Claude Code's own paths. The generated
+   `claude` wrapper also starts every session inside the sandbox directory.
+2. `~/.claude/hooks/guard-edits.py` (installed from this repo) runs as a
+   `PreToolUse` hook for `Edit`, `Write`, `MultiEdit`, `NotebookEdit`, and
+   `Bash`. It resolves symlinks and rejects any path outside the sandbox, any
+   write to `~/.claude`, `~/.claude.json`, `~/.local/share/claude`, the
+   `claude` wrapper/binary, `install.sh`/`migrate.sh`/`install-pinned.sh`, and
+   project-level `.claude` / `.mcp.json` configuration. The hook fails closed if
+   its config is missing.
+
+Configuration lives in `~/.claude/hooks/guard.conf`; re-running `install.sh`
+refreshes both the guard and the settings. The guard blocks common shell write
+forms (`>`/`>>`, `tee`, `sed -i`, `cp`/`mv`/`rm`/`mkdir`/`touch`, `dd of=`,
+`git -C`, and `cd` outside the sandbox). Shell code that opens files indirectly
+(for example a Python script) cannot be fully parsed; enable Claude Code's
+OS-level sandbox on platforms that support bubblewrap for kernel-level coverage.
+
 ## Running
 
 ```bash
