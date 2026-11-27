@@ -1776,12 +1776,12 @@ html[data-theme="light"] .me-trait.active { border-color: #c79a6355; background:
 .achess-thinking-dots i { width: 4px; height: 4px; border-radius: 50%; background: currentColor; animation: achess-think 1s infinite ease-in-out; }
 .achess-thinking-dots i:nth-child(2) { animation-delay: .15s; }
 .achess-thinking-dots i:nth-child(3) { animation-delay: .3s; }
-.achess-board-wrap { display: flex; flex-direction: column; gap: 4px; }
-.achess-board-frame { position: relative; }
+.achess-board-wrap { display: flex; width: 100%; flex: 0 0 auto; flex-direction: column; gap: 4px; }
+.achess-board-frame { position: relative; width: 100%; }
 .achess-board-ranks { position: absolute; top: 2px; bottom: 2px; left: 3px; display: grid; grid-template-rows: repeat(8, 1fr); color: #f3ead9a8; font-size: 6.5px; font-weight: 700; line-height: 1; pointer-events: none; }
 .achess-board-ranks span { display: flex; align-items: center; padding-left: 1px; text-shadow: 0 1px 1px #00000059; }
-.achess-board { display: grid; grid-template-columns: repeat(8, 1fr); width: 100%; aspect-ratio: 1; overflow: hidden; border: 2px solid #3b342d; border-radius: 14px; box-shadow: 0 14px 28px #3b342d2e, inset 0 0 0 1px #ffffff14; touch-action: manipulation; }
-.achess-square { position: relative; display: grid; place-items: center; min-width: 0; min-height: 0; padding: 0; border: 0; }
+.achess-board { display: grid; grid-template-columns: repeat(8, minmax(0, 1fr)); grid-template-rows: repeat(8, minmax(0, 1fr)); grid-auto-rows: minmax(0, 1fr); width: 100%; max-width: 100%; aspect-ratio: 1 / 1; overflow: hidden; border: 2px solid #3b342d; border-radius: 14px; box-shadow: 0 14px 28px #3b342d2e, inset 0 0 0 1px #ffffff14; touch-action: manipulation; }
+.achess-square { position: relative; display: grid; place-items: center; min-width: 0; min-height: 0; width: 100%; height: 100%; aspect-ratio: 1 / 1; padding: 0; border: 0; }
 .achess-square.is-light { background: #eae4d7; }
 .achess-square.is-dark { background: #7b8c7e; }
 .achess-square.is-last { box-shadow: inset 0 0 0 999px #e8c46a2e; }
