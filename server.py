@@ -167,6 +167,36 @@ DESIRE_SEED_ENTRIES = (
 )
 PREFERENCE_MAX_ENTRIES = 200
 HEARTBEAT_LOG_MAX_LINES = 5000
+# Coding workspace: one private directory per user, exposed through the Code tab.
+CODE_DIR_NAME = "coding"
+CODE_MAX_FILES = 200
+CODE_MAX_FILE_BYTES = 200 * 1024
+CODE_MAX_REL_PATH = 200
+CODE_MAX_DEPTH = 8
+CODE_STARTER_FILES = {
+    "README.md": (
+        "# ALander's coding workspace\n"
+        "\n"
+        "This is a private scratch space for code, notes, and small experiments.\n"
+        "Everything here stays inside this one folder on the ALand server.\n"
+        "\n"
+        "- Create files with the New button.\n"
+        "- Edit and save with the editor.\n"
+        "- Use paths like `src/app.py` to make folders.\n"
+        "\n"
+        "The workspace cannot read or write ALand's own source, your home folder,\n"
+        "or Claude Code's files.\n"
+    ),
+    "scratch.py": (
+        "def hello(name=\"ALander\"):\n"
+        "    return f\"Hello, {name}!\"\n"
+        "\n"
+        "\n"
+        "if __name__ == \"__main__\":\n"
+        "    print(hello())\n"
+    ),
+}
+
 
 CHAT_FILE_MESSAGE_LIMIT = 4000
 LOGIN_WINDOW_SECONDS = 600
@@ -805,6 +835,7 @@ def create_user(username, display_name, email, password):
     ensure_user_chat_files(user_id)
     seed_user_preferences(user_id, now=now)
     write_user_heartbeat_state(user_id, {})
+    seed_user_code_workspace(user_id)
     return get_user_by_id(user_id)
 
 
@@ -1398,6 +1429,157 @@ def append_user_heartbeat_log(user_id, raw_entry):
     except OSError:
         pass
     return {"ok": True, "entry": record}
+
+
+def user_code_dir(user_id, create=True):
+    """Returns the private coding workspace root, creating it on demand."""
+    path = user_dir(user_id) / CODE_DIR_NAME
+    if create:
+        path.mkdir(parents=True, exist_ok=True)
+    return path.resolve()
+
+
+def _safe_code_relative(value):
+    """Validates a workspace-relative file path and returns it normalized."""
+    raw = str(value if value is not None else "").strip().replace("\\", "/")
+    if not raw or raw.startswith("/") or "\x00" in raw:
+        raise ValueError("invalid file path")
+    if len(raw) > CODE_MAX_REL_PATH:
+        raise ValueError("file path is too long")
+    if raw.endswith("/") or "//" in raw:
+        raise ValueError("invalid file path")
+    parts = [part for part in raw.split("/") if part]
+    if not parts or len(parts) > CODE_MAX_DEPTH:
+        raise ValueError("invalid file path")
+    for part in parts:
+        if len(part) > 64:
+            raise ValueError("each file or folder name must be 64 characters or fewer")
+        if part in (".", "..") or part.startswith("."):
+            raise ValueError("hidden files and folders are not allowed")
+        if part.endswith((".", " ")):
+            raise ValueError("file names may not end with a dot or space")
+        if not re.match(r"^[A-Za-z0-9][A-Za-z0-9._ -]*$", part):
+            raise ValueError("file names may use letters, numbers, dots, dashes, spaces, and underscores")
+    return "/".join(parts)
+
+
+def _code_candidate(user_id, relative):
+    """Resolves a validated relative path inside the coding workspace."""
+    root = user_code_dir(user_id)
+    candidate = (root / relative).resolve()
+    try:
+        candidate.relative_to(root)
+    except ValueError:
+        raise ValueError("path escapes the coding workspace")
+    if candidate == root:
+        raise ValueError("invalid file path")
+    return root, candidate
+
+
+def _code_meta(root, path):
+    stat = path.stat()
+    return {
+        "path": path.relative_to(root).as_posix(),
+        "name": path.name,
+        "size": stat.st_size,
+        "updatedAt": datetime.fromtimestamp(stat.st_mtime, timezone.utc).isoformat(),
+    }
+
+
+def seed_user_code_workspace(user_id):
+    """Creates the coding directory and its starter files once."""
+    directory = user_dir(user_id) / CODE_DIR_NAME
+    if directory.exists():
+        return
+    _write_text_atomic(directory / ".keep", "")
+    for name, content in CODE_STARTER_FILES.items():
+        _write_text_atomic(directory / name, content)
+    (directory / ".keep").unlink(missing_ok=True)
+
+
+def list_user_code_files(user_id):
+    directory = user_dir(user_id) / CODE_DIR_NAME
+    if not directory.exists():
+        seed_user_code_workspace(user_id)
+    root = user_code_dir(user_id)
+    files = []
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames[:] = sorted(name for name in dirnames if not name.startswith("."))
+        for name in sorted(filenames):
+            if name.startswith(".") or len(files) >= CODE_MAX_FILES:
+                continue
+            path = Path(dirpath) / name
+            if path.is_symlink() or not path.is_file():
+                continue
+            try:
+                files.append(_code_meta(root, path))
+            except OSError:
+                continue
+    files.sort(key=lambda entry: entry["path"].lower())
+    return files
+
+
+def read_user_code_file(user_id, relative):
+    safe = _safe_code_relative(relative)
+    root, path = _code_candidate(user_id, safe)
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("file not found")
+    if path.stat().st_size > CODE_MAX_FILE_BYTES:
+        raise ValueError("file is larger than the workspace limit")
+    try:
+        content = path.read_text(encoding="utf-8")
+    except UnicodeDecodeError:
+        raise ValueError("only UTF-8 text files can be opened")
+    return {"file": {**_code_meta(root, path), "content": content}}
+
+
+def write_user_code_file(user_id, relative, content):
+    if not isinstance(content, str):
+        raise ValueError("content must be text")
+    if len(content.encode("utf-8")) > CODE_MAX_FILE_BYTES:
+        raise ValueError("file is larger than the workspace limit")
+    safe = _safe_code_relative(relative)
+    root = user_code_dir(user_id)
+    _, path = _code_candidate(user_id, safe)
+    if path.is_symlink():
+        raise ValueError("symlinked files cannot be edited")
+    if path.exists() and not path.is_file():
+        raise ValueError("a folder already uses that name")
+    if not path.exists() and len(list_user_code_files(user_id)) >= CODE_MAX_FILES:
+        raise ValueError("the coding workspace already has the maximum number of files")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        raise ValueError("could not create the folder for that file")
+    root_check, path = _code_candidate(user_id, safe)
+    if path.is_symlink():
+        raise ValueError("symlinked files cannot be edited")
+    _write_text_atomic(path, content)
+    return {"ok": True, "file": _code_meta(root_check, path)}
+
+
+def delete_user_code_file(user_id, relative):
+    safe = _safe_code_relative(relative)
+    root, path = _code_candidate(user_id, safe)
+    if path.is_symlink():
+        path.unlink()
+    elif path.is_file():
+        path.unlink()
+    else:
+        raise ValueError("file not found")
+    parent = path.parent
+    while parent != root:
+        try:
+            parent.rmdir()
+        except OSError:
+            break
+        parent = parent.parent
+    return {"ok": True, "deleted": safe}
+
+
+def reset_user_code_workspace(user_id):
+    shutil.rmtree(user_dir(user_id) / CODE_DIR_NAME, ignore_errors=True)
+    seed_user_code_workspace(user_id)
 
 
 def ensure_user_chat_files(user_id):
@@ -2598,6 +2780,7 @@ def reset_user_account(user_id):
     user_heartbeat_log_file(user_id).unlink(missing_ok=True)
     user_heartbeat_state_file(user_id).unlink(missing_ok=True)
     write_user_heartbeat_state(user_id, {})
+    reset_user_code_workspace(user_id)
     return {"ok": True, "userId": user_id, "room": _load_starter_room()}
 
 
@@ -4224,6 +4407,40 @@ class Handler(BaseHTTPRequestHandler):
                 body = self._body_json()
                 result = uninstall_phone_app(user_id, body.get("appId") or body.get("app_id"))
                 result["installed"] = [entry["app_id"] for entry in result["installed"]]
+                return self._json(200, result)
+            return self._err(405, "method not allowed")
+        elif path == "/api/code/files":
+            if method != "GET":
+                return self._err(405, "method not allowed")
+            with lock:
+                files = list_user_code_files(user_id)
+            return self._json(200, {"ok": True, "files": files})
+        elif path == "/api/code/file":
+            relative = q("path")
+            if method == "GET":
+                try:
+                    result = read_user_code_file(user_id, relative)
+                except ValueError as error:
+                    return self._json(400, {"error": str(error)})
+                return self._json(200, {"ok": True, **result})
+            if method in ("PUT", "POST"):
+                body = self._body_json()
+                try:
+                    with lock:
+                        result = write_user_code_file(
+                            user_id,
+                            body.get("path") or relative,
+                            body.get("content", ""),
+                        )
+                except ValueError as error:
+                    return self._json(400, {"error": str(error)})
+                return self._json(200, result)
+            if method == "DELETE":
+                try:
+                    with lock:
+                        result = delete_user_code_file(user_id, relative)
+                except ValueError as error:
+                    return self._json(400, {"error": str(error)})
                 return self._json(200, result)
             return self._err(405, "method not allowed")
         elif path == "/api/reddit" or path.startswith("/api/reddit/"):

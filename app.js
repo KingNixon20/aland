@@ -1911,6 +1911,11 @@ function applyTheme(theme) {
 
 const HOME_INERT_SELECTORS = [".topbar", "#room-area", "#dashboard", ".interaction-dock"];
 let meScreenOpen = false;
+let codeScreenOpen = false;
+let codeFiles = [];
+let codeActivePath = "";
+let codeSavedContent = "";
+let codeLoading = false;
 
 function setHomeSectionsInert(value) {
   for (const selector of HOME_INERT_SELECTORS) {
@@ -2158,6 +2163,264 @@ function closeMeScreen() {
   if (!window.ALandChat?.isOpen?.()) setHomeSectionsInert(false);
 }
 
+function codeIsDirty() {
+  const input = document.querySelector("#code-editor-input");
+  return Boolean(codeActivePath && input && !input.hidden && input.value !== codeSavedContent);
+}
+
+function codeLanguage(path) {
+  const ext = String(path || "").split(".").pop().toLowerCase();
+  const labels = {
+    js: "JavaScript", mjs: "JavaScript", cjs: "JavaScript", ts: "TypeScript", tsx: "TypeScript",
+    jsx: "JavaScript", py: "Python", rb: "Ruby", go: "Go", rs: "Rust", java: "Java",
+    c: "C", h: "C", cpp: "C++", hpp: "C++", cs: "C#", php: "PHP", sh: "Shell", bash: "Shell",
+    zsh: "Shell", json: "JSON", md: "Markdown", markdown: "Markdown", css: "CSS", scss: "SCSS",
+    html: "HTML", xml: "XML", yml: "YAML", yaml: "YAML", sql: "SQL", toml: "TOML", txt: "Text",
+  };
+  return labels[ext] || (ext && ext !== String(path) ? ext.toUpperCase() : "Text");
+}
+
+function codeFileIcon(path) {
+  const ext = String(path || "").split(".").pop().toLowerCase();
+  if (["py", "js", "ts", "jsx", "tsx", "rb", "go", "rs", "java", "c", "h", "cpp", "hpp", "cs", "php", "sh", "bash"].includes(ext)) return "file-code-2";
+  if (["json", "yml", "yaml", "toml"].includes(ext)) return "file-json";
+  if (["md", "markdown", "txt"].includes(ext)) return "file-text";
+  return "file";
+}
+
+function codeFormatSize(bytes) {
+  const value = Number(bytes) || 0;
+  if (value < 1024) return `${value} B`;
+  return `${(value / 1024).toFixed(value < 10240 ? 1 : 0)} KB`;
+}
+
+function codeSetMessage(text, isError = false) {
+  const node = document.querySelector("#code-message");
+  if (!node) return;
+  node.textContent = String(text || "");
+  node.classList.toggle("is-error", Boolean(isError));
+}
+
+function renderCodeChrome() {
+  const input = document.querySelector("#code-editor-input");
+  const empty = document.querySelector("#code-empty");
+  const pathLabel = document.querySelector("#code-path");
+  const save = document.querySelector("#code-save");
+  const remove = document.querySelector("#code-delete");
+  const dirtyLabel = document.querySelector("#code-dirty");
+  const hasFile = Boolean(codeActivePath);
+  const dirty = codeIsDirty();
+  if (input) {
+    input.hidden = !hasFile;
+    input.readOnly = codeLoading;
+  }
+  if (empty) empty.hidden = hasFile;
+  if (pathLabel) pathLabel.textContent = hasFile ? codeActivePath : "No file selected";
+  if (save) save.disabled = !hasFile || !dirty || codeLoading;
+  if (remove) remove.hidden = !hasFile;
+  if (dirtyLabel) dirtyLabel.hidden = !dirty;
+  const language = document.querySelector("#code-language");
+  if (language) language.textContent = hasFile ? codeLanguage(codeActivePath) : "—";
+  const lines = document.querySelector("#code-lines");
+  if (lines) {
+    const count = hasFile && input ? input.value.split("\n").length : 0;
+    lines.textContent = `${count} ${count === 1 ? "line" : "lines"}`;
+  }
+}
+
+function renderCodeFiles() {
+  const list = document.querySelector("#code-file-list");
+  const count = document.querySelector("#code-count");
+  if (count) count.textContent = String(codeFiles.length);
+  if (!list) return;
+  list.innerHTML = codeFiles.length
+    ? codeFiles.map((file) => `<button class="code-file ${file.path === codeActivePath ? "active" : ""}" type="button" data-code-file="${escapeHTML(file.path)}" aria-pressed="${file.path === codeActivePath}" title="${escapeHTML(file.path)} · ${codeFormatSize(file.size)}">${icon(codeFileIcon(file.path))}<span class="code-file-name">${escapeHTML(file.path)}</span></button>`).join("")
+    : `<p class="code-list-empty">No files yet. Use New to make one.</p>`;
+  refreshIcons();
+}
+
+async function codeApi(path, options = {}) {
+  const response = await fetch(path, {
+    credentials: "same-origin",
+    ...options,
+    headers: {
+      ...(options.body ? { "content-type": "application/json" } : {}),
+      ...(options.headers || {}),
+    },
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(data.error || `Request failed (${response.status})`);
+  return data;
+}
+
+
+async function loadCodeFiles(selectPath = "") {
+  if (!codeScreenOpen) return;
+  codeLoading = true;
+  codeSetMessage("Loading workspace…");
+  renderCodeChrome();
+  try {
+    const data = await codeApi("/api/code/files");
+    codeFiles = Array.isArray(data.files) ? data.files : [];
+    renderCodeFiles();
+    let target = selectPath || codeActivePath;
+    if (!codeFiles.some((file) => file.path === target)) target = codeFiles[0]?.path || "";
+    if (target) await openCodeFile(target, { force: true });
+    else {
+      codeActivePath = "";
+      codeSavedContent = "";
+      const input = document.querySelector("#code-editor-input");
+      if (input) input.value = "";
+      codeSetMessage(codeFiles.length ? "" : "Workspace is empty.");
+    }
+  } catch (error) {
+    codeSetMessage(error.message || "Could not load the workspace.", true);
+  } finally {
+    codeLoading = false;
+    renderCodeChrome();
+    renderCodeFiles();
+  }
+}
+
+async function openCodeFile(path, options = {}) {
+  if (!path) return;
+  if (!options.force && codeIsDirty() && !window.confirm("Discard unsaved changes?")) return;
+  codeLoading = true;
+  codeSetMessage("Opening…");
+  renderCodeChrome();
+  try {
+    const data = await codeApi(`/api/code/file?path=${encodeURIComponent(path)}`);
+    const file = data.file || {};
+    codeActivePath = file.path || path;
+    codeSavedContent = String(file.content || "");
+    const input = document.querySelector("#code-editor-input");
+    if (input) {
+      input.value = codeSavedContent;
+      input.scrollTop = 0;
+    }
+    codeSetMessage("");
+    renderCodeFiles();
+  } catch (error) {
+    codeSetMessage(error.message || "Could not open that file.", true);
+  } finally {
+    codeLoading = false;
+    renderCodeChrome();
+    renderCodeFiles();
+  }
+}
+
+function showCodeNewDialog() {
+  const dialog = document.querySelector("#code-dialog");
+  const input = document.querySelector("#code-new-name");
+  const error = document.querySelector("#code-dialog-error");
+  if (!dialog || !input) return;
+  if (error) error.textContent = "";
+  input.value = "";
+  dialog.hidden = false;
+  window.setTimeout(() => input.focus({ preventScroll: true }), 40);
+  refreshIcons();
+}
+
+function hideCodeNewDialog() {
+  const dialog = document.querySelector("#code-dialog");
+  if (dialog) dialog.hidden = true;
+}
+
+async function createCodeFile(path) {
+  const name = String(path || "").trim();
+  const errorNode = document.querySelector("#code-dialog-error");
+  if (!name) {
+    if (errorNode) errorNode.textContent = "Give the file a name.";
+    return;
+  }
+  try {
+    await codeApi("/api/code/file", {
+      method: "PUT",
+      body: JSON.stringify({ path: name, content: "" }),
+    });
+    hideCodeNewDialog();
+    await loadCodeFiles(name);
+    showToast("File created");
+  } catch (error) {
+    if (errorNode) errorNode.textContent = error.message || "Could not create that file.";
+  }
+}
+
+async function saveCodeFile() {
+  if (!codeActivePath || codeLoading) return;
+  const input = document.querySelector("#code-editor-input");
+  if (!input) return;
+  codeLoading = true;
+  codeSetMessage("Saving…");
+  renderCodeChrome();
+  try {
+    await codeApi("/api/code/file", {
+      method: "PUT",
+      body: JSON.stringify({ path: codeActivePath, content: input.value }),
+    });
+    codeSavedContent = input.value;
+    const list = await codeApi("/api/code/files").catch(() => null);
+    if (list && Array.isArray(list.files)) codeFiles = list.files;
+    codeSetMessage("Saved");
+  } catch (error) {
+    codeSetMessage(error.message || "Could not save the file.", true);
+  } finally {
+    codeLoading = false;
+    renderCodeChrome();
+    renderCodeFiles();
+  }
+}
+
+async function deleteCodeFile() {
+  if (!codeActivePath || codeLoading) return;
+  if (!window.confirm(`Delete ${codeActivePath}? This cannot be undone.`)) return;
+  codeLoading = true;
+  codeSetMessage("Deleting…");
+  renderCodeChrome();
+  try {
+    await codeApi(`/api/code/file?path=${encodeURIComponent(codeActivePath)}`, { method: "DELETE" });
+    codeActivePath = "";
+    codeSavedContent = "";
+    const input = document.querySelector("#code-editor-input");
+    if (input) input.value = "";
+    await loadCodeFiles();
+    showToast("File deleted");
+  } catch (error) {
+    codeSetMessage(error.message || "Could not delete that file.", true);
+  } finally {
+    codeLoading = false;
+    renderCodeChrome();
+  }
+}
+
+
+function openCodeScreen() {
+  const screen = document.querySelector("#code-screen");
+  if (!screen || codeScreenOpen) return;
+  closeSheet();
+  codeScreenOpen = true;
+  screen.classList.add("is-open");
+  screen.removeAttribute("inert");
+  screen.setAttribute("aria-hidden", "false");
+  setHomeSectionsInert(true);
+  refreshIcons();
+  void loadCodeFiles();
+}
+
+function closeCodeScreen() {
+  const screen = document.querySelector("#code-screen");
+  if (!screen || !codeScreenOpen) return true;
+  if (codeIsDirty() && !window.confirm("Discard unsaved changes?")) return false;
+  codeScreenOpen = false;
+  hideCodeNewDialog();
+  screen.classList.remove("is-open");
+  screen.setAttribute("aria-hidden", "true");
+  screen.setAttribute("inert", "");
+  if (!window.ALandChat?.isOpen?.() && !meScreenOpen) setHomeSectionsInert(false);
+  return true;
+}
+
+
 function emptyState(iconName, title, copy) {
   return `<div class="empty-state"><span class="empty-orbit">${icon(iconName)}</span><p class="empty-title">${escapeHTML(title)}</p><p class="empty-copy">${escapeHTML(copy)}</p></div>`;
 }
@@ -2404,13 +2667,16 @@ function showCall() {
   showSheet("VOICE CONNECTION", "Call ALander", "No call server is connected.", content);
 }
 
-function showWorldOrTrade(view) {
-  const isWorld = view === "world";
-  const content = emptyState(isWorld ? "globe-2" : "compass", isWorld ? "A wide, quiet world" : "No listings just yet", isWorld ? "Community rooms, other ALanders, and bounties will find a home here." : "Skills and thoughtful little tasks will appear in the marketplace.");
-  showSheet(isWorld ? "OUT IN THE WORLD" : "SKILLS & LITTLE TASKS", isWorld ? "World" : "Trade", "A new place, still taking shape.", content);
+function showTrade() {
+  const content = emptyState("compass", "No listings just yet", "Skills and thoughtful little tasks will appear in the marketplace.");
+  showSheet("SKILLS & LITTLE TASKS", "Trade", "A new place, still taking shape.", content);
 }
 
 function setView(view) {
+  if (view !== "code" && codeScreenOpen && !closeCodeScreen()) {
+    setView("code");
+    return;
+  }
   document.querySelectorAll(".nav-item").forEach((item) => {
     const active = item.dataset.view === view;
     item.classList.toggle("active", active);
@@ -2421,7 +2687,8 @@ function setView(view) {
   if (view === "home") closeSheet();
   else if (view === "inbox") showInbox();
   else if (view === "me") showMe();
-  else showWorldOrTrade(view);
+  else if (view === "code") openCodeScreen();
+  else showTrade();
 }
 
 function toggleStatus() {
@@ -2514,10 +2781,17 @@ document.addEventListener("click", (event) => {
   const target = event.target.closest("button");
   if (!target) {
     if (event.target.matches("[data-overlay]")) closeSheet();
+    if (event.target.id === "code-dialog") hideCodeNewDialog();
     return;
   }
   if (target.hasAttribute("data-close")) { closeSheet(); return; }
   if (target.matches("[data-me-close]")) { setView("home"); return; }
+  if (target.matches("#code-back")) { setView("home"); return; }
+  if (target.matches("#code-new")) { showCodeNewDialog(); return; }
+  if (target.matches("[data-code-cancel]")) { hideCodeNewDialog(); return; }
+  if (target.matches("[data-code-file]")) { openCodeFile(target.dataset.codeFile); return; }
+  if (target.matches("#code-save")) { saveCodeFile(); return; }
+  if (target.matches("#code-delete")) { deleteCodeFile(); return; }
   if (target.matches("[data-theme-choice]")) {
     const theme = target.dataset.themeChoice === "light" ? "light" : "dark";
     if (state.preferences.theme !== theme) {
@@ -2594,6 +2868,10 @@ document.addEventListener("submit", (event) => {
   event.preventDefault();
   const form = event.target;
   const values = new FormData(form);
+  if (form.id === "code-new-form") {
+    createCodeFile(String(values.get("path") || ""));
+    return;
+  }
   if (form.id === "email-config-form") {
     saveEmailConfig(form);
     return;
@@ -2664,6 +2942,11 @@ document.addEventListener("submit", (event) => {
 });
 
 document.addEventListener("input", (event) => {
+  if (event.target.id === "code-editor-input") {
+    codeSetMessage("");
+    renderCodeChrome();
+    return;
+  }
   if (event.target.id !== "message-input" && event.target.id !== "visit-input") return;
   visitDraft = event.target.value;
   autoResizeVisitInput(event.target);
@@ -2671,9 +2954,20 @@ document.addEventListener("input", (event) => {
 });
 
 document.addEventListener("keydown", (event) => {
+  if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "s" && codeScreenOpen) {
+    event.preventDefault();
+    saveCodeFile();
+    return;
+  }
   if (event.key === "Escape") {
     if (topUpPromise) { closeTopUpDialog(false); return; }
     if (window.ALandPhone?.isOpen?.()) { window.ALandPhone.close(); return; }
+    if (codeScreenOpen) {
+      const dialog = document.querySelector("#code-dialog");
+      if (dialog && !dialog.hidden) { hideCodeNewDialog(); return; }
+      setView("home");
+      return;
+    }
     if (document.querySelector("[data-visit-popover]:not([hidden])")) { closeVisitPopovers(); return; }
     if (document.querySelector("[data-overlay]")) { closeSheet(); return; }
     if (meScreenOpen) { setView("home"); return; }
