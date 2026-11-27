@@ -37,6 +37,11 @@ test("permissions bound the tool loop per state", () => {
   assert.ok(lifecycle.canUseTool("AWAKE", "fetch_web_page"));
   assert.ok(lifecycle.canUseTool("AWAKE", "schedule_followup_turn"));
   assert.ok(lifecycle.canUseTool("AWAKE", "set_phone_wallpaper"));
+  assert.ok(lifecycle.canUseTool("AWAKE", "astore_install_app"));
+  assert.ok(lifecycle.canUseTool("AWAKE", "chess_get_board"));
+  assert.ok(lifecycle.canUseTool("AWAKE", "chess_make_move"));
+  assert.ok(lifecycle.canUseTool("AWAKE", "reddit_browse"));
+  assert.ok(lifecycle.canUseTool("AWAKE", "reddit_submit_post"));
 
   const asleep = lifecycle.permissionsFor("ASLEEP");
   assert.equal(asleep.canReply, false);
@@ -57,6 +62,11 @@ test("permissions bound the tool loop per state", () => {
   assert.equal(lifecycle.canUseTool("ASLEEP", "send_message"), false);
   assert.equal(lifecycle.canUseTool("ASLEEP", "schedule_followup_turn"), false);
   assert.equal(lifecycle.canUseTool("ASLEEP", "set_phone_wallpaper"), false);
+  assert.equal(lifecycle.canUseTool("ASLEEP", "astore_install_app"), false);
+  assert.equal(lifecycle.canUseTool("ASLEEP", "chess_get_board"), false);
+  assert.equal(lifecycle.canUseTool("ASLEEP", "chess_make_move"), false);
+  assert.equal(lifecycle.canUseTool("ASLEEP", "reddit_browse"), false);
+  assert.equal(lifecycle.canUseTool("ASLEEP", "reddit_chats"), false);
   assert.ok(lifecycle.canUseTool("ASLEEP", "list_calendar_events"));
   assert.equal(lifecycle.canUseTool("ASLEEP", "add_calendar_event"), false);
 

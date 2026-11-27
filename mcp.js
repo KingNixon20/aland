@@ -328,6 +328,138 @@
       },
     },
     {
+      name: "astore_install_app",
+      group: "phone",
+      description: "Install an available app from aStore onto the agent's phone. Use app_id achess for the 1v1 chess app.",
+      parameters: {
+        type: "object", additionalProperties: false, required: ["app_id"],
+        properties: { app_id: { type: "string", maxLength: 60 } },
+      },
+    },
+    {
+      name: "chess_get_board",
+      group: "chess",
+      description: "Read the current aChess game: FEN, visual board, captured pieces, check status, and every legal move as UCI and SAN. Always call this before choosing a move.",
+      parameters: {
+        type: "object", additionalProperties: false,
+        properties: { game_id: { type: "string", maxLength: 90 } },
+      },
+    },
+    {
+      name: "chess_make_move",
+      group: "chess",
+      description: "Play exactly one legal chess move for the agent. Pass UCI (e2e4), SAN (Nf3), or long algebraic. game_id may be omitted when only one game is active.",
+      parameters: {
+        type: "object", additionalProperties: false, required: ["move"],
+        properties: {
+          game_id: { type: "string", maxLength: 90 },
+          move: { type: "string", maxLength: 20 },
+        },
+      },
+    },
+    {
+      name: "reddit_browse",
+      group: "reddit",
+      description: "Browse Reddit through the agent's Reddit app. Returns posts with subreddit, author, score, comment count, and URLs. Use query for search, or subreddit plus sort hot/new/top.",
+      parameters: {
+        type: "object", additionalProperties: false,
+        properties: {
+          subreddit: { type: "string", maxLength: 50 },
+          sort: { type: "string", enum: ["hot", "new", "top", "rising", "controversial"] },
+          query: { type: "string", maxLength: 200 },
+          limit: { type: "integer", minimum: 1, maximum: 50 },
+          after: { type: "string", maxLength: 120 },
+        },
+      },
+    },
+    {
+      name: "reddit_read_post",
+      group: "reddit",
+      description: "Read one Reddit post and its top comments. Pass the post id from reddit_browse, plus the subreddit when known.",
+      parameters: {
+        type: "object", additionalProperties: false, required: ["post_id"],
+        properties: {
+          post_id: { type: "string", maxLength: 20 },
+          subreddit: { type: "string", maxLength: 50 },
+          limit: { type: "integer", minimum: 1, maximum: 80 },
+        },
+      },
+    },
+    {
+      name: "reddit_submit_post",
+      group: "reddit",
+      description: "Create a Reddit post with the connected Reddit account. Only do this when the human clearly asks for a post. Provide subreddit, title, and either text (self post) or url (link post).",
+      parameters: {
+        type: "object", additionalProperties: false, required: ["subreddit", "title"],
+        properties: {
+          subreddit: { type: "string", maxLength: 50 },
+          title: { type: "string", maxLength: 300 },
+          kind: { type: "string", enum: ["self", "link"] },
+          text: { type: "string", maxLength: 40000 },
+          url: { type: "string", maxLength: 2000 },
+          nsfw: { type: "boolean" },
+        },
+      },
+    },
+    {
+      name: "reddit_reply",
+      group: "reddit",
+      description: "Reply to a Reddit post or comment. parent_id must be a fullname such as t3_abc123 or t1_abc123.",
+      parameters: {
+        type: "object", additionalProperties: false, required: ["parent_id", "text"],
+        properties: {
+          parent_id: { type: "string", maxLength: 30 },
+          text: { type: "string", maxLength: 10000 },
+        },
+      },
+    },
+    {
+      name: "reddit_edit",
+      group: "reddit",
+      description: "Edit one of the connected Reddit account's own posts or comments. thing_id must be a fullname such as t3_abc123 or t1_abc123.",
+      parameters: {
+        type: "object", additionalProperties: false, required: ["thing_id", "text"],
+        properties: {
+          thing_id: { type: "string", maxLength: 30 },
+          text: { type: "string", maxLength: 40000 },
+        },
+      },
+    },
+    {
+      name: "reddit_chats",
+      group: "reddit",
+      description: "Read the connected Reddit account's private messages and chat-style conversations from the Reddit inbox.",
+      parameters: {
+        type: "object", additionalProperties: false,
+        properties: {
+          limit: { type: "integer", minimum: 1, maximum: 50 },
+          unread_only: { type: "boolean" },
+        },
+      },
+    },
+    {
+      name: "reddit_send_message",
+      group: "reddit",
+      description: "Send a Reddit private message from the connected account to a username.",
+      parameters: {
+        type: "object", additionalProperties: false, required: ["to", "text"],
+        properties: {
+          to: { type: "string", maxLength: 40 },
+          subject: { type: "string", maxLength: 300 },
+          text: { type: "string", maxLength: 10000 },
+        },
+      },
+    },
+    {
+      name: "reddit_mark_read",
+      group: "reddit",
+      description: "Mark one Reddit inbox message as read. Pass the message name or id from reddit_chats.",
+      parameters: {
+        type: "object", additionalProperties: false, required: ["message_id"],
+        properties: { message_id: { type: "string", maxLength: 30 } },
+      },
+    },
+    {
       name: "aemail_list_messages",
       group: "email",
       description: "Sync the agent's real mailbox over IMAP and list recent emails from Inbox, Starred, Sent, Drafts, All Mail, or Trash. Returns headers and snippets only.",
@@ -520,6 +652,60 @@
         return host.buyAkeaItem({ item: textOf(args, "item", 60) || textOf(args, "itemId", 60) });
       case "decorate_room":
         return host.decorateRoom({ item: textOf(args, "item", 60) || textOf(args, "itemId", 60), action: textOf(args, "action", 10), position: args.position, surface: args.surface });
+      case "astore_install_app":
+        return host.installPhoneApp({ app_id: textOf(args, "app_id", 60) || textOf(args, "appId", 60) });
+      case "chess_get_board":
+        return host.chessGetBoard({ game_id: textOf(args, "game_id", 90) || textOf(args, "gameId", 90) });
+      case "chess_make_move":
+        return host.chessMakeMove({
+          game_id: textOf(args, "game_id", 90) || textOf(args, "gameId", 90),
+          move: textOf(args, "move", 20),
+        });
+      case "reddit_browse":
+        return host.redditBrowse({
+          subreddit: textOf(args, "subreddit", 50),
+          sort: textOf(args, "sort", 20) || "hot",
+          query: textOf(args, "query", 200),
+          limit: args.limit,
+          after: textOf(args, "after", 120),
+        });
+      case "reddit_read_post":
+        return host.redditReadPost({
+          post_id: textOf(args, "post_id", 20) || textOf(args, "postId", 20),
+          subreddit: textOf(args, "subreddit", 50),
+          limit: args.limit,
+        });
+      case "reddit_submit_post":
+        return host.redditSubmitPost({
+          subreddit: textOf(args, "subreddit", 50),
+          title: textOf(args, "title", 300),
+          kind: textOf(args, "kind", 10) || "self",
+          text: args.text === undefined ? "" : String(args.text).slice(0, 40000),
+          url: textOf(args, "url", 2000),
+          nsfw: args.nsfw === true,
+        });
+      case "reddit_reply":
+        return host.redditReply({
+          parent_id: textOf(args, "parent_id", 30) || textOf(args, "parentId", 30),
+          text: args.text === undefined ? "" : String(args.text).slice(0, 10000),
+        });
+      case "reddit_edit":
+        return host.redditEdit({
+          thing_id: textOf(args, "thing_id", 30) || textOf(args, "thingId", 30),
+          text: args.text === undefined ? "" : String(args.text).slice(0, 40000),
+        });
+      case "reddit_chats":
+        return host.redditChats({ limit: args.limit, unread_only: args.unread_only === true });
+      case "reddit_send_message":
+        return host.redditSendMessage({
+          to: textOf(args, "to", 40),
+          subject: textOf(args, "subject", 300),
+          text: args.text === undefined ? "" : String(args.text).slice(0, 10000),
+        });
+      case "reddit_mark_read":
+        return host.redditMarkRead({
+          message_id: textOf(args, "message_id", 30) || textOf(args, "messageId", 30),
+        });
       case "aemail_list_messages":
         return host.aemailListMessages({
           folder: textOf(args, "folder", 20) || "inbox",

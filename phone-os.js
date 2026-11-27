@@ -12,7 +12,7 @@
   const HOME_SECTIONS = [".topbar", "#room-area", "#dashboard", ".interaction-dock"];
   const STATE_LABELS = { AWAKE: "Awake", ASLEEP: "Asleep", DEEP_SLEEP: "Deep Sleep" };
   const GRID_ORDER = ["abounty", "adate", "astore", "album", "andiework", "acall", "aemail"];
-  const INSTALLABLE_ORDER = ["akea"];
+  const INSTALLABLE_ORDER = ["akea", "achess", "reddit"];
   const DOCK_ORDER = ["messages", "aland", "live", "pass"];
   const PETAL_COLORS = ["#ef6b62", "#f2b65a", "#79b98a", "#5c9ed6", "#a783cf", "#ef8bb7"];
   const WALLPAPER_PRESETS = ["sand", "dusk", "meadow", "midnight"];
@@ -55,6 +55,18 @@
       zeroTitle: "aKea decor",
       zeroCopy: "Rugs, lights, furniture, and plants for my room, bought with aCash.",
       chip: "Furniture store · aCash only",
+    },
+    achess: {
+      label: "aChess", icon: "crown", tone: "phone-tone-achess", accent: "#c9a35b",
+      zeroTitle: "aChess",
+      zeroCopy: "A quiet board, a worthy opponent, and a match against ALander.",
+      chip: "1v1 · vs ALander",
+    },
+    reddit: {
+      label: "Reddit", icon: "message-circle", tone: "phone-tone-reddit", accent: "#ff4500",
+      zeroTitle: "reddit",
+      zeroCopy: "A mobile Reddit feed for browsing posts, comments, and the agent's inbox.",
+      chip: "Mobile feed · r/popular",
     },
     album: {
       label: "Album", icon: "flower-2", tone: "phone-tone-album", accent: "#b36d9b",
@@ -133,6 +145,39 @@
   let astoreSearchCategory = "all";
   let astoreDetailId = null;
   let astoreRenderSignature = "";
+  // aChess match state lives on the server; this is only render/view state.
+  let achessGame = null;
+  let achessStats = { wins: 0, losses: 0, draws: 0 };
+  let achessLoadState = "idle";
+  let achessError = "";
+  let achessSide = "WHITE";
+  let achessSelected = null;
+  let achessPromotion = null;
+  let achessBusy = false;
+  let achessThinking = false;
+  let achessRenderSignature = "";
+  let achessLoadToken = 0;
+  let achessFallbackTimer = 0;
+  let achessPollTimer = 0;
+  // Reddit app view state. Feed data always comes from the server.
+  let redditView = "feed";
+  let redditSubreddit = "popular";
+  let redditSort = "hot";
+  let redditQuery = "";
+  let redditPosts = [];
+  let redditAfter = "";
+  let redditLoading = false;
+  let redditError = "";
+  let redditConfig = null;
+  let redditPost = null;
+  let redditComments = [];
+  let redditInbox = [];
+  let redditSelectedMessage = null;
+  let redditStatus = "idle";
+  let redditNotice = "";
+  let redditComposeKind = "self";
+  let redditRenderSignature = "";
+  let redditLoadToken = 0;
   let albumRenderSignature = "";
   let appMenuState = null;
   let appLongPressTimer = 0;
@@ -456,6 +501,15 @@
     }
     if (id === "akea") {
       return `<span class="${classes("phone-app-icon", "phone-tone-akea", extra)}" aria-hidden="true"><span class="akea-icon-disc"><span class="akea-icon-word">aKea</span></span></span>`;
+    }
+    if (id === "achess") {
+      return `<span class="${classes("phone-app-icon", "phone-tone-achess", extra)}" aria-hidden="true">
+        <span class="achess-icon-crown">${lucide("crown")}</span>
+        <span class="achess-icon-knight">♞</span>
+      </span>`;
+    }
+    if (id === "reddit") {
+      return `<span class="${classes("phone-app-icon", "phone-tone-reddit", extra)}" aria-hidden="true"><span class="reddit-icon-mark">r/</span></span>`;
     }
     return `<span class="${classes("phone-app-icon", app.tone, extra)}" aria-hidden="true">${lucide(app.icon)}</span>`;
   }
@@ -884,6 +938,18 @@
     saveState();
     refreshHomeGrid();
     renderAstoreApp();
+    if (typeof fetch === "function") {
+      fetch("/api/apps/uninstall", {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ appId: id }),
+      }).catch(() => {});
+    }
+    if (id === "achess") {
+      achessGame = null;
+      achessSelected = null;
+      achessStats = { wins: 0, losses: 0, draws: 0 };
+    }
+    if (id === "reddit") redditResetView();
     if (typeof showToast === "function") {
       showToast(`${APPS[id].label} uninstalled · available in aStore`);
     }
@@ -954,7 +1020,1020 @@
       </div>`;
   }
 
-  // ---- aEmail (agent-owned, read-only for the human) ----------------------
+  // ---- aChess: 1v1 against ALander ---------------------------------------
+  const ACHESS_UNICODE = {
+    P: "♙", N: "♘", B: "♗", R: "♖", Q: "♕", K: "♔",
+    p: "♟", n: "♞", b: "♝", r: "♜", q: "♛", k: "♚",
+  };
+  const ACHESS_FILES = "abcdefgh";
+
+  function achessSignature() {
+    return [
+      achessGame?.id || "", achessGame?.fen || "", achessGame?.status || "",
+      achessGame?.turn || "", achessStats.wins, achessStats.losses, achessStats.draws,
+      achessSelected || "", achessPromotion || "", achessSide, achessLoadState,
+      achessBusy ? "busy" : "", achessThinking ? "thinking" : "",
+    ].join("|");
+  }
+
+  async function achessRequest(path, options = {}) {
+    const response = await fetch(path, {
+      credentials: "same-origin",
+      ...options,
+      headers: { ...(options.body ? { "content-type": "application/json" } : {}), ...(options.headers || {}) },
+    });
+    let data = {};
+    try { data = await response.json(); } catch { /* empty body */ }
+    if (!response.ok) {
+      const error = new Error(data.error || `Request failed (${response.status})`);
+      error.status = response.status;
+      throw error;
+    }
+    return data;
+  }
+
+  function achessStopTimers() {
+    window.clearTimeout(achessFallbackTimer);
+    window.clearTimeout(achessPollTimer);
+    achessFallbackTimer = 0;
+    achessPollTimer = 0;
+  }
+
+  function achessResetView() {
+    achessStopTimers();
+    achessGame = null;
+    achessStats = { wins: 0, losses: 0, draws: 0 };
+    achessSelected = null;
+    achessPromotion = null;
+    achessBusy = false;
+    achessThinking = false;
+    achessError = "";
+    achessLoadState = "idle";
+    achessRenderSignature = "";
+  }
+
+  async function loadAchessGame() {
+    const token = ++achessLoadToken;
+    achessLoadState = "loading";
+    achessError = "";
+    renderAchessApp();
+    try {
+      const data = await achessRequest("/api/games/chess/current");
+      if (token !== achessLoadToken) return;
+      achessGame = data.game || null;
+      achessStats = data.stats || achessStats;
+      achessLoadState = "ready";
+      achessSelected = null;
+      achessPromotion = null;
+      if (achessGame?.turn === "AGENT" && achessGame?.status === "ACTIVE") triggerAchessAgent(achessGame);
+    } catch (error) {
+      if (token !== achessLoadToken) return;
+      achessLoadState = "error";
+      achessError = error.message;
+    }
+    renderAchessApp();
+  }
+
+  function renderAchessApp() {
+    if (phoneApp !== "achess") return;
+    const appShell = root.querySelector("#phone-app-shell");
+    if (!appShell) return;
+    const viewport = appShell.querySelector(".phone-app-viewport");
+    const scroll = viewport ? viewport.scrollTop : 0;
+    appShell.innerHTML = achessAppMarkup();
+    achessRenderSignature = achessSignature();
+    if (typeof refreshIcons === "function") refreshIcons();
+    const nextViewport = appShell.querySelector(".phone-app-viewport");
+    if (nextViewport) nextViewport.scrollTop = scroll;
+  }
+
+  function achessRecordText() {
+    return `${achessStats.wins || 0}W - ${achessStats.losses || 0}L - ${achessStats.draws || 0}D`;
+  }
+
+  function achessNavMarkup() {
+    return `<header class="phone-app-nav achess-nav">
+      <button class="phone-app-back" type="button" data-phone-back aria-label="Back to phone home">${lucide("chevron-left")}<span>Phone</span></button>
+      <span class="phone-app-nav-title">aChess</span>
+      <span class="achess-record-pill" aria-label="Match record ${achessRecordText()}">${escape(achessRecordText())}</span>
+    </header>`;
+  }
+
+  function achessAppMarkup() {
+    const body = achessLoadState === "loading" && !achessGame
+      ? `<div class="achess-loading"><span class="achess-spinner" aria-hidden="true"></span><strong>Setting up the board</strong><p>Checking the last match…</p></div>`
+      : achessLoadState === "error"
+        ? `<div class="achess-error">${lucide("wifi-off")}<strong>Could not reach the chess table</strong><p>${escape(achessError || "The server is unavailable.")}</p><button type="button" class="achess-primary" data-achess-retry>Try again</button></div>`
+        : achessGame ? achessMatchMarkup() : achessLobbyMarkup();
+    return `${achessNavMarkup()}
+      <div class="phone-app-viewport achess-viewport" data-app="achess" style="--phone-app-accent:#c9a35b">
+        ${body}
+      </div>`;
+  }
+
+
+  function achessLobbyMarkup() {
+    const sides = [
+      ["WHITE", "Play as White", "♔"],
+      ["BLACK", "Play as Black", "♚"],
+      ["RANDOM", "Random", "⚄"],
+    ];
+    return `<div class="achess-lobby">
+      <div class="achess-lobby-hero">
+        <span class="achess-lobby-icon" aria-hidden="true">
+          <span class="achess-icon-crown">${lucide("crown")}</span>
+          <span class="achess-icon-knight">♞</span>
+        </span>
+        <span class="achess-eyebrow">A quiet table inside ${escape(agentName())}'s phone</span>
+        <h1>Play ${escape(agentName())}</h1>
+        <p>Tap a piece, see its legal squares, and make your move. ${escape(agentName())} answers on ${escape(agentName())}'s own turn.</p>
+      </div>
+      <div class="achess-record-strip">
+        <span><strong>${achessStats.wins || 0}</strong><small>Wins</small></span>
+        <span><strong>${achessStats.losses || 0}</strong><small>Losses</small></span>
+        <span><strong>${achessStats.draws || 0}</strong><small>Draws</small></span>
+      </div>
+      <div class="achess-side-card">
+        <span class="achess-side-label">Choose your side</span>
+        <div class="achess-side-options" role="group" aria-label="Choose your side">
+          ${sides.map(([value, label, glyph]) => `<button class="achess-side${achessSide === value ? " is-active" : ""}" type="button" data-achess-side="${value}" aria-pressed="${achessSide === value}">
+            <span aria-hidden="true">${glyph}</span><small>${escape(label)}</small>
+          </button>`).join("")}
+        </div>
+        <button class="achess-primary achess-start" type="button" data-achess-start ${achessBusy ? "disabled" : ""}>
+          ${lucide("play")}<span>${achessBusy ? "Starting…" : "Start Match"}</span>
+        </button>
+        <p class="achess-side-note">${achessSide === "BLACK" ? `${escape(agentName())} opens as White.` : achessSide === "RANDOM" ? "The board picks a side for you." : "You move first."}</p>
+      </div>
+      <div class="achess-lobby-foot">${lucide("shield-check")}<span>Every move is validated by the ALand chess server.</span></div>
+    </div>`;
+  }
+
+  function achessCapturedMarkup(pieces, owner) {
+    const list = Array.isArray(pieces) ? pieces : [];
+    return `<span class="achess-captured" aria-label="${owner} captured ${list.length} pieces">
+      ${list.length ? list.map((piece) => `<span aria-hidden="true">${ACHESS_UNICODE[piece] || ""}</span>`).join("") : `<small>No captures</small>`}
+    </span>`;
+  }
+
+  function achessStatusLine() {
+    const game = achessGame;
+    if (!game) return "";
+    if (game.status !== "ACTIVE") {
+      const title = game.status === "CHECKMATE"
+        ? (game.winner === "USER" ? "Checkmate — you win" : `Checkmate — ${agentName()} wins`)
+        : game.status === "STALEMATE" ? "Stalemate — draw"
+          : game.status === "RESIGNED"
+            ? (game.winner === "USER" ? `${agentName()} resigned — you win` : "You resigned")
+            : "Draw";
+      return `<div class="achess-banner is-over"><strong>${escape(title)}</strong><small>Record: ${escape(achessRecordText())}</small></div>`;
+    }
+    const thinking = game.turn === "AGENT";
+    const check = game.check ? " · Check!" : "";
+    return `<div class="achess-banner${thinking ? " is-thinking" : " is-you"}" role="status">
+      ${thinking ? `<span class="achess-thinking-dots" aria-hidden="true"><i></i><i></i><i></i></span>` : lucide("circle-dot")}
+      <strong>${thinking ? `${escape(agentName())} is thinking…` : "Your Turn"}${escape(check)}</strong>
+      <small>${game.userColor === "WHITE" ? "You are White" : "You are Black"} · ${game.history?.length || 0} moves</small>
+    </div>`;
+  }
+
+  function achessSquareMarkup(square, rank, file) {
+    const game = achessGame;
+    const piece = game.squares?.[square];
+    const isDark = (rank + file) % 2 === 1;
+    const last = game.lastMove;
+    const legal = achessSelected && game.legalMovesByFrom?.[achessSelected]?.find((move) => move.to === square);
+    const classes = [
+      "achess-square", isDark ? "is-dark" : "is-light",
+      last && (last.from === square || last.to === square) ? "is-last" : "",
+      game.checkSquare === square ? "is-check" : "",
+      achessSelected === square ? "is-selected" : "",
+      legal ? (legal.capture ? "is-capture" : "is-legal") : "",
+    ].filter(Boolean).join(" ");
+    return `<button class="${classes}" type="button" data-achess-square="${square}" aria-label="${square}${piece ? ` ${piece.type} ${piece.color.toLowerCase()}` : " empty"}">
+      ${piece ? `<span class="achess-piece is-${piece.color.toLowerCase()}" aria-hidden="true">${piece.unicode || ACHESS_UNICODE[piece.piece] || ""}</span>` : ""}
+      ${legal && !piece ? `<span class="achess-legal-dot" aria-hidden="true"></span>` : ""}
+      ${legal && piece ? `<span class="achess-legal-ring" aria-hidden="true"></span>` : ""}
+    </button>`;
+  }
+
+  function achessBoardMarkup() {
+    const game = achessGame;
+    const flipped = game.userColor === "BLACK";
+    const ranks = flipped ? [1, 2, 3, 4, 5, 6, 7, 8] : [8, 7, 6, 5, 4, 3, 2, 1];
+    const files = flipped ? [...ACHESS_FILES].reverse() : [...ACHESS_FILES];
+    return `<div class="achess-board-wrap">
+      <div class="achess-board-frame">
+        <div class="achess-board" role="grid" aria-label="Chess board">
+          ${ranks.map((rank) => files.map((file) => {
+            const square = `${file}${rank}`;
+            const fileIndex = ACHESS_FILES.indexOf(file);
+            const rankIndex = 8 - rank;
+            return achessSquareMarkup(square, rankIndex, fileIndex);
+          }).join("")).join("")}
+        </div>
+        <div class="achess-board-ranks" aria-hidden="true">${ranks.map((rank) => `<span>${rank}</span>`).join("")}</div>
+      </div>
+      <div class="achess-board-files" aria-hidden="true">${files.map((file) => `<span>${file}</span>`).join("")}</div>
+    </div>`;
+  }
+
+  function achessPromotionMarkup() {
+    if (!achessPromotion) return "";
+    const options = [["q", "Queen", "♕"], ["r", "Rook", "♖"], ["b", "Bishop", "♗"], ["n", "Knight", "♘"]];
+    return `<div class="achess-promotion" data-achess-promotion-picker>
+      <div class="achess-promotion-card" role="dialog" aria-modal="true" aria-label="Choose a promotion piece">
+        <strong>Promote to</strong>
+        <div class="achess-promotion-options">
+          ${options.map(([value, label, glyph]) => `<button type="button" data-achess-promotion="${value}" aria-label="Promote to ${label}"><span aria-hidden="true">${glyph}</span><small>${label}</small></button>`).join("")}
+        </div>
+        <button class="achess-promotion-cancel" type="button" data-achess-promotion-cancel>Cancel</button>
+      </div>
+    </div>`;
+  }
+
+  function achessHistoryMarkup() {
+    const history = achessGame?.history || [];
+    if (!history.length) return `<p class="achess-history-empty">No moves yet. Tap a piece to begin.</p>`;
+    return `<div class="achess-history" aria-label="Move history">
+      ${history.slice(-14).map((entry, index) => `<span class="achess-history-move is-${entry.by.toLowerCase()}">
+        <small>${history.length - Math.min(14, history.length) + index + 1}</small>${escape(entry.san || entry.uci || "")}
+      </span>`).join("")}
+    </div>`;
+  }
+
+  function achessMatchMarkup() {
+    const game = achessGame;
+    const active = game.status === "ACTIVE";
+    const userCaptured = game.capturedByUser || [];
+    const agentCaptured = game.capturedByAgent || [];
+    return `<div class="achess-match">
+      <div class="achess-opponent">
+        <span class="achess-player-avatar">${lucide("sparkles")}</span>
+        <span class="achess-player-copy"><strong>${escape(agentName())}</strong><small>${game.userColor === "WHITE" ? "Black" : "White"}</small></span>
+        ${achessCapturedMarkup(agentCaptured, agentName())}
+      </div>
+      ${achessStatusLine()}
+      ${achessBoardMarkup()}
+      <div class="achess-you">
+        <span class="achess-player-avatar is-you">${lucide("user")}</span>
+        <span class="achess-player-copy"><strong>You</strong><small>${game.userColor === "WHITE" ? "White" : "Black"}</small></span>
+        ${achessCapturedMarkup(userCaptured, "You")}
+      </div>
+      <section class="achess-history-card">
+        <div class="achess-history-head"><span>Move history</span><small>${(game.history || []).length} plies</small></div>
+        ${achessHistoryMarkup()}
+      </section>
+      <div class="achess-controls">
+        ${active ? `<button class="achess-secondary is-danger" type="button" data-achess-resign ${achessBusy ? "disabled" : ""}>${lucide("flag")}<span>Resign</span></button>` : ""}
+        <button class="achess-secondary" type="button" data-achess-new>${lucide("plus")}<span>New Game</span></button>
+      </div>
+      ${achessPromotionMarkup()}
+    </div>`;
+  }
+
+  async function startAchessMatch() {
+    if (achessBusy) return;
+    achessBusy = true;
+    achessError = "";
+    achessSelected = null;
+    achessPromotion = null;
+    renderAchessApp();
+    try {
+      const data = await achessRequest("/api/games/chess", {
+        method: "POST",
+        body: JSON.stringify({ color: achessSide }),
+      });
+      achessGame = data.game || null;
+      achessStats = data.stats || achessStats;
+      achessLoadState = "ready";
+      achessBusy = false;
+      renderAchessApp();
+      if (achessGame && achessGame.turn === "AGENT" && achessGame.status === "ACTIVE") {
+        triggerAchessAgent(achessGame);
+      }
+    } catch (error) {
+      achessBusy = false;
+      achessError = error.message;
+      if (typeof showToast === "function") showToast(error.message);
+      renderAchessApp();
+    }
+  }
+
+  function achessPieceBelongsToUser(piece) {
+    if (!piece || !achessGame) return false;
+    return (achessGame.userColor === "WHITE" && piece.color === "WHITE") ||
+      (achessGame.userColor === "BLACK" && piece.color === "BLACK");
+  }
+
+  function handleAchessSquare(square) {
+    const game = achessGame;
+    if (!game || game.status !== "ACTIVE" || game.turn !== "USER" || achessBusy || achessThinking) return;
+    if (achessPromotion) return;
+    const piece = game.squares?.[square];
+    if (achessSelected) {
+      const destination = (game.legalMovesByFrom?.[achessSelected] || []).find((move) => move.to === square);
+      if (destination) {
+        if (destination.promotion) {
+          achessPromotion = { from: achessSelected, to: square };
+          renderAchessApp();
+          return;
+        }
+        submitAchessMove(achessSelected, square, "");
+        return;
+      }
+    }
+    if (achessPieceBelongsToUser(piece) && (game.legalMovesByFrom?.[square] || []).length) {
+      achessSelected = achessSelected === square ? null : square;
+    } else {
+      achessSelected = null;
+    }
+    renderAchessApp();
+  }
+
+  async function submitAchessMove(from, to, promotion) {
+    if (!achessGame || achessBusy) return;
+    achessBusy = true;
+    achessError = "";
+    renderAchessApp();
+    try {
+      const data = await achessRequest(`/api/games/chess/${encodeURIComponent(achessGame.id)}/move`, {
+        method: "POST",
+        body: JSON.stringify({ from, to, promotion: promotion || undefined, move: `${from}${to}${promotion || ""}` }),
+      });
+      achessGame = data.game || achessGame;
+      achessStats = data.stats || achessStats;
+      achessSelected = null;
+      achessPromotion = null;
+      achessBusy = false;
+      renderAchessApp();
+      if (achessGame?.turn === "AGENT" && achessGame?.status === "ACTIVE") triggerAchessAgent(achessGame);
+    } catch (error) {
+      achessBusy = false;
+      achessSelected = null;
+      achessPromotion = null;
+      achessError = error.message;
+      if (typeof showToast === "function") showToast(error.message);
+      renderAchessApp();
+    }
+  }
+
+  function clearAchessFallback() {
+    window.clearTimeout(achessFallbackTimer);
+    achessFallbackTimer = 0;
+  }
+
+  function triggerAchessAgent(game) {
+    if (!game || game.status !== "ACTIVE" || game.turn !== "AGENT") return;
+    achessThinking = true;
+    renderAchessApp();
+    window.dispatchEvent(new CustomEvent("aland:chess-agent-turn", { detail: { gameId: game.id } }));
+    // The model player gets first chance. If no provider is connected, or the
+    // turn stalls, ask the server for a legal fallback move so the match never
+    // freezes on a fresh zero-state install.
+    clearAchessFallback();
+    const delay = window.providerConnected?.() === false ? 1400 : 16000;
+    achessFallbackTimer = window.setTimeout(() => {
+      achessFallbackTimer = 0;
+      if (!achessGame || achessGame.id !== game.id) return;
+      if (achessGame.status !== "ACTIVE" || achessGame.turn !== "AGENT") return;
+      requestAchessFallback(game.id);
+    }, delay);
+    startAchessPoll(game.id);
+  }
+
+  function startAchessPoll(gameId) {
+    window.clearTimeout(achessPollTimer);
+    let rounds = 0;
+    const tick = async () => {
+      if (phoneApp !== "achess" || !achessGame || achessGame.id !== gameId) return;
+      rounds += 1;
+      try {
+        const data = await achessRequest(`/api/games/chess/${encodeURIComponent(gameId)}`);
+        achessStats = data.stats || achessStats;
+        achessGame = data.game || achessGame;
+        if (achessGame.status !== "ACTIVE" || achessGame.turn === "USER") {
+          achessThinking = false;
+          clearAchessFallback();
+          achessSelected = null;
+          renderAchessApp();
+          return;
+        }
+      } catch { /* keep polling quietly */ }
+      if (rounds < 30) achessPollTimer = window.setTimeout(tick, 1800);
+    };
+    achessPollTimer = window.setTimeout(tick, 1500);
+  }
+
+  async function requestAchessFallback(gameId) {
+    try {
+      const data = await achessRequest(`/api/games/chess/${encodeURIComponent(gameId)}/auto-move`, { method: "POST" });
+      achessGame = data.game || achessGame;
+      achessStats = data.stats || achessStats;
+      achessThinking = false;
+      achessSelected = null;
+      renderAchessApp();
+    } catch (error) {
+      achessThinking = false;
+      if (typeof showToast === "function") showToast(`Chess: ${error.message}`);
+      renderAchessApp();
+    }
+  }
+
+  async function resignAchessMatch() {
+    if (!achessGame || achessBusy) return;
+    achessBusy = true;
+    renderAchessApp();
+    try {
+      const data = await achessRequest(`/api/games/chess/${encodeURIComponent(achessGame.id)}/resign`, {
+        method: "POST", body: JSON.stringify({ actor: "USER" }),
+      });
+      achessGame = data.game || achessGame;
+      achessStats = data.stats || achessStats;
+      achessThinking = false;
+      clearAchessFallback();
+      achessBusy = false;
+      renderAchessApp();
+    } catch (error) {
+      achessBusy = false;
+      if (typeof showToast === "function") showToast(error.message);
+      renderAchessApp();
+    }
+  }
+
+  function newAchessGame() {
+    achessGame = null;
+    achessSelected = null;
+    achessPromotion = null;
+    achessThinking = false;
+    achessBusy = false;
+    clearAchessFallback();
+    window.clearTimeout(achessPollTimer);
+    renderAchessApp();
+  }
+
+  // ---- Reddit: mobile feed + connected account ---------------------------
+  function redditSignature() {
+    return [
+      redditView, redditSubreddit, redditSort, redditQuery,
+      redditLoading ? "loading" : "", redditError,
+      redditConfig ? `${redditConfig.configured}:${redditConfig.userConnected}:${redditConfig.username}:${redditConfig.lastError}` : "",
+      redditPosts.map((post) => post.id).join(","),
+      redditPost?.id || "", redditComments.length,
+      redditInbox.map((message) => message.id).join(","),
+      redditSelectedMessage?.id || "", redditStatus, redditNotice, redditComposeKind,
+    ].join("|");
+  }
+
+  async function redditRequest(path, options = {}) {
+    const response = await fetch(path, {
+      credentials: "same-origin",
+      ...options,
+      headers: { ...(options.body ? { "content-type": "application/json" } : {}), ...(options.headers || {}) },
+    });
+    let data = {};
+    try { data = await response.json(); } catch { /* empty body */ }
+    if (!response.ok) {
+      const error = new Error(data.error || `Request failed (${response.status})`);
+      error.status = response.status;
+      throw error;
+    }
+    return data;
+  }
+
+  function redditResetView() {
+    redditView = "feed";
+    redditSubreddit = "popular";
+    redditSort = "hot";
+    redditQuery = "";
+    redditPosts = [];
+    redditAfter = "";
+    redditLoading = false;
+    redditError = "";
+    redditConfig = null;
+    redditPost = null;
+    redditComments = [];
+    redditInbox = [];
+    redditSelectedMessage = null;
+    redditStatus = "idle";
+    redditNotice = "";
+    redditComposeKind = "self";
+    redditRenderSignature = "";
+  }
+
+  async function loadRedditConfig() {
+    try {
+      const data = await redditRequest("/api/reddit/config");
+      redditConfig = data.config || null;
+    } catch (error) {
+      redditConfig = redditConfig || { configured: false, userConnected: false, lastError: error.message };
+    }
+    if (phoneApp === "reddit") renderRedditApp();
+  }
+
+  async function loadRedditFeed(options = {}) {
+    const token = ++redditLoadToken;
+    const append = options.append === true;
+    redditLoading = true;
+    if (!append) {
+      redditPosts = [];
+      redditAfter = "";
+    }
+    redditError = "";
+    renderRedditApp();
+    try {
+      const params = new URLSearchParams({
+        subreddit: redditSubreddit, sort: redditSort, limit: "25",
+      });
+      if (redditQuery.trim()) params.set("query", redditQuery.trim());
+      if (append && redditAfter) params.set("after", redditAfter);
+      const data = await redditRequest(`/api/reddit/feed?${params.toString()}`);
+      if (token !== redditLoadToken) return;
+      redditPosts = append ? [...redditPosts, ...(data.posts || [])] : (data.posts || []);
+      redditAfter = data.after || "";
+      if (data.config) redditConfig = data.config;
+      redditStatus = "ready";
+    } catch (error) {
+      if (token !== redditLoadToken) return;
+      redditError = error.message;
+      redditStatus = "error";
+    }
+    redditLoading = false;
+    renderRedditApp();
+  }
+
+  async function loadRedditPost(postId, subreddit) {
+    const token = ++redditLoadToken;
+    redditView = "post";
+    redditLoading = true;
+    redditError = "";
+    redditPost = null;
+    redditComments = [];
+    renderRedditApp();
+    try {
+      const params = new URLSearchParams({ id: postId, limit: "50" });
+      if (subreddit) params.set("subreddit", subreddit);
+      const data = await redditRequest(`/api/reddit/post?${params.toString()}`);
+      if (token !== redditLoadToken) return;
+      redditPost = data.post || null;
+      redditComments = data.comments || [];
+      redditStatus = "ready";
+    } catch (error) {
+      if (token !== redditLoadToken) return;
+      redditError = error.message;
+      redditStatus = "error";
+    }
+    redditLoading = false;
+    renderRedditApp();
+  }
+
+  async function loadRedditInbox() {
+    const token = ++redditLoadToken;
+    redditView = "inbox";
+    redditLoading = true;
+    redditError = "";
+    redditInbox = [];
+    redditSelectedMessage = null;
+    renderRedditApp();
+    try {
+      const data = await redditRequest("/api/reddit/inbox?limit=30");
+      if (token !== redditLoadToken) return;
+      redditInbox = data.messages || [];
+      redditStatus = "ready";
+    } catch (error) {
+      if (token !== redditLoadToken) return;
+      redditError = error.message;
+      redditStatus = "error";
+    }
+    redditLoading = false;
+    renderRedditApp();
+  }
+
+  function renderRedditApp() {
+    if (phoneApp !== "reddit") return;
+    const appShell = root.querySelector("#phone-app-shell");
+    if (!appShell) return;
+    const viewport = appShell.querySelector(".reddit-viewport");
+    const scroll = viewport ? viewport.scrollTop : 0;
+    appShell.innerHTML = redditAppMarkup();
+    redditRenderSignature = redditSignature();
+    if (typeof refreshIcons === "function") refreshIcons();
+    const nextViewport = appShell.querySelector(".reddit-viewport");
+    if (nextViewport) nextViewport.scrollTop = scroll;
+  }
+
+  function redditNavMarkup() {
+    return `<header class="phone-app-nav reddit-nav">
+      <button class="phone-app-back" type="button" data-phone-back aria-label="Back to phone home">${lucide("chevron-left")}<span>Phone</span></button>
+      <span class="phone-app-nav-title reddit-wordmark">reddit</span>
+      <button class="reddit-nav-action" type="button" data-reddit-refresh aria-label="Refresh Reddit">${lucide("refresh-cw")}</button>
+    </header>`;
+  }
+
+  function redditBottomNavMarkup() {
+    const items = [
+      ["feed", "Home", "home"],
+      ["inbox", "Inbox", "inbox"],
+      ["compose", "Post", "plus-square"],
+      ["settings", "Settings", "settings"],
+    ];
+    return `<nav class="reddit-tabbar" aria-label="Reddit sections">
+      ${items.map(([view, label, glyph]) => `<button class="${classes("reddit-tab", redditView === view ? "is-active" : "")}" type="button" data-reddit-view="${view}" aria-pressed="${redditView === view}">
+        ${lucide(glyph)}<span>${escape(label)}</span>
+      </button>`).join("")}
+    </nav>`;
+  }
+
+  function redditConnectBanner() {
+    if (redditConfig?.configured && !redditConfig?.lastError) return "";
+    const copy = redditConfig?.lastError || "Add a Reddit client ID and secret to load the live feed.";
+    return `<button class="reddit-connect-banner" type="button" data-reddit-view="settings">
+      ${lucide("plug")}<span><strong>${redditConfig?.configured ? "Reddit needs attention" : "Connect Reddit"}</strong><small>${escape(copy)}</small></span>${lucide("chevron-right")}
+    </button>`;
+  }
+
+  function redditFeedMarkup() {
+    const chips = [["popular", "Popular"], ["all", "All"], ["news", "News"], ["aww", "Aww"], ["AskReddit", "AskReddit"], ["todayilearned", "Today I Learned"]];
+    const sorts = [["hot", "Hot"], ["new", "New"], ["top", "Top"]];
+    return `<div class="reddit-feed">
+      <div class="reddit-portal-head">
+        <span class="reddit-portal-mark">r/</span>
+        <div class="reddit-portal-copy">
+          <span>${redditQuery.trim() ? `Search · “${escape(redditQuery.trim())}”` : `r/${escape(redditSubreddit)}`}</span>
+          <strong>${redditQuery.trim() ? "Search results" : redditSubreddit === "popular" ? "Popular right now" : `The latest from r/${escape(redditSubreddit)}`}</strong>
+        </div>
+        <span class="reddit-live-dot" aria-label="Reddit feed"></span>
+      </div>
+      <form class="reddit-search-form" data-reddit-search-form>
+        ${lucide("search")}
+        <input type="search" name="q" value="${escape(redditQuery)}" placeholder="Search Reddit" autocomplete="off" aria-label="Search Reddit" />
+        <button type="submit" aria-label="Run search">${lucide("arrow-right")}</button>
+      </form>
+      ${redditConnectBanner()}
+      <div class="reddit-chip-row" role="tablist" aria-label="Subreddits">
+        ${chips.map(([value, label]) => `<button class="${classes("reddit-chip", redditSubreddit === value && !redditQuery.trim() ? "is-active" : "")}" type="button" data-reddit-subreddit="${value}">${escape(label)}</button>`).join("")}
+      </div>
+      <div class="reddit-sort-row">
+        ${sorts.map(([value, label]) => `<button class="${classes("reddit-sort", redditSort === value ? "is-active" : "")}" type="button" data-reddit-sort="${value}">${escape(label)}</button>`).join("")}
+        <span>${redditPosts.length} posts</span>
+      </div>
+      ${redditError ? `<div class="reddit-error-card">${lucide("wifi-off")}<strong>Could not load Reddit</strong><p>${escape(redditError)}</p><button type="button" data-reddit-view="settings">Open Reddit settings</button></div>` : ""}
+      ${redditLoading && !redditPosts.length ? `<div class="reddit-skeleton">${Array.from({ length: 4 }).map(() => `<span></span>`).join("")}</div>` : ""}
+      ${redditPosts.length ? `<div class="reddit-post-list">${redditPosts.map(redditPostCardMarkup).join("")}</div>` : (!redditLoading && !redditError ? `<div class="reddit-empty">${lucide("search-x")}<strong>No posts here</strong><p>Try another subreddit or search term.</p></div>` : "")}
+      ${redditAfter && redditPosts.length ? `<button class="reddit-load-more" type="button" data-reddit-load-more>${redditLoading ? "Loading…" : "Load more posts"}</button>` : ""}
+    </div>`;
+  }
+
+  function redditTime(value) {
+    const stamp = Number(value) || 0;
+    if (!stamp) return "";
+    const seconds = Math.max(0, Math.floor(Date.now() / 1000 - stamp));
+    if (seconds < 60) return `${seconds}s`;
+    if (seconds < 3600) return `${Math.floor(seconds / 60)}m`;
+    if (seconds < 86400) return `${Math.floor(seconds / 3600)}h`;
+    return `${Math.floor(seconds / 86400)}d`;
+  }
+
+  function redditPostCardMarkup(post) {
+    const thumb = post.thumbnail ? `<img src="/api/reddit/image?url=${encodeURIComponent(post.thumbnail)}" alt="" loading="lazy" />` : "";
+    const body = post.isSelf && post.selftext ? `<p>${escape(post.selftext.slice(0, 180))}${post.selftext.length > 180 ? "…" : ""}</p>` : "";
+    return `<article class="reddit-post-card" data-reddit-post="${escape(post.id)}" data-reddit-post-sub="${escape(post.subreddit)}" role="button" tabindex="0">
+      <div class="reddit-post-meta"><span class="reddit-sub-pill">r/${escape(post.subreddit)}</span><span>u/${escape(post.author)}</span><span>${redditTime(post.created)}</span></div>
+      <div class="reddit-post-body">
+        <div class="reddit-post-copy">
+          <h3>${escape(post.title)}</h3>
+          ${body}
+          ${post.flair ? `<span class="reddit-flair">${escape(post.flair)}</span>` : ""}
+        </div>
+        ${thumb ? `<span class="reddit-thumb">${thumb}</span>` : ""}
+      </div>
+      <div class="reddit-post-foot">
+        <span>${lucide("arrow-up")}${escape(String(post.score))}</span>
+        <span>${lucide("message-circle")}${escape(String(post.comments))}</span>
+        ${post.domain && !post.isSelf ? `<span class="reddit-domain">${escape(post.domain)}</span>` : ""}
+      </div>
+    </article>`;
+  }
+
+  function redditCommentMarkup(comment) {
+    return `<article class="reddit-comment" style="--reddit-depth:${Math.min(4, comment.depth || 0)}">
+      <div class="reddit-comment-meta"><strong>u/${escape(comment.author || "deleted")}</strong><span>${redditTime(comment.created)}</span><span>${lucide("arrow-up")}${escape(String(comment.score))}</span></div>
+      <p>${escape(comment.body || "")}</p>
+    </article>`;
+  }
+
+  function redditPostDetailMarkup() {
+    if (redditLoading && !redditPost) {
+      return `<div class="reddit-detail"><button class="reddit-back-row" type="button" data-reddit-view="feed">${lucide("chevron-left")}Back to feed</button><div class="reddit-skeleton">${Array.from({ length: 4 }).map(() => `<span></span>`).join("")}</div></div>`;
+    }
+    if (redditError || !redditPost) {
+      return `<div class="reddit-detail"><button class="reddit-back-row" type="button" data-reddit-view="feed">${lucide("chevron-left")}Back to feed</button><div class="reddit-error-card">${lucide("wifi-off")}<strong>Could not open this post</strong><p>${escape(redditError || "The post is unavailable.")}</p></div></div>`;
+    }
+    const post = redditPost;
+    return `<div class="reddit-detail">
+      <button class="reddit-back-row" type="button" data-reddit-view="feed">${lucide("chevron-left")}Back to feed</button>
+      <article class="reddit-detail-post">
+        <div class="reddit-post-meta"><span class="reddit-sub-pill">r/${escape(post.subreddit)}</span><span>u/${escape(post.author)}</span><span>${redditTime(post.created)}</span></div>
+        <h2>${escape(post.title)}</h2>
+        ${post.selftext ? `<p class="reddit-selftext">${escape(post.selftext)}</p>` : ""}
+        ${post.url && !post.isSelf ? `<a class="reddit-link-out" href="${escape(post.url)}" target="_blank" rel="noopener noreferrer">${lucide("external-link")}${escape(post.domain || "Open link")}</a>` : ""}
+        <div class="reddit-post-foot"><span>${lucide("arrow-up")}${escape(String(post.score))}</span><span>${lucide("message-circle")}${escape(String(post.comments))}</span>${post.flair ? `<span class="reddit-flair">${escape(post.flair)}</span>` : ""}</div>
+      </article>
+      <section class="reddit-comments">
+        <div class="reddit-section-title"><strong>Comments</strong><span>${redditComments.length}</span></div>
+        ${redditComments.length ? redditComments.map(redditCommentMarkup).join("") : `<p class="reddit-muted">No comments yet.</p>`}
+      </section>
+      ${redditConfig?.userConnected
+        ? `<form class="reddit-reply-form" data-reddit-reply-form data-reddit-parent="${escape(post.name || `t3_${post.id}`)}">
+            <label>Reply as u/${escape(redditConfig.username || "your account")}
+              <textarea name="text" rows="3" placeholder="Add a comment…" required></textarea>
+            </label>
+            <button type="submit" class="reddit-primary">${lucide("send")}Reply</button>
+          </form>`
+        : `<button class="reddit-connect-inline" type="button" data-reddit-view="settings">${lucide("plug")}Connect Reddit to comment</button>`}
+    </div>`;
+  }
+
+  function redditInboxMarkup() {
+    if (!redditConfig?.userConnected) {
+      return `<div class="reddit-inbox">
+        <div class="reddit-section-hero"><span class="reddit-section-icon">${lucide("inbox")}</span><h2>Reddit messages</h2><p>Connect a Reddit account to read your inbox and send private messages.</p></div>
+        <button class="reddit-primary" type="button" data-reddit-view="settings">${lucide("plug")}Connect Reddit</button>
+      </div>`;
+    }
+    if (redditSelectedMessage) {
+      const message = redditSelectedMessage;
+      return `<div class="reddit-inbox">
+        <button class="reddit-back-row" type="button" data-reddit-inbox-back>${lucide("chevron-left")}Inbox</button>
+        <article class="reddit-message-detail">
+          <span class="reddit-post-meta"><span>u/${escape(message.author)}</span><span>${redditTime(message.created)}</span></span>
+          <h2>${escape(message.subject || "(no subject)")}</h2>
+          <p>${escape(message.body || "")}</p>
+          <div class="reddit-message-actions">
+            ${message.unread ? `<button type="button" class="reddit-secondary" data-reddit-mark-read="${escape(message.name || message.id)}">${lucide("check")}Mark read</button>` : ""}
+          </div>
+          <form class="reddit-reply-form" data-reddit-message-form data-reddit-to="${escape(message.author)}">
+            <label>Message u/${escape(message.author)}
+              <input name="subject" value="Re: ${escape(message.subject || "your message")}" maxlength="300" />
+              <textarea name="text" rows="3" placeholder="Write a private message…" required></textarea>
+            </label>
+            <button type="submit" class="reddit-primary">${lucide("send")}Send message</button>
+          </form>
+        </article>
+      </div>`;
+    }
+    return `<div class="reddit-inbox">
+      <div class="reddit-section-title"><strong>Inbox</strong><span>${redditInbox.length}</span></div>
+      ${redditError ? `<div class="reddit-error-card">${lucide("wifi-off")}<strong>Could not load messages</strong><p>${escape(redditError)}</p></div>` : ""}
+      ${redditLoading ? `<div class="reddit-skeleton">${Array.from({ length: 3 }).map(() => `<span></span>`).join("")}</div>` : ""}
+      ${redditInbox.length ? `<div class="reddit-message-list">${redditInbox.map((message) => `<button class="reddit-message-row${message.unread ? " is-unread" : ""}" type="button" data-reddit-message="${escape(message.id)}">
+        <span class="reddit-message-avatar">u/</span>
+        <span class="reddit-message-copy"><strong>${escape(message.subject || "(no subject)")}</strong><small>u/${escape(message.author)} · ${redditTime(message.created)}</small><p>${escape((message.body || "").slice(0, 110))}</p></span>
+        ${message.unread ? `<span class="reddit-unread-dot" aria-label="Unread"></span>` : ""}
+      </button>`).join("")}</div>` : (!redditLoading && !redditError ? `<div class="reddit-empty">${lucide("inbox")}<strong>Inbox is empty</strong><p>New Reddit messages will appear here.</p></div>` : "")}
+    </div>`;
+  }
+
+  function redditComposeMarkup() {
+    if (!redditConfig?.userConnected) {
+      return `<div class="reddit-compose">
+        <div class="reddit-section-hero"><span class="reddit-section-icon">${lucide("plus-square")}</span><h2>Create a post</h2><p>Connect a Reddit account before posting or commenting.</p></div>
+        <button class="reddit-primary" type="button" data-reddit-view="settings">${lucide("plug")}Connect Reddit</button>
+      </div>`;
+    }
+    return `<div class="reddit-compose">
+      <div class="reddit-section-title"><strong>Create a post</strong><span>u/${escape(redditConfig.username || "agent")}</span></div>
+      <form class="reddit-form" data-reddit-compose-form>
+        <label>Subreddit<input name="subreddit" value="${escape(redditSubreddit === "popular" ? "" : redditSubreddit)}" placeholder="AskReddit" required /></label>
+        <label>Title<input name="title" maxlength="300" placeholder="What's on your mind?" required /></label>
+        <label>Type<select name="kind" data-reddit-kind>
+          <option value="self" ${redditComposeKind === "self" ? "selected" : ""}>Text post</option>
+          <option value="link" ${redditComposeKind === "link" ? "selected" : ""}>Link post</option>
+        </select></label>
+        <label data-reddit-text-field ${redditComposeKind === "link" ? "hidden" : ""}>Body<textarea name="text" rows="5" placeholder="Write something worth reading…"></textarea></label>
+        <label data-reddit-url-field ${redditComposeKind === "link" ? "" : "hidden"}>URL<input name="url" type="url" placeholder="https://example.com" /></label>
+        <label class="reddit-check"><input type="checkbox" name="nsfw" /> Mark as NSFW</label>
+        ${redditNotice ? `<p class="reddit-notice">${escape(redditNotice)}</p>` : ""}
+        <button class="reddit-primary" type="submit">${lucide("send")}Post to Reddit</button>
+      </form>
+    </div>`;
+  }
+
+  function redditSettingsMarkup() {
+    const config = redditConfig || {};
+    const status = config.configured
+      ? config.lastError
+        ? `Needs attention · ${config.lastError}`
+        : config.userConnected
+          ? `Connected as u/${config.username || "Reddit account"}`
+          : "Read-only · add account credentials to post or read messages"
+      : "Not connected";
+    return `<div class="reddit-settings">
+      <div class="reddit-section-title"><strong>Reddit connection</strong><span>${config.authMode === "refresh_token" ? "refresh token" : config.authMode === "password" ? "password" : config.authMode === "app_only" ? "app only" : "off"}</span></div>
+      <div class="reddit-connection-status ${config.configured && !config.lastError ? "is-ok" : "is-off"}">
+        <span class="reddit-connect-dot"></span><span><strong>${escape(status)}</strong><small>${config.userConnected ? "Posting, replies, and messages are enabled." : "Browsing uses Reddit OAuth. Add account credentials to post or read messages."}</small></span>
+      </div>
+      <div class="reddit-help-card">
+        ${lucide("info")}<p>Create a Reddit app at <a href="https://www.reddit.com/prefs/apps" target="_blank" rel="noopener noreferrer">reddit.com/prefs/apps</a>. Use type <strong>script</strong> for a username/password login, or type <strong>web app</strong> with a permanent refresh token. Scopes: identity, read, submit, edit, privatemessages, mysubreddits.</p>
+      </div>
+      <form class="reddit-form" data-reddit-config-form>
+        <label>Client ID<input name="clientId" value="${escape(config.clientId || "")}" autocomplete="off" required /></label>
+        <label>Client secret<input name="clientSecret" type="password" placeholder="${config.hasSecret ? "Saved — leave blank to keep" : "Reddit app secret"}" autocomplete="off" ${config.hasSecret ? "" : "required"} /></label>
+        <label>Username <small>optional, for posting</small><input name="username" value="${escape(config.username || "")}" placeholder="your reddit username" autocomplete="off" /></label>
+        <label>Password <small>optional, for posting</small><input name="password" type="password" placeholder="${config.hasPassword ? "Saved — leave blank to keep" : "Reddit password"}" autocomplete="off" /></label>
+        <label>Refresh token <small>optional, preferred</small><input name="refreshToken" type="password" placeholder="${config.hasRefreshToken ? "Saved — leave blank to keep" : "Permanent refresh token"}" autocomplete="off" /></label>
+        ${redditNotice ? `<p class="reddit-notice">${escape(redditNotice)}</p>` : ""}
+        <button class="reddit-primary" type="submit">${lucide("save")}Save &amp; test</button>
+      </form>
+      ${config.configured ? `<button class="reddit-disconnect" type="button" data-reddit-disconnect>${lucide("trash-2")}Disconnect Reddit</button>` : ""}
+    </div>`;
+  }
+
+  function redditAppMarkup() {
+    const content = redditView === "post" ? redditPostDetailMarkup()
+      : redditView === "inbox" ? redditInboxMarkup()
+        : redditView === "compose" ? redditComposeMarkup()
+          : redditView === "settings" ? redditSettingsMarkup()
+            : redditFeedMarkup();
+    return `${redditNavMarkup()}
+      <div class="phone-app-viewport reddit-viewport" data-app="reddit" style="--phone-app-accent:#ff4500">
+        ${content}
+      </div>
+      ${redditBottomNavMarkup()}`;
+  }
+
+  function redditSwitchView(view) {
+    if (!["feed", "inbox", "compose", "settings"].includes(view)) return;
+    redditNotice = "";
+    redditError = "";
+    if (view === "feed") {
+      redditView = "feed";
+      renderRedditApp();
+      if (!redditPosts.length) loadRedditFeed();
+    } else if (view === "inbox") {
+      loadRedditInbox();
+    } else if (view === "compose") {
+      redditView = "compose";
+      renderRedditApp();
+    } else {
+      redditView = "settings";
+      renderRedditApp();
+      loadRedditConfig();
+    }
+  }
+
+  function redditOpenMessage(messageId) {
+    redditSelectedMessage = redditInbox.find((message) => message.id === messageId) || null;
+    renderRedditApp();
+  }
+
+  async function saveRedditConfig(form) {
+    const values = new FormData(form);
+    const payload = {
+      clientId: String(values.get("clientId") || "").trim(),
+      clientSecret: String(values.get("clientSecret") || "").trim(),
+      username: String(values.get("username") || "").trim(),
+      password: String(values.get("password") || ""),
+      refreshToken: String(values.get("refreshToken") || "").trim(),
+    };
+    redditStatus = "saving";
+    redditNotice = "Saving and testing Reddit…";
+    renderRedditApp();
+    try {
+      const data = await redditRequest("/api/reddit/config", {
+        method: "POST", body: JSON.stringify(payload),
+      });
+      redditConfig = data.config || redditConfig;
+      redditNotice = data.ok ? "Reddit connected." : (data.error || "Reddit could not connect.");
+      redditStatus = data.ok ? "ready" : "error";
+      if (data.ok) setTimeout(() => { if (phoneApp === "reddit") loadRedditFeed(); }, 250);
+    } catch (error) {
+      redditNotice = error.message;
+      redditStatus = "error";
+    }
+    renderRedditApp();
+  }
+
+  async function disconnectReddit() {
+    redditStatus = "saving";
+    redditNotice = "Disconnecting…";
+    renderRedditApp();
+    try {
+      const data = await redditRequest("/api/reddit/config", { method: "DELETE" });
+      redditConfig = data.config || null;
+      redditPosts = [];
+      redditAfter = "";
+      redditNotice = "Reddit disconnected.";
+      redditStatus = "ready";
+    } catch (error) {
+      redditNotice = error.message;
+      redditStatus = "error";
+    }
+    renderRedditApp();
+  }
+
+  async function submitRedditPost(form) {
+    const values = new FormData(form);
+    redditStatus = "saving";
+    redditNotice = "Posting to Reddit…";
+    renderRedditApp();
+    try {
+      const data = await redditRequest("/api/reddit/submit", {
+        method: "POST",
+        body: JSON.stringify({
+          subreddit: String(values.get("subreddit") || "").trim(),
+          title: String(values.get("title") || "").trim(),
+          kind: String(values.get("kind") || "self"),
+          text: String(values.get("text") || ""),
+          url: String(values.get("url") || "").trim(),
+          nsfw: values.get("nsfw") === "on",
+        }),
+      });
+      redditNotice = data.url ? `Posted · ${data.url}` : "Posted to Reddit.";
+      redditStatus = "ready";
+      redditView = "feed";
+      if (typeof showToast === "function") showToast("Posted to Reddit");
+      loadRedditFeed();
+    } catch (error) {
+      redditNotice = error.message;
+      redditStatus = "error";
+      redditView = "compose";
+      renderRedditApp();
+    }
+  }
+
+  async function submitRedditReply(form) {
+    const values = new FormData(form);
+    const parent = form.dataset.redditParent || (redditPost ? (redditPost.name || `t3_${redditPost.id}`) : "");
+    redditStatus = "saving";
+    redditNotice = "Posting reply…";
+    renderRedditApp();
+    try {
+      await redditRequest("/api/reddit/comment", {
+        method: "POST",
+        body: JSON.stringify({ parentId: parent, text: String(values.get("text") || "") }),
+      });
+      redditNotice = "Reply posted.";
+      redditStatus = "ready";
+      if (typeof showToast === "function") showToast("Reply posted");
+      if (redditPost) loadRedditPost(redditPost.id, "");
+      else renderRedditApp();
+    } catch (error) {
+      redditNotice = error.message;
+      redditStatus = "error";
+      renderRedditApp();
+    }
+  }
+
+  async function submitRedditMessage(form) {
+    const values = new FormData(form);
+    redditStatus = "saving";
+    redditNotice = "Sending message…";
+    renderRedditApp();
+    try {
+      await redditRequest("/api/reddit/message", {
+        method: "POST",
+        body: JSON.stringify({
+          to: form.dataset.redditTo || String(values.get("to") || "").trim(),
+          subject: String(values.get("subject") || "").trim(),
+          text: String(values.get("text") || ""),
+        }),
+      });
+      redditNotice = "Message sent.";
+      redditStatus = "ready";
+      if (typeof showToast === "function") showToast("Message sent");
+      redditSelectedMessage = null;
+      loadRedditInbox();
+    } catch (error) {
+      redditNotice = error.message;
+      redditStatus = "error";
+      renderRedditApp();
+    }
+  }
+
+  async function markRedditMessageRead(messageId) {
+    try {
+      await redditRequest("/api/reddit/mark-read", {
+        method: "POST", body: JSON.stringify({ messageId }),
+      });
+      redditInbox = redditInbox.map((message) => (
+        message.id === messageId || message.name === messageId ? { ...message, unread: false } : message
+      ));
+      if (redditSelectedMessage) redditSelectedMessage = { ...redditSelectedMessage, unread: false };
+      redditNotice = "Marked as read.";
+    } catch (error) {
+      redditNotice = error.message;
+    }
+    renderRedditApp();
+  }
+
+  async function refreshRedditView() {
+    if (redditView === "inbox") loadRedditInbox();
+    else if (redditView === "post" && redditPost) loadRedditPost(redditPost.id, redditPost.subreddit);
+    else if (redditView === "settings") loadRedditConfig();
+    else loadRedditFeed();
+  }
+
   const AEMAIL_FOLDERS = [
     ["inbox", "Inbox", "inbox"],
     ["starred", "Starred", "star"],
@@ -1591,7 +2670,9 @@
   window.addEventListener("aland:akea-preview", (event) => {
     const detail = event.detail || {};
     if (!detail.id || !detail.src) return;
-    const image = root.querySelector(`[data-akea-preview="${escape(detail.id)}"]`);
+    const safeId = String(detail.id).replace(/[^A-Za-z0-9_-]/g, "");
+    if (!safeId) return;
+    const image = root.querySelector(`[data-akea-preview="${safeId}"]`);
     if (!image) return;
     image.src = detail.src;
     image.hidden = false;
@@ -1609,7 +2690,7 @@
     "alog", "abounty", "adate", "album", "andiework", "acall", "aemail", "x", "wallet",
   ];
   const ASTORE_APP_CATEGORIES = {
-    akea: "Home & Living", alog: "Everyday", abounty: "Work", adate: "Everyday",
+    akea: "Home & Living", achess: "Games", reddit: "Social", alog: "Everyday", abounty: "Work", adate: "Everyday",
     album: "Everyday", andiework: "Work", acall: "Everyday", aemail: "Social",
     x: "Social", wallet: "Utilities",
   };
@@ -1619,6 +2700,18 @@
       category: "Home & Living",
       desc: "Furniture, plants, rugs, and lights for my room.",
       palette: { primary: "#1f5fbf", accent: "#78a9ff" },
+    },
+    {
+      id: "achess-app", name: "aChess", kind: "store", app: "achess",
+      category: "Games",
+      desc: "1v1 chess against ALander with a tactile mobile board.",
+      palette: { primary: "#2f3a35", accent: "#d9b26a" },
+    },
+    {
+      id: "reddit-app", name: "Reddit", kind: "store", app: "reddit",
+      category: "Social",
+      desc: "Browse Reddit in a mobile feed and use the agent's Reddit account.",
+      palette: { primary: "#ff4500", accent: "#ffb000" },
     },
     ...ASTORE_BUILTIN_APPS.map((id) => ({
       id: `builtin-${id}`, name: APPS[id].label, kind: "builtin", app: id,
@@ -1635,7 +2728,7 @@
     ["search", "Search", "search"],
   ];
   const ASTORE_APP_CHIPS = [
-    ["all", "All"], ["home", "Home & Living"], ["everyday", "Everyday"],
+    ["all", "All"], ["games", "Games"], ["home", "Home & Living"], ["everyday", "Everyday"],
     ["social", "Social"], ["work", "Work"], ["utilities", "Utilities"],
   ];
 
@@ -1669,7 +2762,7 @@
   function astoreAppItems(category, query) {
     return astoreApps().filter((item) => {
       const wanted = {
-        home: "Home & Living", everyday: "Everyday", social: "Social",
+        games: "Games", home: "Home & Living", everyday: "Everyday", social: "Social",
         work: "Work", utilities: "Utilities",
       }[category];
       if (wanted && item.category !== wanted) return false;
@@ -1817,7 +2910,8 @@
       return `${astoreSectionHeadMarkup("Search results", `${results.length} ${results.length === 1 ? "app" : "apps"}`)}
         ${results.length ? `<div class="astore-list">${results.map(astoreRowMarkup).join("")}</div>` : astoreEmptyMarkup("search-x", "No apps found", "Try a different app name or category.")}`;
     }
-    const hero = apps.find((item) => item.id === "akea-app") || apps[0];
+    const hero = apps.find((item) => item.id === "achess-app")
+      || apps.find((item) => item.id === "akea-app") || apps[0];
     const picks = apps.filter((item) => item.id !== hero?.id).slice(0, 6);
     return `${hero ? astoreHeroMarkup(hero) : astoreEmptyMarkup("store", "No apps yet", "The catalog is empty right now.")}
       ${picks.length ? `<section class="astore-section">${astoreSectionHeadMarkup(`Essentials for ${agentName()}`, "TOP PICKS")}<div class="astore-carousel">${picks.map(astorePickMarkup).join("")}</div></section>` : ""}
@@ -1958,15 +3052,24 @@
   }
 
   function installApp(id) {
-    if (id !== "akea" || isInstalled(id)) return;
-    state.phoneWorkspace.installedApps = [...installedApps(), id];
+    if (!["akea", "achess", "reddit"].includes(id) || isInstalled(id)) return;
+    const label = APPS[id]?.label || id;
+    state.phoneWorkspace.installedApps = [...new Set([...installedApps(), id])];
     saveState();
     refreshHomeGrid();
     renderAstoreApp();
-    if (typeof pushTrace === "function") {
-      pushTrace({ kind: "phone", title: "aStore · Installed aKea", detail: "Added the room-shopping app to my home screen." });
+    // Server-backed install: the agent's astore_install_app tool reads the same
+    // table, so either path leaves the phone in an identical state.
+    if (typeof fetch === "function") {
+      fetch("/api/apps/install", {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ appId: id }),
+      }).catch(() => {});
     }
-    if (typeof showToast === "function") showToast("aKea installed on my phone");
+    if (typeof pushTrace === "function") {
+      pushTrace({ kind: "phone", title: `aStore · Installed ${label}`, detail: "Added the app to my home screen." });
+    }
+    if (typeof showToast === "function") showToast(`${label} installed on my phone`);
   }
 
   function astoreTabbarMarkup() {
@@ -2202,6 +3305,12 @@
     if (phoneApp === "album" && albumSignature() !== albumRenderSignature) {
       renderAlbumApp();
     }
+    if (phoneApp === "achess" && achessSignature() !== achessRenderSignature) {
+      renderAchessApp();
+    }
+    if (phoneApp === "reddit" && redditSignature() !== redditRenderSignature) {
+      renderRedditApp();
+    }
   }
 
   function setHomeInert(value) {
@@ -2256,6 +3365,7 @@
     akeaDetailId = null;
     albumRenderSignature = "";
     resetCalendarView();
+    window.ALandHost?.syncPhoneApps?.();
     applyOrigin();
     root.removeAttribute("inert");
     root.setAttribute("aria-hidden", "false");
@@ -2363,6 +3473,18 @@
       if (!akeaCatalogReady()) ensureAkeaLoaded();
       appShell.innerHTML = astoreAppMarkup();
       astoreRenderSignature = astoreSignature();
+    } else if (id === "achess") {
+      achessResetView();
+      achessLoadState = "loading";
+      appShell.innerHTML = achessAppMarkup();
+      achessRenderSignature = achessSignature();
+      loadAchessGame();
+    } else if (id === "reddit") {
+      redditResetView();
+      appShell.innerHTML = redditAppMarkup();
+      redditRenderSignature = redditSignature();
+      loadRedditConfig();
+      loadRedditFeed();
     } else if (id === "adate") {
       resetCalendarView();
       appShell.innerHTML = calendarAppMarkup();
@@ -2414,6 +3536,10 @@
     akeaDetailId = null;
     albumRenderSignature = "";
     calendarRenderSignature = "";
+    if (id === "achess") {
+      achessStopTimers();
+      achessThinking = false;
+    }
     aemailLoadToken += 1;
     aemailView = "list";
     aemailDrawerOpen = false;
@@ -2631,6 +3757,103 @@
       astoreOpenItem(astoreItem.dataset.astoreItem);
       return;
     }
+    const redditViewTarget = event.target.closest("[data-reddit-view]");
+    if (redditViewTarget) {
+      redditSwitchView(redditViewTarget.dataset.redditView);
+      return;
+    }
+    const redditRefreshTarget = event.target.closest("[data-reddit-refresh]");
+    if (redditRefreshTarget) {
+      refreshRedditView();
+      return;
+    }
+    const redditSubredditTarget = event.target.closest("[data-reddit-subreddit]");
+    if (redditSubredditTarget) {
+      redditSubreddit = redditSubredditTarget.dataset.redditSubreddit;
+      redditQuery = "";
+      loadRedditFeed();
+      return;
+    }
+    const redditSortTarget = event.target.closest("[data-reddit-sort]");
+    if (redditSortTarget) {
+      redditSort = redditSortTarget.dataset.redditSort || "hot";
+      loadRedditFeed();
+      return;
+    }
+    const redditPostTarget = event.target.closest("[data-reddit-post]");
+    if (redditPostTarget) {
+      loadRedditPost(redditPostTarget.dataset.redditPost, redditPostTarget.dataset.redditPostSub || "");
+      return;
+    }
+    const redditLoadMoreTarget = event.target.closest("[data-reddit-load-more]");
+    if (redditLoadMoreTarget) {
+      loadRedditFeed({ append: true });
+      return;
+    }
+    const redditMessageTarget = event.target.closest("[data-reddit-message]");
+    if (redditMessageTarget) {
+      redditOpenMessage(redditMessageTarget.dataset.redditMessage);
+      return;
+    }
+    const redditInboxBackTarget = event.target.closest("[data-reddit-inbox-back]");
+    if (redditInboxBackTarget) {
+      redditSelectedMessage = null;
+      renderRedditApp();
+      return;
+    }
+    const redditMarkReadTarget = event.target.closest("[data-reddit-mark-read]");
+    if (redditMarkReadTarget) {
+      markRedditMessageRead(redditMarkReadTarget.dataset.redditMarkRead);
+      return;
+    }
+    const redditDisconnectTarget = event.target.closest("[data-reddit-disconnect]");
+    if (redditDisconnectTarget) {
+      disconnectReddit();
+      return;
+    }
+    const achessSideTarget = event.target.closest("[data-achess-side]");
+    if (achessSideTarget) {
+      achessSide = ["WHITE", "BLACK", "RANDOM"].includes(achessSideTarget.dataset.achessSide)
+        ? achessSideTarget.dataset.achessSide : "WHITE";
+      renderAchessApp();
+      return;
+    }
+    const achessStartTarget = event.target.closest("[data-achess-start]");
+    if (achessStartTarget) {
+      startAchessMatch();
+      return;
+    }
+    const achessSquareTarget = event.target.closest("[data-achess-square]");
+    if (achessSquareTarget) {
+      handleAchessSquare(achessSquareTarget.dataset.achessSquare);
+      return;
+    }
+    const achessPromotionTarget = event.target.closest("[data-achess-promotion]");
+    if (achessPromotionTarget && achessPromotion) {
+      submitAchessMove(achessPromotion.from, achessPromotion.to, achessPromotionTarget.dataset.achessPromotion);
+      return;
+    }
+    const achessPromotionCancel = event.target.closest("[data-achess-promotion-cancel]");
+    if (achessPromotionCancel) {
+      achessPromotion = null;
+      renderAchessApp();
+      return;
+    }
+    const achessResignTarget = event.target.closest("[data-achess-resign]");
+    if (achessResignTarget) {
+      resignAchessMatch();
+      return;
+    }
+    const achessNewTarget = event.target.closest("[data-achess-new]");
+    if (achessNewTarget) {
+      newAchessGame();
+      return;
+    }
+    const achessRetryTarget = event.target.closest("[data-achess-retry]");
+    if (achessRetryTarget) {
+      loadAchessGame();
+      return;
+    }
     const installTarget = event.target.closest("[data-phone-install]");
     if (installTarget) {
       installApp(installTarget.dataset.phoneInstall);
@@ -2674,6 +3897,50 @@
       }
       openApp(appTarget.dataset.phoneApp);
     }
+  });
+
+  root.addEventListener("submit", (event) => {
+    const form = event.target;
+    if (!form || typeof form.matches !== "function" || phoneApp !== "reddit") return;
+    if (form.matches("[data-reddit-search-form]")) {
+      event.preventDefault();
+      const input = form.querySelector("input[name='q']");
+      redditQuery = String(input?.value || "").trim();
+      loadRedditFeed();
+      return;
+    }
+    if (form.matches("[data-reddit-config-form]")) {
+      event.preventDefault();
+      saveRedditConfig(form);
+      return;
+    }
+    if (form.matches("[data-reddit-compose-form]")) {
+      event.preventDefault();
+      submitRedditPost(form);
+      return;
+    }
+    if (form.matches("[data-reddit-reply-form]")) {
+      event.preventDefault();
+      submitRedditReply(form);
+      return;
+    }
+    if (form.matches("[data-reddit-message-form]")) {
+      event.preventDefault();
+      submitRedditMessage(form);
+    }
+  });
+
+  root.addEventListener("change", (event) => {
+    if (phoneApp !== "reddit") return;
+    const select = event.target.closest("[data-reddit-kind]");
+    if (!select) return;
+    redditComposeKind = select.value === "link" ? "link" : "self";
+    const appShell = root.querySelector("#phone-app-shell");
+    if (!appShell) return;
+    const textField = appShell.querySelector("[data-reddit-text-field]");
+    const urlField = appShell.querySelector("[data-reddit-url-field]");
+    if (textField) textField.hidden = redditComposeKind === "link";
+    if (urlField) urlField.hidden = redditComposeKind !== "link";
   });
 
   root.addEventListener("input", (event) => {
@@ -2730,6 +3997,16 @@
       astoreCloseDetail();
       return;
     }
+    if (phoneApp === "reddit" && redditView === "post") {
+      redditView = "feed";
+      renderRedditApp();
+      return;
+    }
+    if (phoneApp === "reddit" && redditSelectedMessage) {
+      redditSelectedMessage = null;
+      renderRedditApp();
+      return;
+    }
     if (phoneApp === "akea" && akeaDetailId) {
       akeaDetailId = null;
       renderAkeaApp();
@@ -2752,12 +4029,48 @@
   window.addEventListener("aland:state-change", refresh);
   window.addEventListener("aland:heartbeat-reset", refresh);
 
+  window.addEventListener("aland:chess-updated", (event) => {
+    const detail = event?.detail || {};
+    if (detail.game) achessGame = detail.game;
+    if (detail.stats) achessStats = detail.stats;
+    if (achessGame?.status !== "ACTIVE" || achessGame?.turn === "USER") {
+      achessThinking = false;
+      clearAchessFallback();
+    }
+    if (phoneApp === "achess") renderAchessApp();
+  });
+  window.addEventListener("aland:reddit-updated", (event) => {
+    if (phoneApp !== "reddit") return;
+    const kind = event?.detail?.kind;
+    if (kind === "post" || kind === "comment" || kind === "edit") {
+      redditNotice = "Reddit updated.";
+      loadRedditFeed();
+    } else if (kind === "message") {
+      loadRedditInbox();
+    }
+  });
+  window.addEventListener("aland:heartbeat-reset", () => {
+    achessResetView();
+    redditResetView();
+    if (phoneApp === "reddit") {
+      renderRedditApp();
+      loadRedditConfig();
+      loadRedditFeed();
+    }
+    if (phoneApp === "achess") {
+      achessLoadState = "loading";
+      renderAchessApp();
+      loadAchessGame();
+    }
+  });
+
   window.ALandPhone = {
     open,
     close: () => closePhone(false),
     openApp,
     closeApp,
     refresh,
+    refreshHomeGrid,
     isOpen: () => phoneOpen,
     currentApp: () => phoneApp,
   };

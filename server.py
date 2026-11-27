@@ -44,6 +44,8 @@ from pathlib import Path
 from urllib import error as urlerror, parse as urlparse, request as urlrequest
 from urllib.parse import quote, urlsplit
 
+import chess_service
+import reddit_service
 import web_tools_service
 
 ROOT = Path(__file__).resolve().parent
@@ -183,6 +185,32 @@ STARTER_ROOM = {
     ],
 }
 
+# Installable phone apps. aChess starts unowned for every account and appears
+# in aStore until the human or the agent installs it.
+PHONE_APP_CATALOG = {
+    "achess": {
+        "id": "achess",
+        "name": "aChess",
+        "category": "Games",
+        "desc": "1v1 chess against ALander on a tactile mobile board.",
+        "price": 0,
+    },
+    "akea": {
+        "id": "akea",
+        "name": "aKea",
+        "category": "Home & Living",
+        "desc": "Furniture, plants, rugs, and lights for the room.",
+        "price": 0,
+    },
+    "reddit": {
+        "id": "reddit",
+        "name": "Reddit",
+        "category": "Social",
+        "desc": "Browse Reddit, read posts, and use the agent's Reddit account.",
+        "price": 0,
+    },
+}
+
 AUTH_SCHEMA = """
 PRAGMA foreign_keys = ON;
 CREATE TABLE IF NOT EXISTS users (
@@ -291,6 +319,37 @@ CREATE TABLE IF NOT EXISTS proactive_messages (
 );
 CREATE INDEX IF NOT EXISTS idx_proactive_user ON proactive_messages (user_id, last_reminded_at);
 CREATE INDEX IF NOT EXISTS idx_proactive_hash ON proactive_messages (user_id, message_hash);
+CREATE TABLE IF NOT EXISTS user_installed_apps (
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    app_id TEXT NOT NULL,
+    installed_at TEXT NOT NULL,
+    PRIMARY KEY (user_id, app_id)
+);
+CREATE INDEX IF NOT EXISTS idx_installed_apps_user ON user_installed_apps (user_id);
+CREATE TABLE IF NOT EXISTS agent_chess_games (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    fen TEXT NOT NULL,
+    pgn_moves_json TEXT NOT NULL DEFAULT '[]',
+    user_color TEXT NOT NULL,
+    turn TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'ACTIVE',
+    winner TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_chess_user ON agent_chess_games (user_id, updated_at);
+CREATE TABLE IF NOT EXISTS agent_reddit_configs (
+    user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    client_id TEXT NOT NULL DEFAULT '',
+    client_secret TEXT NOT NULL DEFAULT '',
+    username TEXT NOT NULL DEFAULT '',
+    password TEXT NOT NULL DEFAULT '',
+    refresh_token TEXT NOT NULL DEFAULT '',
+    last_error TEXT NOT NULL DEFAULT '',
+    last_checked_at TEXT,
+    updated_at TEXT NOT NULL DEFAULT ''
+);
 """
 
 _login_attempts = {}
@@ -2190,6 +2249,9 @@ def reset_user_account(user_id):
             conn.execute("DELETE FROM memories WHERE user_id = ?", (user_id,))
             conn.execute("DELETE FROM agent_emails WHERE user_id = ?", (user_id,))
             conn.execute("DELETE FROM agent_email_configs WHERE user_id = ?", (user_id,))
+            conn.execute("DELETE FROM user_installed_apps WHERE user_id = ?", (user_id,))
+            conn.execute("DELETE FROM agent_chess_games WHERE user_id = ?", (user_id,))
+            conn.execute("DELETE FROM agent_reddit_configs WHERE user_id = ?", (user_id,))
             conn.execute(
                 "UPDATE chat_records SET message_count = 0, last_message_at = NULL, updated_at = ? WHERE user_id = ?",
                 (now, user_id),
@@ -2251,6 +2313,385 @@ def save_memory(user_id, topic, content, importance=0, tags=None):
             )
     finally:
         conn.close()
+
+
+# ---- Phone apps & chess -------------------------------------------------
+
+
+def list_installed_apps(user_id):
+    conn = _auth_connection()
+    try:
+        rows = conn.execute(
+            "SELECT app_id, installed_at FROM user_installed_apps WHERE user_id = ? ORDER BY installed_at",
+            (user_id,),
+        ).fetchall()
+    finally:
+        conn.close()
+    return [dict(row) for row in rows]
+
+
+def install_phone_app(user_id, app_id):
+    app_id = str(app_id or "").strip().lower()
+    app = PHONE_APP_CATALOG.get(app_id)
+    if not app:
+        raise ValueError(f"unknown phone app: {app_id}")
+    now = _utc_now()
+    conn = _auth_connection()
+    try:
+        with conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO user_installed_apps (user_id, app_id, installed_at) VALUES (?, ?, ?)",
+                (user_id, app_id, now),
+            )
+    finally:
+        conn.close()
+    return {"ok": True, "app": app, "installed": list_installed_apps(user_id)}
+
+
+def uninstall_phone_app(user_id, app_id):
+    app_id = str(app_id or "").strip().lower()
+    if app_id not in PHONE_APP_CATALOG:
+        raise ValueError(f"unknown phone app: {app_id}")
+    conn = _auth_connection()
+    try:
+        with conn:
+            conn.execute(
+                "DELETE FROM user_installed_apps WHERE user_id = ? AND app_id = ?",
+                (user_id, app_id),
+            )
+    finally:
+        conn.close()
+    return {"ok": True, "appId": app_id, "installed": list_installed_apps(user_id)}
+
+
+def _reddit_row(user_id):
+    conn = _auth_connection()
+    try:
+        row = conn.execute(
+            "SELECT * FROM agent_reddit_configs WHERE user_id = ?", (user_id,)
+        ).fetchone()
+    finally:
+        conn.close()
+    return row
+
+
+def reddit_service_config(user_id):
+    row = _reddit_row(user_id)
+    if row is None:
+        return {
+            "clientId": "", "clientSecret": "", "username": "",
+            "password": "", "refreshToken": "",
+        }
+    return {
+        "clientId": row["client_id"] or "",
+        "clientSecret": row["client_secret"] or "",
+        "username": row["username"] or "",
+        "password": row["password"] or "",
+        "refreshToken": row["refresh_token"] or "",
+    }
+
+
+def public_reddit_config(user_id):
+    row = _reddit_row(user_id)
+    if row is None:
+        return {
+            "configured": False,
+            "userConnected": False,
+            "username": "",
+            "clientId": "",
+            "hasSecret": False,
+            "hasPassword": False,
+            "hasRefreshToken": False,
+            "lastError": "",
+            "lastCheckedAt": None,
+            "authMode": "none",
+        }
+    config = reddit_service_config(user_id)
+    configured = reddit_service.has_client(config)
+    user_connected = configured and reddit_service.has_user_auth(config)
+    auth_mode = "refresh_token" if config["refreshToken"] else "password" if (config["username"] and config["password"]) else "app_only" if configured else "none"
+    return {
+        "configured": configured,
+        "userConnected": user_connected,
+        "username": row["username"] or "",
+        "clientId": row["client_id"] or "",
+        "hasSecret": bool(row["client_secret"]),
+        "hasPassword": bool(row["password"]),
+        "hasRefreshToken": bool(row["refresh_token"]),
+        "lastError": row["last_error"] or "",
+        "lastCheckedAt": row["last_checked_at"],
+        "authMode": auth_mode,
+    }
+
+
+def save_reddit_config(user_id, body):
+    existing = reddit_service_config(user_id)
+    client_id = str(body.get("clientId") or body.get("client_id") or "").strip()[:120]
+    client_secret = str(body.get("clientSecret") or body.get("client_secret") or "").strip()[:240]
+    username = str(body.get("username") or "").strip().lstrip("u/")[:80]
+    password = str(body.get("password") or "")[:240]
+    refresh_token = str(body.get("refreshToken") or body.get("refresh_token") or "").strip()[:600]
+    if not client_id:
+        raise ValueError("clientId is required")
+    if not client_secret:
+        client_secret = existing["clientSecret"]
+    if not client_secret:
+        raise ValueError("clientSecret is required")
+    if not password:
+        password = existing["password"]
+    if not refresh_token:
+        refresh_token = existing["refreshToken"]
+    if not username:
+        username = existing["username"]
+    now = _utc_now()
+    conn = _auth_connection()
+    try:
+        with conn:
+            conn.execute(
+                """INSERT INTO agent_reddit_configs
+                   (user_id, client_id, client_secret, username, password, refresh_token, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(user_id) DO UPDATE SET
+                       client_id = excluded.client_id,
+                       client_secret = excluded.client_secret,
+                       username = excluded.username,
+                       password = excluded.password,
+                       refresh_token = excluded.refresh_token,
+                       updated_at = excluded.updated_at""",
+                (user_id, client_id, client_secret, username, password, refresh_token, now),
+            )
+    finally:
+        conn.close()
+    config = reddit_service_config(user_id)
+    reddit_service.clear_token_cache()
+    error = ""
+    if reddit_service.has_client(config):
+        try:
+            if reddit_service.has_user_auth(config):
+                reddit_service.test_connection(config, user_token=True)
+            else:
+                reddit_service.browse(config, "popular", limit=1)
+        except reddit_service.RedditError as exc:
+            error = str(exc)
+    conn = _auth_connection()
+    try:
+        with conn:
+            conn.execute(
+                "UPDATE agent_reddit_configs SET last_error = ?, last_checked_at = ? WHERE user_id = ?",
+                (error, now, user_id),
+            )
+    finally:
+        conn.close()
+    return {"ok": not error, "error": error, "config": public_reddit_config(user_id)}
+
+
+def clear_reddit_config(user_id):
+    conn = _auth_connection()
+    try:
+        with conn:
+            conn.execute("DELETE FROM agent_reddit_configs WHERE user_id = ?", (user_id,))
+    finally:
+        conn.close()
+    reddit_service.clear_token_cache()
+    return {"ok": True, "config": public_reddit_config(user_id)}
+
+
+def _reddit_config_or_error(user_id, user_token=False):
+    config = reddit_service_config(user_id)
+    if not reddit_service.has_client(config):
+        raise ValueError("Connect Reddit in the Reddit app's settings first.")
+    if user_token and not reddit_service.has_user_auth(config):
+        raise ValueError("Add a Reddit username/password or refresh token in Reddit settings.")
+    return config
+
+
+def _chess_row_game(row):
+    try:
+        history = json.loads(row["pgn_moves_json"] or "[]")
+    except json.JSONDecodeError:
+        history = []
+    if not isinstance(history, list):
+        history = []
+    try:
+        return chess_service.ChessGame.from_history(history), history
+    except (chess_service.ChessError, ValueError):
+        return chess_service.ChessGame.from_fen(row["fen"]), history
+
+
+def _chess_row_view(row):
+    game, _history = _chess_row_game(row)
+    return chess_service.game_view(
+        game, row["id"], row["user_color"],
+        created_at=row["created_at"], updated_at=row["updated_at"],
+        stored_status=row["status"], stored_winner=row["winner"],
+    )
+
+
+def chess_stats(user_id):
+    conn = _auth_connection()
+    try:
+        rows = conn.execute(
+            """SELECT status, winner, COUNT(*) AS total FROM agent_chess_games
+               WHERE user_id = ? AND status != 'ACTIVE'
+               GROUP BY status, winner""",
+            (user_id,),
+        ).fetchall()
+    finally:
+        conn.close()
+    wins = losses = draws = 0
+    for row in rows:
+        total = int(row["total"] or 0)
+        if row["winner"] == "USER":
+            wins += total
+        elif row["winner"] == "AGENT":
+            losses += total
+        else:
+            draws += total
+    return {"wins": wins, "losses": losses, "draws": draws, "total": wins + losses + draws}
+
+
+def get_chess_game(user_id, game_id=None, include_completed=False):
+    conn = _auth_connection()
+    try:
+        if game_id:
+            row = conn.execute(
+                "SELECT * FROM agent_chess_games WHERE user_id = ? AND id = ?",
+                (user_id, game_id),
+            ).fetchone()
+        else:
+            sql = "SELECT * FROM agent_chess_games WHERE user_id = ?"
+            if not include_completed:
+                sql += " AND status = 'ACTIVE'"
+            sql += " ORDER BY updated_at DESC LIMIT 1"
+            row = conn.execute(sql, (user_id,)).fetchone()
+    finally:
+        conn.close()
+    if row is None:
+        return None
+    return _chess_row_view(row)
+
+
+def create_chess_game(user_id, color):
+    color = str(color or "WHITE").strip().upper()
+    if color == "RANDOM":
+        color = secrets.choice(["WHITE", "BLACK"])
+    if color not in ("WHITE", "BLACK"):
+        raise ValueError("color must be WHITE, BLACK, or RANDOM")
+    game = chess_service.ChessGame.standard()
+    now = _utc_now()
+    game_id = str(uuid.uuid4())
+    turn = "USER" if color == "WHITE" else "AGENT"
+    conn = _auth_connection()
+    try:
+        with conn:
+            conn.execute(
+                """INSERT INTO agent_chess_games
+                   (id, user_id, fen, pgn_moves_json, user_color, turn, status, winner, created_at, updated_at)
+                   VALUES (?, ?, ?, '[]', ?, ?, 'ACTIVE', NULL, ?, ?)""",
+                (game_id, user_id, game.to_fen(), color, turn, now, now),
+            )
+    finally:
+        conn.close()
+    return {"game": get_chess_game(user_id, game_id), "stats": chess_stats(user_id)}
+
+
+def apply_chess_move(user_id, game_id, move, actor="USER"):
+    actor = "AGENT" if str(actor).upper() == "AGENT" else "USER"
+    conn = _auth_connection()
+    try:
+        row = conn.execute(
+            "SELECT * FROM agent_chess_games WHERE user_id = ? AND id = ?",
+            (user_id, game_id),
+        ).fetchone()
+        if row is None:
+            raise ValueError("chess game not found")
+        if row["status"] != "ACTIVE":
+            raise ValueError("this chess game is already over")
+        if row["turn"] != actor:
+            who = "ALander" if row["turn"] == "AGENT" else "the human"
+            raise ValueError(f"it is {who}'s turn")
+        game, history = _chess_row_game(row)
+        try:
+            played = game.push(move)
+        except chess_service.ChessError as error:
+            raise ValueError(str(error))
+        status, winner_color = game.result()
+        winner = None
+        if winner_color:
+            winner = "USER" if (winner_color == "w") == (row["user_color"] == "WHITE") else "AGENT"
+        next_turn = "USER" if (game.turn == "w") == (row["user_color"] == "WHITE") else "AGENT"
+        history.append({
+            "uci": played["uci"], "san": played["san"], "by": played["by"],
+            "captured": played.get("captured"),
+        })
+        now = _utc_now()
+        with conn:
+            conn.execute(
+                """UPDATE agent_chess_games
+                   SET fen = ?, pgn_moves_json = ?, turn = ?, status = ?, winner = ?, updated_at = ?
+                   WHERE user_id = ? AND id = ?""",
+                (game.to_fen(), json.dumps(history[-400:]), next_turn, status, winner, now, user_id, game_id),
+            )
+    finally:
+        conn.close()
+    return {
+        "ok": True,
+        "move": played,
+        "game": get_chess_game(user_id, game_id),
+        "stats": chess_stats(user_id),
+    }
+
+
+def resign_chess_game(user_id, game_id, actor="USER"):
+    actor = "AGENT" if str(actor).upper() == "AGENT" else "USER"
+    conn = _auth_connection()
+    try:
+        row = conn.execute(
+            "SELECT * FROM agent_chess_games WHERE user_id = ? AND id = ?",
+            (user_id, game_id),
+        ).fetchone()
+        if row is None:
+            raise ValueError("chess game not found")
+        if row["status"] != "ACTIVE":
+            raise ValueError("this chess game is already over")
+        winner = "AGENT" if actor == "USER" else "USER"
+        now = _utc_now()
+        with conn:
+            conn.execute(
+                "UPDATE agent_chess_games SET status = 'RESIGNED', winner = ?, updated_at = ? WHERE user_id = ? AND id = ?",
+                (winner, now, user_id, game_id),
+            )
+    finally:
+        conn.close()
+    return {"ok": True, "game": get_chess_game(user_id, game_id), "stats": chess_stats(user_id)}
+
+
+def auto_chess_move(user_id, game_id):
+    """Plays a legal fallback move when no model provider is connected.
+
+    The agent is always preferred. This keeps a match playable on a fresh,
+    zero-state install where the model has not been configured yet.
+    """
+    conn = _auth_connection()
+    try:
+        row = conn.execute(
+            "SELECT * FROM agent_chess_games WHERE user_id = ? AND id = ?",
+            (user_id, game_id),
+        ).fetchone()
+    finally:
+        conn.close()
+    if row is None:
+        raise ValueError("chess game not found")
+    game, _history = _chess_row_game(row)
+    legal = game.legal_moves()
+    if not legal:
+        raise ValueError("no legal moves available")
+    winning = [move for move in legal if move["san"].endswith("#")]
+    captures = [move for move in legal if move["capture"]]
+    central = [move for move in legal
+               if move["to"] in ("d4", "e4", "d5", "e5", "c4", "c5", "f4", "f5")]
+    pool = winning or captures or central or legal
+    return apply_chess_move(user_id, game_id, pool[0]["uci"], "AGENT")
 
 
 def account_snapshot(user_id):
@@ -3423,6 +3864,173 @@ class Handler(BaseHTTPRequestHandler):
             with lock:
                 result = reset_user_account(user_id)
             return self._json(200, result)
+        elif path == "/api/apps" or path.startswith("/api/apps/"):
+            installed = list_installed_apps(user_id)
+            installed_ids = [entry["app_id"] for entry in installed]
+            if path == "/api/apps" and method == "GET":
+                return self._json(200, {
+                    "ok": True,
+                    "installed": installed_ids,
+                    "apps": [dict(app, installed=app["id"] in installed_ids)
+                             for app in PHONE_APP_CATALOG.values()],
+                })
+            if path == "/api/apps/install" and method == "POST":
+                body = self._body_json()
+                result = install_phone_app(user_id, body.get("appId") or body.get("app_id"))
+                result["installed"] = [entry["app_id"] for entry in result["installed"]]
+                return self._json(200, result)
+            if path == "/api/apps/uninstall" and method == "POST":
+                body = self._body_json()
+                result = uninstall_phone_app(user_id, body.get("appId") or body.get("app_id"))
+                result["installed"] = [entry["app_id"] for entry in result["installed"]]
+                return self._json(200, result)
+            return self._err(405, "method not allowed")
+        elif path == "/api/reddit" or path.startswith("/api/reddit/"):
+            suffix = path[len("/api/reddit"):].strip("/")
+            if suffix == "config":
+                if method == "GET":
+                    return self._json(200, {"ok": True, "config": public_reddit_config(user_id)})
+                if method == "POST":
+                    body = self._body_json()
+                    with lock:
+                        result = save_reddit_config(user_id, body)
+                    return self._json(200, result)
+                if method == "DELETE":
+                    with lock:
+                        result = clear_reddit_config(user_id)
+                    return self._json(200, result)
+                return self._err(405, "method not allowed")
+            if suffix == "feed" and method == "GET":
+                config = reddit_service_config(user_id)
+                result = reddit_service.browse(
+                    config, q("subreddit") or "popular", q("sort") or "hot",
+                    q("query"), int(q("limit") or 25), q("after"),
+                )
+                return self._json(200, {"ok": True, **result, "config": public_reddit_config(user_id)})
+            if suffix == "post" and method == "GET":
+                config = reddit_service_config(user_id)
+                result = reddit_service.read_post(
+                    config, q("id"), q("subreddit"), int(q("limit") or 40),
+                )
+                return self._json(200, {"ok": True, **result})
+            if suffix == "inbox" and method == "GET":
+                config = _reddit_config_or_error(user_id, user_token=True)
+                result = reddit_service.inbox(
+                    config, int(q("limit") or 25), as_bool(q("unread"), False),
+                )
+                return self._json(200, {"ok": True, **result})
+            if suffix == "submit" and method == "POST":
+                config = _reddit_config_or_error(user_id, user_token=True)
+                body = self._body_json()
+                result = reddit_service.submit_post(
+                    config, body.get("subreddit"), body.get("title"),
+                    body.get("kind") or "self", body.get("text") or "",
+                    body.get("url") or "", as_bool(body.get("nsfw"), False),
+                )
+                return self._json(200, {"ok": True, **result})
+            if suffix == "comment" and method == "POST":
+                config = _reddit_config_or_error(user_id, user_token=True)
+                body = self._body_json()
+                result = reddit_service.submit_comment(
+                    config, body.get("parentId") or body.get("parent_id"),
+                    body.get("text") or "",
+                )
+                return self._json(200, {"ok": True, **result})
+            if suffix == "edit" and method == "POST":
+                config = _reddit_config_or_error(user_id, user_token=True)
+                body = self._body_json()
+                result = reddit_service.edit_thing(
+                    config, body.get("thingId") or body.get("thing_id"),
+                    body.get("text") or "",
+                )
+                return self._json(200, {"ok": True, **result})
+            if suffix == "message" and method == "POST":
+                config = _reddit_config_or_error(user_id, user_token=True)
+                body = self._body_json()
+                result = reddit_service.send_message(
+                    config, body.get("to"), body.get("subject") or "",
+                    body.get("text") or "",
+                )
+                return self._json(200, result)
+            if suffix == "mark-read" and method == "POST":
+                config = _reddit_config_or_error(user_id, user_token=True)
+                body = self._body_json()
+                result = reddit_service.mark_read(
+                    config, body.get("id") or body.get("messageId") or body.get("message_id"),
+                )
+                return self._json(200, result)
+            if suffix == "image" and method in ("GET", "HEAD"):
+                try:
+                    raw, mime = proxy_public_image(q("url"))
+                except ValueError as error:
+                    return self._json(400, {"error": str(error)})
+                return self._send(200, raw, mime, cache="public, max-age=86400")
+            return self._err(404, "not found")
+        elif path == "/api/games/chess" or path.startswith("/api/games/chess/"):
+            base = "/api/games/chess"
+            suffix = path[len(base):].strip("/")
+            if path == base and method == "POST":
+                body = self._body_json()
+                with lock:
+                    result = create_chess_game(user_id, body.get("color") or body.get("side"))
+                return self._json(200, result)
+            if path == base and method == "GET":
+                return self._json(200, {
+                    "game": get_chess_game(user_id),
+                    "stats": chess_stats(user_id),
+                })
+            if suffix == "current" and method == "GET":
+                return self._json(200, {
+                    "game": get_chess_game(user_id),
+                    "lastGame": get_chess_game(user_id, include_completed=True),
+                    "stats": chess_stats(user_id),
+                })
+            if suffix == "stats" and method == "GET":
+                return self._json(200, {"stats": chess_stats(user_id)})
+            if suffix == "history" and method == "GET":
+                conn = _auth_connection()
+                try:
+                    rows = conn.execute(
+                        "SELECT * FROM agent_chess_games WHERE user_id = ? ORDER BY created_at DESC LIMIT 40",
+                        (user_id,),
+                    ).fetchall()
+                finally:
+                    conn.close()
+                return self._json(200, {
+                    "games": [_chess_row_view(row) for row in rows],
+                    "stats": chess_stats(user_id),
+                })
+            parts = suffix.split("/") if suffix else []
+            game_id = parts[0] if parts else ""
+            action = parts[1] if len(parts) > 1 else ""
+            if not game_id:
+                raise ValueError("game id is required")
+            if not action and method == "GET":
+                game = get_chess_game(user_id, game_id)
+                if not game:
+                    return self._err(404, "chess game not found")
+                return self._json(200, {"game": game, "stats": chess_stats(user_id)})
+            if action in ("move", "agent-move") and method == "POST":
+                body = self._body_json()
+                actor = "AGENT" if action == "agent-move" else "USER"
+                move_text = body.get("move") or "".join([
+                    str(body.get("from") or ""), str(body.get("to") or ""),
+                    str(body.get("promotion") or ""),
+                ])
+                with lock:
+                    result = apply_chess_move(user_id, game_id, move_text, actor)
+                return self._json(200, result)
+            if action == "auto-move" and method == "POST":
+                with lock:
+                    result = auto_chess_move(user_id, game_id)
+                return self._json(200, result)
+            if action == "resign" and method == "POST":
+                body = self._body_json() if int(self.headers.get("Content-Length") or 0) > 0 else {}
+                actor = "AGENT" if str(body.get("actor", "")).upper() == "AGENT" else "USER"
+                with lock:
+                    result = resign_chess_game(user_id, game_id, actor)
+                return self._json(200, result)
+            return self._err(405, "method not allowed")
         elif path == "/api/onboarding" and method == "POST":
             body = self._body_json()
             with lock:

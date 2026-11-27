@@ -16,6 +16,17 @@ function fakeHost(overrides = {}) {
     sendMessage(args) { this.calls.push(["send_message", args]); return { ok: true, message: { text: args.text } }; },
     scheduleFollowupTurn(args) { this.calls.push(["schedule_followup_turn", args]); return { ok: true, reason: args.reason, delaySeconds: args.delaySeconds ?? 5 }; },
     setPhoneWallpaper(args) { this.calls.push(["set_phone_wallpaper", args]); return { ok: true, preset: args.preset || "", photo: args.imageUrl || args.searchQuery ? { id: "photo-1", title: "A photo" } : null }; },
+    installPhoneApp(args) { this.calls.push(["astore_install_app", args]); return { ok: true, appId: args.app_id, name: "aChess", installed: ["achess"] }; },
+    chessGetBoard(args) { this.calls.push(["chess_get_board", args]); return { ok: true, gameId: args.game_id || "game-1", found: true, fen: "start", turn: "AGENT", legalMoves: [{ uci: "e7e5", san: "e5" }] }; },
+    chessMakeMove(args) { this.calls.push(["chess_make_move", args]); return { ok: true, move: { san: "e5" }, game: { id: args.game_id, status: "ACTIVE" } }; },
+    redditBrowse(args) { this.calls.push(["reddit_browse", args]); return { ok: true, posts: [{ id: "p1", title: "Hello" }], after: "next", subreddit: args.subreddit || "popular" }; },
+    redditReadPost(args) { this.calls.push(["reddit_read_post", args]); return { ok: true, post: { id: args.post_id, title: "Hello" }, comments: [{ id: "c1" }] }; },
+    redditSubmitPost(args) { this.calls.push(["reddit_submit_post", args]); return { ok: true, id: "new1", url: "https://reddit.com/x" }; },
+    redditReply(args) { this.calls.push(["reddit_reply", args]); return { ok: true, id: "c2", parentId: args.parent_id }; },
+    redditEdit(args) { this.calls.push(["reddit_edit", args]); return { ok: true, id: args.thing_id, edited: true }; },
+    redditChats(args) { this.calls.push(["reddit_chats", args]); return { ok: true, messages: [{ id: "m1" }] }; },
+    redditSendMessage(args) { this.calls.push(["reddit_send_message", args]); return { ok: true, to: args.to }; },
+    redditMarkRead(args) { this.calls.push(["reddit_mark_read", args]); return { ok: true, id: args.message_id }; },
     timeNow() { return { ok: true, iso: "2026-11-26T12:00:00.000Z" }; },
     listCalendarEvents(args) { this.calls.push(["list_calendar_events", args]); return { ok: true, events: [], count: 0 }; },
     addCalendarEvent(args) { this.calls.push(["add_calendar_event", args]); return { ok: true, event: { id: "cal-1", title: args.title } }; },
@@ -83,6 +94,77 @@ test("aKea tools dispatch to the host", async () => {
   assert.equal(decorate.ok, true);
   assert.equal(decorate.result.action, "place");
   const asleep = await mcp.invoke(host, "buy_akea_item", { item: "rug-ember-weave" }, { state: "ASLEEP" });
+  assert.equal(asleep.ok, false);
+  assert.match(asleep.error, /not available while ASLEEP/);
+});
+
+test("aStore install and chess tools are awake-only and dispatch to the host", async () => {
+  const host = fakeHost();
+  for (const name of ["astore_install_app", "chess_get_board", "chess_make_move"]) {
+    assert.ok(mcp.toolsForState("AWAKE").some((tool) => tool.name === name), name);
+    const asleep = await mcp.invoke(host, name, name === "chess_make_move" ? { move: "e7e5" } : name === "astore_install_app" ? { app_id: "achess" } : {}, { state: "ASLEEP" });
+    assert.equal(asleep.ok, false);
+    assert.match(asleep.error, /not available while ASLEEP/);
+  }
+
+  const install = await mcp.invoke(host, "astore_install_app", { app_id: "achess" }, { state: "AWAKE" });
+  assert.equal(install.ok, true);
+  assert.equal(install.result.name, "aChess");
+  assert.deepEqual(host.calls.at(-1), ["astore_install_app", { app_id: "achess" }]);
+
+  const board = await mcp.invoke(host, "chess_get_board", { game_id: "game-1" }, { state: "AWAKE" });
+  assert.equal(board.ok, true);
+  assert.equal(board.result.legalMoves[0].uci, "e7e5");
+  assert.deepEqual(host.calls.at(-1), ["chess_get_board", { game_id: "game-1" }]);
+
+  const move = await mcp.invoke(host, "chess_make_move", { game_id: "game-1", move: "e7e5" }, { state: "AWAKE" });
+  assert.equal(move.ok, true);
+  assert.equal(move.result.move.san, "e5");
+  assert.deepEqual(host.calls.at(-1), ["chess_make_move", { game_id: "game-1", move: "e7e5" }]);
+
+  const missing = await mcp.invoke(host, "chess_make_move", {}, { state: "AWAKE" });
+  assert.equal(missing.ok, false);
+  assert.match(missing.error, /move is required|expected string|too short|missing/i);
+});
+
+test("Reddit tools are awake-only and dispatch to the host", async () => {
+  const host = fakeHost();
+  const names = ["reddit_browse", "reddit_read_post", "reddit_submit_post", "reddit_reply", "reddit_edit", "reddit_chats", "reddit_send_message", "reddit_mark_read"];
+  for (const name of names) {
+    assert.ok(mcp.toolsForState("AWAKE").some((tool) => tool.name === name), name);
+    assert.equal(mcp.toolsForState("ASLEEP").some((tool) => tool.name === name), false, name);
+  }
+
+  const browse = await mcp.invoke(host, "reddit_browse", { subreddit: "AskReddit", sort: "new", limit: 5 }, { state: "AWAKE" });
+  assert.equal(browse.ok, true);
+  assert.equal(browse.result.posts[0].title, "Hello");
+  assert.deepEqual(host.calls.at(-1), ["reddit_browse", { subreddit: "AskReddit", sort: "new", query: "", limit: 5, after: "" }]);
+
+  const read = await mcp.invoke(host, "reddit_read_post", { post_id: "abc123" }, { state: "AWAKE" });
+  assert.equal(read.ok, true);
+  assert.equal(read.result.comments[0].id, "c1");
+
+  const post = await mcp.invoke(host, "reddit_submit_post", { subreddit: "test", title: "Hello", text: "Body" }, { state: "AWAKE" });
+  assert.equal(post.ok, true);
+  assert.equal(post.result.id, "new1");
+
+  const reply = await mcp.invoke(host, "reddit_reply", { parent_id: "t3_abc", text: "Hi" }, { state: "AWAKE" });
+  assert.equal(reply.ok, true);
+  assert.equal(reply.result.parentId, "t3_abc");
+
+  const edit = await mcp.invoke(host, "reddit_edit", { thing_id: "t1_abc", text: "Fixed" }, { state: "AWAKE" });
+  assert.equal(edit.ok, true);
+
+  const chats = await mcp.invoke(host, "reddit_chats", { unread_only: true }, { state: "AWAKE" });
+  assert.equal(chats.ok, true);
+  assert.deepEqual(host.calls.at(-1), ["reddit_chats", { limit: undefined, unread_only: true }]);
+
+  const message = await mcp.invoke(host, "reddit_send_message", { to: "bob", text: "Hello" }, { state: "AWAKE" });
+  assert.equal(message.ok, true);
+  const mark = await mcp.invoke(host, "reddit_mark_read", { message_id: "t4_m1" }, { state: "AWAKE" });
+  assert.equal(mark.ok, true);
+
+  const asleep = await mcp.invoke(host, "reddit_browse", {}, { state: "ASLEEP" });
   assert.equal(asleep.ok, false);
   assert.match(asleep.error, /not available while ASLEEP/);
 });

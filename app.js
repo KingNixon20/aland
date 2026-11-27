@@ -911,6 +911,30 @@ window.ALandBilling = {
   balance: () => roundAL(state.agent.walletBalance),
 };
 
+async function redditHostRequest(path, options = {}) {
+  if (typeof fetch !== "function") return { ok: false, error: "Reddit needs the ALand server" };
+  try {
+    const response = await fetch(path, {
+      credentials: "same-origin",
+      ...options,
+      headers: { ...(options.body ? { "content-type": "application/json" } : {}), ...(options.headers || {}) },
+    });
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) return { ok: false, error: payload.error || `Request failed (${response.status})` };
+    return { ok: true, ...payload };
+  } catch (error) {
+    return { ok: false, error: error.message };
+  }
+}
+
+function logRedditAction(summary, title) {
+  state.aLog.push({ summary, icon: "message-circle", at: new Date().toISOString() });
+  if (state.aLog.length > 200) state.aLog.splice(0, state.aLog.length - 200);
+  saveState();
+  if (title) pushTrace({ kind: "activity", title, detail: summary });
+  window.ALandPhone?.refresh?.();
+}
+
 // Public bridge for the 3D renderer and the future autonomy tool loop.
 window.ALandHost = {
   getState: () => state,
@@ -1193,6 +1217,208 @@ window.ALandHost = {
     } else {
       saveState();
     }
+  },
+  installPhoneApp(appId) {
+    const id = String(appId || "").trim().toLowerCase();
+    if (!["achess", "akea", "reddit"].includes(id)) return { ok: false, error: `unknown phone app: ${id || "(missing)"}` };
+    const label = id === "achess" ? "aChess" : id === "reddit" ? "Reddit" : "aKea";
+    const installed = state.phoneWorkspace.installedApps || [];
+    if (installed.includes(id)) {
+      return { ok: true, appId: id, name: label, alreadyInstalled: true, installed: [...installed] };
+    }
+    state.phoneWorkspace.installedApps = [...new Set([...installed, id])];
+    saveState();
+    window.ALandPhone?.refreshHomeGrid?.();
+    window.ALandPhone?.refresh?.();
+    if (typeof fetch === "function") {
+      fetch("/api/apps/install", {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ appId: id }),
+      }).catch(() => {});
+    }
+    pushTrace({ kind: "phone", title: `aStore · Installed ${label}`, detail: "Added the app to ALander's phone home screen." });
+    state.aLog.push({ summary: `Installed ${label} from aStore`, icon: "smartphone", at: new Date().toISOString() });
+    if (state.aLog.length > 200) state.aLog.splice(0, state.aLog.length - 200);
+    saveState();
+    return { ok: true, appId: id, name: label, installed: state.phoneWorkspace.installedApps };
+  },
+  async uninstallPhoneApp(appId) {
+    const id = String(appId || "").trim().toLowerCase();
+    const installed = state.phoneWorkspace.installedApps || [];
+    state.phoneWorkspace.installedApps = installed.filter((app) => app !== id);
+    saveState();
+    window.ALandPhone?.refreshHomeGrid?.();
+    window.ALandPhone?.refresh?.();
+    if (typeof fetch === "function") {
+      try {
+        await fetch("/api/apps/uninstall", {
+          method: "POST", headers: { "content-type": "application/json" },
+          body: JSON.stringify({ appId: id }),
+        });
+      } catch { /* local zero-state still wins */ }
+    }
+    return { ok: true, appId: id, installed: state.phoneWorkspace.installedApps };
+  },
+  async syncPhoneApps() {
+    if (typeof fetch !== "function") return { ok: false, error: "offline" };
+    try {
+      const response = await fetch("/api/apps");
+      if (!response.ok) throw new Error(`status ${response.status}`);
+      const payload = await response.json();
+      const remote = Array.isArray(payload.installed) ? payload.installed : [];
+      const local = state.phoneWorkspace.installedApps || [];
+      const merged = [...new Set([...remote, ...local])].filter((id) => id === "achess" || id === "akea" || id === "reddit");
+      state.phoneWorkspace.installedApps = merged;
+      saveState();
+      window.ALandPhone?.refreshHomeGrid?.();
+      window.ALandPhone?.refresh?.();
+      for (const id of local.filter((app) => !remote.includes(app))) {
+        fetch("/api/apps/install", {
+          method: "POST", headers: { "content-type": "application/json" },
+          body: JSON.stringify({ appId: id }),
+        }).catch(() => {});
+      }
+      return { ok: true, installed: merged };
+    } catch (error) {
+      return { ok: false, error: error.message };
+    }
+  },
+  async chessGetBoard({ game_id } = {}) {
+    if (typeof fetch !== "function") return { ok: false, error: "chess needs the ALand server" };
+    try {
+      const url = game_id ? `/api/games/chess/${encodeURIComponent(game_id)}` : "/api/games/chess/current";
+      const response = await fetch(url);
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) return { ok: false, error: payload.error || `status ${response.status}` };
+      const game = payload.game || null;
+      return {
+        ok: true,
+        gameId: game?.id || null,
+        found: Boolean(game),
+        fen: game?.fen || null,
+        turn: game?.turn || null,
+        userColor: game?.userColor || null,
+        status: game?.status || null,
+        winner: game?.winner || null,
+        check: game?.check || false,
+        checkSquare: game?.checkSquare || null,
+        lastMove: game?.lastMove || null,
+        board: game?.visual || [],
+        squares: game?.squares || {},
+        legalMoves: game?.legalMoves || [],
+        capturedByAgent: game?.capturedByAgent || [],
+        capturedByUser: game?.capturedByUser || [],
+        history: game?.history || [],
+        stats: payload.stats || null,
+      };
+    } catch (error) {
+      return { ok: false, error: error.message };
+    }
+  },
+  async chessMakeMove({ game_id, move } = {}) {
+    if (typeof fetch !== "function") return { ok: false, error: "chess needs the ALand server" };
+    let id = String(game_id || "").trim();
+    try {
+      if (!id) {
+        const current = await fetch("/api/games/chess/current").then((res) => res.json());
+        id = current?.game?.id || "";
+      }
+      if (!id) return { ok: false, error: "no active chess game" };
+      const response = await fetch(`/api/games/chess/${encodeURIComponent(id)}/agent-move`, {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ move }),
+      });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) return { ok: false, error: payload.error || `status ${response.status}` };
+      const game = payload.game;
+      state.aLog.push({
+        summary: `aChess · Played ${payload.move?.san || move}`,
+        icon: "crown",
+        at: new Date().toISOString(),
+      });
+      if (state.aLog.length > 200) state.aLog.splice(0, state.aLog.length - 200);
+      saveState();
+      window.ALandPhone?.refresh?.();
+      if (game?.status && game.status !== "ACTIVE") {
+        const ending = game.status === "CHECKMATE"
+          ? (game.winner === "AGENT" ? "I won by checkmate" : "checkmate — the human won")
+          : game.status === "STALEMATE" ? "stalemate" : game.status === "RESIGNED" ? "resignation" : "a draw";
+        pushTrace({ kind: "activity", title: `aChess · Game over (${ending})`, detail: `Final record: ${payload.stats?.wins || 0}W - ${payload.stats?.losses || 0}L - ${payload.stats?.draws || 0}D` });
+      }
+      window.dispatchEvent(new CustomEvent("aland:chess-updated", { detail: { game, stats: payload.stats, move: payload.move } }));
+      return {
+        ok: true, gameId: id, move: payload.move, game,
+        board: game?.visual || [], legalMoves: game?.legalMoves || [],
+        status: game?.status, winner: game?.winner, turn: game?.turn,
+      };
+    } catch (error) {
+      return { ok: false, error: error.message };
+    }
+  },
+  redditBrowse({ subreddit = "popular", sort = "hot", query = "", limit = 25, after = "" } = {}) {
+    const params = new URLSearchParams({ subreddit, sort, limit: String(limit) });
+    if (query) params.set("query", query);
+    if (after) params.set("after", after);
+    return redditHostRequest(`/api/reddit/feed?${params.toString()}`);
+  },
+  redditReadPost({ post_id, subreddit = "", limit = 40 } = {}) {
+    const params = new URLSearchParams({ id: post_id, limit: String(limit) });
+    if (subreddit) params.set("subreddit", subreddit);
+    return redditHostRequest(`/api/reddit/post?${params.toString()}`);
+  },
+  async redditSubmitPost({ subreddit, title, kind = "self", text = "", url = "", nsfw = false } = {}) {
+    const result = await redditHostRequest("/api/reddit/submit", {
+      method: "POST",
+      body: JSON.stringify({ subreddit, title, kind, text, url, nsfw }),
+    });
+    if (result.ok) {
+      logRedditAction(`Posted to r/${subreddit}: ${title}`, `Reddit · Posted to r/${subreddit}`);
+      window.dispatchEvent(new CustomEvent("aland:reddit-updated", { detail: { kind: "post", result } }));
+    }
+    return result;
+  },
+  async redditReply({ parent_id, text } = {}) {
+    const result = await redditHostRequest("/api/reddit/comment", {
+      method: "POST",
+      body: JSON.stringify({ parentId: parent_id, text }),
+    });
+    if (result.ok) {
+      logRedditAction(`Replied on Reddit to ${parent_id}`, "Reddit · Replied to a thread");
+      window.dispatchEvent(new CustomEvent("aland:reddit-updated", { detail: { kind: "comment", result } }));
+    }
+    return result;
+  },
+  async redditEdit({ thing_id, text } = {}) {
+    const result = await redditHostRequest("/api/reddit/edit", {
+      method: "POST",
+      body: JSON.stringify({ thingId: thing_id, text }),
+    });
+    if (result.ok) {
+      logRedditAction(`Edited a Reddit ${String(thing_id).startsWith("t3_") ? "post" : "comment"}`, "Reddit · Edited a post");
+      window.dispatchEvent(new CustomEvent("aland:reddit-updated", { detail: { kind: "edit", result } }));
+    }
+    return result;
+  },
+  redditChats({ limit = 25, unread_only = false } = {}) {
+    const params = new URLSearchParams({ limit: String(limit), unread: unread_only ? "1" : "0" });
+    return redditHostRequest(`/api/reddit/inbox?${params.toString()}`);
+  },
+  async redditSendMessage({ to, subject = "", text } = {}) {
+    const result = await redditHostRequest("/api/reddit/message", {
+      method: "POST",
+      body: JSON.stringify({ to, subject, text }),
+    });
+    if (result.ok) {
+      logRedditAction(`Sent a Reddit message to u/${to}`, "Reddit · Sent a private message");
+      window.dispatchEvent(new CustomEvent("aland:reddit-updated", { detail: { kind: "message", result } }));
+    }
+    return result;
+  },
+  async redditMarkRead({ message_id } = {}) {
+    return redditHostRequest("/api/reddit/mark-read", {
+      method: "POST",
+      body: JSON.stringify({ messageId: message_id }),
+    });
   },
   normalizeChatMessage,
   chatMessageId,

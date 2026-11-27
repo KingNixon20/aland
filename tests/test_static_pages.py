@@ -146,6 +146,10 @@ class StaticPageTests(unittest.TestCase):
         self.assertIn("artworkPhotoUrl", room3d)
         self.assertIn("TextureLoader", room3d)
         self.assertIn("akeaPhotoSrc", phone)
+        for marker in ("itemThumbnail", "mountItemPreview", "unmountItemPreview", "previewState"):
+            self.assertIn(marker, room3d)
+        for marker in ("data-akea-preview3d", "akea-product-preview", "aland:akea-preview"):
+            self.assertIn(marker, phone)
         for marker in ("/api/akea/photo", "proxy_public_image"):
             self.assertIn(marker, server_py)
 

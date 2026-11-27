@@ -235,6 +235,50 @@ test("installing aKea from Apps moves Owned from 0 to 1", () => {
   assert.match(markup, /UP TO DATE/);
 });
 
+test("aChess is listed uninstalled in aStore and installs onto the home grid", () => {
+  const { phone, root, state, listeners } = buildPhone();
+  assert.deepEqual([...state.phoneWorkspace.installedApps], []);
+  phone.open();
+  phone.openApp("astore");
+  let markup = root.querySelector("#phone-app-shell").innerHTML;
+  assert.match(markup, /data-astore-install="achess"/);
+  assert.match(markup, /aChess/);
+  assert.match(markup, /Games/);
+
+  listeners.root.click(click(targetFor("[data-astore-install]", { astoreInstall: "achess" })));
+  assert.deepEqual([...state.phoneWorkspace.installedApps], ["achess"]);
+  assert.match(root.querySelector("#phone-app-shell").innerHTML, /data-phone-app="achess"[^>]*>[\s\S]*OPEN/);
+  assert.match(root.querySelector(".phone-app-grid").innerHTML, /data-phone-app="achess"/);
+  assert.match(root.querySelector(".phone-app-grid").innerHTML, /aChess/);
+});
+
+test("Reddit is listed uninstalled in aStore and installs onto the home grid", () => {
+  const { phone, root, state, listeners } = buildPhone();
+  assert.deepEqual([...state.phoneWorkspace.installedApps], []);
+  phone.open();
+  phone.openApp("astore");
+  let markup = root.querySelector("#phone-app-shell").innerHTML;
+  assert.match(markup, /data-astore-install="reddit"/);
+  assert.match(markup, /Reddit/);
+
+  listeners.root.click(click(targetFor("[data-astore-install]", { astoreInstall: "reddit" })));
+  assert.deepEqual([...state.phoneWorkspace.installedApps], ["reddit"]);
+  assert.match(root.querySelector(".phone-app-grid").innerHTML, /data-phone-app="reddit"/);
+  assert.match(root.querySelector(".phone-app-grid").innerHTML, /Reddit/);
+});
+
+test("search finds aChess by name and Games category", () => {
+  const { phone, root, listeners } = buildPhone();
+  phone.open();
+  phone.openApp("astore");
+  const searchTarget = targetFor("[data-astore-search]", {});
+  searchTarget.value = "chess";
+  listeners.root.input({ target: searchTarget });
+  const markup = root.querySelector("#phone-app-shell").innerHTML;
+  assert.match(markup, /Search results/);
+  assert.match(markup, /aChess/);
+});
+
 test("search filters app names and app rows open the detail sheet", () => {
   const { phone, root, listeners } = buildPhone();
   phone.open();
