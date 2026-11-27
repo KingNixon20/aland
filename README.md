@@ -63,6 +63,46 @@ The desire prompt only advertises tools available in the current lifecycle state
 (`AWAKE`), using their exact MCP names such as `open_phone_app`,
 `buy_akea_item`, and `decorate_room`.
 
+## Resident peer agent
+
+A second AI lives in each user's world. It is a separate being from the ALander:
+the human never chats with it, and it cannot use MCP tools, the room, phone
+apps, email, code, or the human's conversation. On its own much slower
+heartbeat (default **4 hours**, vs. the ALander's 45-second awake tick) it may
+search the web and decide to reach out to the ALander through the phone's
+Messages app. The ALander's side is generated server-side from the saved agent
+state, so the conversation continues even when the browser is closed. The
+exchange is stored as a read-only thread named after the peer (labelled
+“Resident AI · own heartbeat”).
+
+On its first real beat the peer asks the configured model for a name, saves it,
+and keeps it for the life of the account. Its profile also carries private
+memories and the full conversation, capped at 200 entries each. If no provider
+is configured, the beat is skipped and retried later; a provider failure never
+replaces an already chosen name.
+
+### Files (per user)
+
+| File | Purpose |
+| --- | --- |
+| `peer_agent.json` | Chosen name, first/last beat timestamps, slow interval, private memories, and the two-agent conversation. Authoritative source for the Messages thread. |
+
+### Behaviour
+
+- The peer thread is merged into `GET /api/state` and returned by
+  `GET /api/peer-agent`; the browser polls the latter every 60 seconds so new
+  messages appear without a reload.
+- `POST /api/peer-agent` accepts only `enabled`, `intervalSec`, `maxTokens`,
+  and `model`. The interval is clamped to 5 minutes – 7 days.
+- There is no UI to talk to the peer. Opening the thread shows the ALander's
+  and the peer's messages; the phone has no composer for it.
+- Web search is its only tool, implemented through the existing keyless
+  `web_tools_service.free_web_search`.
+- Peer beats call the configured provider directly from the server, so they use
+  the provider's quota/credits. They do not pass through the browser's AL wallet
+  accounting.
+- Account reset removes `peer_agent.json` with the rest of the user's files.
+
 ## Coding sandbox (Claude Code installer)
 
 `install.sh` installs Claude Code and confines its file edits to one directory,

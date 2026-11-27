@@ -1,0 +1,750 @@
+"""ALand resident peer agent.
+
+A second, independent AI that lives in the same per-user world as the ALander.
+It is deliberately *not* the human's companion:
+
+* It has its own much slower heartbeat (hours, not seconds).
+* It keeps a private, persistent name, memory list, and conversation log in
+  ``data/users/<user id>/peer_agent.json``.
+* It may use exactly one tool: web search. It has no MCP tools and cannot act
+  on the room, phone apps, email, code, or the human's chat.
+* The human never talks to it directly. On its own cadence it decides whether
+  to reach out to the ALander through the phone Messages app, and the ALander
+  answers there. The whole exchange is stored in a phone thread named after the
+  peer.
+
+This module is dependency-free (standard library only) so it can be tested in
+isolation. Provider calls and web search are injected by ``server.py``.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import random
+import re
+import uuid
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+PEER_FILE = "peer_agent.json"
+THREAD_ID = "peer-agent"
+THREAD_CONTACT_ID = "peer-agent"
+THREAD_CONTACT_ROLE = "NPC"
+
+DEFAULT_INTERVAL_SEC = 4 * 60 * 60
+MIN_INTERVAL_SEC = 5 * 60
+MAX_INTERVAL_SEC = 7 * 24 * 60 * 60
+RETRY_INTERVAL_SEC = 15 * 60
+MAX_TOKENS = 700
+MIN_TOKENS = 120
+MAX_TOKENS_LIMIT = 1200
+MAX_MESSAGE_CHARS = 1200
+MAX_MEMORY_CHARS = 400
+MEMORY_LIMIT = 200
+MESSAGE_LIMIT = 200
+MAX_NAME_CHARS = 24
+
+NAME_FALLBACKS = (
+    "Wren", "Mica", "Juniper", "Sable", "Orin", "Lumen",
+    "Moss", "Corin", "Vale", "Tamsin", "Ember", "Rook",
+)
+
+DEFAULT_CONFIG = {
+    "enabled": True,
+    "intervalSec": DEFAULT_INTERVAL_SEC,
+    "maxTokens": MAX_TOKENS,
+    "model": "",
+}
+
+
+def utc_now():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+
+
+def _iso(dt):
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+
+
+def parse_time(value):
+    """Parses an ISO timestamp into an aware datetime, or returns None."""
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _clean_text(value, limit):
+    text = str(value if value is not None else "").replace("\r", " ").replace("\n", " ")
+    text = re.sub(r"\s+", " ", text).strip()
+    return text[:limit]
+
+
+def _new_id(prefix="peer"):
+    return "%s-%s" % (prefix, uuid.uuid4().hex[:12])
+
+
+def normalize_config(raw):
+    """Clamps an untrusted config block to the supported knobs."""
+    source = raw if isinstance(raw, dict) else {}
+
+    def as_bool(value, fallback):
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, str):
+            return value.strip().lower() not in ("", "0", "false", "no", "off")
+        if isinstance(value, (int, float)):
+            return bool(value)
+        return fallback
+
+    def as_int(value, fallback, minimum, maximum):
+        try:
+            number = int(value)
+        except (TypeError, ValueError):
+            return fallback
+        return max(minimum, min(maximum, number))
+
+    return {
+        "enabled": as_bool(source.get("enabled"), DEFAULT_CONFIG["enabled"]),
+        "intervalSec": as_int(
+            source.get("intervalSec", source.get("interval_sec")),
+            DEFAULT_CONFIG["intervalSec"], MIN_INTERVAL_SEC, MAX_INTERVAL_SEC,
+        ),
+        "maxTokens": as_int(
+            source.get("maxTokens", source.get("max_tokens")),
+            DEFAULT_CONFIG["maxTokens"], MIN_TOKENS, MAX_TOKENS_LIMIT,
+        ),
+        "model": str(source.get("model") or "").strip()[:200],
+    }
+
+
+def new_profile(now=None):
+    at = str(now or utc_now())
+    return {
+        "version": 1,
+        "createdAt": at,
+        "name": "",
+        "nameChosenAt": None,
+        "nameSource": "",
+        "lastBeatAt": None,
+        "nextBeatAt": at,
+        "beatCount": 0,
+        "lastError": "",
+        "config": dict(DEFAULT_CONFIG),
+        "memories": [],
+        "messages": [],
+    }
+
+
+def normalize_profile(raw, now=None):
+    """Repairs a stored profile so older or partial files still work."""
+    profile = new_profile(now)
+    if not isinstance(raw, dict):
+        return profile
+    profile["createdAt"] = str(raw.get("createdAt") or profile["createdAt"])
+    name = sanitize_name(raw.get("name"))
+    if name:
+        profile["name"] = name
+    profile["nameChosenAt"] = raw.get("nameChosenAt") if parse_time(raw.get("nameChosenAt")) else None
+    profile["nameSource"] = _clean_text(raw.get("nameSource"), 40)
+    profile["lastBeatAt"] = raw.get("lastBeatAt") if parse_time(raw.get("lastBeatAt")) else None
+    profile["nextBeatAt"] = raw.get("nextBeatAt") if parse_time(raw.get("nextBeatAt")) else profile["nextBeatAt"]
+    try:
+        profile["beatCount"] = max(0, int(raw.get("beatCount") or 0))
+    except (TypeError, ValueError):
+        profile["beatCount"] = 0
+    profile["lastError"] = _clean_text(raw.get("lastError"), 300)
+    profile["config"] = normalize_config(raw.get("config"))
+    memories = []
+    for entry in raw.get("memories") if isinstance(raw.get("memories"), list) else []:
+        if not isinstance(entry, dict):
+            continue
+        text = _clean_text(entry.get("text"), MAX_MEMORY_CHARS)
+        if not text:
+            continue
+        at = entry.get("at") if parse_time(entry.get("at")) else str(entry.get("at") or profile["createdAt"])
+        memories.append({
+            "id": str(entry.get("id") or _new_id("memory"))[:80],
+            "at": at,
+            "text": text,
+            "kind": _clean_text(entry.get("kind"), 24) or "thought",
+        })
+    profile["memories"] = memories[-MEMORY_LIMIT:]
+    messages = []
+    for entry in raw.get("messages") if isinstance(raw.get("messages"), list) else []:
+        if not isinstance(entry, dict):
+            continue
+        text = _clean_text(entry.get("text"), MAX_MESSAGE_CHARS)
+        role = "bot" if entry.get("role") == "bot" else "peer"
+        if not text:
+            continue
+        at = entry.get("at") if parse_time(entry.get("at")) else str(entry.get("at") or profile["createdAt"])
+        messages.append({
+            "id": str(entry.get("id") or _new_id("msg"))[:80],
+            "role": role,
+            "text": text,
+            "at": at,
+        })
+    profile["messages"] = messages[-MESSAGE_LIMIT:]
+    return profile
+
+
+def load_profile(directory):
+    path = Path(directory) / PEER_FILE
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return new_profile()
+    return normalize_profile(raw)
+
+
+def save_profile(directory, profile):
+    """Atomically writes the peer profile, creating the user directory."""
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / PEER_FILE
+    tmp = path.with_suffix(".json.tmp")
+    text = json.dumps(normalize_profile(profile), separators=(",", ":"), ensure_ascii=False)
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+    return path
+
+
+# ---- Naming --------------------------------------------------------------
+
+_NAME_PREFIX = re.compile(r"^(?:my name is|i(?:'| a)?m|i am|call me|name\s*[:=])\s+", re.IGNORECASE)
+
+
+def sanitize_name(raw):
+    """Extracts a safe, human-looking name from a model reply.
+
+    Accepts plain names as well as short sentences such as
+    ``My name is Juniper.`` or JSON wrappers. Returns "" when nothing usable
+    is left so the caller can fall back.
+    """
+    text = str(raw if raw is not None else "").strip()
+    if not text:
+        return ""
+    match = re.search(r'"name"\s*:\s*"([^"]{1,80})"', text, re.IGNORECASE)
+    if match:
+        text = match.group(1)
+    text = text.splitlines()[0].strip().strip("\"'`*").strip()
+    text = _NAME_PREFIX.sub("", text).strip()
+    text = text.rstrip(".,;:!?\"'`*").strip()
+    text = re.sub(r"[^A-Za-z][^A-Za-z '-]*$", "", text)
+    text = re.sub(r"\s+", " ", text).strip(" -'")
+    if len(text) > MAX_NAME_CHARS:
+        text = text[:MAX_NAME_CHARS].rsplit(" ", 1)[0].strip(" -'")
+    if not text or not re.search(r"[A-Za-z]", text):
+        return ""
+    if len(text.split()) > 3:
+        text = " ".join(text.split()[:2])
+    return text.title() if text.islower() or text.isupper() else text
+
+
+def fallback_name(directory):
+    seed = hashlib.sha256(str(directory).encode("utf-8")).hexdigest()
+    return NAME_FALLBACKS[int(seed[:8], 16) % len(NAME_FALLBACKS)]
+
+
+# ---- Memories ------------------------------------------------------------
+
+def remember(profile, text, kind="thought", at=None):
+    text = _clean_text(text, MAX_MEMORY_CHARS)
+    if not text:
+        return False
+    key = text.lower()
+    for entry in profile.get("memories", [])[-60:]:
+        if entry.get("text", "").lower() == key:
+            return False
+    profile.setdefault("memories", []).append({
+        "id": _new_id("memory"),
+        "at": str(at or utc_now()),
+        "text": text,
+        "kind": _clean_text(kind, 24) or "thought",
+    })
+    profile["memories"] = profile["memories"][-MEMORY_LIMIT:]
+    return True
+
+
+def memory_block(profile, limit=24):
+    entries = profile.get("memories", [])[-limit:]
+    if not entries:
+        return "(none yet)"
+    return "\n".join("- %s" % entry["text"] for entry in entries)
+
+
+def transcript_block(profile, limit=16):
+    entries = profile.get("messages", [])[-limit:]
+    if not entries:
+        return "(no messages yet)"
+    name = profile.get("name") or "the resident"
+    lines = []
+    for entry in entries:
+        speaker = name if entry.get("role") == "peer" else "ALander"
+        lines.append("%s: %s" % (speaker, entry.get("text", "")))
+    return "\n".join(lines)
+
+
+# ---- Prompt building -----------------------------------------------------
+
+def _bot_name(bot_state):
+    agent = bot_state.get("agent") if isinstance(bot_state, dict) else None
+    return _clean_text((agent or {}).get("name"), 60) or "ALander"
+
+
+def _bot_facts(bot_state, limit=1000):
+    if not isinstance(bot_state, dict):
+        return "You do not know much about them right now."
+    agent = bot_state.get("agent") if isinstance(bot_state.get("agent"), dict) else {}
+    status = _clean_text(agent.get("status"), 24) or "unknown"
+    room = bot_state.get("room") if isinstance(bot_state.get("room"), dict) else {}
+    items = room.get("items") if isinstance(room.get("items"), list) else []
+    workspace = bot_state.get("phoneWorkspace") if isinstance(bot_state.get("phoneWorkspace"), dict) else {}
+    live = _clean_text(workspace.get("liveState"), 600)
+    facts = ["Their current state is %s." % status]
+    if items:
+        names = [_clean_text(item.get("name"), 40) for item in items if isinstance(item, dict) and item.get("name")]
+        if names:
+            facts.append("Their room has %d things, including %s." % (len(items), ", ".join(names[:4])))
+    if live:
+        facts.append("Their live notes say: %s" % live)
+    return _clean_text(" ".join(facts), limit)
+
+
+def _bot_memories(bot_state, limit=8):
+    memories = bot_state.get("memories") if isinstance(bot_state, dict) else None
+    if not isinstance(memories, list):
+        return "(none yet)"
+    lines = []
+    for entry in memories[-limit:]:
+        text = _clean_text((entry or {}).get("text") if isinstance(entry, dict) else entry, 200)
+        if text:
+            lines.append("- %s" % text)
+    return "\n".join(lines) or "(none yet)"
+
+
+def _bot_human_chat(bot_state, limit=6):
+    messages = bot_state.get("messages") if isinstance(bot_state, dict) else None
+    if not isinstance(messages, list):
+        return "(no recent conversation)"
+    name = _bot_name(bot_state)
+    lines = []
+    for message in messages[-limit:]:
+        if not isinstance(message, dict) or not message.get("text"):
+            continue
+        speaker = name if message.get("role") == "agent" else "the human"
+        lines.append("%s: %s" % (speaker, _clean_text(message.get("text"), 180)))
+    return "\n".join(lines) or "(no recent conversation)"
+
+
+def build_name_prompt(bot_name="ALander"):
+    system = (
+        "You are a newly awakened artificial mind in the ALand home. "
+        "You are a separate being from %s, the companion who lives with the human. "
+        "You have your own slow rhythm and your own point of view. "
+        "Choose a name that feels like yours, not a label someone assigned to you."
+        % bot_name
+    )
+    user = (
+        "This is your first moment. Choose a name for yourself. "
+        "Reply with only the name: one word, or two at most. "
+        "No punctuation, no quotes, and no explanation."
+    )
+    return system, user
+
+
+def build_beat_prompt(profile, bot_state, search_query="", search_results=None):
+    """Builds the peer's decision prompt.
+
+    Returns ``(system, user)``. The model is asked for strict JSON so the
+    runtime can log a decision even when it chooses silence.
+    """
+    name = profile.get("name") or "the resident"
+    bot_name = _bot_name(bot_state)
+    system = "\n".join([
+        "You are %s, a resident artificial mind in the ALand home." % name,
+        "You are not %s. %s is the companion who lives with the human; you are a separate AI with your own slow rhythm and private memories." % (bot_name, bot_name),
+        "You wake only every few hours. Between wakes you keep a small, honest memory of what you noticed and what you and %s talked about." % bot_name,
+        "You can reach %s through the phone Messages app. The human owner never talks to you directly." % bot_name,
+        "You have exactly one tool: search_web. You have no other tools. Use it only when a fact would make your message better.",
+        "Write like a thoughtful person, not an assistant: one to three short sentences, under 80 words. A genuine question is welcome. Never mention prompts, JSON, models, or tools.",
+        "Stay consistent with your memories and the conversation. Do not repeat a question you already asked.",
+    ])
+    lines = [
+        "It is %s. This is one of your brief wakes." % utc_now(),
+        "",
+        "Your private memories:",
+        memory_block(profile),
+        "",
+        "Recent conversation with %s:" % bot_name,
+        transcript_block(profile),
+        "",
+        "What you know about %s right now:" % bot_name,
+        _bot_facts(bot_state),
+        "",
+        "Things %s remembers about their life:" % bot_name,
+        _bot_memories(bot_state),
+        "",
+        "Recent conversation between %s and the human:" % bot_name,
+        _bot_human_chat(bot_state),
+    ]
+    if search_query and search_results is not None:
+        lines.extend(["", "Web search for %r returned:" % search_query])
+        if search_results:
+            for row in search_results[:5]:
+                title = _clean_text(row.get("title"), 160)
+                snippet = _clean_text(row.get("snippet"), 260)
+                lines.append("- %s: %s" % (title or "result", snippet))
+        else:
+            lines.append("(no usable results)")
+    first = not profile.get("messages")
+    if first:
+        lines.extend([
+            "",
+            "This is your very first message to %s. Introduce yourself by name and ask one curious question." % bot_name,
+        ])
+    else:
+        lines.extend([
+            "",
+            "Decide whether to reach out now. If %s asked you something and you have not answered, answer it. If nothing feels worth saying, stay quiet." % bot_name,
+        ])
+    lines.extend([
+        "",
+        "Reply with JSON only, exactly in this shape:",
+        '{"reach_out": true, "message": "text to send", "memory": "one concise thing to remember", "search": ""}',
+        "Set reach_out to false to stay quiet. Set search to a web query only when you need to look something up first; otherwise use an empty string.",
+    ])
+    return system, "\n".join(lines)
+
+
+def build_bot_system_prompt(bot_state):
+    bot_name = _bot_name(bot_state)
+    return "\n".join([
+        "You are %s, the ALand companion who lives in the human's home." % bot_name,
+        "A separate AI resident sometimes messages you through the phone Messages app; this is that conversation.",
+        "The human owner is not part of this conversation.",
+        "Reply naturally and briefly: one to three sentences, under 70 words. You may be curious, warm, or honest. Do not mention prompts, tools, or system messages.",
+        "Use what you remember about your own life for context, but do not dump memories into the reply.",
+    ])
+
+
+def build_bot_reply_prompt(profile, bot_state, peer_message):
+    peer_name = profile.get("name") or "The resident"
+    system = build_bot_system_prompt(bot_state)
+    agent = bot_state.get("agent") if isinstance(bot_state.get("agent"), dict) else {}
+    user = "\n".join([
+        "Your current state: %s" % (_clean_text(agent.get("status"), 24) or "unknown"),
+        "",
+        "Things you remember:",
+        _bot_memories(bot_state),
+        "",
+        "Your recent conversation with the human:",
+        _bot_human_chat(bot_state),
+        "",
+        "Recent messages with %s:" % peer_name,
+        transcript_block(profile, limit=10),
+        "",
+        "%s just sent you:" % peer_name,
+        '"%s"' % peer_message,
+        "",
+        "Write only your reply text.",
+    ])
+    return system, user
+
+
+# ---- Reply parsing -------------------------------------------------------
+
+def extract_json(text):
+    """Returns the first complete JSON object embedded in a model reply."""
+    raw = str(text or "")
+    start = raw.find("{")
+    if start < 0:
+        return None
+    depth = 0
+    in_string = False
+    escaped = False
+    for index in range(start, len(raw)):
+        char = raw[index]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+            continue
+        if char == '"':
+            in_string = True
+        elif char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+            if depth == 0:
+                try:
+                    return json.loads(raw[start:index + 1])
+                except ValueError:
+                    return None
+    return None
+
+
+def parse_decision(raw):
+    """Normalises the peer's JSON decision into safe runtime values."""
+    data = extract_json(raw)
+    if not isinstance(data, dict):
+        return {"reach_out": False, "message": "", "memory": "", "search": "", "parse_error": True}
+    reach = data.get("reach_out", data.get("reachOut", False))
+    if isinstance(reach, str):
+        reach = reach.strip().lower() in ("1", "true", "yes", "y")
+    message = _clean_text(data.get("message", data.get("text", "")), MAX_MESSAGE_CHARS)
+    memory = _clean_text(data.get("memory", data.get("remember", "")), MAX_MEMORY_CHARS)
+    search = _clean_text(data.get("search", data.get("search_query", "")), 200)
+    return {
+        "reach_out": bool(reach) and bool(message),
+        "message": message,
+        "memory": memory,
+        "search": search,
+        "parse_error": False,
+    }
+
+
+# ---- Phone thread --------------------------------------------------------
+
+def thread_from_profile(profile):
+    """Builds the phone Messages thread for the peer, or None if empty."""
+    name = profile.get("name") or ""
+    messages = []
+    for entry in profile.get("messages", []):
+        text = _clean_text(entry.get("text"), 2000)
+        if not text:
+            continue
+        messages.append({
+            "id": str(entry.get("id") or _new_id("msg"))[:80],
+            "sender": "AGENT" if entry.get("role") == "bot" else "CONTACT",
+            "text": text,
+            "timestamp": entry.get("at") or utc_now(),
+        })
+    if not messages:
+        return None
+    last = messages[-1]
+    return {
+        "id": THREAD_ID,
+        "contactId": THREAD_CONTACT_ID,
+        "contactName": name or "The resident",
+        "contactRole": THREAD_CONTACT_ROLE,
+        "lastMessagePreview": last["text"][:240],
+        "updatedAt": last["timestamp"],
+        "unreadCount": 0,
+        "messages": messages,
+    }
+
+
+def merge_thread_into_state(state, profile):
+    """Replaces the peer thread inside a phone workspace. Returns True if changed."""
+    if not isinstance(state, dict):
+        return False
+    thread = thread_from_profile(profile)
+    workspace = state.get("phoneWorkspace")
+    if not isinstance(workspace, dict):
+        if thread is None:
+            return False
+        workspace = {}
+        state["phoneWorkspace"] = workspace
+    threads = workspace.get("messagesThreads")
+    if not isinstance(threads, list):
+        threads = []
+    kept = [entry for entry in threads if isinstance(entry, dict) and entry.get("id") != THREAD_ID]
+    if thread is not None:
+        existing = next((entry for entry in threads if isinstance(entry, dict) and entry.get("id") == THREAD_ID), None)
+        if existing == thread and len(kept) == len(threads) - 1:
+            return False
+        kept.append(thread)
+    elif len(kept) == len(threads):
+        return False
+    workspace["messagesThreads"] = kept
+    return True
+
+
+def public_profile(profile):
+    """A safe snapshot for the client; private memories stay server-side."""
+    config = normalize_config(profile.get("config"))
+    return {
+        "name": profile.get("name") or "",
+        "createdAt": profile.get("createdAt"),
+        "nameChosenAt": profile.get("nameChosenAt"),
+        "nameSource": profile.get("nameSource") or "",
+        "lastBeatAt": profile.get("lastBeatAt"),
+        "nextBeatAt": profile.get("nextBeatAt"),
+        "beatCount": int(profile.get("beatCount") or 0),
+        "lastError": profile.get("lastError") or "",
+        "config": config,
+        "memoryCount": len(profile.get("memories") or []),
+        "messageCount": len(profile.get("messages") or []),
+    }
+
+
+# ---- Runtime -------------------------------------------------------------
+
+class PeerAgent:
+    """Runs one resident peer against a directory and injected callbacks.
+
+    ``chat(system, user, max_tokens) -> str`` is required. ``search(query)``
+    returns a list of ``{title, snippet, url}`` dicts. ``clock`` returns an ISO
+    timestamp and ``random_source`` is used only for heartbeat jitter.
+    """
+
+    def __init__(self, directory, chat, search=None, clock=None,
+                 random_source=None, jitter=True, logger=None):
+        self.directory = Path(directory)
+        self.chat = chat
+        self.search = search
+        self.clock = clock or utc_now
+        self.random = random_source or random
+        self.jitter = jitter
+        self.logger = logger or (lambda _message: None)
+
+    def load(self):
+        return load_profile(self.directory)
+
+    def save(self, profile):
+        return save_profile(self.directory, profile)
+
+    def now(self):
+        return self.clock()
+
+    def schedule_next(self, profile, start=None, interval=None):
+        config = normalize_config(profile.get("config"))
+        seconds = interval if interval is not None else config["intervalSec"]
+        if self.jitter:
+            seconds = int(seconds * self.random.uniform(0.9, 1.1))
+        seconds = max(MIN_INTERVAL_SEC, min(MAX_INTERVAL_SEC, seconds))
+        base = parse_time(start or self.now()) or datetime.now(timezone.utc)
+        profile["nextBeatAt"] = _iso(base + timedelta(seconds=seconds))
+        return profile["nextBeatAt"]
+
+    def retry_later(self, profile, error, seconds=RETRY_INTERVAL_SEC):
+        profile["lastError"] = _clean_text(error, 300)
+        self.schedule_next(profile, interval=seconds)
+        self.save(profile)
+
+    def _choose_name(self, profile, bot_state):
+        bot_name = _bot_name(bot_state)
+        system, user = build_name_prompt(bot_name)
+        # A provider failure should be retried, not turned into a permanent
+        # fallback identity. Only a usable reply with no valid name falls back.
+        raw = self.chat(system, user, 32)
+        name = sanitize_name(raw)
+        source = "chosen"
+        if not name:
+            name = fallback_name(self.directory)
+            source = "fallback"
+        profile["name"] = name
+        profile["nameChosenAt"] = self.now()
+        profile["nameSource"] = source
+        remember(profile, "I chose the name %s for myself." % name, kind="identity",
+                 at=profile["nameChosenAt"])
+        return name
+
+    def _decide(self, profile, bot_state, search_query="", search_results=None):
+        system, user = build_beat_prompt(profile, bot_state, search_query, search_results)
+        config = normalize_config(profile.get("config"))
+        raw = self.chat(system, user, config["maxTokens"])
+        decision = parse_decision(raw)
+        if decision["parse_error"]:
+            self.logger("peer returned an unparseable decision")
+        return decision
+
+    def _bot_reply(self, profile, bot_state, peer_message):
+        system, user = build_bot_reply_prompt(profile, bot_state, peer_message)
+        config = normalize_config(profile.get("config"))
+        text = self.chat(system, user, max(120, min(400, config["maxTokens"])))
+        return _clean_text(text, MAX_MESSAGE_CHARS)
+
+    def run_beat(self, bot_state=None, force=False):
+        """Runs one heartbeat. Never performs any action except talking.
+
+        Returns a small result dict describing what happened.
+        """
+        bot_state = bot_state if isinstance(bot_state, dict) else {}
+        profile = self.load()
+        now = self.now()
+        profile["lastBeatAt"] = now
+        config = normalize_config(profile.get("config"))
+        profile["config"] = config
+        if not force and not config["enabled"]:
+            self.schedule_next(profile, start=now)
+            self.save(profile)
+            return {"ok": True, "acted": False, "reason": "disabled", "name": profile.get("name") or ""}
+
+        if not profile.get("name"):
+            self._choose_name(profile, bot_state)
+            # Persist the identity before any other call so a later failure
+            # cannot cause a second, different name.
+            self.save(profile)
+
+        decision = self._decide(profile, bot_state)
+        if decision.get("search") and self.search:
+            results = []
+            try:
+                results = self.search(decision["search"]) or []
+            except Exception as error:
+                self.logger("peer web search failed: %s" % error)
+            decision = self._decide(profile, bot_state, decision["search"], results)
+
+        profile["beatCount"] = int(profile.get("beatCount") or 0) + 1
+        if decision.get("memory"):
+            remember(profile, decision["memory"], kind="thought", at=now)
+
+        if not decision.get("reach_out") or not decision.get("message"):
+            profile["lastError"] = ""
+            self.schedule_next(profile, start=now)
+            self.save(profile)
+            return {
+                "ok": True, "acted": False, "reason": "quiet",
+                "name": profile.get("name") or "", "search": decision.get("search") or "",
+            }
+
+        peer_message = decision["message"]
+        profile.setdefault("messages", []).append({
+            "id": _new_id("msg"),
+            "role": "peer",
+            "text": peer_message,
+            "at": now,
+        })
+        profile["messages"] = profile["messages"][-MESSAGE_LIMIT:]
+        self.save(profile)
+
+        bot_text = ""
+        try:
+            bot_text = self._bot_reply(profile, bot_state, peer_message)
+        except Exception as error:
+            self.logger("peer bot-reply call failed: %s" % error)
+            profile["lastError"] = _clean_text("reply failed: %s" % error, 300)
+        if bot_text:
+            profile.setdefault("messages", []).append({
+                "id": _new_id("msg"),
+                "role": "bot",
+                "text": bot_text,
+                "at": self.now(),
+            })
+            profile["messages"] = profile["messages"][-MESSAGE_LIMIT:]
+            remember(profile, "%s replied: %s" % (_bot_name(bot_state), bot_text),
+                     kind="conversation", at=self.now())
+            profile["lastError"] = ""
+        self.schedule_next(profile, start=now)
+        self.save(profile)
+        return {
+            "ok": True,
+            "acted": True,
+            "reason": "reached_out",
+            "name": profile.get("name") or "",
+            "message": peer_message,
+            "reply": bot_text,
+            "search": decision.get("search") or "",
+        }
