@@ -16,6 +16,11 @@
   const DOCK_ORDER = ["messages", "aland", "live", "pass"];
   const PETAL_COLORS = ["#ef6b62", "#f2b65a", "#79b98a", "#5c9ed6", "#a783cf", "#ef8bb7"];
   const WALLPAPER_PRESETS = ["sand", "dusk", "meadow", "midnight"];
+  // The phone boots like its own little OS: a short startup screen covers the
+  // home grid every time it opens. Keep the whole sequence between 2.5s and 4s,
+  // including the fade-out handled by CSS.
+  const BOOT_MIN_MS = 2600;
+  const BOOT_MAX_MS = 3400;
 
   // Every destination is described from the agent's point of view. The copy is
   // intentionally empty-state only: no invented activity, counts, or content.
@@ -126,6 +131,8 @@
 
   let phoneOpen = false;
   let phoneApp = null;
+  let bootTimer = 0;
+  let bootStepTimers = [];
   let messagesView = "list";
   let messagesThreadId = null;
   let messagesRenderSignature = "";
@@ -967,6 +974,63 @@
     </div>`;
   }
 
+  function bootMarkup() {
+    return `<div class="phone-boot" data-phone-boot role="status" aria-live="polite" aria-hidden="true" aria-label="Booting ${escape(agentName())}'s phone">
+      <div class="phone-boot-inner">
+        <span class="phone-boot-mark" aria-hidden="true">✳</span>
+        <span class="phone-boot-kicker">ALand OS</span>
+        <strong class="phone-boot-title">${escape(agentName())}'s Phone</strong>
+        <span class="phone-boot-track" aria-hidden="true"><span class="phone-boot-fill"></span></span>
+        <span class="phone-boot-status" data-phone-boot-status>Powering on…</span>
+      </div>
+    </div>`;
+  }
+
+  function clearBootTimers() {
+    if (bootTimer) window.clearTimeout(bootTimer);
+    bootTimer = 0;
+    for (const timer of bootStepTimers) window.clearTimeout(timer);
+    bootStepTimers = [];
+  }
+
+  function finishBoot() {
+    clearBootTimers();
+    root.classList.remove("is-booting");
+    const node = root.querySelector("[data-phone-boot]");
+    if (node) node.setAttribute("aria-hidden", "true");
+    const home = root.querySelector(".phone-os-home");
+    if (home) home.removeAttribute("aria-hidden");
+    if (phoneOpen && !phoneApp) {
+      root.querySelector("[data-phone-exit]")?.focus({ preventScroll: true });
+    }
+  }
+
+  function startBoot() {
+    clearBootTimers();
+    const node = root.querySelector("[data-phone-boot]");
+    if (!node) return;
+    const duration = BOOT_MIN_MS + Math.round(Math.random() * (BOOT_MAX_MS - BOOT_MIN_MS));
+    root.style.setProperty("--phone-boot-duration", `${duration}ms`);
+    root.classList.add("is-booting");
+    node.removeAttribute("aria-hidden");
+    const home = root.querySelector(".phone-os-home");
+    if (home) home.setAttribute("aria-hidden", "true");
+    const status = node.querySelector("[data-phone-boot-status]");
+    const steps = [
+      { at: duration * 0.3, text: `Waking ${agentName()}…` },
+      { at: duration * 0.58, text: "Checking the heartbeat…" },
+      { at: duration * 0.84, text: "Almost home…" },
+    ];
+    for (const step of steps) {
+      const timer = window.setTimeout(() => {
+        if (!root.classList.contains("is-booting")) return;
+        if (status) status.textContent = step.text;
+      }, Math.round(step.at));
+      bootStepTimers.push(timer);
+    }
+    bootTimer = window.setTimeout(finishBoot, duration);
+  }
+
   function homeMarkup() {
     return `${wallpaperMarkup()}
       <div class="phone-os-glow" aria-hidden="true"></div>
@@ -977,7 +1041,8 @@
           ${appGridMarkup()}
         </div>
         ${dockMarkup()}
-      </div>`;
+      </div>
+      ${bootMarkup()}`;
   }
 
 
@@ -3381,15 +3446,20 @@
     void root.offsetWidth;
     root.classList.remove("is-app");
     root.classList.add("is-open");
+    startBoot();
     window.dispatchEvent(new CustomEvent("aland:phone-visibility", { detail: { open: true } }));
     window.setTimeout(() => {
-      if (phoneOpen) root.querySelector("[data-phone-exit]")?.focus({ preventScroll: true });
+      if (phoneOpen && !root.classList.contains("is-booting")) {
+        root.querySelector("[data-phone-exit]")?.focus({ preventScroll: true });
+      }
     }, reduceMotion ? 0 : 180);
   }
 
   function closePhone(fromHistory = false) {
     if (!phoneOpen) return;
     window.ALandRoom3D?.unmountItemPreview?.();
+    clearBootTimers();
+    root.classList.remove("is-booting");
     phoneOpen = false;
     phoneApp = null;
     closeAppMenu({ restoreFocus: false });
@@ -3434,6 +3504,7 @@
     if (!phoneOpen || !APPS[id]) return;
     const appShell = root.querySelector("#phone-app-shell");
     if (!appShell) return;
+    if (root.classList.contains("is-booting")) finishBoot();
     window.ALandRoom3D?.unmountItemPreview?.();
     phoneApp = id;
     closeAppMenu({ restoreFocus: false });

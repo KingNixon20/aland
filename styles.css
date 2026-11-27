@@ -493,6 +493,24 @@ button { -webkit-tap-highlight-color: transparent; }
 .phone-exit svg { width: 13px; height: 13px; }
 
 
+/* ---- Boot sequence: covers the home screen each time the phone opens ---- */
+.phone-boot { position: absolute; z-index: 30; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 40px 32px calc(40px + env(safe-area-inset-bottom)); visibility: hidden; opacity: 0; pointer-events: none; background: radial-gradient(circle at 50% 30%, #2d2b31 0%, #19181c 56%, #0f0f12 100%); color: #f3ece1; text-align: center; transition: opacity .34s ease, visibility 0s linear .34s; }
+.phone-boot::before { content: ""; position: absolute; inset: 0; background: radial-gradient(circle at 50% 30%, #ffffff0d 0, transparent 58%); pointer-events: none; }
+.phone-boot::after { content: ""; position: absolute; inset: 0; background-image: radial-gradient(circle at 24% 28%, #ffffff1a 0 1px, transparent 1.4px), radial-gradient(circle at 72% 66%, #ffffff12 0 1px, transparent 1.5px); background-size: 11px 11px, 15px 15px; opacity: .35; mix-blend-mode: soft-light; pointer-events: none; }
+.phone-os.is-booting .phone-boot { visibility: visible; opacity: 1; pointer-events: auto; transition: opacity .2s ease, visibility 0s; }
+.phone-boot-inner { position: relative; z-index: 1; display: flex; width: min(258px, 100%); flex-direction: column; align-items: center; }
+.phone-boot-mark { color: #e9c9a2; font-size: 40px; line-height: 1; text-shadow: 0 0 22px #e9c9a28c, 0 0 46px #c9a5783d; animation: phone-boot-mark 2.6s ease-in-out infinite; }
+.phone-boot-kicker { margin-top: 20px; color: #a59b8e; font-size: 8.5px; font-weight: 750; letter-spacing: 3.4px; text-transform: uppercase; }
+.phone-boot-title { margin-top: 7px; color: #f7f0e6; font-family: var(--serif); font-size: 19px; font-weight: 600; letter-spacing: -.2px; }
+.phone-boot-track { display: block; width: 100%; height: 2px; margin-top: 28px; overflow: hidden; border-radius: 2px; background: #ffffff1c; }
+.phone-boot-fill { display: block; width: 100%; height: 100%; border-radius: inherit; background: linear-gradient(90deg, #c9a578, #f4dfbf); box-shadow: 0 0 12px #f4dfbf66; transform: scaleX(0); transform-origin: left center; animation: phone-boot-fill var(--phone-boot-duration, 3000ms) cubic-bezier(.34, .6, .3, 1) forwards; }
+.phone-boot-status { min-height: 14px; margin-top: 13px; color: #a89e91; font-size: 10px; font-weight: 500; letter-spacing: .35px; }
+@keyframes phone-boot-fill { from { transform: scaleX(0); } to { transform: scaleX(1); } }
+@keyframes phone-boot-mark { 0%, 100% { opacity: .65; transform: scale(.94) rotate(0deg); } 50% { opacity: 1; transform: scale(1.05) rotate(9deg); } }
+@media (prefers-reduced-motion: reduce) {
+  .phone-boot-mark { animation: none; }
+}
+
 .phone-os-home { position: relative; z-index: 2; display: flex; flex: 1; min-height: 0; flex-direction: column; }
 .phone-home-scroll { display: flex; min-height: 0; flex: 1; flex-direction: column; padding: 9px 18px 4px; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: none; }
 .phone-home-scroll::-webkit-scrollbar { display: none; }
