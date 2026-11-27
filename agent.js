@@ -3,6 +3,7 @@
 (() => {
   const Lifecycle = window.ALandLifecycle;
   const MCP = window.ALandMCP;
+  const Preferences = window.ALandPreferences;
   if (!Lifecycle || !MCP) return;
 
   const MAX_ATTEMPTS = 3;
@@ -308,10 +309,12 @@
     // The full system prompt is a conversation primer. After it has been sent
     // once for this conversation, only the continuation guidance travels with
     // the user turn, so heartbeats do not re-send the whole context block.
-    const includeSystem = systemPromptNeeded(status);
+    const includeSystem = options.forceSystem === true || systemPromptNeeded(status);
     const continuation = String(options.continuation || "").trim();
     const requestSystem = includeSystem ? String(system || "") : "";
     const requestUser = !includeSystem && continuation ? `${user}\n\n${continuation}` : user;
+    const maxTokens = Number(options.maxTokens);
+    const modelOverride = String(options.model || "").trim();
     const funded = await window.ALandBilling?.requestTopUp?.(
       `Wallet empty before calling ${label}. Top up AL to continue.`,
     );
@@ -332,7 +335,13 @@
         method: "POST",
         signal: ctrl.signal,
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ system: requestSystem, user: requestUser }),
+        body: JSON.stringify({
+          system: requestSystem,
+          user: requestUser,
+          ...(Number.isFinite(maxTokens) && maxTokens > 0 ? { max_tokens: maxTokens } : {}),
+          ...(modelOverride ? { model: modelOverride } : {}),
+          ...(options.purpose ? { purpose: options.purpose } : {}),
+        }),
       });
       if (!res.ok) {
         const failure = await res.json().catch(() => ({}));
@@ -346,7 +355,7 @@
       const toolCalls = nativeToolCallsFromPayload(payload);
       if (toolCalls.length && providerInfo.nativeTools !== true) providerInfo.nativeTools = true;
       const usage = normalizeProviderUsage(payload.usage);
-      if (includeSystem) markSystemPromptSent(status);
+      if (includeSystem && options.forceSystem !== true) markSystemPromptSent(status);
       const billed = usage && usage.total > 0
         ? window.ALandBilling?.charge?.(usage.total, { reason: `${label} call`, usageSource: "provider" })
         : null;
@@ -811,6 +820,11 @@ ${recent}`);
       : pushAgentMessage(text)),
     scheduleFollowupTurn: ({ reason, delaySeconds }) => scheduleFollowupTurn(reason, delaySeconds),
     setPhoneWallpaper: (args) => window.ALandHost.setPhoneWallpaper(args),
+    openPhoneApp: ({ app }) => {
+      const phone = window.ALandPhone;
+      if (!phone || typeof phone.launch !== "function") return { ok: false, error: "the phone is unavailable" };
+      return phone.launch(app);
+    },
     installPhoneApp: ({ app_id }) => window.ALandHost.installPhoneApp(app_id),
     chessGetBoard: ({ game_id }) => window.ALandHost.chessGetBoard({ game_id }),
     chessMakeMove: ({ game_id, move }) => window.ALandHost.chessMakeMove({ game_id, move }),
@@ -913,6 +927,7 @@ ${recent}`);
     if (name === "remove_calendar_event") return "Removed a calendar event";
     if (name === "schedule_followup_turn" && inner) return `Scheduled a follow-up: “${snip(inner.reason || "later", 80)}”`;
     if (name === "set_phone_wallpaper" && inner) return inner.photo ? `Set a web photo as the phone wallpaper: “${snip(inner.photo.title, 60)}”` : `Set the phone wallpaper to ${inner.preset || "a new look"}`;
+    if (name === "open_phone_app" && inner) return `Opened ${inner.label || inner.app || "an app"} on my phone${inner.queued ? " (ready on the next unlock)" : ""}`;
     if (name === "astore_install_app" && inner) return `Installed ${inner.name || inner.appId || "an app"} from aStore`;
     if (name === "chess_get_board" && inner) return inner.found === false ? "No active chess game" : `Read the aChess board · ${Array.isArray(inner.legalMoves) ? inner.legalMoves.length : 0} legal moves`;
     if (name === "chess_make_move" && inner) return `Played ${inner.move?.san || "a chess move"} in aChess`;
@@ -1310,7 +1325,244 @@ ${recent}`);
     }
   }
 
+  // ---- Autonomous desire check -----------------------------------------
+  // Runs only when the heartbeat would otherwise be idle. It gets one small
+  // cheapest-model call, may take at most one action, and is throttled by a
+  // persisted tick cooldown plus a hard UTC-daily cap.
+  const DESIRE_ACTION_NAMES = [
+    "open_phone_app", "set_phone_wallpaper", "astore_install_app",
+    "browse_akea", "buy_akea_item", "decorate_room", "move_decor_item",
+    "set_room_lighting", "paint_room_walls", "set_floor_texture", "add_calendar_event", "log_activity",
+  ];
+  let desireCheckBusy = false;
+
+  function installedPhoneApps() {
+    const list = state.phoneWorkspace && Array.isArray(state.phoneWorkspace.installedApps)
+      ? state.phoneWorkspace.installedApps : [];
+    return list.map((id) => String(id || "").toLowerCase()).filter(Boolean);
+  }
+
+  function desireActionCatalog(status) {
+    if (!Preferences) return [];
+    const names = [...DESIRE_ACTION_NAMES];
+    const installed = installedPhoneApps();
+    if (installed.includes("reddit")) names.push("reddit_browse");
+    if (installed.includes("achess")) names.push("chess_get_board", "chess_make_move");
+    if (names.includes("open_phone_app")) {
+      const apps = window.ALandPhone && typeof window.ALandPhone.availableApps === "function"
+        ? window.ALandPhone.availableApps() : [];
+      if (!apps.length) names.splice(names.indexOf("open_phone_app"), 1);
+    }
+    return MCP.toolsForState(status)
+      .filter((tool) => names.includes(tool.name))
+      .map((tool) => ({ name: tool.name, description: tool.description, parameters: tool.parameters }));
+  }
+
+  function desireDigest() {
+    const parts = [];
+    const newMail = emailNewSinceTick.slice(0, 3);
+    if (newMail.length) {
+      parts.push(`New mail: ${newMail.map((mail) => `${mail.fromName || mail.fromAddr || "someone"}: ${snip(mail.subject || "(no subject)", 80)}`).join("; ")}`);
+    } else if (emailUnread.length) {
+      parts.push(`aEmail has ${emailUnread.length} unread message${emailUnread.length === 1 ? "" : "s"}.`);
+    }
+    const pendingNotes = unreadNotes();
+    if (pendingNotes.length) parts.push(`${pendingNotes.length} unanswered message${pendingNotes.length === 1 ? "" : "s"} from the human.`);
+    const akea = window.ALandHost?.getAkeaState?.();
+    if (akea && akea.installed !== false) {
+      const owned = new Set((akea.items || []).filter((item) => item.owned).map((item) => item.id));
+      const affordable = (akea.items || [])
+        .filter((item) => !owned.has(item.id) && Number(item.price) <= Number(akea.balance))
+        .slice(0, 4)
+        .map((item) => `${item.name} (${item.id}, ${item.price} aCash)`);
+      parts.push(`aCash balance ${akea.balance}. Affordable store pieces: ${affordable.length ? affordable.join("; ") : "none right now"}.`);
+      const ownedNames = (akea.items || [])
+        .filter((item) => owned.has(item.id))
+        .slice(0, 5)
+        .map((item) => `${item.name} (${item.id})`);
+      if (ownedNames.length) parts.push(`Owned decor I could place: ${ownedNames.join("; ")}.`);
+    }
+    const phoneApps = window.ALandPhone && typeof window.ALandPhone.availableApps === "function"
+      ? window.ALandPhone.availableApps() : [];
+    if (phoneApps.length) {
+      parts.push(`My phone apps: ${phoneApps.map((app) => `${app.id} (${app.label})`).join(", ")}.`);
+    }
+    const threads = state.phoneWorkspace && Array.isArray(state.phoneWorkspace.messagesThreads)
+      ? state.phoneWorkspace.messagesThreads : [];
+    const unfinished = threads
+      .filter((thread) => thread && Array.isArray(thread.messages) && thread.messages.length)
+      .slice(-3)
+      .map((thread) => {
+        const last = thread.messages[thread.messages.length - 1];
+        return `${thread.name || thread.title || thread.id || "a thread"}: ${snip(last.text || "", 70)}`;
+      });
+    if (unfinished.length) parts.push(`Phone threads: ${unfinished.join("; ")}`);
+    return parts.join("\n") || "(nothing new)";
+  }
+
+  function desireEntryType(action) {
+    if (action === "browse_akea" || action === "open_phone_app" || action === "reddit_browse") return "curiosity";
+    if (action === "buy_akea_item" || action === "decorate_room" || action === "move_decor_item"
+      || action === "paint_room_walls" || action === "set_floor_texture") return "want";
+    return "preference";
+  }
+
+  async function recordDesireFailure(action, detail, logEntry) {
+    const message = String(detail || "tool call failed").slice(0, 240);
+    await Preferences.appendPreference({
+      at: nowIso(),
+      type: "aversion",
+      subject: action || "autonomous action",
+      note: `Tried ${action || "something new"}, but: ${message}`,
+      intensity: 1,
+    });
+    await Preferences.writeHeartbeatState({ cooldown: 2 });
+    await Preferences.logDecision({ ...logEntry, decision: "error", executed: false, error: message });
+    trace({ kind: "error", title: "Autonomous action failed", detail: message });
+    log(`Autonomous action failed: ${snip(message, 170)}`, "cloud-off");
+    return { skipped: "tool-error", error: message };
+  }
+
+
+  async function desirePhase(status) {
+    if (!Preferences || desireCheckBusy) return { skipped: "unavailable" };
+    desireCheckBusy = true;
+    try {
+      const loaded = await Preferences.readHeartbeatState();
+      if (!loaded.ok || !loaded.state) {
+        trace({ kind: "system", title: "Desire check skipped", detail: loaded.error || "heartbeat state unavailable" });
+        return { skipped: "state-unavailable" };
+      }
+      const heartbeatState = loaded.state;
+      const dailyCount = Math.max(0, Math.round(Number(heartbeatState.daily_count) || 0));
+      const config = Preferences.normalizeConfig(heartbeatState.config);
+      if (!config.autonomous_enabled) return { skipped: "disabled" };
+      if (heartbeatState.cooldown > 0) {
+        await Preferences.writeHeartbeatState({ cooldown: heartbeatState.cooldown - 1 });
+        return { skipped: "cooldown", cooldown: heartbeatState.cooldown - 1 };
+      }
+      if (dailyCount >= config.max_autonomous_per_day) {
+        return { skipped: "daily-cap" };
+      }
+      if (!providerInfo.configured || Date.now() < providerCooldownUntil) return { skipped: "provider" };
+
+      // Preferences fade with age: intensity drops weekly and entries at zero
+      // disappear. This only runs once per decay window, not every tick.
+      const lastDecay = Date.parse(heartbeatState.last_decay_at || "");
+      const decayMs = config.decay_days * 24 * 60 * 60 * 1000;
+      if (!Number.isFinite(lastDecay) || Date.now() - lastDecay >= decayMs) {
+        await Preferences.decayPreferences(config.decay_days);
+        await Preferences.writeHeartbeatState({ last_decay_at: nowIso() });
+      }
+
+      const prefs = await Preferences.readPreferences(20);
+      if (!prefs.ok) {
+        trace({ kind: "system", title: "Desire check skipped", detail: prefs.error || "preferences unavailable" });
+        return { skipped: "preferences-unavailable" };
+      }
+      const actions = desireActionCatalog(status);
+      if (!actions.length) return { skipped: "no-actions" };
+      const prompt = Preferences.buildDesirePrompt({
+        agentName: state.agent.name || "ALander",
+        entries: prefs.entries,
+        actions,
+        digest: desireDigest(),
+        config,
+        remainingToday: Math.max(0, config.max_autonomous_per_day - dailyCount),
+      });
+
+      let result;
+      try {
+        result = await callModel(prompt.system, prompt.user, {
+          forceSystem: true,
+          maxTokens: config.max_tokens,
+          model: config.model,
+          purpose: "desire",
+        });
+      } catch (error) {
+        const detail = String((error && error.message) || error).slice(0, 240);
+        await Preferences.logDecision({ decision: "error", reason: "desire check failed", error: detail, intensity: 1 });
+        trace({ kind: "error", title: "Desire check failed", detail });
+        return { skipped: "model-error", error: detail };
+      }
+      if (!result) {
+        await Preferences.logDecision({ decision: "error", reason: "no model response", error: "the provider was unavailable", intensity: 1 });
+        return { skipped: "no-model" };
+      }
+
+      const parsed = Preferences.parseDecision(result.text);
+      const decision = parsed.decision;
+      const logEntry = {
+        at: nowIso(),
+        action: decision.action,
+        intensity: decision.intensity,
+        reason: parsed.ok ? decision.reason : parsed.error,
+      };
+      if (!parsed.ok) {
+        await Preferences.logDecision({ ...logEntry, decision: "error", error: parsed.error });
+        trace({ kind: "system", title: "Desire check returned invalid JSON", detail: parsed.error });
+        log("Desire check skipped: the decision was not valid JSON.", "cloud-off");
+        return { skipped: "invalid-decision" };
+      }
+      if (!decision.act || decision.intensity < config.min_intensity) {
+        await Preferences.logDecision({ ...logEntry, decision: "no-act" });
+        trace({
+          kind: "system",
+          title: "Desire check · nothing to do",
+          detail: decision.reason || `intensity ${decision.intensity} is below the minimum ${config.min_intensity}`,
+        });
+        return { skipped: "no-act", decision };
+      }
+
+      const action = (MCP.canonicalToolName && MCP.canonicalToolName(decision.action)) || decision.action;
+      if (!actions.some((tool) => tool.name === action)) {
+        return await recordDesireFailure(action, `unknown autonomous action ${decision.action}`, logEntry);
+      }
+      trace({
+        kind: "system",
+        title: "Desire: following a self-directed urge",
+        detail: `${action} · intensity ${decision.intensity} · ${decision.reason || "no reason given"}`,
+      });
+      let toolResult;
+      try {
+        toolResult = await MCP.invoke(mcpHost, action, decision.args || {}, { state: status });
+      } catch (error) {
+        toolResult = { ok: false, error: String((error && error.message) || error) };
+      }
+      if (!toolResult || toolResult.ok === false) {
+        return await recordDesireFailure(action, (toolResult && toolResult.error) || "tool call failed", logEntry);
+      }
+
+      if (decision.memory_append) {
+        await Preferences.appendPreference({
+          at: nowIso(),
+          type: desireEntryType(action),
+          subject: action,
+          note: decision.memory_append,
+          intensity: decision.intensity,
+        });
+      }
+      const preferencesWrite = await Preferences.writeHeartbeatState({
+        cooldown: config.autonomous_cooldown,
+        daily_count: dailyCount + 1,
+        last_action_at: nowIso(),
+      });
+      await Preferences.logDecision({ ...logEntry, decision: "act", executed: true });
+      if (preferencesWrite && preferencesWrite.ok === false) {
+        trace({ kind: "error", title: "Desire state was not saved", detail: preferencesWrite.error || "unknown error" });
+      }
+      const note = resultNote(action, toolResult) || `Acted on a desire: ${action}`;
+      trace({ kind: "system", title: "Autonomous action taken", detail: `${note} · ${decision.reason || "self-directed"}` });
+      log(note, "sparkles");
+      return { skipped: null, acted: true, decision, result: toolResult };
+    } finally {
+      desireCheckBusy = false;
+    }
+  }
+
   // ---- Autonomous ticks ----
+
+
   async function autonomousTick(status) {
     const permissions = Lifecycle.permissionsFor(status);
     if (!permissions.allowLlm) return;
@@ -1644,6 +1896,9 @@ ${recent}`);
           followupQueuedReason = "";
           await followupTick(status, reason);
         } else {
+          // The heartbeat is idle: this is the only place the agent may act on
+          // its own desires. Existing task handling above is untouched.
+          await desirePhase(status);
           await autonomousTick(status);
         }
       } else if (status === "ASLEEP") {

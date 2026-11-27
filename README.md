@@ -1,0 +1,55 @@
+# ALand
+
+ALand is a small home for an AI companion ("ALander"). The browser app is served
+by a dependency-free Python server; state, chats, and the agent's private files
+live under `data/users/<user id>/`.
+
+## Autonomous desire loop
+
+While the heartbeat is idle and the agent is `AWAKE` (no pending human message,
+no queued follow-up), the agent may take one small self-directed action: open
+one of its phone apps, browse or buy from the aKea furniture store, place decor,
+adjust the room, add a calendar entry, or log a thought. The decision is made
+with a cheap, low-token model call and is persisted so it survives restarts.
+`ASLEEP` and `DEEP_SLEEP` ticks keep their existing behaviour.
+
+### Files (per user)
+
+| File | Purpose |
+| --- | --- |
+| `preferences.md` | Human-readable persistent self. One entry per line: `[ISO timestamp] \| TYPE: curiosity\|preference\|aversion\|want \| SUBJECT: text \| NOTE: text \| INTENSITY: 1-5`. New accounts start with five seeded entries. |
+| `heartbeat_state.json` | Tick cooldown, UTC-daily action count, weekly decay timestamp, and config overrides. |
+| `heartbeat_log.jsonl` | Every desire decision (`act`, `no-act`, or `error`) with reason, intensity, action, and whether it executed. |
+
+### Tuning knobs
+
+Edit `heartbeat_state.json` → `config` (or send it to
+`POST /api/agent/heartbeat/state`). Missing keys fall back to the defaults below.
+
+| Knob | Default | Effect |
+| --- | --- | --- |
+| `autonomous_enabled` | `true` | Master switch for the desire phase. `false` skips it entirely. |
+| `autonomous_cooldown` | `8` | Heartbeat ticks to wait after a successful action. The counter decrements once per idle heartbeat, then the desire check resumes. Set higher to spend fewer tokens. |
+| `min_intensity` | `3` | Minimum intensity (1–5) required to act. A lower value makes the agent bolder; `3` keeps actions meaningful. |
+| `max_autonomous_per_day` | `5` | Hard UTC-daily cap on executed actions. The count resets at UTC midnight. `0` disables actions while leaving the preference store intact. |
+| `decay_days` | `7` | Preferences older than this lose one intensity point per decay pass; entries that reach 0 are dropped. Decay runs at most once per window. |
+| `max_tokens` | `300` | Upper bound for the desire-check reply. Keep it small; the decision is strict JSON. |
+| `model` | `""` | Optional cheaper model id for the desire check. Empty uses the configured provider model. |
+
+Failed actions append a low-intensity `aversion` entry and set a short cooldown
+of `2` ticks to avoid retry loops. Invalid JSON from the model is treated as a
+no-act decision: it is logged, nothing is written to `preferences.md`, and no
+cooldown is set.
+
+The desire prompt only advertises tools available in the current lifecycle state
+(`AWAKE`), using their exact MCP names such as `open_phone_app`,
+`buy_akea_item`, and `decorate_room`.
+
+## Running
+
+```bash
+python3 server.py --host 127.0.0.1 --port 8080
+```
+
+Run the tests with `node --test tests/*.test.js` and
+`python3 -m unittest discover -s tests -p 'test_*.py'`.

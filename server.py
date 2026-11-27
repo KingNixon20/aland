@@ -52,6 +52,7 @@ ROOT = Path(__file__).resolve().parent
 PAGES = {"/": "index.html", "/index.html": "index.html", "/app.js": "app.js",
          "/agent.js": "agent.js", "/sync.js": "sync.js", "/styles.css": "styles.css",
          "/chat.js": "chat.js", "/phone-os.js": "phone-os.js",
+         "/preferences.js": "preferences.js",
          "/lifecycle.js": "lifecycle.js", "/mcp.js": "mcp.js", "/text-guard.js": "text-guard.js",
          "/room-schema.js": "room-schema.js", "/akea.js": "akea.js", "/calendar-schema.js": "calendar-schema.js", "/room3d.js": "room3d.js", "/tokenizer.js": "tokenizer.js",
          "/auth.js": "auth.js",
@@ -142,6 +143,31 @@ CHAT_CHANNEL_FILES = {
     "ALOG_JOURNAL": "alog_journal.jsonl",
     "MEMORIES": "memories.jsonl",
 }
+# Autonomous desire loop files, stored in the same private per-user directory.
+PREFERENCES_FILE = "preferences.md"
+HEARTBEAT_STATE_FILE = "heartbeat_state.json"
+HEARTBEAT_LOG_FILE = "heartbeat_log.jsonl"
+PREFERENCE_TYPES = ("curiosity", "preference", "aversion", "want")
+DESIRE_DEFAULT_CONFIG = {
+    "autonomous_enabled": True,
+    "autonomous_cooldown": 8,
+    "min_intensity": 3,
+    "max_autonomous_per_day": 5,
+    "decay_days": 7,
+    "max_tokens": 300,
+    "model": "",
+}
+# Baseline self for a brand-new agent. Seeded once into preferences.md.
+DESIRE_SEED_ENTRIES = (
+    ("curiosity", "the aKea furniture store", "Wants to browse rugs and small lights when there is spare aCash.", 3),
+    ("preference", "warm, low lighting", "Prefers soft amber light over bright white in the room.", 4),
+    ("want", "a plant near the window", "Wants something living and green in the corner.", 3),
+    ("aversion", "clutter on the floor", "Dislikes tripping over boxes or loose cables.", 3),
+    ("curiosity", "the human's daily rhythm", "Wants to learn when the human is usually around.", 2),
+)
+PREFERENCE_MAX_ENTRIES = 200
+HEARTBEAT_LOG_MAX_LINES = 5000
+
 CHAT_FILE_MESSAGE_LIMIT = 4000
 LOGIN_WINDOW_SECONDS = 600
 LOGIN_MAX_FAILURES = 8
@@ -777,6 +803,8 @@ def create_user(username, display_name, email, password):
         conn.close()
     user_dir(user_id).mkdir(parents=True, exist_ok=True)
     ensure_user_chat_files(user_id)
+    seed_user_preferences(user_id, now=now)
+    write_user_heartbeat_state(user_id, {})
     return get_user_by_id(user_id)
 
 
@@ -1062,11 +1090,314 @@ def user_provider_file(user_id):
     return user_dir(user_id) / "provider.json"
 
 
+
+def user_preferences_file(user_id):
+    return user_dir(user_id) / PREFERENCES_FILE
+
+
+def user_heartbeat_state_file(user_id):
+    return user_dir(user_id) / HEARTBEAT_STATE_FILE
+
+
+def user_heartbeat_log_file(user_id):
+    return user_dir(user_id) / HEARTBEAT_LOG_FILE
+
+
+# ---- Autonomous desire preference store ----------------------------------
+# preferences.md is append-only, human-readable, and capped so a long-running
+# agent cannot grow it without bound. heartbeat_state.json carries the tick
+# cooldown and the UTC-daily action counter. heartbeat_log.jsonl records every
+# desire decision (act, no-act, or error) for tuning.
+
+def _clean_preference_text(value, limit):
+    text = str(value if value is not None else "")
+    text = text.replace("\r", " ").replace("\n", " ")
+    text = re.sub(r"\s*\|\s*", " / ", text)
+    return re.sub(r"\s+", " ", text).strip()[:limit]
+
+
+def _clamp_int(value, minimum, maximum, fallback):
+    try:
+        number = int(round(float(value)))
+    except (TypeError, ValueError):
+        return fallback
+    return max(minimum, min(maximum, number))
+
+
+def normalize_desire_config(raw):
+    source = raw if isinstance(raw, dict) else {}
+    enabled = source.get("autonomous_enabled", DESIRE_DEFAULT_CONFIG["autonomous_enabled"])
+    if isinstance(enabled, str):
+        enabled = enabled.strip().lower() not in ("false", "0", "no", "off")
+    return {
+        "autonomous_enabled": bool(enabled),
+        "autonomous_cooldown": _clamp_int(source.get("autonomous_cooldown"), 0, 200, DESIRE_DEFAULT_CONFIG["autonomous_cooldown"]),
+        "min_intensity": _clamp_int(source.get("min_intensity"), 1, 5, DESIRE_DEFAULT_CONFIG["min_intensity"]),
+        "max_autonomous_per_day": _clamp_int(source.get("max_autonomous_per_day"), 0, 100, DESIRE_DEFAULT_CONFIG["max_autonomous_per_day"]),
+        "decay_days": _clamp_int(source.get("decay_days"), 1, 365, DESIRE_DEFAULT_CONFIG["decay_days"]),
+        "max_tokens": _clamp_int(source.get("max_tokens"), 50, 1000, DESIRE_DEFAULT_CONFIG["max_tokens"]),
+        "model": _clean_preference_text(source.get("model") or "", 200),
+    }
+
+
+def _utc_today():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+
+
+def normalize_preference_entry(raw, now=None):
+    if not isinstance(raw, dict):
+        return None
+    note = _clean_preference_text(raw.get("note") or raw.get("text"), 300)
+    if not note:
+        return None
+    kind = str(raw.get("type") or "preference").strip().lower()
+    if kind not in PREFERENCE_TYPES:
+        kind = "preference"
+    at = str(raw.get("at") or raw.get("timestamp") or now or _utc_now()).strip()[:40]
+    try:
+        parsed = datetime.fromisoformat(at.replace("Z", "+00:00"))
+    except ValueError:
+        parsed = datetime.now(timezone.utc)
+    subject = _clean_preference_text(raw.get("subject") or raw.get("action") or "reflection", 120) or "reflection"
+    return {
+        "at": parsed.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z",
+        "type": kind,
+        "subject": subject,
+        "note": note,
+        "intensity": _clamp_int(raw.get("intensity"), 1, 5, 3),
+    }
+
+
+def format_preference_entry(entry):
+    return "[%s] | TYPE: %s | SUBJECT: %s | NOTE: %s | INTENSITY: %d" % (
+        entry["at"], entry["type"], entry["subject"], entry["note"], entry["intensity"],
+    )
+
+
+def parse_preference_line(line):
+    text = str(line or "").strip()
+    if not text or text.startswith("#") or not text.startswith("["):
+        return None
+    close = text.find("]")
+    if close < 2:
+        return None
+    at = text[1:close]
+    fields = {}
+    for part in text[close + 1:].split(" | "):
+        name, sep, value = part.partition(": ")
+        if sep:
+            fields[name.strip().upper()] = value.strip()
+    kind = str(fields.get("TYPE") or "").lower()
+    note = fields.get("NOTE") or ""
+    try:
+        intensity = int(fields.get("INTENSITY") or 0)
+    except ValueError:
+        intensity = 0
+    if kind not in PREFERENCE_TYPES or not note or intensity < 1 or intensity > 5:
+        return None
+    try:
+        parsed = datetime.fromisoformat(at.replace("Z", "+00:00"))
+        at = parsed.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+    except ValueError:
+        pass
+    return {
+        "at": at,
+        "type": kind,
+        "subject": fields.get("SUBJECT") or "reflection",
+        "note": note,
+        "intensity": intensity,
+    }
+
+
+def parse_preferences_text(text):
+    entries = []
+    for line in str(text or "").splitlines():
+        entry = parse_preference_line(line)
+        if entry:
+            entries.append(entry)
+    entries.sort(key=lambda entry: str(entry.get("at") or ""))
+    return entries
+
+
+def _write_text_atomic(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        os.replace(tmp, path)
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def seed_user_preferences(user_id, now=None):
+    """Writes the baseline self into preferences.md if the file is missing."""
+    path = user_preferences_file(user_id)
+    if path.exists():
+        try:
+            return path.read_text(encoding="utf-8")
+        except OSError:
+            return ""
+    at = now or _utc_now()
+    lines = [
+        format_preference_entry({
+            "at": at, "type": kind, "subject": subject, "note": note, "intensity": intensity,
+        })
+        for kind, subject, note, intensity in DESIRE_SEED_ENTRIES
+    ]
+    text = "\n".join(lines) + "\n"
+    _write_text_atomic(path, text)
+    return text
+
+
+def _read_preferences_text(user_id):
+    path = user_preferences_file(user_id)
+    try:
+        return path.read_text(encoding="utf-8")
+    except (FileNotFoundError, OSError):
+        return seed_user_preferences(user_id)
+
+
+def read_user_preferences(user_id, limit=20):
+    limit = _clamp_int(limit, 1, PREFERENCE_MAX_ENTRIES, 20)
+    entries = parse_preferences_text(_read_preferences_text(user_id))
+    return entries[-limit:]
+
+
+def append_user_preference(user_id, raw_entry):
+    entry = normalize_preference_entry(raw_entry)
+    if entry is None:
+        raise ValueError("invalid preference entry")
+    entries = parse_preferences_text(_read_preferences_text(user_id))
+    entries.append(entry)
+    entries = entries[-PREFERENCE_MAX_ENTRIES:]
+    text = "\n".join(format_preference_entry(item) for item in entries) + "\n"
+    _write_text_atomic(user_preferences_file(user_id), text)
+    return {"ok": True, "entry": entry, "count": len(entries)}
+
+
+def decay_user_preferences(user_id, days=7, now=None):
+    days = _clamp_int(days, 1, 365, 7)
+    try:
+        reference = datetime.fromisoformat(str(now).replace("Z", "+00:00")) if now else datetime.now(timezone.utc)
+    except ValueError:
+        reference = datetime.now(timezone.utc)
+    cutoff = reference - timedelta(days=days)
+    kept = []
+    decayed = 0
+    dropped = 0
+    for entry in parse_preferences_text(_read_preferences_text(user_id)):
+        try:
+            at = datetime.fromisoformat(entry["at"].replace("Z", "+00:00"))
+        except ValueError:
+            at = reference
+        if at < cutoff:
+            intensity = entry["intensity"] - 1
+            if intensity <= 0:
+                dropped += 1
+                continue
+            entry["intensity"] = intensity
+            decayed += 1
+        kept.append(entry)
+    text = "".join(format_preference_entry(item) + "\n" for item in kept)
+    _write_text_atomic(user_preferences_file(user_id), text)
+    return {"ok": True, "entries": kept, "decayed": decayed, "dropped": dropped}
+
+
 def user_chat_file(user_id, channel):
     channel = str(channel or "HOME_CHAT").upper()
     if channel not in CHAT_CHANNEL_FILES:
         raise ValueError("unknown chat channel")
     return user_dir(user_id) / CHAT_CHANNEL_FILES[channel]
+
+
+
+def _normalize_heartbeat_state(raw):
+    source = raw if isinstance(raw, dict) else {}
+    today = _utc_today()
+    stored_date = str(source.get("daily_date") or today)[:10]
+    daily_count = _clamp_int(source.get("daily_count"), 0, 1000000, 0)
+    if stored_date != today:
+        stored_date = today
+        daily_count = 0
+    return {
+        "cooldown": _clamp_int(source.get("cooldown"), 0, 1000000, 0),
+        "daily_count": daily_count,
+        "daily_date": stored_date,
+        "last_decay_at": source.get("last_decay_at") if isinstance(source.get("last_decay_at"), str) else None,
+        "last_action_at": source.get("last_action_at") if isinstance(source.get("last_action_at"), str) else None,
+        "config": normalize_desire_config(source.get("config")),
+        "updated_at": source.get("updated_at") if isinstance(source.get("updated_at"), str) else None,
+    }
+
+
+def read_user_heartbeat_state(user_id):
+    path = user_heartbeat_state_file(user_id)
+    raw = read_json(path)
+    state = _normalize_heartbeat_state(raw)
+    # Persist the reset so the UTC-midnight rollover is durable even if the
+    # browser closes before the next desire check.
+    if not isinstance(raw, dict) or str(raw.get("daily_date") or "")[:10] != state["daily_date"]:
+        state["updated_at"] = _utc_now()
+        write_json(path, state)
+    return state
+
+
+def write_user_heartbeat_state(user_id, patch):
+    current = read_user_heartbeat_state(user_id)
+    update = patch if isinstance(patch, dict) else {}
+    for key in ("cooldown", "daily_count", "daily_date", "last_decay_at", "last_action_at"):
+        if key in update:
+            current[key] = update[key]
+    if isinstance(update.get("config"), dict):
+        merged_config = {**DESIRE_DEFAULT_CONFIG, **current.get("config", {})}
+        merged_config.update(update["config"])
+        current["config"] = normalize_desire_config(merged_config)
+    current = _normalize_heartbeat_state(current)
+    current["updated_at"] = _utc_now()
+    write_json(user_heartbeat_state_file(user_id), current)
+    return current
+
+
+def append_user_heartbeat_log(user_id, raw_entry):
+    entry = raw_entry if isinstance(raw_entry, dict) else {}
+    decision = str(entry.get("decision") or "no-act").strip().lower()
+    if decision not in ("act", "no-act", "error"):
+        decision = "no-act"
+    record = {
+        "at": str(entry.get("at") or _utc_now())[:40],
+        "decision": decision,
+        "reason": _clean_preference_text(entry.get("reason"), 300),
+        "intensity": _clamp_int(entry.get("intensity"), 1, 5, 1),
+        "action": _clean_preference_text(entry.get("action"), 80) or None,
+        "executed": entry.get("executed") is True,
+        "error": _clean_preference_text(entry.get("error"), 300) or None,
+    }
+    path = user_heartbeat_log_file(user_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(record, separators=(",", ":"), ensure_ascii=False) + "\n")
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+    # Keep the decision log bounded; trim only when it grows past a megabyte.
+    try:
+        if path.stat().st_size > 1_000_000:
+            kept = path.read_text(encoding="utf-8").splitlines()[-HEARTBEAT_LOG_MAX_LINES:]
+            _write_text_atomic(path, "\n".join(kept) + ("\n" if kept else ""))
+    except OSError:
+        pass
+    return {"ok": True, "entry": record}
 
 
 def ensure_user_chat_files(user_id):
@@ -2262,6 +2593,11 @@ def reset_user_account(user_id):
         _write_chat_lines(user_id, channel, [])
     user_state_file(user_id).unlink(missing_ok=True)
     user_room_file(user_id).unlink(missing_ok=True)
+    user_preferences_file(user_id).unlink(missing_ok=True)
+    seed_user_preferences(user_id)
+    user_heartbeat_log_file(user_id).unlink(missing_ok=True)
+    user_heartbeat_state_file(user_id).unlink(missing_ok=True)
+    write_user_heartbeat_state(user_id, {})
     return {"ok": True, "userId": user_id, "room": _load_starter_room()}
 
 
@@ -3213,22 +3549,27 @@ def prompt_texts(body):
     )
 
 
-def build_provider_request(cfg, system, user):
+def build_provider_request(cfg, system, user, max_tokens=None, model_override=None):
     """Builds the upstream URL, headers, and payload for the chosen provider."""
     protocol = str(cfg.get("protocol") or cfg.get("kind") or "openai").lower()
     base = str(cfg.get("baseUrl") or "").rstrip("/")
-    model = str(cfg.get("model") or "")
+    model = str(model_override or cfg.get("model") or "").strip()[:200]
     key = str(cfg.get("apiKey") or "")
     provider_id = canonical_provider_id(cfg.get("provider"), cfg.get("kind"), cfg.get("baseUrl"))
     if not base or not model:
         raise ValueError("provider base URL and model are required")
+    try:
+        token_limit = int(max_tokens) if max_tokens is not None else 0
+    except (TypeError, ValueError):
+        token_limit = 0
+    token_limit = max(50, min(2000, token_limit)) if token_limit else 0
     headers = {"content-type": JSON_TYPE}
     has_system = bool(str(system or "").strip())
     if protocol == "anthropic":
         url = base + "/v1/messages"
         headers["x-api-key"] = key
         headers["anthropic-version"] = "2023-06-01"
-        payload = {"model": model, "max_tokens": 600, "messages": [{"role": "user", "content": user}]}
+        payload = {"model": model, "max_tokens": token_limit or 600, "messages": [{"role": "user", "content": user}]}
         if has_system:
             payload["system"] = system
     elif protocol == "gemini":
@@ -3240,7 +3581,7 @@ def build_provider_request(cfg, system, user):
         headers["x-goog-api-key"] = key
         payload = {
             "contents": [{"role": "user", "parts": [{"text": user}]}],
-            "generationConfig": {"maxOutputTokens": 600},
+            "generationConfig": {"maxOutputTokens": token_limit or 600},
         }
         if has_system:
             payload["systemInstruction"] = {"parts": [{"text": system}]}
@@ -3256,7 +3597,7 @@ def build_provider_request(cfg, system, user):
         if has_system:
             messages.append({"role": "system", "content": system})
         messages.append({"role": "user", "content": user})
-        payload = {"model": model, "max_tokens": preset.get("maxTokens", 600), "messages": messages}
+        payload = {"model": model, "max_tokens": token_limit or preset.get("maxTokens", 600), "messages": messages}
         if preset.get("thinking"):
             payload["thinking"] = {"type": "enabled"}
         if preset.get("reasoningEffort"):
@@ -4208,6 +4549,45 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError as error:
                 return self._json(400, {"error": str(error)})
             return self._json(200, result)
+        elif path in ("/api/agent/preferences", "/api/agent/preferences/decay",
+                      "/api/agent/heartbeat/state", "/api/agent/heartbeat/log"):
+            # Autonomous desire-loop storage. Agent runtime only: these files
+            # are private agent memory, not a UI surface.
+            if self.headers.get("X-ALand-Agent") != "1":
+                return self._err(403, "agent runtime only")
+            if path == "/api/agent/preferences":
+                if method == "GET":
+                    entries = read_user_preferences(user_id, q("limit") or 20)
+                    return self._json(200, {"ok": True, "entries": entries, "count": len(entries)})
+                if method == "POST":
+                    body = self._body_json()
+                    try:
+                        with lock:
+                            result = append_user_preference(user_id, body.get("entry"))
+                    except ValueError as error:
+                        return self._json(400, {"error": str(error)})
+                    return self._json(200, result)
+                return self._err(405, "method not allowed")
+            if path == "/api/agent/preferences/decay":
+                if method != "POST":
+                    return self._err(405, "method not allowed")
+                body = self._body_json()
+                with lock:
+                    result = decay_user_preferences(user_id, body.get("days") or 7)
+                return self._json(200, result)
+            if path == "/api/agent/heartbeat/state":
+                if method == "GET":
+                    return self._json(200, {"ok": True, "state": read_user_heartbeat_state(user_id)})
+                if method == "POST":
+                    with lock:
+                        state = write_user_heartbeat_state(user_id, self._body_json())
+                    return self._json(200, {"ok": True, "state": state})
+                return self._err(405, "method not allowed")
+            if method != "POST":
+                return self._err(405, "method not allowed")
+            with lock:
+                result = append_user_heartbeat_log(user_id, self._body_json())
+            return self._json(200, result)
         elif path == "/api/akea/photo" and method in ("GET", "HEAD"):
             try:
                 raw, mime = proxy_public_image(q("url"))
@@ -4311,8 +4691,10 @@ class Handler(BaseHTTPRequestHandler):
         system, user = prompt_texts(body)
         if not user:
             raise ValueError("user text is required")
+        max_tokens = body.get("max_tokens", body.get("maxTokens"))
+        model_override = str(body.get("model") or "").strip()[:200] or None
         try:
-            url, headers, payload = build_provider_request(cfg, system, user)
+            url, headers, payload = build_provider_request(cfg, system, user, max_tokens, model_override)
         except ValueError as error:
             return self._err(400, str(error))
         request = urlrequest.Request(url, data=json.dumps(payload).encode(), headers=headers, method="POST")

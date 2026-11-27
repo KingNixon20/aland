@@ -76,7 +76,7 @@
     workspace: ["read_live_state", "write_live_state"],
     messaging: ["send_message"],
     followup: ["schedule_followup_turn"],
-    phone: ["set_phone_wallpaper", "astore_install_app"],
+    phone: ["set_phone_wallpaper", "astore_install_app", "open_phone_app"],
     chess: ["chess_get_board", "chess_make_move"],
     reddit: ["reddit_browse", "reddit_read_post", "reddit_submit_post", "reddit_reply", "reddit_edit", "reddit_chats", "reddit_send_message", "reddit_mark_read"],
     time: ["time_now"],
