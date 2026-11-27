@@ -1037,6 +1037,7 @@ button { -webkit-tap-highlight-color: transparent; }
 .akea-detail-photo { position: relative; z-index: 1; width: 100%; max-height: 360px; object-fit: contain; display: block; background: #1b1917; }
 .akea-detail-hero.has-photo .akea-detail-hero-blob { opacity: 0; }
 .akea-product-render { object-fit: contain; background: radial-gradient(circle at 48% 38%, #fffdf9, #ece7df 72%); }
+.akea-product-render[hidden] { display: none; }
 .akea-product-preview .akea-product-render { z-index: 2; }
 .akea-product-preview.is-ready .akea-preview-fallback { opacity: 0; visibility: hidden; }
 .akea-product-preview.is-ready .akea-product-blob { opacity: .35; }
@@ -1704,3 +1705,265 @@ html[data-theme="light"] .me-trait.active { border-color: #c79a6355; background:
   .astore-sheet, .astore-detail-scrim { animation: none; }
 }
 
+/* ---- aChess ---------------------------------------------------------- */
+.phone-tone-achess { position: relative; overflow: hidden; background: linear-gradient(145deg, #4b5a52, #2f3a35 58%, #1b2521); color: #e7c987; }
+.phone-tone-achess::before { content: ""; position: absolute; inset: 0; background: radial-gradient(circle at 30% 18%, #d9b26a40, transparent 55%); }
+.achess-icon-crown { position: absolute; top: 5px; right: 5px; z-index: 2; display: grid; place-items: center; width: 14px; height: 14px; color: #f4dda6; }
+.achess-icon-crown svg { width: 12px; height: 12px; }
+.achess-icon-knight { position: relative; z-index: 1; display: block; font-size: 1.5em; line-height: 1; color: #f7e6bd; text-shadow: 0 1px 2px #0006; }
+.phone-app-hero-icon.phone-tone-achess .achess-icon-knight { font-size: 40px; }
+.phone-app-hero-icon.phone-tone-achess .achess-icon-crown { top: 9px; right: 9px; width: 18px; height: 18px; }
+.achess-viewport { padding: 0 12px 22px; background: #f1ece7; }
+
+.achess-nav { background: #f8f4efee; }
+.achess-record-pill { flex: 0 0 auto; padding: 5px 9px; border: 1px solid #b08a4a3d; border-radius: 999px; background: #fffaf0; color: #7a5b25; font-size: 8.5px; font-weight: 700; letter-spacing: .2px; }
+
+.achess-loading, .achess-error { display: flex; min-height: 340px; flex-direction: column; align-items: center; justify-content: center; gap: 7px; padding: 30px 18px; text-align: center; color: #6c625a; }
+.achess-loading strong, .achess-error strong { color: #39332e; font-family: var(--serif); font-size: 16px; }
+.achess-loading p, .achess-error p { max-width: 240px; margin: 0; font-size: 10px; line-height: 1.55; }
+.achess-spinner { width: 28px; height: 28px; margin-bottom: 6px; border: 3px solid #d9b26a40; border-top-color: #8a6a2f; border-radius: 50%; animation: achess-spin .8s linear infinite; }
+.achess-error > svg { width: 30px; height: 30px; color: #b05a48; }
+
+.achess-lobby { display: flex; flex-direction: column; gap: 12px; padding-top: 20px; }
+.achess-lobby-hero { display: flex; flex-direction: column; align-items: center; padding: 22px 18px 18px; border: 1px solid #d9b26a3d; border-radius: 24px; background: radial-gradient(circle at 50% 0%, #fff7e4, #f5ede0 62%, #ece1d1); text-align: center; box-shadow: 0 14px 34px #624d2a17; }
+.achess-lobby-icon { position: relative; display: grid; place-items: center; width: 76px; height: 76px; margin-bottom: 13px; border-radius: 23px; background: linear-gradient(145deg, #4b5a52, #2f3a35 62%, #1b2521); box-shadow: 0 12px 24px #1b252134, inset 0 1px 0 #ffffff24; }
+.achess-lobby-icon .achess-icon-knight { font-size: 40px; }
+.achess-lobby-icon .achess-icon-crown { top: 10px; right: 10px; width: 16px; height: 16px; }
+.achess-eyebrow { color: #9c7b42; font-size: 7.5px; font-weight: 750; letter-spacing: .9px; text-transform: uppercase; }
+.achess-lobby-hero h1 { margin: 5px 0 5px; color: #322c27; font-family: var(--serif); font-size: 24px; font-weight: 600; letter-spacing: -.4px; }
+.achess-lobby-hero p { max-width: 250px; margin: 0; color: #6d6258; font-size: 10px; line-height: 1.55; }
+.achess-record-strip { display: grid; grid-template-columns: repeat(3, 1fr); gap: 7px; }
+.achess-record-strip > span { display: flex; flex-direction: column; align-items: center; padding: 10px 4px; border: 1px solid #6b5a451f; border-radius: 15px; background: #fffaf2; }
+.achess-record-strip strong { color: #3b332c; font-size: 18px; font-weight: 650; }
+.achess-record-strip small { margin-top: 1px; color: #948878; font-size: 7.5px; letter-spacing: .5px; text-transform: uppercase; }
+.achess-side-card { display: flex; flex-direction: column; gap: 9px; padding: 14px; border: 1px solid #6b5a451f; border-radius: 20px; background: #fffaf3; }
+.achess-side-label { color: #8a7a66; font-size: 8px; font-weight: 750; letter-spacing: .7px; text-transform: uppercase; }
+.achess-side-options { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
+.achess-side { display: flex; min-height: 58px; flex-direction: column; align-items: center; justify-content: center; gap: 3px; padding: 7px 3px; border: 1px solid #6b5a4526; border-radius: 13px; background: #f7f1e7; color: #5e5347; transition: border-color .15s, background .15s, transform .15s; }
+.achess-side span { font-size: 20px; line-height: 1; }
+.achess-side small { font-size: 7.5px; font-weight: 650; }
+.achess-side.is-active { border-color: #9c7b42; background: #fff5df; color: #5a431d; box-shadow: inset 0 0 0 1px #9c7b423d; }
+.achess-side:active { transform: scale(.97); }
+.achess-primary { display: flex; align-items: center; justify-content: center; gap: 7px; min-height: 44px; padding: 0 16px; border: 0; border-radius: 14px; background: linear-gradient(145deg, #4b5a52, #2f3a35); color: #f8e9c9; font-size: 11px; font-weight: 700; letter-spacing: .2px; box-shadow: 0 8px 18px #2f3a3533, inset 0 1px 0 #ffffff1f; }
+.achess-primary svg { width: 15px; height: 15px; }
+.achess-primary:active { transform: scale(.98); }
+.achess-primary:disabled { opacity: .55; }
+.achess-start { width: 100%; margin-top: 2px; }
+.achess-side-note { margin: -1px 0 0; color: #9a8c79; font-size: 8px; text-align: center; }
+.achess-lobby-foot { display: flex; align-items: center; justify-content: center; gap: 5px; padding: 3px 4px 0; color: #9a8c79; font-size: 7.5px; }
+.achess-lobby-foot svg { width: 11px; height: 11px; }
+
+.achess-match { display: flex; flex-direction: column; gap: 8px; padding-top: 12px; }
+.achess-opponent, .achess-you { display: flex; align-items: center; gap: 8px; padding: 5px 4px; }
+.achess-player-avatar { display: grid; place-items: center; width: 30px; height: 30px; flex: 0 0 auto; border-radius: 10px; background: linear-gradient(145deg, #4b5a52, #2f3a35); color: #f0d9a6; }
+.achess-player-avatar.is-you { background: #fffaf2; color: #7a6a56; box-shadow: inset 0 0 0 1px #6b5a4524; }
+.achess-player-avatar svg { width: 15px; height: 15px; }
+.achess-player-copy { display: flex; min-width: 0; flex-direction: column; }
+.achess-player-copy strong { color: #3b332c; font-size: 10.5px; font-weight: 700; }
+.achess-player-copy small { color: #978a79; font-size: 7.5px; }
+.achess-captured { display: flex; min-height: 18px; flex: 1; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 0; color: #6b5c48; }
+.achess-captured > span { margin-left: -3px; font-size: 14px; line-height: 1; }
+.achess-captured small { color: #a99c8b; font-size: 7.5px; }
+.achess-banner { display: flex; align-items: center; gap: 7px; padding: 9px 12px; border: 1px solid #6b5a4524; border-radius: 14px; background: #fffaf2; color: #5f5345; }
+.achess-banner > svg { width: 14px; height: 14px; flex: 0 0 auto; }
+.achess-banner strong { flex: 1; font-size: 10px; font-weight: 700; }
+.achess-banner small { color: #9b8d7b; font-size: 7.5px; }
+.achess-banner.is-you { border-color: #6f9a6d3d; background: #f4faf1; color: #4b6a48; }
+.achess-banner.is-thinking { border-color: #b08a4a3d; background: #fff7e6; color: #7a5b25; }
+.achess-banner.is-over { justify-content: center; flex-direction: column; gap: 2px; padding: 13px; border-color: #b08a4a4d; background: #fff4d8; text-align: center; }
+.achess-banner.is-over strong { font-family: var(--serif); font-size: 14px; }
+.achess-thinking-dots { display: inline-flex; gap: 2px; flex: 0 0 auto; }
+.achess-thinking-dots i { width: 4px; height: 4px; border-radius: 50%; background: currentColor; animation: achess-think 1s infinite ease-in-out; }
+.achess-thinking-dots i:nth-child(2) { animation-delay: .15s; }
+.achess-thinking-dots i:nth-child(3) { animation-delay: .3s; }
+.achess-board-wrap { display: flex; flex-direction: column; gap: 4px; }
+.achess-board-frame { position: relative; }
+.achess-board-ranks { position: absolute; top: 2px; bottom: 2px; left: 3px; display: grid; grid-template-rows: repeat(8, 1fr); color: #f3ead9a8; font-size: 6.5px; font-weight: 700; line-height: 1; pointer-events: none; }
+.achess-board-ranks span { display: flex; align-items: center; padding-left: 1px; text-shadow: 0 1px 1px #00000059; }
+.achess-board { display: grid; grid-template-columns: repeat(8, 1fr); width: 100%; aspect-ratio: 1; overflow: hidden; border: 2px solid #3b342d; border-radius: 14px; box-shadow: 0 14px 28px #3b342d2e, inset 0 0 0 1px #ffffff14; touch-action: manipulation; }
+.achess-square { position: relative; display: grid; place-items: center; min-width: 0; min-height: 0; padding: 0; border: 0; }
+.achess-square.is-light { background: #eae4d7; }
+.achess-square.is-dark { background: #7b8c7e; }
+.achess-square.is-last { box-shadow: inset 0 0 0 999px #e8c46a2e; }
+.achess-square.is-selected { box-shadow: inset 0 0 0 3px #c9a35b, inset 0 0 0 999px #f6e3b445; }
+.achess-square.is-check { background: #bd5a4e; box-shadow: inset 0 0 0 999px #d9453a40; }
+.achess-square.is-check.is-light { background: #e79c8f; }
+.achess-piece { position: relative; z-index: 2; display: block; font-family: "Noto Sans Symbols 2", "Segoe UI Symbol", "DejaVu Sans", serif; font-size: clamp(20px, 8.2vw, 38px); line-height: 1; pointer-events: none; transform: translateY(-1px); }
+.achess-piece.is-white { color: #fffdf6; text-shadow: 0 0 1px #3d3328, 0 1px 0 #6f6659, 0 2px 3px #2b241d66; }
+.achess-piece.is-black { color: #262b28; text-shadow: 0 1px 1px #ffffff59; }
+.achess-legal-dot { position: absolute; z-index: 1; width: 22%; height: 22%; border-radius: 50%; background: #2f3a3580; box-shadow: 0 0 0 1px #ffffff36; }
+.achess-legal-ring { position: absolute; z-index: 3; inset: 4%; border: 2.5px solid #2f3a35b3; border-radius: 50%; pointer-events: none; }
+.achess-square.is-capture .achess-legal-ring { border-color: #a33b31c9; }
+.achess-board-files { display: grid; grid-template-columns: repeat(8, 1fr); padding: 0 2px; color: #8e8272; font-size: 7px; font-weight: 650; letter-spacing: .3px; text-align: center; text-transform: uppercase; }
+.achess-you { padding-top: 1px; }
+.achess-history-card { padding: 10px 12px; border: 1px solid #6b5a451f; border-radius: 15px; background: #fffaf3; }
+.achess-history-head { display: flex; align-items: center; justify-content: space-between; color: #8a7a66; font-size: 8px; font-weight: 750; letter-spacing: .6px; text-transform: uppercase; }
+.achess-history-head small { color: #a99c8b; font-size: 7.5px; font-weight: 500; letter-spacing: 0; text-transform: none; }
+.achess-history { display: flex; gap: 4px; margin-top: 7px; padding-bottom: 2px; overflow-x: auto; scrollbar-width: none; }
+.achess-history::-webkit-scrollbar { display: none; }
+.achess-history-move { flex: 0 0 auto; padding: 3px 6px; border-radius: 6px; background: #f1eadd; color: #5c5042; font-size: 8.5px; font-weight: 600; white-space: nowrap; }
+.achess-history-move small { margin-right: 3px; color: #aa9d8b; font-size: 6.5px; font-weight: 500; }
+.achess-history-move.is-agent { background: #e9efe7; color: #47623f; }
+.achess-history-empty { margin: 7px 0 0; color: #a99c8b; font-size: 8px; }
+.achess-controls { display: grid; grid-template-columns: repeat(2, 1fr); gap: 7px; }
+.achess-controls > button:only-child { grid-column: 1 / -1; }
+.achess-secondary { display: flex; align-items: center; justify-content: center; gap: 5px; min-height: 36px; padding: 0 12px; border: 1px solid #6b5a4526; border-radius: 11px; background: #fffaf3; color: #5f5345; font-size: 9.5px; font-weight: 650; }
+.achess-secondary svg { width: 13px; height: 13px; }
+.achess-secondary.is-danger { border-color: #a33b3126; color: #a34a3d; }
+.achess-secondary:active { transform: scale(.98); }
+.achess-promotion { position: fixed; z-index: 40; inset: 0; display: grid; place-items: center; padding: 20px; background: #201b15a8; backdrop-filter: blur(4px); }
+.achess-promotion-card { display: flex; width: min(270px, 100%); flex-direction: column; gap: 10px; padding: 17px; border-radius: 20px; background: #fffaf2; box-shadow: 0 24px 50px #00000040; }
+.achess-promotion-card > strong { color: #3b332c; font-family: var(--serif); font-size: 15px; text-align: center; }
+.achess-promotion-options { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
+.achess-promotion-options button { display: flex; flex-direction: column; align-items: center; gap: 3px; padding: 9px 2px; border: 1px solid #6b5a4526; border-radius: 11px; background: #f5eee2; color: #4d4338; }
+.achess-promotion-options button span { font-size: 24px; line-height: 1; }
+.achess-promotion-options button small { font-size: 7px; font-weight: 650; }
+.achess-promotion-options button:active { border-color: #9c7b42; background: #fff2d8; }
+.achess-promotion-cancel { min-height: 34px; border: 0; border-radius: 10px; background: transparent; color: #8a7a66; font-size: 9px; font-weight: 650; }
+
+@keyframes achess-spin { to { transform: rotate(360deg); } }
+@keyframes achess-think { 0%, 80%, 100% { opacity: .35; transform: translateY(0); } 40% { opacity: 1; transform: translateY(-2px); } }
+@media (prefers-reduced-motion: reduce) {
+  .achess-spinner, .achess-thinking-dots i { animation: none; }
+}
+
+/* ---- Reddit ---------------------------------------------------------- */
+.phone-tone-reddit { background: linear-gradient(145deg, #ff7a3d, #ff4500 58%, #d63800); color: #fff6ec; }
+.phone-tone-reddit::before { content: ""; position: absolute; inset: 0; background: radial-gradient(circle at 28% 20%, #ffd08a5c, transparent 55%); }
+.reddit-icon-mark { position: relative; z-index: 1; font-family: var(--serif); font-size: 1.25em; font-weight: 700; letter-spacing: -1.5px; }
+.phone-app-hero-icon.phone-tone-reddit .reddit-icon-mark { font-size: 30px; }
+.reddit-viewport { padding: 0 0 14px; background: #f6f7f8; }
+.reddit-nav { background: #ffffffee; }
+.reddit-wordmark { color: #ff4500; font-family: var(--serif); font-size: 18px; font-weight: 700; letter-spacing: -1.2px; text-transform: lowercase; }
+.reddit-nav-action { display: grid; flex: 0 0 34px; width: 34px; height: 34px; place-items: center; border: 1px solid #ff45001f; border-radius: 50%; background: #fff4ed; color: #d83d00; }
+.reddit-nav-action svg { width: 16px; height: 16px; }
+.reddit-tabbar { display: flex; flex: 0 0 auto; align-items: center; justify-content: space-around; padding: 7px 6px calc(7px + env(safe-area-inset-bottom)); border-top: 1px solid #e2e4e7; background: #fffffff2; backdrop-filter: blur(16px); }
+.reddit-tab { display: flex; min-width: 54px; flex-direction: column; align-items: center; gap: 3px; padding: 4px 6px; border: 0; border-radius: 10px; background: transparent; color: #84888d; font-size: 7.5px; font-weight: 650; }
+.reddit-tab svg { width: 17px; height: 17px; }
+.reddit-tab.is-active { background: #fff0e8; color: #ff4500; }
+
+.reddit-feed { display: flex; flex-direction: column; }
+.reddit-portal-head { display: flex; align-items: center; gap: 10px; padding: 16px 14px 12px; background: linear-gradient(145deg, #ff6b27, #ff4500 64%, #dc3a00); color: #fff; }
+.reddit-portal-mark { display: grid; width: 38px; height: 38px; flex: 0 0 auto; place-items: center; border-radius: 50%; background: #ffffff21; font-family: var(--serif); font-size: 18px; font-weight: 700; letter-spacing: -1px; }
+.reddit-portal-copy { display: flex; min-width: 0; flex: 1; flex-direction: column; }
+.reddit-portal-copy span { color: #ffe0d2; font-size: 7.5px; font-weight: 700; letter-spacing: .6px; text-transform: uppercase; }
+.reddit-portal-copy strong { margin-top: 1px; overflow: hidden; font-family: var(--serif); font-size: 16px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
+.reddit-live-dot { width: 7px; height: 7px; flex: 0 0 auto; border-radius: 50%; background: #b8ffd0; box-shadow: 0 0 0 4px #b8ffd021; }
+.reddit-search-form { display: flex; align-items: center; gap: 7px; margin: 10px 12px 0; padding: 0 11px; border: 1px solid #d8dde2; border-radius: 999px; background: #fff; box-shadow: 0 3px 10px #3b3b3b0d; }
+.reddit-search-form svg { width: 14px; height: 14px; flex: 0 0 auto; color: #9aa0a6; }
+.reddit-search-form input { min-width: 0; flex: 1; padding: 10px 0; border: 0; background: transparent; color: #222; font-size: 10px; outline: none; }
+.reddit-search-form button { display: grid; width: 26px; height: 26px; place-items: center; border: 0; border-radius: 50%; background: #ff4500; color: #fff; }
+.reddit-search-form button svg { width: 13px; height: 13px; color: inherit; }
+.reddit-connect-banner { display: flex; align-items: center; gap: 8px; margin: 10px 12px 0; padding: 9px 11px; border: 1px solid #ff450033; border-radius: 13px; background: #fff4ec; color: #a83a09; text-align: left; }
+.reddit-connect-banner > svg { width: 15px; height: 15px; flex: 0 0 auto; }
+.reddit-connect-banner > span { display: flex; min-width: 0; flex: 1; flex-direction: column; }
+.reddit-connect-banner strong { font-size: 9px; font-weight: 750; }
+.reddit-connect-banner small { margin-top: 1px; overflow: hidden; color: #9d6d57; font-size: 7.5px; line-height: 1.4; text-overflow: ellipsis; white-space: nowrap; }
+.reddit-connect-banner > svg:last-child { width: 12px; height: 12px; }
+.reddit-chip-row { display: flex; gap: 5px; padding: 10px 12px 0; overflow-x: auto; scrollbar-width: none; }
+.reddit-chip-row::-webkit-scrollbar { display: none; }
+.reddit-chip { flex: 0 0 auto; padding: 5px 10px; border: 1px solid #dfe3e6; border-radius: 999px; background: #fff; color: #5b636a; font-size: 8px; font-weight: 650; }
+.reddit-chip.is-active { border-color: #ff4500; background: #ff4500; color: #fff; }
+.reddit-sort-row { display: flex; align-items: center; gap: 3px; padding: 9px 12px 7px; }
+.reddit-sort { padding: 5px 9px; border: 0; border-radius: 8px; background: transparent; color: #858b91; font-size: 8px; font-weight: 700; }
+.reddit-sort.is-active { background: #fff0e8; color: #e63d00; }
+.reddit-sort-row > span { margin-left: auto; color: #a6abb0; font-size: 7.5px; }
+.reddit-post-list { display: flex; flex-direction: column; gap: 7px; padding: 0 9px; }
+.reddit-post-card { display: flex; flex-direction: column; gap: 5px; padding: 11px 11px 8px; border: 1px solid #e4e6e8; border-radius: 13px; background: #fff; text-align: left; box-shadow: 0 2px 7px #2b2b2b08; }
+.reddit-post-card:active { background: #fafafa; }
+.reddit-post-meta { display: flex; align-items: center; gap: 5px; color: #92979c; font-size: 7px; }
+.reddit-post-meta > span + span::before { content: "·"; margin-right: 5px; color: #c1c5c8; }
+.reddit-sub-pill { padding: 2px 6px; border-radius: 999px; background: #fff0e8; color: #d83d00; font-weight: 750; }
+.reddit-sub-pill::before { content: none !important; }
+.reddit-post-body { display: flex; align-items: flex-start; gap: 8px; }
+.reddit-post-copy { min-width: 0; flex: 1; }
+.reddit-post-copy h3 { margin: 0; color: #1d1f21; font-size: 11.5px; font-weight: 650; line-height: 1.34; }
+.reddit-post-copy p { display: -webkit-box; margin: 3px 0 0; overflow: hidden; color: #666d73; font-size: 8.5px; line-height: 1.45; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
+.reddit-flair { display: inline-block; margin-top: 4px; padding: 2px 5px; border-radius: 4px; background: #eef1f3; color: #6d7378; font-size: 6.8px; font-weight: 650; }
+.reddit-thumb { width: 58px; height: 58px; flex: 0 0 auto; overflow: hidden; border-radius: 9px; background: #eef0f2; }
+.reddit-thumb img { width: 100%; height: 100%; object-fit: cover; }
+.reddit-post-foot { display: flex; align-items: center; gap: 10px; color: #6f757a; font-size: 8px; font-weight: 650; }
+.reddit-post-foot > span { display: inline-flex; align-items: center; gap: 3px; }
+.reddit-post-foot svg { width: 11px; height: 11px; }
+.reddit-post-foot .reddit-domain { margin-left: auto; max-width: 110px; overflow: hidden; color: #a5aaae; font-size: 7px; font-weight: 500; text-overflow: ellipsis; white-space: nowrap; }
+.reddit-load-more { align-self: center; margin: 10px 0 4px; padding: 8px 18px; border: 1px solid #ff45003d; border-radius: 999px; background: #fff; color: #d83d00; font-size: 8.5px; font-weight: 700; }
+.reddit-skeleton { display: flex; flex-direction: column; gap: 7px; padding: 0 9px; }
+.reddit-skeleton span { display: block; height: 74px; border-radius: 13px; background: linear-gradient(90deg, #e9ecef 25%, #f4f6f7 50%, #e9ecef 75%); background-size: 200% 100%; animation: reddit-shimmer 1.4s infinite linear; }
+.reddit-empty, .reddit-error-card { display: flex; flex-direction: column; align-items: center; gap: 4px; margin: 12px 9px; padding: 24px 16px; border-radius: 14px; background: #fff; text-align: center; color: #7b8187; }
+.reddit-empty svg, .reddit-error-card svg { width: 24px; height: 24px; color: #b4b9bd; }
+.reddit-empty strong, .reddit-error-card strong { color: #3e4347; font-size: 10.5px; }
+.reddit-empty p, .reddit-error-card p { margin: 0; font-size: 8.5px; line-height: 1.45; }
+.reddit-error-card { border: 1px solid #ffbfa733; background: #fff7f3; color: #8a5b44; }
+.reddit-error-card button { margin-top: 5px; padding: 6px 12px; border: 1px solid #ff45003d; border-radius: 999px; background: #fff; color: #d83d00; font-size: 8px; font-weight: 700; }
+.reddit-detail, .reddit-inbox, .reddit-compose, .reddit-settings { display: flex; flex-direction: column; gap: 9px; padding: 10px 9px; }
+.reddit-back-row { display: flex; align-items: center; gap: 3px; align-self: flex-start; padding: 5px 7px 5px 3px; border: 0; border-radius: 8px; background: transparent; color: #ff4500; font-size: 8.5px; font-weight: 700; }
+.reddit-back-row svg { width: 13px; height: 13px; }
+.reddit-detail-post { padding: 13px; border: 1px solid #e4e6e8; border-radius: 14px; background: #fff; }
+.reddit-detail-post h2 { margin: 8px 0 6px; color: #1b1d1f; font-family: var(--serif); font-size: 17px; font-weight: 600; line-height: 1.28; }
+.reddit-selftext { margin: 0 0 8px; color: #4f555a; font-size: 9px; line-height: 1.6; white-space: pre-wrap; }
+.reddit-link-out { display: inline-flex; align-items: center; gap: 4px; margin-bottom: 8px; color: #d83d00; font-size: 8px; font-weight: 650; text-decoration: none; }
+.reddit-link-out svg { width: 11px; height: 11px; }
+.reddit-section-title { display: flex; align-items: center; justify-content: space-between; padding: 0 3px; color: #4d5358; }
+.reddit-section-title strong { font-size: 10px; font-weight: 750; letter-spacing: .2px; }
+.reddit-section-title span { color: #9aa0a5; font-size: 8px; }
+.reddit-comments { display: flex; flex-direction: column; gap: 5px; }
+.reddit-comment { margin-left: calc(var(--reddit-depth) * 9px); padding: 8px 9px; border-left: 2px solid #ff450022; border-radius: 0 9px 9px 0; background: #fff; }
+.reddit-comment-meta { display: flex; align-items: center; gap: 5px; color: #969ca1; font-size: 7px; }
+.reddit-comment-meta strong { color: #62686d; font-weight: 700; }
+.reddit-comment-meta span { display: inline-flex; align-items: center; gap: 2px; }
+.reddit-comment-meta svg { width: 9px; height: 9px; }
+.reddit-comment p { margin: 3px 0 0; color: #4d5358; font-size: 8.5px; line-height: 1.55; white-space: pre-wrap; }
+.reddit-muted { margin: 4px 3px; color: #9aa0a5; font-size: 8.5px; }
+.reddit-reply-form { display: flex; flex-direction: column; gap: 7px; padding: 11px; border: 1px solid #e4e6e8; border-radius: 13px; background: #fff; }
+.reddit-reply-form label { display: flex; flex-direction: column; gap: 5px; color: #6c7378; font-size: 8px; font-weight: 650; }
+.reddit-reply-form textarea, .reddit-reply-form input, .reddit-form input, .reddit-form textarea, .reddit-form select { width: 100%; box-sizing: border-box; padding: 8px 9px; border: 1px solid #d8dde1; border-radius: 9px; background: #fbfcfc; color: #24282b; font-family: inherit; font-size: 9px; line-height: 1.45; outline: none; }
+.reddit-reply-form textarea:focus, .reddit-reply-form input:focus, .reddit-form input:focus, .reddit-form textarea:focus, .reddit-form select:focus { border-color: #ff4500; background: #fff; }
+.reddit-primary { display: flex; align-items: center; justify-content: center; gap: 5px; min-height: 38px; border: 0; border-radius: 11px; background: linear-gradient(145deg, #ff6b27, #ff4500 65%, #d93a00); color: #fff; font-size: 9.5px; font-weight: 750; box-shadow: 0 6px 14px #ff45002b; }
+.reddit-primary svg { width: 14px; height: 14px; }
+.reddit-primary:active { transform: scale(.99); }
+.reddit-secondary { display: inline-flex; align-items: center; gap: 5px; padding: 7px 10px; border: 1px solid #dfe3e6; border-radius: 9px; background: #fff; color: #5e656a; font-size: 8px; font-weight: 650; }
+.reddit-secondary svg { width: 12px; height: 12px; }
+.reddit-connect-inline { display: flex; align-items: center; justify-content: center; gap: 5px; padding: 11px; border: 1px dashed #ff450059; border-radius: 12px; background: #fff7f2; color: #c6440e; font-size: 8.5px; font-weight: 700; }
+.reddit-connect-inline svg { width: 13px; height: 13px; }
+.reddit-section-hero { display: flex; flex-direction: column; align-items: center; gap: 5px; padding: 24px 18px; border: 1px solid #e4e6e8; border-radius: 16px; background: #fff; text-align: center; }
+.reddit-section-icon { display: grid; width: 48px; height: 48px; place-items: center; border-radius: 15px; background: #fff0e8; color: #ff4500; }
+.reddit-section-icon svg { width: 22px; height: 22px; }
+.reddit-section-hero h2 { margin: 2px 0 0; color: #24282b; font-family: var(--serif); font-size: 17px; font-weight: 600; }
+.reddit-section-hero p { max-width: 220px; margin: 0; color: #7d8388; font-size: 8.5px; line-height: 1.5; }
+.reddit-message-list { display: flex; flex-direction: column; gap: 5px; }
+.reddit-message-row { display: flex; align-items: center; gap: 8px; padding: 10px; border: 1px solid #e4e6e8; border-radius: 12px; background: #fff; text-align: left; }
+.reddit-message-row.is-unread { border-color: #ff450038; background: #fff8f4; }
+.reddit-message-avatar { display: grid; width: 30px; height: 30px; flex: 0 0 auto; place-items: center; border-radius: 50%; background: #fff0e8; color: #e63d00; font-family: var(--serif); font-size: 10px; font-weight: 700; }
+.reddit-message-copy { display: flex; min-width: 0; flex: 1; flex-direction: column; }
+.reddit-message-copy strong { overflow: hidden; color: #31363a; font-size: 9px; font-weight: 700; text-overflow: ellipsis; white-space: nowrap; }
+.reddit-message-copy small { color: #9aa0a5; font-size: 7px; }
+.reddit-message-copy p { display: -webkit-box; margin: 2px 0 0; overflow: hidden; color: #73797e; font-size: 7.5px; line-height: 1.4; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
+.reddit-unread-dot { width: 6px; height: 6px; flex: 0 0 auto; border-radius: 50%; background: #ff4500; }
+.reddit-message-detail { padding: 13px; border: 1px solid #e4e6e8; border-radius: 14px; background: #fff; }
+.reddit-message-detail h2 { margin: 7px 0 6px; color: #24282b; font-family: var(--serif); font-size: 16px; font-weight: 600; }
+.reddit-message-detail > p { margin: 0; color: #53595e; font-size: 9px; line-height: 1.6; white-space: pre-wrap; }
+.reddit-message-actions { display: flex; gap: 6px; margin: 10px 0; }
+.reddit-form { display: flex; flex-direction: column; gap: 9px; padding: 12px; border: 1px solid #e4e6e8; border-radius: 14px; background: #fff; }
+.reddit-form label { display: flex; flex-direction: column; gap: 4px; color: #6c7378; font-size: 8px; font-weight: 650; }
+.reddit-form label small { color: #a2a7ab; font-size: 7px; font-weight: 500; }
+.reddit-form label[hidden] { display: none; }
+.reddit-check { flex-direction: row !important; align-items: center; gap: 6px !important; }
+.reddit-check input { width: auto; }
+.reddit-notice { margin: 0; padding: 8px 9px; border-radius: 8px; background: #fff5ee; color: #9f4b23; font-size: 8px; line-height: 1.45; }
+.reddit-connection-status { display: flex; align-items: center; gap: 8px; padding: 10px 11px; border: 1px solid #e4e6e8; border-radius: 12px; background: #fff; }
+.reddit-connection-status > span:last-child { display: flex; min-width: 0; flex-direction: column; }
+.reddit-connection-status strong { color: #454b4f; font-size: 8.5px; font-weight: 700; }
+.reddit-connection-status small { margin-top: 2px; color: #959b9f; font-size: 7px; line-height: 1.4; }
+.reddit-connect-dot { width: 8px; height: 8px; flex: 0 0 auto; border-radius: 50%; background: #c2c7ca; }
+.reddit-connection-status.is-ok .reddit-connect-dot { background: #35b35c; box-shadow: 0 0 0 3px #35b35c24; }
+.reddit-connection-status.is-off .reddit-connect-dot { background: #e46934; box-shadow: 0 0 0 3px #e4693424; }
+.reddit-help-card { display: flex; align-items: flex-start; gap: 6px; padding: 9px 10px; border-radius: 10px; background: #f1f3f4; color: #70777c; }
+.reddit-help-card svg { width: 13px; height: 13px; flex: 0 0 auto; margin-top: 1px; color: #92999e; }
+.reddit-help-card p { margin: 0; font-size: 7.5px; line-height: 1.5; }
+.reddit-help-card a { color: #d83d00; font-weight: 650; }
+.reddit-disconnect { display: flex; align-items: center; justify-content: center; gap: 5px; padding: 9px; border: 1px solid #e573583d; border-radius: 10px; background: #fff7f4; color: #b44a2d; font-size: 8.5px; font-weight: 700; }
+.reddit-disconnect svg { width: 13px; height: 13px; }
+@keyframes reddit-shimmer { to { background-position: -200% 0; } }
+@media (prefers-reduced-motion: reduce) {
+  .reddit-skeleton span { animation: none; }
+}

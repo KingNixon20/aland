@@ -811,6 +811,17 @@ ${recent}`);
       : pushAgentMessage(text)),
     scheduleFollowupTurn: ({ reason, delaySeconds }) => scheduleFollowupTurn(reason, delaySeconds),
     setPhoneWallpaper: (args) => window.ALandHost.setPhoneWallpaper(args),
+    installPhoneApp: ({ app_id }) => window.ALandHost.installPhoneApp(app_id),
+    chessGetBoard: ({ game_id }) => window.ALandHost.chessGetBoard({ game_id }),
+    chessMakeMove: ({ game_id, move }) => window.ALandHost.chessMakeMove({ game_id, move }),
+    redditBrowse: (args) => window.ALandHost.redditBrowse(args),
+    redditReadPost: (args) => window.ALandHost.redditReadPost(args),
+    redditSubmitPost: (args) => window.ALandHost.redditSubmitPost(args),
+    redditReply: (args) => window.ALandHost.redditReply(args),
+    redditEdit: (args) => window.ALandHost.redditEdit(args),
+    redditChats: (args) => window.ALandHost.redditChats(args),
+    redditSendMessage: (args) => window.ALandHost.redditSendMessage(args),
+    redditMarkRead: (args) => window.ALandHost.redditMarkRead(args),
     timeNow: () => ({ ok: true, iso: nowIso(), local: new Date().toLocaleString() }),
     listCalendarEvents,
     addCalendarEvent,
@@ -902,6 +913,17 @@ ${recent}`);
     if (name === "remove_calendar_event") return "Removed a calendar event";
     if (name === "schedule_followup_turn" && inner) return `Scheduled a follow-up: “${snip(inner.reason || "later", 80)}”`;
     if (name === "set_phone_wallpaper" && inner) return inner.photo ? `Set a web photo as the phone wallpaper: “${snip(inner.photo.title, 60)}”` : `Set the phone wallpaper to ${inner.preset || "a new look"}`;
+    if (name === "astore_install_app" && inner) return `Installed ${inner.name || inner.appId || "an app"} from aStore`;
+    if (name === "chess_get_board" && inner) return inner.found === false ? "No active chess game" : `Read the aChess board · ${Array.isArray(inner.legalMoves) ? inner.legalMoves.length : 0} legal moves`;
+    if (name === "chess_make_move" && inner) return `Played ${inner.move?.san || "a chess move"} in aChess`;
+    if (name === "reddit_browse" && inner) return `Browsed ${Array.isArray(inner.posts) ? inner.posts.length : 0} Reddit posts${inner.subreddit ? ` from r/${inner.subreddit}` : ""}`;
+    if (name === "reddit_read_post" && inner && inner.post) return `Read “${snip(inner.post.title, 70)}” · ${Array.isArray(inner.comments) ? inner.comments.length : 0} comments`;
+    if (name === "reddit_submit_post" && inner) return `Posted to Reddit${inner.url ? `: ${snip(inner.url, 80)}` : ""}`;
+    if (name === "reddit_reply" && inner) return `Replied on Reddit to ${snip(inner.parentId || "a thread", 30)}`;
+    if (name === "reddit_edit" && inner) return `Edited a Reddit ${String(inner.id || "").startsWith("t3_") ? "post" : "comment"}`;
+    if (name === "reddit_chats" && inner) return `Read ${Array.isArray(inner.messages) ? inner.messages.length : 0} Reddit messages`;
+    if (name === "reddit_send_message" && inner) return `Sent a Reddit message to u/${inner.to || "someone"}`;
+    if (name === "reddit_mark_read" && inner) return "Marked a Reddit message as read";
     if (name === "browse_akea" && inner) return `Browsed ${Array.isArray(inner.items) ? inner.items.length : 0} aKea pieces · ${inner.balance} aCash`;
     if (name === "buy_akea_item" && inner && inner.item) return `Bought ${inner.item.name} for ${inner.price} aCash`;
     if (name === "decorate_room" && inner && inner.item) {
@@ -1038,7 +1060,11 @@ ${recent}`);
       } catch {
         result = String(entry.result || "");
       }
-      return `TOOL ${entry.name} SUCCEEDED\nARGS: ${args}\nRESULT: ${snip(result || "ok", entry.name === "browse_akea" ? 5000 : 2000)}`;
+      const limit = entry.name === "chess_get_board" ? 9000
+        : entry.name === "reddit_read_post" ? 9000
+          : entry.name === "reddit_browse" ? 6000
+            : entry.name === "browse_akea" ? 5000 : 2000;
+      return `TOOL ${entry.name} SUCCEEDED\nARGS: ${args}\nRESULT: ${snip(result || "ok", limit)}`;
     }).join("\n\n");
   }
 
@@ -1244,6 +1270,42 @@ ${recent}`);
     } finally {
       state.agent.lastActiveAt = Date.now();
       busy = false;
+      commit();
+    }
+  }
+
+  // ---- Chess turns --------------------------------------------------------
+  // The phone app asks for one silent turn after the human moves. The agent
+  // inspects the board through chess_get_board, plays exactly one legal move,
+  // and may optionally leave one short in-character chat line.
+  let chessTurnBusy = false;
+  async function chessAgentTurn(gameId) {
+    if (chessTurnBusy) return;
+    if (busy) {
+      window.setTimeout(() => chessAgentTurn(gameId), 1200);
+      return;
+    }
+    chessTurnBusy = true;
+    try {
+      const board = await mcpHost.chessGetBoard({ game_id: gameId });
+      if (!board || board.ok === false || !board.found) return;
+      if (board.status !== "ACTIVE" || board.turn !== "AGENT") return;
+      trace({ kind: "tool", title: "aChess · Reading the board", detail: `Game ${board.gameId || gameId} · ${board.fen}` });
+      const prompt = [
+        "CHESS TURN. The human has made their move.",
+        `Game id: ${board.gameId || gameId}.`,
+        `Your side: ${board.userColor === "WHITE" ? "BLACK" : "WHITE"} (you are the agent). It is your turn.`,
+        `FEN: ${board.fen}`,
+        `Call chess_get_board {game_id: "${board.gameId || gameId}"} first. It returns the visual board and every legal move as UCI and SAN.`,
+        "Then call chess_make_move exactly once with one legal move. Never guess a move that is not in the legal list.",
+        "Do not narrate play-by-play. If you want, send at most one short, natural in-character line after the move. Never mention the room, lamp, or that this is a game loop.",
+      ].join("\n");
+      const chessGuidance = "You are playing a casual 1v1 chess match on your phone. Keep any chat line under 20 words. Always make exactly one legal chess move this turn.";
+      await runTaskLoop("AWAKE", `${systemPrompt("AWAKE")}\n${chessGuidance}\n${toolCallProtocolPrompt()}`, prompt, { requireFinal: false });
+    } catch (error) {
+      trace({ kind: "error", title: "aChess turn failed", detail: String((error && error.message) || error).slice(0, 240) });
+    } finally {
+      chessTurnBusy = false;
       commit();
     }
   }
@@ -1669,6 +1731,11 @@ ${recent}`);
     request(0);
   });
   window.addEventListener("aland:heartbeat-control", () => request(0));
+  window.addEventListener("aland:chess-agent-turn", (event) => {
+    const gameId = event?.detail?.gameId || "";
+    if (!gameId) return;
+    window.setTimeout(() => chessAgentTurn(gameId), 120);
+  });
   window.addEventListener("aland:email-config", () => {
     emailPollAt = 0;
     emailSeenIds.clear();

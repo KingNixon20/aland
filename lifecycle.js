@@ -76,7 +76,9 @@
     workspace: ["read_live_state", "write_live_state"],
     messaging: ["send_message"],
     followup: ["schedule_followup_turn"],
-    phone: ["set_phone_wallpaper"],
+    phone: ["set_phone_wallpaper", "astore_install_app"],
+    chess: ["chess_get_board", "chess_make_move"],
+    reddit: ["reddit_browse", "reddit_read_post", "reddit_submit_post", "reddit_reply", "reddit_edit", "reddit_chats", "reddit_send_message", "reddit_mark_read"],
     time: ["time_now"],
     calendar: ["list_calendar_events"],
     calendarWrite: ["add_calendar_event", "remove_calendar_event"],
@@ -93,7 +95,7 @@
       canUseWeb: true,
       canWriteLiveState: true,
       maxToolCalls: 3,
-      groups: Object.freeze(["room", "akea", "journal", "memory", "workspace", "messaging", "followup", "phone", "time", "calendar", "calendarWrite", "web", "email"]),
+      groups: Object.freeze(["room", "akea", "journal", "memory", "workspace", "messaging", "followup", "phone", "chess", "reddit", "time", "calendar", "calendarWrite", "web", "email"]),
     }),
     ASLEEP: Object.freeze({
       allowLlm: true,
@@ -466,7 +468,7 @@
         : "You are in deep sleep. Consolidate raw experience instead of chatting: summarize, prune, tag, and tidy your live file.";
     const toolList = allowedToolsFor(status).join(", ") || "(none)";
     const roomToolHint = status === "AWAKE"
-      ? " Room decor tools: list_room_items {} returns every piece with its id; paint_room_walls {color}; set_floor_texture {texture: POLISHED|WOOD|TILE|CARPET|STONE, color?}; set_room_lighting {moodLighting?, lampOn?, lightColor?, ambientColor?}; remove_all_decor_items {} clears every piece. Use hex colours like #3a5a40. aKea furniture store: browse_akea lists items with aCash prices plus owned/placed status; buy_akea_item {item} buys one and marks it owned; decorate_room {item, action: place|move|store, position?, surface?} places, moves, or stores owned furniture in the room. Phone wallpaper: set_phone_wallpaper {preset: sand|dusk|meadow|midnight} or {imageUrl} or {searchQuery}; downloaded photos are saved in the Album app."
+      ? " Room decor tools: list_room_items {} returns every piece with its id; paint_room_walls {color}; set_floor_texture {texture: POLISHED|WOOD|TILE|CARPET|STONE, color?}; set_room_lighting {moodLighting?, lampOn?, lightColor?, ambientColor?}; remove_all_decor_items {} clears every piece. Use hex colours like #3a5a40. aKea furniture store: browse_akea lists items with aCash prices plus owned/placed status; buy_akea_item {item} buys one and marks it owned; decorate_room {item, action: place|move|store, position?, surface?} places, moves, or stores owned furniture in the room. Phone wallpaper: set_phone_wallpaper {preset: sand|dusk|meadow|midnight} or {imageUrl} or {searchQuery}; downloaded photos are saved in the Album app. aStore apps: astore_install_app {app_id} installs an available app such as achess. aChess: chess_get_board {game_id?} returns the FEN, visual board, captures, check status, and legal moves as UCI + SAN; chess_make_move {game_id?, move} plays exactly one legal move. When a chess turn is triggered, inspect the board and move once. Reddit tools: reddit_browse {subreddit?, sort?, query?, limit?} reads the feed; reddit_read_post {post_id, subreddit?} opens a post and comments; reddit_submit_post {subreddit,title,kind,text?,url?} creates a post only when the human clearly asks; reddit_reply {parent_id,text} replies to a post/comment; reddit_edit {thing_id,text} edits your own content; reddit_chats {limit?,unread_only?} reads the Reddit inbox; reddit_send_message {to,subject?,text} sends a private message; reddit_mark_read {message_id} clears an inbox item. Never invent a Reddit username, post, or message."
       : "";
     const taskRule = status === "AWAKE"
       ? "Complete multi-step tasks across consecutive tool calls BEFORE sending a message. Never send play-by-play progress updates. Send ONE concise message only after the full task is completed, or if you hit an unrecoverable error that needs the user."

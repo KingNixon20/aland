@@ -1616,7 +1616,8 @@ async function renderItemThumbnail(item) {
     await waitForPreviewPhoto(group);
     framePreviewCamera(previewCamera, group, 384, 384, item.type);
     previewRenderer.render(previewScene, previewCamera);
-    return previewRenderer.domElement.toDataURL("image/png");
+    const dataUrl = previewRenderer.domElement.toDataURL("image/png");
+    return dataUrl && dataUrl.startsWith("data:image") ? dataUrl : "";
   } catch {
     return "";
   } finally {
@@ -1671,6 +1672,9 @@ function mountItemPreview(canvasElement, item) {
   const existing = previewState.live;
   if (existing && existing.canvas === canvasElement && existing.itemId === item.id) return true;
   unmountItemPreview();
+  let failedRenderer = null;
+  let failedEnvironment = null;
+  let failedGroup = null;
   try {
     const rect = canvasElement.getBoundingClientRect();
     const width = Math.max(180, Math.round(rect.width || 300));
@@ -1681,6 +1685,7 @@ function mountItemPreview(canvasElement, item) {
       alpha: true,
       powerPreference: "high-performance",
     });
+    failedRenderer = previewRenderer;
     previewRenderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.6));
     previewRenderer.setSize(width, height, false);
     previewRenderer.outputColorSpace = THREE.SRGBColorSpace;
@@ -1692,8 +1697,10 @@ function mountItemPreview(canvasElement, item) {
     previewScene.add(createPreviewLights());
     const previewCamera = new THREE.PerspectiveCamera(34, width / height, 0.01, 100);
     const environmentTarget = attachPreviewEnvironment(previewRenderer, previewScene);
+    failedEnvironment = environmentTarget;
     const group = buildPreviewGroup(item);
     if (!group) throw new Error("no preview geometry");
+    failedGroup = group;
     previewScene.add(group);
     framePreviewCamera(previewCamera, group, width, height, item.type);
     const state = {
@@ -1739,6 +1746,17 @@ function mountItemPreview(canvasElement, item) {
     canvasElement.addEventListener("pointermove", state.onPointerMove);
     canvasElement.addEventListener("pointerup", state.onPointerUp);
     canvasElement.addEventListener("pointercancel", state.onPointerUp);
+    if (typeof ResizeObserver === "function") {
+      state.resizeObserver = new ResizeObserver(() => {
+        if (previewState.live !== state) return;
+        const nextWidth = Math.max(180, Math.round(canvasElement.clientWidth || width));
+        const nextHeight = Math.max(180, Math.round(canvasElement.clientHeight || height));
+        previewRenderer.setSize(nextWidth, nextHeight, false);
+        previewCamera.aspect = nextWidth / nextHeight;
+        previewCamera.updateProjectionMatrix();
+      });
+      state.resizeObserver.observe(canvasElement);
+    }
     const loop = (now) => {
       if (previewState.live !== state) return;
       state.frame = window.requestAnimationFrame(loop);
@@ -1748,8 +1766,19 @@ function mountItemPreview(canvasElement, item) {
     };
     previewState.live = state;
     state.frame = window.requestAnimationFrame(loop);
+    failedRenderer = null;
+    failedEnvironment = null;
+    failedGroup = null;
     return true;
   } catch {
+    if (failedGroup) disposeGroup(failedGroup);
+    if (failedEnvironment) failedEnvironment.dispose();
+    if (failedRenderer) {
+      failedRenderer.dispose();
+      if (failedRenderer.forceContextLoss) {
+        try { failedRenderer.forceContextLoss(); } catch { /* ignore */ }
+      }
+    }
     return false;
   }
 }
