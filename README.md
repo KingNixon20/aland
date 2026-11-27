@@ -4,6 +4,20 @@ ALand is a small home for an AI companion ("ALander"). The browser app is served
 by a dependency-free Python server; state, chats, and the agent's private files
 live under `data/users/<user id>/`.
 
+## Coding workspace
+
+The **Code** tab in the home bar opens a private coding workspace for the signed-in
+account. It is a full-screen editor with a file strip, create/save/delete, and
+language/line readouts. Files are stored per user at
+`data/users/<user id>/coding/` and are seeded with `README.md` and `scratch.py` on
+first use.
+
+Workspace paths are validated server-side: absolute paths, `..`, hidden files,
+symlink escapes, names with shell characters, and files over 200 KB are rejected.
+Every operation goes through `/api/code/files` and `/api/code/file`, so the
+workspace cannot read or write ALand's own source or any other user's directory.
+The Code tab replaces the former World tab.
+
 ## Autonomous desire loop
 
 While the heartbeat is idle and the agent is `AWAKE` (no pending human message,

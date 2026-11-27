@@ -17,7 +17,7 @@
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;450;500;550;600;650;700&family=Space+Grotesk:wght@400;500;600;700&display=swap" rel="stylesheet" />
-    <link rel="stylesheet" href="styles.css?v=7" />
+    <link rel="stylesheet" href="styles.css?v=8" />
     <script src="https://unpkg.com/lucide@0.468.0/dist/umd/lucide.min.js" defer></script>
     <script src="room-schema.js?v=2" defer></script>
     <script src="akea.js?v=2" defer></script>
@@ -27,7 +27,7 @@
     <script src="lifecycle.js?v=6" defer></script>
     <script src="mcp.js?v=6" defer></script>
     <script src="text-guard.js" defer></script>
-    <script src="app.js?v=7" defer></script>
+    <script src="app.js?v=8" defer></script>
     <script src="phone-os.js?v=9" defer></script>
     <script src="chat.js" defer></script>
     <script src="preferences.js?v=1" defer></script>
@@ -291,7 +291,7 @@
           <span class="message-bar-badge" id="chat-unread-badge" role="status" aria-live="polite" hidden>0</span>
         </form>
         <nav class="bottom-nav" aria-label="Main navigation">
-          <button class="nav-item" data-view="world"><i data-lucide="globe-2"></i><span>World</span></button>
+          <button class="nav-item" data-view="code"><i data-lucide="code-2"></i><span>Code</span></button>
           <button class="nav-item" data-view="trade"><i data-lucide="compass"></i><span>Trade</span></button>
           <button class="nav-item active" data-view="home" aria-current="page"><i data-lucide="palmtree"></i><span>Home</span></button>
           <button class="nav-item" data-view="inbox"><i data-lucide="mail"></i><span>Inbox</span><span class="nav-badge" id="inbox-badge" hidden>0</span></button>
@@ -365,6 +365,57 @@
         </header>
         <div class="me-scroll">
           <div class="me-body" id="me-body"></div>
+        </div>
+      </section>
+
+      <section class="code-screen" id="code-screen" aria-label="Coding workspace" aria-hidden="true" inert>
+        <header class="code-header">
+          <button class="code-back" id="code-back" type="button" aria-label="Back to home"><i data-lucide="chevron-left"></i></button>
+          <span class="code-identity">
+            <span class="code-eyebrow">CODING WORKSPACE</span>
+            <span class="code-heading-line"><strong>Scratchpad</strong><span class="code-chip"><i data-lucide="shield-check"></i>Sandboxed</span></span>
+          </span>
+          <button class="code-new" id="code-new" type="button"><i data-lucide="file-plus-2"></i><span>New</span></button>
+        </header>
+        <div class="code-body">
+          <aside class="code-sidebar" aria-label="Workspace files">
+            <div class="code-sidebar-head"><span>Files</span><span id="code-count">0</span></div>
+            <div class="code-file-list" id="code-file-list"></div>
+            <p class="code-note"><i data-lucide="lock-keyhole"></i><span>Every write stays inside this workspace.</span></p>
+          </aside>
+          <main class="code-main">
+            <div class="code-toolbar">
+              <span class="code-path" id="code-path">No file selected</span>
+              <span class="code-dirty" id="code-dirty" hidden>Unsaved</span>
+              <button class="code-delete" id="code-delete" type="button" aria-label="Delete file" hidden><i data-lucide="trash-2"></i></button>
+              <button class="code-save" id="code-save" type="button" disabled><i data-lucide="save"></i><span>Save</span></button>
+            </div>
+            <div class="code-editor-wrap">
+              <textarea class="code-editor-input" id="code-editor-input" spellcheck="false" autocapitalize="off" autocomplete="off" autocorrect="off" aria-label="File contents" hidden></textarea>
+              <div class="code-empty" id="code-empty">
+                <span class="code-empty-orbit"><i data-lucide="code-2"></i></span>
+                <strong>Pick a file to start</strong>
+                <p>Open something from the list, or create a new file. The workspace lives on your ALand server.</p>
+              </div>
+            </div>
+            <div class="code-statusbar">
+              <span id="code-language">—</span>
+              <span id="code-lines">0 lines</span>
+              <span class="code-message" id="code-message" aria-live="polite"></span>
+            </div>
+          </main>
+        </div>
+        <div class="code-dialog" id="code-dialog" hidden>
+          <form class="code-dialog-card" id="code-new-form" aria-label="Create a file">
+            <strong>New file</strong>
+            <p>Use a path like <code>src/app.py</code> to make folders.</p>
+            <input id="code-new-name" name="path" maxlength="200" placeholder="notes.md" autocomplete="off" required />
+            <p class="code-dialog-error" id="code-dialog-error" role="alert"></p>
+            <div class="code-dialog-actions">
+              <button type="button" class="code-dialog-cancel" data-code-cancel>Cancel</button>
+              <button type="submit" class="code-dialog-create"><i data-lucide="plus"></i>Create</button>
+            </div>
+          </form>
         </div>
       </section>
 
