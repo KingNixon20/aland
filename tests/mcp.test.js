@@ -16,6 +16,7 @@ function fakeHost(overrides = {}) {
     sendMessage(args) { this.calls.push(["send_message", args]); return { ok: true, message: { text: args.text } }; },
     scheduleFollowupTurn(args) { this.calls.push(["schedule_followup_turn", args]); return { ok: true, reason: args.reason, delaySeconds: args.delaySeconds ?? 5 }; },
     setPhoneWallpaper(args) { this.calls.push(["set_phone_wallpaper", args]); return { ok: true, preset: args.preset || "", photo: args.imageUrl || args.searchQuery ? { id: "photo-1", title: "A photo" } : null }; },
+    openPhoneApp(args) { this.calls.push(["open_phone_app", args]); return { ok: true, app: args.app, label: "aKea" }; },
     installPhoneApp(args) { this.calls.push(["astore_install_app", args]); return { ok: true, appId: args.app_id, name: "aChess", installed: ["achess"] }; },
     chessGetBoard(args) { this.calls.push(["chess_get_board", args]); return { ok: true, gameId: args.game_id || "game-1", found: true, fen: "start", turn: "AGENT", legalMoves: [{ uci: "e7e5", san: "e5" }] }; },
     chessMakeMove(args) { this.calls.push(["chess_make_move", args]); return { ok: true, move: { san: "e5" }, game: { id: args.game_id, status: "ACTIVE" } }; },
@@ -55,6 +56,7 @@ test("the MCP registry exposes all lifecycle tool groups", () => {
     "update_memory", "forget_memory", "read_live_state", "write_live_state", "send_message",
     "schedule_followup_turn",
     "set_phone_wallpaper",
+    "open_phone_app",
     "time_now", "list_calendar_events", "add_calendar_event", "remove_calendar_event",
     "fetch_web_page", "search_web", "browse_akea", "buy_akea_item", "decorate_room",
     "aemail_list_messages", "aemail_read_message", "aemail_send_email",
@@ -317,3 +319,22 @@ test("provider adapters only include tools allowed by the state", () => {
   assert.ok(asleep.every((tool) => tool.type === "function"));
   assert.equal(asleep.some((tool) => tool.function.name === "place_decor_item"), false);
 });
+
+test("open_phone_app is a stable AWAKE-only tool with a JSON app argument", async () => {
+  const tool = mcp.TOOL_DEFINITIONS.find((entry) => entry.name === "open_phone_app");
+  assert.ok(tool);
+  assert.equal(tool.group, "phone");
+  assert.deepEqual(tool.parameters.required, ["app"]);
+  assert.equal(tool.parameters.properties.app.type, "string");
+  const host = fakeHost();
+  const result = await mcp.invoke(host, "open_phone_app", { app: "akea" }, { state: "AWAKE" });
+  assert.equal(result.ok, true);
+  assert.deepEqual(host.calls.at(-1), ["open_phone_app", { app: "akea" }]);
+  const asleep = await mcp.invoke(host, "open_phone_app", { app: "akea" }, { state: "ASLEEP" });
+  assert.equal(asleep.ok, false);
+  assert.match(asleep.error, /not available while ASLEEP/);
+  const invalid = await mcp.invoke(host, "open_phone_app", {}, { state: "AWAKE" });
+  assert.equal(invalid.ok, false);
+  assert.match(invalid.error, /app is required/);
+});
+

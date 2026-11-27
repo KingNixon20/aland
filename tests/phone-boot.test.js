@@ -190,3 +190,32 @@ test("opening an app ends the boot screen immediately", () => {
   assert.equal(root.classList.contains("is-booting"), false);
   assert.equal(phone.currentApp(), "wallet");
 });
+
+
+test("availableApps lists the phone's own apps for the desire catalog", () => {
+  const { phone } = buildPhone();
+  const apps = phone.availableApps();
+  assert.ok(apps.length > 4);
+  assert.ok(apps.some((app) => app.id === "adate" && app.label === "aDate"));
+  assert.ok(apps.some((app) => app.id === "astore"));
+  assert.ok(apps.some((app) => app.id === "wallet"));
+  assert.equal(phone.launch("not-real").ok, false);
+  const uninstalled = phone.launch("akea");
+  assert.equal(uninstalled.ok, false);
+  assert.match(uninstalled.error, /not installed/);
+});
+
+test("launch queues an app while the phone is closed and opens it after boot", () => {
+  const { phone, root, scheduled } = buildPhone();
+  const queued = phone.launch("aemail");
+  assert.equal(queued.ok, true);
+  assert.equal(queued.queued, true);
+  assert.equal(phone.isOpen(), false);
+
+  phone.open();
+  const bootTimer = scheduled.find((timer) => timer.fn.name === "finishBoot");
+  assert.ok(bootTimer);
+  bootTimer.fn();
+  assert.equal(phone.currentApp(), "aemail");
+  assert.equal(root.classList.contains("is-app"), true);
+});

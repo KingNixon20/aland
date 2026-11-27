@@ -133,6 +133,7 @@
   let phoneApp = null;
   let bootTimer = 0;
   let bootStepTimers = [];
+  let pendingLaunchApp = null;
   let messagesView = "list";
   let messagesThreadId = null;
   let messagesRenderSignature = "";
@@ -1000,6 +1001,14 @@
     if (node) node.setAttribute("aria-hidden", "true");
     const home = root.querySelector(".phone-os-home");
     if (home) home.removeAttribute("aria-hidden");
+    if (pendingLaunchApp) {
+      const id = pendingLaunchApp;
+      pendingLaunchApp = null;
+      if (APPS[id]) {
+        openApp(id);
+        return;
+      }
+    }
     if (phoneOpen && !phoneApp) {
       root.querySelector("[data-phone-exit]")?.focus({ preventScroll: true });
     }
@@ -3594,6 +3603,29 @@
     }, reduceMotion ? 0 : 160);
   }
 
+  // Self-directed phone use: heartbeats can ask for an app to be opened. When
+  // the phone is closed the launch is queued until the next time it opens, so
+  // a background heartbeat never yanks the full-screen phone into view.
+  function launch(id) {
+    if (!APPS[id]) return { ok: false, error: `no phone app named ${id}` };
+    if (INSTALLABLE_ORDER.includes(id) && !isInstalled(id)) {
+      return { ok: false, error: `${APPS[id].label} is not installed on the phone` };
+    }
+    if (!phoneOpen) {
+      pendingLaunchApp = id;
+      return { ok: true, app: id, label: APPS[id].label, queued: true };
+    }
+    if (phoneApp === id) return { ok: true, app: id, label: APPS[id].label, alreadyOpen: true };
+    openApp(id);
+    return { ok: true, app: id, label: APPS[id].label };
+  }
+
+  function availableApps() {
+    // Home grid + dock + the two widget shortcuts (aLog and Wallet).
+    const ids = [...new Set([...gridOrder(), ...DOCK_ORDER, "alog", "wallet"])];
+    return ids.filter((id) => APPS[id]).map((id) => ({ id, label: APPS[id].label }));
+  }
+
   function closeApp() {
     if (!phoneApp) return;
     const id = phoneApp;
@@ -4139,6 +4171,8 @@
     open,
     close: () => closePhone(false),
     openApp,
+    launch,
+    availableApps,
     closeApp,
     refresh,
     refreshHomeGrid,

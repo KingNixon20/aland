@@ -147,6 +147,17 @@
       },
     },
     {
+      name: "open_phone_app",
+      group: "phone",
+      description: "Open one of the agent's own phone apps by id (for example akea, achess, reddit, adate, aemail, album, wallet, alog). The app must already be installed on the phone.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        required: ["app"],
+        properties: { app: { type: "string", maxLength: 40 } },
+      },
+    },
+    {
       name: "time_now",
       group: "time",
       description: "Read the current local date and time.",
@@ -615,6 +626,8 @@
           title: textOf(args, "title", 120),
           caption: textOf(args, "caption", 240),
         });
+      case "open_phone_app":
+        return host.openPhoneApp({ app: textOf(args, "app", 40) });
       case "time_now":
         return host.timeNow();
       case "list_calendar_events":

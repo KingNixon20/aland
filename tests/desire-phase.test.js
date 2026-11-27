@@ -1,0 +1,228 @@
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
+const Lifecycle = require("../lifecycle.js");
+const MCP = require("../mcp.js");
+const TextGuard = require("../text-guard.js");
+const Preferences = require("../preferences.js");
+
+const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const jsonResponse = (payload) => ({ ok: true, status: 200, async json() { return payload; } });
+
+function createStore(options = {}) {
+  const store = {
+    entries: options.entries ? [...options.entries] : [],
+    state: {
+      cooldown: 0,
+      daily_count: 0,
+      daily_date: new Date().toISOString().slice(0, 10),
+      last_decay_at: new Date().toISOString(),
+      config: {},
+      ...(options.state || {}),
+    },
+    appends: [],
+    decisions: [],
+    writes: [],
+  };
+  return {
+    ...Preferences,
+    store,
+    async readHeartbeatState() { return { ok: true, state: { ...store.state } }; },
+    async writeHeartbeatState(patch) {
+      store.writes.push(patch);
+      Object.assign(store.state, patch);
+      return { ok: true, state: { ...store.state } };
+    },
+    async readPreferences() { return { ok: true, entries: store.entries }; },
+    async appendPreference(entry) { store.appends.push(entry); store.entries.push(entry); return { ok: true }; },
+    async decayPreferences() { return { ok: true }; },
+    async logDecision(entry) { store.decisions.push(entry); return { ok: true }; },
+  };
+}
+
+async function runDesire(options = {}) {
+  const preferences = options.preferences || createStore(options);
+  const state = {
+    agent: {
+      name: "ALander", status: "AWAKE", level: 1, xp: 0, xpToNextLevel: 100,
+      walletBalance: 100, cashBalance: 40, lastActiveAt: null, lastOutreachPromptAt: null,
+      outreachCount: 0, lastProactiveAt: null, remindedTopics: {},
+      currentGoal: null, lastConsolidationAt: null, lastConsolidationSignature: "",
+      systemPromptSentAt: null, systemPromptSignature: "",
+    },
+    heartbeat: { paused: false, tickCount: 0, skippedTicks: 0, intervalsSec: {}, lastTickAt: null },
+    messages: [], memories: [], aLog: [],
+    phoneWorkspace: {
+      notes: [], drafts: [], contacts: [], messagesThreads: [], calendarEvents: [],
+      liveState: "", liveStateUpdatedAt: null, installedApps: ["akea", "achess", "reddit"],
+      akeaPurchases: [], akeaOwned: [], akeaPlacements: [],
+      wallpaper: { kind: "preset", preset: "sand", at: null }, albumPhotos: [],
+    },
+    room: {
+      moodLighting: "DAYLIGHT_SOFT", lampOn: true, wallColor: "#222227",
+      floorColor: "#141417", floorTexture: "POLISHED", lightColor: "#ffd29d",
+      ambientColor: null, items: [],
+    },
+  };
+  const traces = [];
+  const hostCalls = [];
+  const chatPrompts = [];
+  const desireText = options.desireText === undefined
+    ? JSON.stringify({ act: false, action: null, args: {}, intensity: 1, reason: "content", memory_append: null })
+    : options.desireText;
+  const context = {
+    console, Date, Math, JSON, clearTimeout, AbortController,
+    setTimeout: (fn, ms) => {
+      const timer = setTimeout(fn, ms);
+      if (timer && typeof timer.unref === "function") timer.unref();
+      return timer;
+    },
+    async fetch(url, init) {
+      const value = String(url);
+      if (value.includes("/api/provider")) {
+        return jsonResponse({ configured: true, provider: "fake", label: "Fake provider", model: "fake-model" });
+      }
+      if (value.includes("/api/email/config")) return jsonResponse({ configured: false });
+      if (value.includes("/api/chat")) {
+        let body = {};
+        try { body = JSON.parse(init.body); } catch { body = {}; }
+        chatPrompts.push(body);
+        if (body.purpose === "desire") return jsonResponse({ text: desireText, usage: { prompt: 5, completion: 5, total: 10 } });
+        return jsonResponse({ text: JSON.stringify({ reply: "" }), usage: { prompt: 5, completion: 5, total: 10 } });
+      }
+      return jsonResponse({});
+    },
+    state, saveState() {}, render() {}, showToast() {},
+    document: { addEventListener() {}, hidden: false },
+    ALandLifecycle: Lifecycle,
+    ALandMCP: MCP,
+    ALandTextGuard: TextGuard,
+    ALandPreferences: preferences,
+    ALandTrace: { push: (entry) => traces.push(entry) },
+    ALandBilling: {},
+    ALandPhone: {
+      availableApps: () => [{ id: "akea", label: "aKea" }, { id: "adate", label: "aDate" }],
+      launch: (app) => {
+        hostCalls.push(["open_phone_app", app]);
+        if (options.toolFails) return { ok: false, error: "the phone is busy" };
+        return { ok: true, app, label: "aKea" };
+      },
+    },
+    ALandHost: {
+      getAkeaState: () => ({
+        installed: true, currency: "aCash", balance: 40,
+        items: [
+          { id: "table-lisabo", name: "LISABO Coffee Table", price: 32, owned: false },
+          { id: "plant-kaktus", name: "KAKTUS Cactus Trio", price: 11, owned: false },
+        ],
+      }),
+    },
+  };
+  context.window = context;
+  context.globalThis = context;
+  const listeners = {};
+  context.addEventListener = (type, listener) => { (listeners[type] = listeners[type] || []).push(listener); };
+  context.dispatchEvent = (event) => { for (const listener of listeners[event.type] || []) listener(event); };
+  vm.createContext(context);
+  vm.runInContext(fs.readFileSync(path.join(__dirname, "..", "agent.js"), "utf8"), context, { filename: "agent.js" });
+  await wait(25);
+  context.ALandHeartbeat.tick();
+  await wait(options.waitMs || 260);
+  return { state, traces, hostCalls, chatPrompts, preferences };
+}
+
+function actText(overrides = {}) {
+  return JSON.stringify({
+    act: true,
+    action: "open_phone_app",
+    args: { app: "akea" },
+    intensity: 4,
+    reason: "Wanted to browse the furniture store.",
+    memory_append: "Felt like browsing aKea for a softer rug.",
+    ...overrides,
+  });
+}
+
+test("a no-act desire is logged without touching preferences or cooldown", async () => {
+  const { chatPrompts, preferences } = await runDesire();
+  const desire = chatPrompts.find((prompt) => prompt.purpose === "desire");
+  assert.ok(desire, "desire check should call the model");
+  assert.match(desire.system, /Return ONLY strict JSON/);
+  assert.match(desire.user, /Available autonomous tools/);
+  assert.match(desire.user, /open_phone_app/);
+  assert.equal(preferences.store.appends.length, 0);
+  assert.equal(preferences.store.state.cooldown, 0);
+  assert.equal(preferences.store.state.daily_count, 0);
+  assert.equal(preferences.store.decisions.length, 1);
+  assert.equal(preferences.store.decisions[0].decision, "no-act");
+  assert.ok(chatPrompts.some((prompt) => prompt.purpose !== "desire"), "normal heartbeat still runs");
+});
+
+test("an act decision above the minimum intensity executes the tool and stores the memory", async () => {
+  const { hostCalls, preferences } = await runDesire({ desireText: actText() });
+  assert.deepEqual(hostCalls, [["open_phone_app", "akea"]]);
+  assert.equal(preferences.store.appends.length, 1);
+  assert.equal(preferences.store.appends[0].type, "curiosity");
+  assert.match(preferences.store.appends[0].note, /softer rug/);
+  assert.equal(preferences.store.appends[0].intensity, 4);
+  assert.equal(preferences.store.state.cooldown, 8);
+  assert.equal(preferences.store.state.daily_count, 1);
+  const decision = preferences.store.decisions.find((entry) => entry.decision === "act");
+  assert.ok(decision);
+  assert.equal(decision.executed, true);
+  assert.equal(decision.action, "open_phone_app");
+});
+
+test("an act decision below the minimum intensity does nothing", async () => {
+  const { hostCalls, preferences } = await runDesire({ desireText: actText({ intensity: 2 }) });
+  assert.deepEqual(hostCalls, []);
+  assert.equal(preferences.store.appends.length, 0);
+  assert.equal(preferences.store.state.cooldown, 0);
+  assert.equal(preferences.store.decisions[0].decision, "no-act");
+});
+
+test("invalid desire JSON is an error with no cooldown and no preference write", async () => {
+  const { preferences } = await runDesire({ desireText: "I would rather not decide." });
+  assert.equal(preferences.store.appends.length, 0);
+  assert.equal(preferences.store.state.cooldown, 0);
+  assert.equal(preferences.store.decisions[0].decision, "error");
+  assert.match(preferences.store.decisions[0].error, /invalid decision JSON/);
+});
+
+test("a failing tool appends a low-intensity aversion and sets a short cooldown", async () => {
+  const { preferences } = await runDesire({ desireText: actText(), toolFails: true });
+  assert.equal(preferences.store.appends.length, 1);
+  assert.equal(preferences.store.appends[0].type, "aversion");
+  assert.equal(preferences.store.appends[0].intensity, 1);
+  assert.match(preferences.store.appends[0].note, /phone is busy/);
+  assert.equal(preferences.store.state.cooldown, 2);
+  assert.equal(preferences.store.state.daily_count, 0);
+  const decision = preferences.store.decisions.find((entry) => entry.decision === "error");
+  assert.ok(decision);
+  assert.match(decision.error, /phone is busy/);
+});
+
+test("a positive cooldown is decremented and skips the desire model call", async () => {
+  const preferences = createStore({ state: { cooldown: 3 } });
+  const { chatPrompts } = await runDesire({ preferences });
+  assert.equal(chatPrompts.some((prompt) => prompt.purpose === "desire"), false);
+  assert.equal(preferences.store.state.cooldown, 2);
+  assert.ok(chatPrompts.length > 0, "normal heartbeat still runs");
+});
+
+test("the daily cap blocks the desire check entirely", async () => {
+  const preferences = createStore({ state: { daily_count: 5, config: { max_autonomous_per_day: 5 } } });
+  const { chatPrompts, preferences: used } = await runDesire({ preferences });
+  assert.equal(chatPrompts.some((prompt) => prompt.purpose === "desire"), false);
+  assert.equal(used.store.appends.length, 0);
+  assert.equal(used.store.state.daily_count, 5);
+});
+
+test("the desire check uses a small max_tokens budget", async () => {
+  const { chatPrompts } = await runDesire();
+  const desire = chatPrompts.find((prompt) => prompt.purpose === "desire");
+  assert.equal(desire.max_tokens, 300);
+});
+
