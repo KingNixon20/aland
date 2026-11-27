@@ -1,0 +1,586 @@
+/* ALand MCP server (in-process).
+ *
+ * A small, state-aware tool registry used by the heartbeat loop. It contains
+ * no UI logic: every side effect is delegated to a host adapter supplied by
+ * agent.js, which keeps the registry pure and easy to test in Node.
+ *
+ * In the browser it is loaded after lifecycle.js and room-schema.js and
+ * exposed as window.ALandMCP. In Node it is require()-able for tests.
+ */
+(function (root, factory) {
+  if (typeof module === "object" && module.exports) {
+    module.exports = factory(require("./lifecycle.js"), require("./room-schema.js"));
+  } else {
+    root.ALandMCP = factory(root.ALandLifecycle, root.ALandRoomSchema);
+  }
+})(typeof globalThis !== "undefined" ? globalThis : this, function (Lifecycle, RoomSchema) {
+  "use strict";
+
+  if (!Lifecycle) throw new Error("ALandMCP requires ALandLifecycle");
+
+  const LOCAL_TOOLS = [
+    {
+      name: "log_activity",
+      group: "journal",
+      description: "Append one short, factual entry to the agent's activity log.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        required: ["summary"],
+        properties: {
+          summary: { type: "string", maxLength: 240 },
+          icon: { type: "string", maxLength: 40 },
+        },
+      },
+    },
+    {
+      name: "remember",
+      group: "memory",
+      description: "Store one lasting fact or observation as a memory with an importance score from 1 to 5.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        required: ["text"],
+        properties: {
+          text: { type: "string", maxLength: 300 },
+          importance: { type: "integer", minimum: 1, maximum: 5 },
+          tags: { type: "array", items: { type: "string" }, maxItems: 6 },
+        },
+      },
+    },
+    {
+      name: "recall_memories",
+      group: "memory",
+      description: "Read stored memories, optionally filtered by a search query.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          query: { type: "string", maxLength: 120 },
+          limit: { type: "integer", minimum: 1, maximum: 12 },
+        },
+      },
+    },
+    {
+      name: "update_memory",
+      group: "memory",
+      description: "Re-rank, retag, or rewrite an existing memory.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        required: ["id"],
+        properties: {
+          id: { type: "string" },
+          text: { type: "string", maxLength: 300 },
+          importance: { type: "integer", minimum: 1, maximum: 5 },
+          tags: { type: "array", items: { type: "string" }, maxItems: 6 },
+        },
+      },
+    },
+    {
+      name: "forget_memory",
+      group: "memory",
+      description: "Remove a low-value or duplicate memory by id.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        required: ["id"],
+        properties: { id: { type: "string" } },
+      },
+    },
+    {
+      name: "read_live_state",
+      group: "workspace",
+      description: "Read the agent's live-state workspace file.",
+      parameters: { type: "object", additionalProperties: false, properties: {} },
+    },
+    {
+      name: "write_live_state",
+      group: "workspace",
+      description: "Replace the agent's live-state workspace file with compact markdown.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        required: ["content"],
+        properties: { content: { type: "string", maxLength: 6000 } },
+      },
+    },
+    {
+      name: "send_message",
+      group: "messaging",
+      description: "Send a short chat message to the person from the agent.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        required: ["text"],
+        properties: { text: { type: "string", maxLength: 2000 } },
+      },
+    },
+    {
+      name: "schedule_followup_turn",
+      group: "followup",
+      description: "Schedule a delayed continuation turn only for a genuine external wait after the current task is fully complete. Never use this to split a task you can finish now; the runtime already runs up to eight consecutive silent tool steps. At most two consecutive follow-ups are allowed per user message.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        required: ["reason"],
+        properties: {
+          reason: { type: "string", maxLength: 240 },
+          delaySeconds: { type: "integer", minimum: 1, maximum: 30 },
+        },
+      },
+    },
+    {
+      name: "set_phone_wallpaper",
+      group: "phone",
+      description: "Set the phone wallpaper. Choose a built-in preset (sand, dusk, meadow, midnight), or provide imageUrl/searchQuery to download a photo from the web. Downloaded photos are saved in the phone's Album app.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          preset: { type: "string", enum: ["sand", "dusk", "meadow", "midnight"] },
+          imageUrl: { type: "string", maxLength: 800 },
+          searchQuery: { type: "string", maxLength: 200 },
+          title: { type: "string", maxLength: 120 },
+          caption: { type: "string", maxLength: 240 },
+        },
+      },
+    },
+    {
+      name: "time_now",
+      group: "time",
+      description: "Read the current local date and time.",
+      parameters: { type: "object", additionalProperties: false, properties: {} },
+    },
+    {
+      name: "list_calendar_events",
+      group: "calendar",
+      description: "Read aDate calendar events, optionally filtered by date range, text, or limit.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          from: { type: "string", maxLength: 10 },
+          to: { type: "string", maxLength: 10 },
+          query: { type: "string", maxLength: 80 },
+          limit: { type: "integer", minimum: 1, maximum: 200 },
+        },
+      },
+    },
+    {
+      name: "add_calendar_event",
+      group: "calendarWrite",
+      description: "Add an event to the agent's aDate calendar. Date must be YYYY-MM-DD; times are optional HH:MM.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        required: ["title", "date"],
+        properties: {
+          title: { type: "string", maxLength: 120 },
+          date: { type: "string", maxLength: 10 },
+          startTime: { type: "string", maxLength: 5 },
+          endTime: { type: "string", maxLength: 5 },
+          notes: { type: "string", maxLength: 500 },
+        },
+      },
+    },
+    {
+      name: "remove_calendar_event",
+      group: "calendarWrite",
+      description: "Remove one event from the agent's aDate calendar by id.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        required: ["id"],
+        properties: { id: { type: "string", maxLength: 90 } },
+      },
+    },
+    {
+      name: "fetch_web_page",
+      group: "web",
+      description: "Fetch a public web page through the ALand server and return its title and readable text.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        required: ["url"],
+        properties: { url: { type: "string", maxLength: 500 } },
+      },
+    },
+    {
+      name: "search_web",
+      group: "web",
+      description: "Search the public web through the ALand server and return short result snippets.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        required: ["query"],
+        properties: { query: { type: "string", maxLength: 200 } },
+      },
+    },
+    {
+      name: "web_search",
+      group: "web",
+      description: "Search the live web for free through DuckDuckGo and return titles, URLs, and snippets. No paid search API key is needed.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        required: ["query"],
+        properties: {
+          query: { type: "string", maxLength: 200 },
+          max_results: { type: "integer", minimum: 1, maximum: 20 },
+          timelimit: { type: "string", enum: ["d", "w", "m", "y"] },
+        },
+      },
+    },
+    {
+      name: "web_image_search",
+      group: "web",
+      description: "Search DuckDuckGo Images for free and return candidate image URLs, titles, dimensions, and source pages.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        required: ["query"],
+        properties: {
+          query: { type: "string", maxLength: 200 },
+          max_results: { type: "integer", minimum: 1, maximum: 12 },
+        },
+      },
+    },
+    {
+      name: "browser_open",
+      group: "web",
+      description: "Open a public web page in your persistent per-user browser, auto-dismiss JavaScript dialogs, and return a compact snapshot of readable text, numbered interactive elements (el_0, el_1…), visible images (img_0…), and detected popups.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        required: ["url"],
+        properties: {
+          url: { type: "string", maxLength: 800 },
+          wait_until: { type: "string", enum: ["commit", "domcontentloaded", "load", "networkidle"] },
+        },
+      },
+    },
+    {
+      name: "browser_interact",
+      group: "web",
+      description: "Interact with the current browser page: click el_3, fill a login/search field, dismiss cookie banners or modals, scroll, or go back. Returns the updated page snapshot.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        required: ["action"],
+        properties: {
+          action: { type: "string", enum: ["click", "fill", "dismiss_popup", "scroll", "back"] },
+          target: { type: "string", maxLength: 300 },
+          value: { type: "string", maxLength: 2000 },
+          submit: { type: "boolean" },
+        },
+      },
+    },
+    {
+      name: "download_image",
+      group: "web",
+      description: "Download a public image into the user's sandboxed workspace (10 MB max) and add it to ALander's Album, where the human sees it on the phone. Pass save_to_album=false only when the file should stay out of the Album.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        required: ["image_url"],
+        properties: {
+          image_url: { type: "string", maxLength: 1000 },
+          filename: { type: "string", maxLength: 120 },
+          save_to_album: { type: "boolean" },
+        },
+      },
+    },
+    {
+      name: "browse_akea",
+      group: "akea",
+      description: "List the furniture, plants, rugs, and lights in the aKea decor store with their ids and aCash prices, plus the current aCash balance.",
+      parameters: { type: "object", additionalProperties: false, properties: {} },
+    },
+    {
+      name: "buy_akea_item",
+      group: "akea",
+      description: "Buy one aKea furniture item with aCash and mark it owned. Pass item or itemId from browse_akea. Placing it is a separate decorate_room action.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          item: { type: "string", maxLength: 60 },
+          itemId: { type: "string", maxLength: 60 },
+        },
+      },
+    },
+    {
+      name: "decorate_room",
+      group: "akea",
+      description: "Place, move, or store one owned aKea item in the room. Pass item or itemId, plus action place, move, or store. Optionally pass a position [x,y,z] and surface.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        required: ["action"],
+        properties: {
+          item: { type: "string", maxLength: 60 },
+          itemId: { type: "string", maxLength: 60 },
+          action: { type: "string", enum: ["place", "move", "store"] },
+          position: { type: "array", items: { type: "number" }, minItems: 3, maxItems: 3 },
+          surface: { type: "string", enum: ["FLOOR", "WALL_BACK", "WALL_LEFT", "WALL_RIGHT", "CEILING"] },
+        },
+      },
+    },
+    {
+      name: "aemail_list_messages",
+      group: "email",
+      description: "Sync the agent's real mailbox over IMAP and list recent emails from Inbox, Starred, Sent, Drafts, All Mail, or Trash. Returns headers and snippets only.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          folder: { type: "string", maxLength: 24 },
+          unread_only: { type: "boolean" },
+          limit: { type: "integer", minimum: 1, maximum: 30 },
+          query: { type: "string", maxLength: 120 },
+        },
+      },
+    },
+    {
+      name: "aemail_read_message",
+      group: "email",
+      description: "Read one cached email in full: sender, recipients, timestamp, subject, and decoded plain-text body. Use the id returned by aemail_list_messages.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        required: ["message_id"],
+        properties: { message_id: { type: "string", maxLength: 160 } },
+      },
+    },
+    {
+      name: "aemail_send_email",
+      group: "email",
+      description: "Send a real email from the agent's configured SMTP account and record it in Sent. Optionally reply to a cached message with reply_to_message_id.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        required: ["to", "subject", "body"],
+        properties: {
+          to: { type: "string", maxLength: 320 },
+          subject: { type: "string", maxLength: 200 },
+          body: { type: "string", maxLength: 8000 },
+          reply_to_message_id: { type: "string", maxLength: 160 },
+        },
+      },
+    },
+  ];
+
+  const AGENT_BLOCKED_ROOM_TOOLS = new Set(["place_decor_item"]);
+  const ROOM_TOOLS = (RoomSchema && Array.isArray(RoomSchema.TOOL_DEFINITIONS) ? RoomSchema.TOOL_DEFINITIONS : [])
+    .filter((tool) => !AGENT_BLOCKED_ROOM_TOOLS.has(tool.name))
+    .map((tool) => ({ ...tool, group: "room" }));
+
+  const TOOL_DEFINITIONS = [...ROOM_TOOLS, ...LOCAL_TOOLS];
+  const TOOL_NAMES = Object.freeze(TOOL_DEFINITIONS.map((tool) => tool.name));
+  const BY_NAME = new Map(TOOL_DEFINITIONS.map((tool) => [tool.name, tool]));
+
+  // Models sometimes decorate tool names (web_download_image, web-download-image,
+  // functions.download_image). Accept those spellings instead of failing a turn.
+  const TOOL_ALIASES = Object.freeze({
+    download_web_image: "download_image",
+    web_download_image: "download_image",
+    image_download: "download_image",
+    save_web_image: "download_image",
+    fetch_page: "fetch_web_page",
+    fetch_url: "fetch_web_page",
+    fetch_webpage: "fetch_web_page",
+    web_fetch_page: "fetch_web_page",
+    web_fetch: "fetch_web_page",
+    open_url: "fetch_web_page",
+    open_browser: "browser_open",
+    open_page: "browser_open",
+    open_webpage: "browser_open",
+    browser_click: "browser_interact",
+    browser_fill: "browser_interact",
+    image_search: "web_image_search",
+    search_images: "web_image_search",
+    search_internet: "web_search",
+    internet_search: "web_search",
+    websearch: "web_search",
+  });
+
+  function canonicalToolName(name) {
+    if (typeof name !== "string") return "";
+    let normalized = name.trim().toLowerCase()
+      .replace(/^(functions?|mcp|tool|aland|web_tools)[._]+/, "")
+      .replace(/[\s.-]+/g, "_")
+      .replace(/^_+|_+$/g, "");
+    if (!normalized) return "";
+    if (TOOL_ALIASES[normalized]) return TOOL_ALIASES[normalized];
+    if (BY_NAME.has(normalized)) return normalized;
+    const stripped = normalized.replace(/^web_/, "");
+    if (BY_NAME.has(stripped)) return stripped;
+    return TOOL_ALIASES[stripped] || normalized;
+  }
+
+  function fail(error) {
+    return { ok: false, error };
+  }
+
+  function cleanArgs(args) {
+    return args && typeof args === "object" && !Array.isArray(args) ? args : null;
+  }
+
+  function validateArgs(def, args) {
+    const schema = def.parameters || {};
+    const required = Array.isArray(schema.required) ? schema.required : [];
+    const properties = schema.properties || {};
+    for (const key of Object.keys(args)) {
+      if (schema.additionalProperties === false && !properties[key]) return `unknown field: ${key}`;
+    }
+    for (const key of required) {
+      if (args[key] === undefined || args[key] === null || args[key] === "") return `${key} is required`;
+    }
+    for (const [key, rule] of Object.entries(properties)) {
+      const value = args[key];
+      if (value === undefined) continue;
+      if (rule.type === "string" && typeof value !== "string") return `${key} must be a string`;
+      if (rule.type === "boolean" && typeof value !== "boolean") return `${key} must be a boolean`;
+      if (rule.type === "integer" && (!Number.isInteger(value) || value < (rule.minimum ?? -Infinity) || value > (rule.maximum ?? Infinity))) return `${key} must be an integer in range`;
+      if (rule.type === "array" && (!Array.isArray(value) || (rule.maxItems !== undefined && value.length > rule.maxItems))) return `${key} must be an array`;
+      if (rule.maxLength !== undefined && typeof value === "string" && value.length > rule.maxLength) return `${key} is too long`;
+      if (rule.enum && !rule.enum.includes(value)) return `${key} must be one of ${rule.enum.join(", ")}`;
+    }
+    return null;
+  }
+
+  function textOf(args, key, max) {
+    return String(args[key] || "").replace(/\s+/g, " ").trim().slice(0, max);
+  }
+
+  async function dispatch(host, name, args) {
+    if (!host || typeof host !== "object") return fail("tool host unavailable");
+    switch (name) {
+      case "log_activity":
+        return host.logActivity({ summary: textOf(args, "summary", 240), icon: textOf(args, "icon", 40) || "sparkles" });
+      case "remember":
+        return host.remember({ text: textOf(args, "text", 300), importance: args.importance, tags: args.tags });
+      case "recall_memories":
+        return host.recallMemories({ query: textOf(args, "query", 120), limit: args.limit });
+      case "update_memory":
+        return host.updateMemory({ id: textOf(args, "id", 80), text: args.text === undefined ? undefined : textOf(args, "text", 300), importance: args.importance, tags: args.tags });
+      case "forget_memory":
+        return host.forgetMemory({ id: textOf(args, "id", 80) });
+      case "read_live_state":
+        return host.readLiveState();
+      case "write_live_state":
+        return host.writeLiveState({ content: String(args.content || "").slice(0, 6000) });
+      case "send_message":
+        return host.sendMessage({ text: textOf(args, "text", 2000) });
+      case "schedule_followup_turn":
+        return host.scheduleFollowupTurn({ reason: textOf(args, "reason", 240), delaySeconds: args.delaySeconds });
+      case "set_phone_wallpaper":
+        return host.setPhoneWallpaper({
+          preset: textOf(args, "preset", 20),
+          imageUrl: textOf(args, "imageUrl", 800),
+          searchQuery: textOf(args, "searchQuery", 200),
+          title: textOf(args, "title", 120),
+          caption: textOf(args, "caption", 240),
+        });
+      case "time_now":
+        return host.timeNow();
+      case "list_calendar_events":
+        return host.listCalendarEvents({ from: textOf(args, "from", 10), to: textOf(args, "to", 10), query: textOf(args, "query", 80), limit: args.limit });
+      case "add_calendar_event":
+        return host.addCalendarEvent({ title: textOf(args, "title", 120), date: textOf(args, "date", 10), startTime: textOf(args, "startTime", 5), endTime: textOf(args, "endTime", 5), notes: textOf(args, "notes", 500) });
+      case "remove_calendar_event":
+        return host.removeCalendarEvent({ id: textOf(args, "id", 90) });
+      case "fetch_web_page":
+        return host.fetchWeb({ url: textOf(args, "url", 500) });
+      case "search_web":
+        return host.searchWeb({ query: textOf(args, "query", 200) });
+      case "web_search":
+        return host.webSearch({ query: textOf(args, "query", 200), max_results: args.max_results, timelimit: textOf(args, "timelimit", 1) });
+      case "web_image_search":
+        return host.webImageSearch({ query: textOf(args, "query", 200), max_results: args.max_results });
+      case "browser_open":
+        return host.browserOpen({ url: textOf(args, "url", 800), wait_until: textOf(args, "wait_until", 20) });
+      case "browser_interact":
+        return host.browserInteract({
+          action: textOf(args, "action", 20),
+          target: textOf(args, "target", 300),
+          value: args.value === undefined ? "" : String(args.value).slice(0, 2000),
+          submit: args.submit === true,
+        });
+      case "download_image":
+        return host.downloadImage({
+          image_url: textOf(args, "image_url", 1000),
+          filename: textOf(args, "filename", 120),
+          save_to_album: args.save_to_album !== false,
+        });
+      case "browse_akea":
+        return host.browseAkea();
+      case "buy_akea_item":
+        return host.buyAkeaItem({ item: textOf(args, "item", 60) || textOf(args, "itemId", 60) });
+      case "decorate_room":
+        return host.decorateRoom({ item: textOf(args, "item", 60) || textOf(args, "itemId", 60), action: textOf(args, "action", 10), position: args.position, surface: args.surface });
+      case "aemail_list_messages":
+        return host.aemailListMessages({
+          folder: textOf(args, "folder", 20) || "inbox",
+          unread_only: args.unread_only === true,
+          limit: args.limit,
+          query: textOf(args, "query", 120),
+        });
+      case "aemail_read_message":
+        return host.aemailReadMessage({ message_id: textOf(args, "message_id", 160) });
+      case "aemail_send_email":
+        return host.aemailSendEmail({
+          to: textOf(args, "to", 320),
+          subject: textOf(args, "subject", 200),
+          body: String(args.body || "").slice(0, 8000),
+          reply_to_message_id: textOf(args, "reply_to_message_id", 160),
+        });
+      default:
+        return host.applyRoomTool(name, args);
+    }
+  }
+
+  async function invoke(host, name, args, options) {
+    const settings = options || {};
+    if (typeof name !== "string" || !name) return fail("tool name is required");
+    const requestedName = name;
+    name = canonicalToolName(name);
+    const def = BY_NAME.get(name);
+    if (!def) return fail(`unknown MCP tool: ${requestedName}`);
+    const state = Lifecycle.normalizeState(settings.state);
+    if (!Lifecycle.canUseTool(state, name)) return fail(`${name} is not available while ${state}`);
+    const clean = cleanArgs(args) || {};
+    const invalid = validateArgs(def, clean);
+    if (invalid) return fail(invalid);
+    try {
+      const result = await dispatch(host, name, clean);
+      if (result && result.ok === false) return result;
+      return { ok: true, tool: name, requestedTool: requestedName === name ? undefined : requestedName, state, result };
+    } catch (error) {
+      return fail(error && error.message ? error.message : "tool call failed");
+    }
+  }
+
+  function toolsForState(state) {
+    const allowed = Lifecycle.allowedToolsFor(state);
+    return TOOL_DEFINITIONS.filter((tool) => allowed.includes(tool.name));
+  }
+
+  function adaptToolsForProvider(kind, state) {
+    const tools = toolsForState(state);
+    if (kind === "anthropic") {
+      return tools.map((tool) => ({ name: tool.name, description: tool.description, input_schema: tool.parameters }));
+    }
+    return tools.map((tool) => ({ type: "function", function: { name: tool.name, description: tool.description, parameters: tool.parameters } }));
+  }
+
+  return {
+    TOOL_DEFINITIONS,
+    TOOL_NAMES,
+    toolsForState,
+    invoke,
+    canonicalToolName,
+    adaptToolsForProvider,
+  };
+});

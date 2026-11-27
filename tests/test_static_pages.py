@@ -1,0 +1,166 @@
+"""Static asset routing tests. Run: python3 tests/test_static_pages.py"""
+import json
+import re
+import struct
+import sys
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+import server
+
+
+class StaticPageTests(unittest.TestCase):
+    def test_phone_os_bundle_is_served(self):
+        self.assertEqual(server.PAGES.get("/phone-os.js"), "phone-os.js")
+        self.assertEqual(server.PAGES.get("/akea.js"), "akea.js")
+
+    def test_local_index_assets_are_whitelisted(self):
+        html = (ROOT / "index.html").read_text()
+        refs = re.findall(r'<(?:script|link)[^>]+(?:src|href)="([^"]+)"', html)
+        local = [
+            ref for ref in refs
+            if not ref.startswith("http") and (ROOT / ref.split("?", 1)[0]).is_file()
+        ]
+        missing = [ref for ref in local if "/" + ref.split("?", 1)[0] not in server.PAGES]
+        self.assertEqual(missing, [], f"index.html references files the server will 404: {missing}")
+
+    def test_room3d_vendor_import_is_whitelisted(self):
+        source = (ROOT / "room3d.js").read_text()
+        match = re.search(r'from\s+"(\.\/vendor\/[^"?]+)', source)
+        self.assertIsNotNone(match, "room3d.js should import its vendored Three.js module")
+        route = "/" + match.group(1).removeprefix("./")
+        self.assertIn(route, server.PAGES)
+
+    def test_auth_gate_is_wired(self):
+        self.assertEqual(server.PAGES.get("/auth.js"), "auth.js")
+        self.assertEqual(server.PAGES.get("/setup.js"), "setup.js")
+        self.assertEqual(server.PAGES.get("/traits.js"), "traits.js")
+        self.assertTrue((ROOT / "auth.js").is_file())
+        self.assertTrue((ROOT / "setup.js").is_file())
+        self.assertTrue((ROOT / "traits.js").is_file())
+        html = (ROOT / "index.html").read_text()
+        for marker in ('id="auth-gate"', 'src="auth.js', 'id="auth-signin-form"', 'id="auth-signup-form"',
+                       'id="setup-screen"', 'src="setup.js', 'src="traits.js"'):
+            self.assertIn(marker, html)
+        self.assertIn('data-signout', html)
+        self.assertIn('Log Out', html)
+        self.assertNotIn('data-open="decor"', html)
+        self.assertIn('data-delete-account', (ROOT / "app.js").read_text())
+        sw = (ROOT / "sw.js").read_text()
+        for asset in ('"/auth.js"', '"/setup.js"', '"/traits.js"'):
+            self.assertIn(asset, sw)
+
+    def test_manifest_is_installable(self):
+        self.assertEqual(server.PAGES.get("/manifest.json"), "manifest.json")
+        manifest = json.loads((ROOT / "manifest.json").read_text())
+        self.assertEqual(manifest["start_url"], "/")
+        self.assertEqual(manifest["scope"], "/")
+        self.assertEqual(manifest["display"], "standalone")
+        self.assertTrue(manifest["name"])
+        self.assertTrue(manifest["short_name"])
+        self.assertIn("background_color", manifest)
+        self.assertIn("theme_color", manifest)
+        sizes = {icon["sizes"] for icon in manifest["icons"]}
+        self.assertIn("192x192", sizes)
+        self.assertIn("512x512", sizes)
+        self.assertTrue(any(icon.get("purpose") == "maskable" for icon in manifest["icons"]))
+        for icon in manifest["icons"]:
+            self.assertTrue((ROOT / icon["src"].lstrip("/")).is_file(), icon["src"])
+            self.assertIn("/" + icon["src"].lstrip("/"), server.PAGES)
+
+    def test_pwa_assets_are_served(self):
+        for route in ("/sw.js", "/pwa.js", "/icons/icon-192.png", "/icons/icon-512.png", "/icons/icon-maskable-512.png"):
+            self.assertIn(route, server.PAGES)
+        sw = (ROOT / "sw.js").read_text()
+        self.assertIn('addEventListener("install"', sw)
+        self.assertIn('addEventListener("activate"', sw)
+        self.assertIn('addEventListener("fetch"', sw)
+        self.assertIn("skipWaiting", sw)
+        self.assertIn("clients.claim", sw)
+        html = (ROOT / "index.html").read_text()
+        self.assertIn('rel="manifest"', html)
+        self.assertIn('src="pwa.js"', html)
+
+    def test_aemail_is_wired_read_only_and_starts_empty(self):
+        phone = (ROOT / "phone-os.js").read_text()
+        app = (ROOT / "app.js").read_text()
+        server_py = (ROOT / "server.py").read_text()
+        for marker in ('data-aemail-search', 'data-aemail-drawer-open', 'data-aemail-message',
+                       'data-aemail-reader-back', 'View Only', 'Nothing in ',
+                       'No email account connected'):
+            self.assertIn(marker, phone)
+        # The human-facing app must not grow compose, reply, or delete controls.
+        for forbidden in ('data-aemail-send', 'data-aemail-reply', 'data-aemail-delete',
+                          'aemail-compose', 'aemail-reply-box'):
+            self.assertNotIn(forbidden, phone)
+        for marker in ('me-email-panel', 'email-config-form', 'data-email-test',
+                       'data-email-disconnect', '/api/email/config'):
+            self.assertIn(marker, app)
+        for marker in ('agent_email_configs', 'agent_emails', '/api/email/messages',
+                       '/api/email/agent/send', 'send_agent_email'):
+            self.assertIn(marker, server_py)
+
+    def test_free_web_browsing_tools_are_wired(self):
+        service = (ROOT / "web_tools_service.py").read_text()
+        server_py = (ROOT / "server.py").read_text()
+        mcp = (ROOT / "mcp.js").read_text()
+        app = (ROOT / "app.js").read_text()
+        for marker in ("def free_web_search", "def free_image_search", "class BrowserManager",
+                       "def browser_open", "def browser_interact", "def download_web_image",
+                       "browser_state.json", "MAX_IMAGE_BYTES", "SNAPSHOT_TEXT_LIMIT"):
+            self.assertIn(marker, service)
+        for marker in ("web_tools_service", "/api/web/image-search", "/api/web/browser/open",
+                       "/api/web/browser/interact", "/api/web/download-image",
+                       "reset_user_web_data"):
+            self.assertIn(marker, server_py)
+        for marker in ("web_search", "web_image_search", "browser_open", "browser_interact",
+                       "download_image", "aemail_send_email"):
+            self.assertIn(marker, mcp)
+        self.assertIn("addAlbumPhoto", app)
+
+    def test_heartbeat_messages_are_guarded(self):
+        server_py = (ROOT / "server.py").read_text()
+        agent = (ROOT / "agent.js").read_text()
+        lifecycle = (ROOT / "lifecycle.js").read_text()
+        for marker in ("def can_send_proactive_message", "proactive_messages",
+                       "/api/agent/proactive/check", "/api/agent/proactive/reset",
+                       "clear_proactive_topics"):
+            self.assertIn(marker, server_py)
+        for marker in ("pushAutonomousMessage", "Heartbeat message suppressed",
+                       "autonomous background heartbeat tick", "reminder:email_auth_error"):
+            self.assertIn(marker, agent)
+        self.assertIn("Never send a chat message just to report routine", lifecycle)
+
+    def test_akea_real_photo_art_is_wired(self):
+        akea = (ROOT / "akea.js").read_text()
+        room = (ROOT / "room-schema.js").read_text()
+        room3d = (ROOT / "room3d.js").read_text()
+        phone = (ROOT / "phone-os.js").read_text()
+        server_py = (ROOT / "server.py").read_text()
+        for marker in ("art-cola-1954", "art-dolomites-1928", "art-casino-1920",
+                       "imageUrl", "imageAspect", "imageCredit"):
+            self.assertIn(marker, akea)
+        self.assertIn("normalizeImageUrl", room)
+        self.assertIn("artworkPhotoUrl", room3d)
+        self.assertIn("TextureLoader", room3d)
+        self.assertIn("akeaPhotoSrc", phone)
+        for marker in ("/api/akea/photo", "proxy_public_image"):
+            self.assertIn(marker, server_py)
+
+    def test_pwa_icons_are_valid_pngs(self):
+        expected = {
+            "icons/icon-192.png": (192, 192),
+            "icons/icon-512.png": (512, 512),
+            "icons/icon-maskable-512.png": (512, 512),
+        }
+        for name, size in expected.items():
+            data = (ROOT / name).read_bytes()
+            self.assertEqual(data[:8], b"\x89PNG\r\n\x1a\n", name)
+            width, height = struct.unpack(">II", data[16:24])
+            self.assertEqual((width, height), size, name)
+
+
+if __name__ == "__main__":
+    unittest.main()

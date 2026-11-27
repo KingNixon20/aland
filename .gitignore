@@ -1,0 +1,33 @@
+# Environment & secrets
+.env
+.env.*
+*.pem
+*.key
+
+# ALand local databases & user data
+data/
+*.db
+*.sqlite
+*.sqlite3
+*.jsonl
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+env/
+
+# Node / Next.js / React
+node_modules/
+.next/
+out/
+dist/
+build/
+
+# OS & Editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+

@@ -1,0 +1,135 @@
+"""HTTP tests for the web-tool routes and agent-only guard.
+
+Run: python3 tests/test_web_endpoints.py
+"""
+import json
+import sys
+import tempfile
+import threading
+import unittest
+import urllib.error
+import urllib.request
+from http.cookiejar import CookieJar
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import server
+import web_tools_service
+
+
+class WebEndpointTests(unittest.TestCase):
+    def setUp(self):
+        self.original_data = server.DATA
+        self.temp = tempfile.TemporaryDirectory()
+        server.DATA = Path(self.temp.name)
+        server._login_attempts.clear()
+        server.init_db()
+        web_tools_service.configure(server.DATA)
+        self.httpd = server.ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
+        self.port = self.httpd.server_address[1]
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+        self.base = "http://127.0.0.1:%d" % self.port
+        self.jar = CookieJar()
+        self.opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(self.jar))
+        status, payload, _ = self.request("/api/auth/signup", "POST", {
+            "displayName": "Alice", "username": "alice", "email": "alice@example.com",
+            "password": "correct horse battery",
+        })
+        self.assertEqual(status, 201, payload)
+        self.user_id = payload["user"]["id"]
+
+    def tearDown(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.thread.join(timeout=3)
+        server.DATA = self.original_data
+        server._login_attempts.clear()
+        self.temp.cleanup()
+
+    def request(self, path, method="GET", body=None, headers=None):
+        data = json.dumps(body).encode() if body is not None else None
+        merged = {"content-type": "application/json"} if data else {}
+        merged.update(headers or {})
+        request = urllib.request.Request(self.base + path, data=data, method=method, headers=merged)
+        try:
+            with self.opener.open(request, timeout=10) as response:
+                return response.status, json.loads(response.read() or b"{}"), dict(response.headers)
+        except urllib.error.HTTPError as error:
+            return error.code, json.loads(error.read() or b"{}"), dict(error.headers)
+
+    def test_agent_only_routes_reject_the_human_session(self):
+        for path, body in (
+            ("/api/web/image-search", {"query": "tea"}),
+            ("/api/web/browser/open", {"url": "https://example.com"}),
+            ("/api/web/browser/interact", {"action": "click", "target": "el_0"}),
+            ("/api/web/download-image", {"image_url": "https://example.com/a.jpg"}),
+        ):
+            status, payload, _ = self.request(path, "POST", body)
+            self.assertEqual(status, 403, path)
+            self.assertIn("agent runtime only", payload["error"])
+
+
+    def test_agent_routes_dispatch_to_the_service(self):
+        snapshot = {"url": "https://example.com", "title": "Example", "text": "Hello",
+                    "interactive": ["[el_0] <a href=\"/\">Home</a>"], "images": [], "popups": [], "dialogs": []}
+        with mock.patch.object(web_tools_service, "browser_open", return_value=snapshot) as opened:
+            status, payload, _ = self.request(
+                "/api/web/browser/open", "POST", {"url": "https://example.com"},
+                headers={"X-ALand-Agent": "1"},
+            )
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(payload["title"], "Example")
+        opened.assert_called_once_with(self.user_id, "https://example.com", "domcontentloaded")
+
+        with mock.patch.object(web_tools_service, "free_image_search",
+                               return_value={"query": "tea", "results": [], "backend": "test"}):
+            status, payload, _ = self.request(
+                "/api/web/image-search", "POST", {"query": "tea"},
+                headers={"X-ALand-Agent": "1"},
+            )
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(payload["backend"], "test")
+
+        with mock.patch.object(web_tools_service, "download_web_image",
+                               return_value={"ok": True, "title": "Photo", "dataUrl": "data:image/png;base64,eA=="}):
+            status, payload, _ = self.request(
+                "/api/web/download-image", "POST",
+                {"image_url": "https://example.com/a.png", "save_to_album": True},
+                headers={"X-ALand-Agent": "1"},
+            )
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(payload["title"], "Photo")
+
+    def test_missing_playwright_returns_503(self):
+        with mock.patch.object(web_tools_service, "browser_open",
+                               side_effect=web_tools_service.DependencyMissing("install playwright")):
+            status, payload, _ = self.request(
+                "/api/web/browser/open", "POST", {"url": "https://example.com"},
+                headers={"X-ALand-Agent": "1"},
+            )
+        self.assertEqual(status, 503, payload)
+        self.assertIn("playwright", payload["error"].lower())
+        self.assertIn("dependencies", payload)
+
+    def test_search_route_uses_the_free_search_service(self):
+        with mock.patch.object(web_tools_service, "free_web_search",
+                               return_value={"query": "tea", "results": [{"title": "T", "url": "https://example.com"}], "backend": "test"}) as search:
+            status, payload, _ = self.request("/api/web/search", "POST", {"query": "tea", "max_results": 3})
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(payload["results"][0]["title"], "T")
+        search.assert_called_once_with("tea", 3, None, self.user_id)
+
+    def test_reset_removes_browser_state_and_workspace(self):
+        user_dir = Path(self.temp.name) / "users" / self.user_id
+        (user_dir / "workspace" / "images").mkdir(parents=True)
+        (user_dir / "browser_state.json").write_text("{}", encoding="utf-8")
+        (user_dir / "workspace" / "images" / "photo.png").write_bytes(b"png")
+        server.reset_user_account(self.user_id)
+        self.assertFalse((user_dir / "browser_state.json").exists())
+        self.assertFalse((user_dir / "workspace").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

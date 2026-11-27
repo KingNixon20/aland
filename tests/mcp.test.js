@@ -1,0 +1,237 @@
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const mcp = require("../mcp.js");
+
+function fakeHost(overrides = {}) {
+  return {
+    calls: [],
+    applyRoomTool(name, args) { this.calls.push([name, args]); return { ok: true, item: { name: "A fern" } }; },
+    logActivity(args) { this.calls.push(["log_activity", args]); return { ok: true, summary: args.summary }; },
+    remember(args) { this.calls.push(["remember", args]); return { ok: true, memory: { id: "m1", text: args.text } }; },
+    recallMemories(args) { this.calls.push(["recall_memories", args]); return { ok: true, memories: [] }; },
+    updateMemory(args) { this.calls.push(["update_memory", args]); return { ok: true, memory: { id: args.id } }; },
+    forgetMemory(args) { this.calls.push(["forget_memory", args]); return { ok: true, removed: { id: args.id } }; },
+    readLiveState() { return { ok: true, content: "# live" }; },
+    writeLiveState(args) { this.calls.push(["write_live_state", args]); return { ok: true, length: args.content.length }; },
+    sendMessage(args) { this.calls.push(["send_message", args]); return { ok: true, message: { text: args.text } }; },
+    scheduleFollowupTurn(args) { this.calls.push(["schedule_followup_turn", args]); return { ok: true, reason: args.reason, delaySeconds: args.delaySeconds ?? 5 }; },
+    setPhoneWallpaper(args) { this.calls.push(["set_phone_wallpaper", args]); return { ok: true, preset: args.preset || "", photo: args.imageUrl || args.searchQuery ? { id: "photo-1", title: "A photo" } : null }; },
+    timeNow() { return { ok: true, iso: "2026-11-26T12:00:00.000Z" }; },
+    listCalendarEvents(args) { this.calls.push(["list_calendar_events", args]); return { ok: true, events: [], count: 0 }; },
+    addCalendarEvent(args) { this.calls.push(["add_calendar_event", args]); return { ok: true, event: { id: "cal-1", title: args.title } }; },
+    removeCalendarEvent(args) { this.calls.push(["remove_calendar_event", args]); return { ok: true, removed: { id: args.id } }; },
+    fetchWeb(args) { this.calls.push(["fetch_web_page", args]); return { ok: true, page: { title: "A page" } }; },
+    searchWeb(args) { this.calls.push(["search_web", args]); return { ok: true, search: { query: args.query } }; },
+    browseAkea() { this.calls.push(["browse_akea", {}]); return { ok: true, balance: 20, items: [{ id: "rug-ember-weave", price: 8 }] }; },
+    buyAkeaItem(args) { this.calls.push(["buy_akea_item", args]); return { ok: true, item: { name: "Ember Weave Rug" }, price: 8, balance: 12 }; },
+    decorateRoom(args) { this.calls.push(["decorate_room", args]); return { ok: true, action: args.action, item: { name: "Ember Weave Rug" } }; },
+    aemailListMessages(args) { this.calls.push(["aemail_list_messages", args]); return { ok: true, messages: [{ id: "mail-1", subject: "Hello" }] }; },
+    aemailReadMessage(args) { this.calls.push(["aemail_read_message", args]); return { ok: true, message: { id: args.message_id, subject: "Hello", bodyText: "Body" } }; },
+    aemailSendEmail(args) { this.calls.push(["aemail_send_email", args]); return { ok: true, id: "mail-2", to: args.to, subject: args.subject }; },
+    webSearch(args) { this.calls.push(["web_search", args]); return { ok: true, query: args.query, results: [{ title: "A result", url: "https://example.com", snippet: "Snippet" }], backend: "test" }; },
+    webImageSearch(args) { this.calls.push(["web_image_search", args]); return { ok: true, query: args.query, results: [{ title: "Image", url: "https://example.com/a.jpg", width: 100, height: 100 }] }; },
+    browserOpen(args) { this.calls.push(["browser_open", args]); return { ok: true, url: args.url, title: "Example", interactive: ["[el_0] <a href=\"/\">Home</a>"], images: [], popups: [] }; },
+    browserInteract(args) { this.calls.push(["browser_interact", args]); return { ok: true, action: args.action, url: "https://example.com", title: "Example", interactive: [], images: [] }; },
+    downloadImage(args) { this.calls.push(["download_image", args]); return { ok: true, title: "A photo", localPath: "workspace/images/a.jpg", album: args.save_to_album ? { ok: true } : null }; },
+    ...overrides,
+  };
+}
+
+test("the MCP registry exposes all lifecycle tool groups", () => {
+  for (const name of [
+    "move_decor_item", "remove_decor_item", "set_room_lighting", "paint_room_walls", "set_floor_texture",
+    "log_activity", "remember", "recall_memories",
+    "update_memory", "forget_memory", "read_live_state", "write_live_state", "send_message",
+    "schedule_followup_turn",
+    "set_phone_wallpaper",
+    "time_now", "list_calendar_events", "add_calendar_event", "remove_calendar_event",
+    "fetch_web_page", "search_web", "browse_akea", "buy_akea_item", "decorate_room",
+    "aemail_list_messages", "aemail_read_message", "aemail_send_email",
+    "web_search", "web_image_search", "browser_open", "browser_interact", "download_image",
+  ]) {
+    assert.ok(mcp.TOOL_NAMES.includes(name), name);
+  }
+  assert.deepEqual(mcp.toolsForState("ASLEEP").map((tool) => tool.name), [
+    "log_activity", "remember", "recall_memories", "update_memory", "forget_memory", "time_now", "list_calendar_events",
+  ]);
+  assert.equal(mcp.toolsForState("AWAKE").length, mcp.TOOL_DEFINITIONS.length);
+});
+
+test("invoke enforces state permissions", async () => {
+  const host = fakeHost();
+  const room = await mcp.invoke(host, "move_decor_item", { id: "chair", position: [0, 0, 0] }, { state: "ASLEEP" });
+  assert.equal(room.ok, false);
+  assert.match(room.error, /not available while ASLEEP/);
+  const message = await mcp.invoke(host, "send_message", { text: "hi" }, { state: "DEEP_SLEEP" });
+  assert.equal(message.ok, false);
+  const addEvent = await mcp.invoke(host, "add_calendar_event", { title: "Tea", date: "2026-11-27" }, { state: "ASLEEP" });
+  assert.equal(addEvent.ok, false);
+  assert.match(addEvent.error, /not available while ASLEEP/);
+  assert.equal((await mcp.invoke(host, "list_calendar_events", {}, { state: "ASLEEP" })).ok, true);
+  assert.equal(host.calls.length, 1);
+});
+
+test("aKea tools dispatch to the host", async () => {
+  const host = fakeHost();
+  const browse = await mcp.invoke(host, "browse_akea", {}, { state: "AWAKE" });
+  assert.equal(browse.ok, true);
+  assert.equal(browse.result.balance, 20);
+  const buy = await mcp.invoke(host, "buy_akea_item", { item: "rug-ember-weave" }, { state: "AWAKE" });
+  assert.equal(buy.ok, true);
+  assert.equal(buy.result.item.name, "Ember Weave Rug");
+  const decorate = await mcp.invoke(host, "decorate_room", { item: "rug-ember-weave", action: "place" }, { state: "AWAKE" });
+  assert.equal(decorate.ok, true);
+  assert.equal(decorate.result.action, "place");
+  const asleep = await mcp.invoke(host, "buy_akea_item", { item: "rug-ember-weave" }, { state: "ASLEEP" });
+  assert.equal(asleep.ok, false);
+  assert.match(asleep.error, /not available while ASLEEP/);
+});
+
+test("aEmail tools are awake-only and dispatch to the host", async () => {
+  const host = fakeHost();
+  const awakeTools = mcp.toolsForState("AWAKE").map((tool) => tool.name);
+  for (const name of ["aemail_list_messages", "aemail_read_message", "aemail_send_email"]) {
+    assert.ok(awakeTools.includes(name), name);
+  }
+  const asleep = await mcp.invoke(host, "aemail_list_messages", {}, { state: "ASLEEP" });
+  assert.equal(asleep.ok, false);
+  assert.match(asleep.error, /not available while ASLEEP/);
+
+  const list = await mcp.invoke(host, "aemail_list_messages", { folder: "inbox", unread_only: true, limit: 5 }, { state: "AWAKE" });
+  assert.equal(list.ok, true);
+  assert.equal(list.result.messages[0].id, "mail-1");
+  assert.deepEqual(host.calls.at(-1), ["aemail_list_messages", { folder: "inbox", unread_only: true, limit: 5, query: "" }]);
+
+  const read = await mcp.invoke(host, "aemail_read_message", { message_id: "mail-1" }, { state: "AWAKE" });
+  assert.equal(read.ok, true);
+  assert.equal(read.result.message.bodyText, "Body");
+
+  const send = await mcp.invoke(host, "aemail_send_email", {
+    to: "friend@example.com", subject: "Tea", body: "See you at four.", reply_to_message_id: "mail-1",
+  }, { state: "AWAKE" });
+  assert.equal(send.ok, true);
+  assert.deepEqual(host.calls.at(-1), ["aemail_send_email", {
+    to: "friend@example.com", subject: "Tea", body: "See you at four.", reply_to_message_id: "mail-1",
+  }]);
+
+  const badRecipient = await mcp.invoke(host, "aemail_send_email", { subject: "Tea", body: "Hi" }, { state: "AWAKE" });
+  assert.equal(badRecipient.ok, false);
+  assert.match(badRecipient.error, /to is required/);
+});
+
+test("web browsing tools are awake-only and dispatch to the host", async () => {
+  const host = fakeHost();
+  const asleep = await mcp.invoke(host, "web_search", { query: "tea" }, { state: "ASLEEP" });
+  assert.equal(asleep.ok, false);
+  assert.match(asleep.error, /not available while ASLEEP/);
+
+  const search = await mcp.invoke(host, "web_search", { query: "tea", max_results: 3, timelimit: "w" }, { state: "AWAKE" });
+  assert.equal(search.ok, true);
+  assert.equal(search.result.results[0].url, "https://example.com");
+
+  const images = await mcp.invoke(host, "web_image_search", { query: "tea" }, { state: "AWAKE" });
+  assert.equal(images.ok, true);
+  assert.equal(images.result.results[0].width, 100);
+
+  const opened = await mcp.invoke(host, "browser_open", { url: "https://example.com" }, { state: "AWAKE" });
+  assert.equal(opened.ok, true);
+  assert.equal(opened.result.interactive[0], '[el_0] <a href="/">Home</a>');
+
+  const filled = await mcp.invoke(host, "browser_interact", {
+    action: "fill", target: "email", value: "a@example.com", submit: true,
+  }, { state: "AWAKE" });
+  assert.equal(filled.ok, true);
+  assert.deepEqual(host.calls.at(-1), ["browser_interact", {
+    action: "fill", target: "email", value: "a@example.com", submit: true,
+  }]);
+
+  const image = await mcp.invoke(host, "download_image", {
+    image_url: "https://example.com/a.jpg", filename: "a.jpg", save_to_album: true,
+  }, { state: "AWAKE" });
+  assert.equal(image.ok, true);
+  assert.equal(image.result.album.ok, true);
+
+  const defaultAlbum = await mcp.invoke(host, "download_image", {
+    image_url: "https://example.com/b.jpg",
+  }, { state: "AWAKE" });
+  assert.equal(defaultAlbum.ok, true);
+  assert.equal(defaultAlbum.result.album.ok, true, "images go to the Album by default");
+
+  // Models sometimes decorate web tool names; aliases must resolve.
+  for (const alias of ["web_download_image", "web-download-image", "Web Download Image", "functions.download_image"]) {
+    const aliased = await mcp.invoke(host, alias, {
+      image_url: "https://example.com/c.jpg",
+    }, { state: "AWAKE" });
+    assert.equal(aliased.ok, true, alias);
+    assert.equal(aliased.tool, "download_image", alias);
+    assert.deepEqual(host.calls.at(-1), ["download_image", {
+      image_url: "https://example.com/c.jpg", filename: "", save_to_album: true,
+    }], alias);
+  }
+  const aliasedFetch = await mcp.invoke(host, "web_fetch_page", { url: "https://example.com" }, { state: "AWAKE" });
+  assert.equal(aliasedFetch.ok, true);
+  assert.equal(aliasedFetch.tool, "fetch_web_page");
+});
+
+test("invoke rejects unknown tools and bad arguments", async () => {
+  const host = fakeHost();
+  assert.equal((await mcp.invoke(host, "nope", {}, { state: "AWAKE" })).ok, false);
+  const missing = await mcp.invoke(host, "remember", {}, { state: "AWAKE" });
+  assert.equal(missing.ok, false);
+  assert.match(missing.error, /text is required/);
+  const bad = await mcp.invoke(host, "remember", { text: "ok", importance: 9 }, { state: "AWAKE" });
+  assert.equal(bad.ok, false);
+  assert.match(bad.error, /importance/);
+  const extra = await mcp.invoke(host, "time_now", { nope: 1 }, { state: "AWAKE" });
+  assert.equal(extra.ok, false);
+  assert.match(extra.error, /unknown field/);
+});
+
+test("invoke dispatches journal, memory, workspace, messaging, time, and web tools", async () => {
+  const host = fakeHost();
+  assert.equal((await mcp.invoke(host, "log_activity", { summary: "Tidied up" }, { state: "AWAKE" })).result.summary, "Tidied up");
+  assert.equal((await mcp.invoke(host, "remember", { text: "Likes tea", importance: 4 }, { state: "AWAKE" })).result.memory.id, "m1");
+  assert.equal((await mcp.invoke(host, "recall_memories", { query: "tea" }, { state: "AWAKE" })).ok, true);
+  assert.equal((await mcp.invoke(host, "update_memory", { id: "m1", importance: 5 }, { state: "DEEP_SLEEP" })).ok, true);
+  assert.equal((await mcp.invoke(host, "forget_memory", { id: "m1" }, { state: "DEEP_SLEEP" })).ok, true);
+  assert.equal((await mcp.invoke(host, "read_live_state", {}, { state: "DEEP_SLEEP" })).result.content, "# live");
+  assert.equal((await mcp.invoke(host, "write_live_state", { content: "# new" }, { state: "DEEP_SLEEP" })).ok, true);
+  assert.equal((await mcp.invoke(host, "send_message", { text: "Hello" }, { state: "AWAKE" })).result.message.text, "Hello");
+  assert.equal((await mcp.invoke(host, "schedule_followup_turn", { reason: "Check the shop", delaySeconds: 4 }, { state: "AWAKE" })).result.reason, "Check the shop");
+  assert.equal((await mcp.invoke(host, "schedule_followup_turn", { reason: "later" }, { state: "ASLEEP" })).ok, false);
+  assert.equal((await mcp.invoke(host, "set_phone_wallpaper", { preset: "dusk" }, { state: "AWAKE" })).result.preset, "dusk");
+  assert.equal((await mcp.invoke(host, "set_phone_wallpaper", { searchQuery: "mountain lake" }, { state: "AWAKE" })).result.photo.title, "A photo");
+  assert.equal((await mcp.invoke(host, "set_phone_wallpaper", { preset: "dusk" }, { state: "ASLEEP" })).ok, false);
+  const badPreset = await mcp.invoke(host, "set_phone_wallpaper", { preset: "neon" }, { state: "AWAKE" });
+  assert.equal(badPreset.ok, false);
+  assert.match(badPreset.error, /preset/);
+  assert.equal((await mcp.invoke(host, "time_now", {}, { state: "AWAKE" })).result.iso, "2026-11-26T12:00:00.000Z");
+  assert.equal((await mcp.invoke(host, "list_calendar_events", { from: "2026-11-01" }, { state: "AWAKE" })).result.count, 0);
+  assert.equal((await mcp.invoke(host, "add_calendar_event", { title: "Design review", date: "2026-11-27", startTime: "10:00" }, { state: "AWAKE" })).result.event.title, "Design review");
+  assert.equal((await mcp.invoke(host, "remove_calendar_event", { id: "cal-1" }, { state: "AWAKE" })).result.removed.id, "cal-1");
+  assert.equal((await mcp.invoke(host, "fetch_web_page", { url: "https://example.com" }, { state: "AWAKE" })).result.page.title, "A page");
+  assert.equal((await mcp.invoke(host, "search_web", { query: "quiet rooms" }, { state: "AWAKE" })).result.search.query, "quiet rooms");
+});
+
+test("room tools delegate to the deterministic room schema", async () => {
+  const host = fakeHost();
+  const moved = await mcp.invoke(host, "move_decor_item", { id: "starter-chair", position: [1, 0, 1] }, { state: "AWAKE" });
+  assert.equal(moved.ok, true);
+  assert.equal(host.calls[0][0], "move_decor_item");
+  assert.equal((await mcp.invoke(host, "set_room_lighting", { lampOn: false }, { state: "AWAKE" })).ok, true);
+  assert.equal((await mcp.invoke(host, "paint_room_walls", { color: "#3a5a40" }, { state: "AWAKE" })).ok, true);
+  assert.equal((await mcp.invoke(host, "set_floor_texture", { texture: "WOOD" }, { state: "AWAKE" })).ok, true);
+  assert.equal((await mcp.invoke(host, "remove_all_decor_items", {}, { state: "AWAKE" })).ok, true);
+  assert.equal((await mcp.invoke(host, "list_room_items", {}, { state: "AWAKE" })).ok, true);
+  assert.equal(mcp.TOOL_NAMES.includes("place_decor_item"), false, "free furniture placement is not exposed to the agent");
+});
+
+test("provider adapters only include tools allowed by the state", () => {
+  const awake = mcp.adaptToolsForProvider("anthropic", "AWAKE");
+  assert.equal(awake[0].name, "move_decor_item");
+  assert.ok(awake[0].input_schema);
+  assert.equal(awake.some((tool) => tool.name === "place_decor_item"), false);
+  const asleep = mcp.adaptToolsForProvider("openai", "ASLEEP");
+  assert.ok(asleep.every((tool) => tool.type === "function"));
+  assert.equal(asleep.some((tool) => tool.function.name === "place_decor_item"), false);
+});
