@@ -63,6 +63,19 @@ The desire prompt only advertises tools available in the current lifecycle state
 (`AWAKE`), using their exact MCP names such as `open_phone_app`,
 `buy_akea_item`, and `decorate_room`.
 
+## Agent notes ledger
+
+The home screen shows the agent's private ledger instead of a goal card. The
+agent writes to `state.agentNotes` with the MCP tools `write_agent_note` and
+`read_agent_notes` while `AWAKE`. Each entry has a short factual text, a kind
+(`browse`, `meeting`, `discovery`, `promise`, `action`, or `other`), a timestamp,
+and an optional self-directed flag. Entries are capped at 200, newest last.
+
+The agent is instructed to record meaningful self-directed events, such as
+browsing the web without being asked, meeting or chatting with a new person or
+agent, discoveries, and promises. The home card and its sheet are read-only for
+the human; only the agent's tools can append or read the ledger.
+
 ## Resident peer agent
 
 A second AI lives in each user's world. It is a separate being from the ALander:

@@ -111,6 +111,24 @@ class ChatStoreTests(unittest.TestCase):
         self.assertTrue((server.DATA / "state.json").is_file())
         self.assertEqual(json.loads((server.DATA / "state.json").read_text())["agent"]["name"], "ALander")
 
+    def test_pseudo_tool_text_and_markup_are_stripped_before_saving(self):
+        leaked = '<b>tool calls:</b>\n- decorate_room {itemId:"plant", action:"place"}\n- buy_akea_item {itemId:"vase"}'
+        server.save_chat_messages({"messages": [
+            {"id": "clean", "role": "agent", "text": "<b>All done.</b>", "createdAt": "2026-01-01T00:00:01Z"},
+            {"id": "leak", "role": "agent", "text": leaked, "createdAt": "2026-01-01T00:00:02Z"},
+        ]})
+        stored = server.list_chat_messages()
+        self.assertEqual([message["id"] for message in stored["messages"]], ["clean"])
+        self.assertEqual(stored["messages"][0]["text"], "All done.")
+
+    def test_sanitize_chat_text_keeps_plain_prose(self):
+        self.assertEqual(
+            server.sanitize_chat_text("I placed the plant next to the window."),
+            "I placed the plant next to the window.",
+        )
+        self.assertEqual(server.sanitize_chat_text('- decorate_room {itemId:"plant", action:"place"}'), "")
+        self.assertEqual(server.sanitize_chat_text('<b>tool calls:</b>\n- buy_akea_item {itemId:"vase"}'), "")
+
 
 if __name__ == "__main__":
     unittest.main()

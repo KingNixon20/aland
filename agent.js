@@ -15,7 +15,7 @@
   const XP_PER_MESSAGE = 10;
   const AGENT_WORD_DELAY_MS = 500;
   const AGENT_MAX_REVEAL_DELAY_MS = 20000;
-  const SYSTEM_PROMPT_VERSION = "6";
+  const SYSTEM_PROMPT_VERSION = "7";
   // A long pause since the last exchange starts a fresh conversation, so the
   // full persona/context prompt is sent once for the new session.
   const NEW_CONVERSATION_GAP_MS = 6 * 60 * 60 * 1000;
@@ -303,6 +303,19 @@
     ));
   }
 
+  function providerProtocol() {
+    const protocol = String(providerInfo.protocol || providerInfo.kind || "openai").toLowerCase();
+    return protocol === "anthropic" || protocol === "gemini" ? protocol : "openai";
+  }
+
+  function toolDefinitionsForProvider(status) {
+    try {
+      return MCP.adaptToolsForProvider(providerProtocol(), status);
+    } catch {
+      return [];
+    }
+  }
+
   async function callModel(system, user, options = {}) {
     if (!providerInfo.configured) return null;
     const label = providerInfo.label || providerInfo.provider || "provider";
@@ -315,6 +328,20 @@
     const continuation = String(options.continuation || "").trim();
     const requestSystem = includeSystem ? String(system || "") : "";
     const requestUser = !includeSystem && continuation ? `${user}\n\n${continuation}` : user;
+    const tools = Array.isArray(options.tools) ? options.tools : [];
+    // Structured tool calling is mandatory. A stateless text transcript is
+    // still sent for compatibility, but when real assistant/tool messages are
+    // available they are what the provider loop follows.
+    let messages = Array.isArray(options.messages) && options.messages.length
+      ? options.messages.map((message) => ({ ...message }))
+      : null;
+    if (messages && !includeSystem && continuation) {
+      for (let index = messages.length - 1; index >= 0; index -= 1) {
+        if (messages[index].role !== "user") continue;
+        messages[index].content = `${messages[index].content || ""}\n\n${continuation}`.trim();
+        break;
+      }
+    }
     const maxTokens = Number(options.maxTokens);
     const modelOverride = String(options.model || "").trim();
     const funded = await window.ALandBilling?.requestTopUp?.(
@@ -340,6 +367,8 @@
         body: JSON.stringify({
           system: requestSystem,
           user: requestUser,
+          ...(messages ? { messages } : {}),
+          ...(tools.length ? { tools, tool_choice: options.toolChoice || "auto" } : {}),
           ...(Number.isFinite(maxTokens) && maxTokens > 0 ? { max_tokens: maxTokens } : {}),
           ...(modelOverride ? { model: modelOverride } : {}),
           ...(options.purpose ? { purpose: options.purpose } : {}),
@@ -404,6 +433,7 @@
       unread: unreadNotes(),
       aLog: state.aLog,
       memories: state.memories,
+      agentNotes: state.agentNotes,
       room: state.room,
       goal: state.agent.currentGoal,
       cash: state.agent.cashBalance,
@@ -668,6 +698,38 @@ ${recent}`);
     return { ok: true, memory };
   }
 
+  function agentNoteId() {
+    if (window.crypto?.randomUUID) return `note-${window.crypto.randomUUID()}`;
+    return `note-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+  }
+
+  function readAgentNotes({ query, limit }) {
+    const needle = String(query || "").toLowerCase();
+    const max = Math.min(50, Math.max(1, Number(limit) || 12));
+    const notes = (Array.isArray(state.agentNotes) ? state.agentNotes : [])
+      .filter((note) => note && typeof note.text === "string")
+      .filter((note) => !needle || note.text.toLowerCase().includes(needle) || String(note.kind || "").includes(needle))
+      .slice(-max);
+    return { ok: true, notes, count: notes.length };
+  }
+
+  function writeAgentNote({ text, kind, autonomous }) {
+    const body = sanitizeText(text).replace(/\s+/g, " ").trim().slice(0, 400);
+    if (!body) return { ok: false, error: "text is required" };
+    const kinds = ["browse", "meeting", "discovery", "promise", "action", "other"];
+    const note = {
+      id: agentNoteId(),
+      text: body,
+      kind: kinds.includes(kind) ? kind : "other",
+      autonomous: autonomous === true,
+      at: nowIso(),
+    };
+    state.agentNotes = [...(Array.isArray(state.agentNotes) ? state.agentNotes : []), note].slice(-200);
+    saveState();
+    render();
+    return { ok: true, note, count: state.agentNotes.length };
+  }
+
   function calendarSchema() {
     return window.ALandCalendar;
   }
@@ -839,6 +901,8 @@ ${recent}`);
       invalidateSystemPrompt("live file updated");
       return { ok: true, length: state.phoneWorkspace.liveState.length };
     },
+    readAgentNotes,
+    writeAgentNote,
     listCodeFiles: () => codingRequest("/api/code/files"),
     readCodeFile: ({ path }) => codingRequest(`/api/code/file?path=${encodeURIComponent(path || "")}`),
     writeCodeFile: async ({ path, content }) => {
@@ -957,6 +1021,8 @@ ${recent}`);
     if (name === "update_memory") return "Re-ranked a memory";
     if (name === "forget_memory") return "Let a low-value memory go";
     if (name === "write_live_state") return "Tidied the live file";
+    if (name === "read_agent_notes" && inner) return `Read ${inner.count || 0} ledger ${inner.count === 1 ? "note" : "notes"}`;
+    if (name === "write_agent_note" && inner && inner.note) return `Wrote a ledger note: “${snip(inner.note.text, 70)}”`;
     if (name === "send_message" && inner && inner.message) return `Wrote: “${snip(inner.message.text, 60)}”`;
     if (name === "fetch_web_page" && inner && inner.page) return `Read “${snip(inner.page.title, 50)}”`;
     if (name === "search_web" && inner && inner.search) return `Searched for “${snip(inner.search.query, 40)}”`;
@@ -1060,10 +1126,7 @@ ${recent}`);
 
   // ---- Chat turns ----
   function toolCallProtocolPrompt() {
-    if (providerInfo.nativeTools === true) {
-      return "Always invoke tools using the native tool-calling interface—never output raw JSON objects, action arrays, or {\"reply\": ...} wrappers in your message text. Your final message to the user must always be plain, natural conversational text.";
-    }
-    return "When you need a tool, invoke it through the tool interface; if this runtime does not expose native tool calling, emit exactly one JSON object whose \"actions\" array holds the calls as a private machine step. Never write raw JSON objects, action arrays, or {\"reply\": ...} wrappers into your message text. Your final message to the user must always be plain, natural conversational text.";
+    return "Tool invocations must happen only through the structured tool-calling interface. Never write tool syntax into a chat message: no tool-call headers, no tool names followed by argument objects or parenthesized calls, no markdown bullets that look like tool invocations, no raw JSON action arrays, and no reply wrappers. Do not print HTML or markup tags in chat. A message you send to the user must be plain, natural conversational text; every room, store, or other state change must be a real structured tool call.";
   }
 
   function conversationContextBlock() {
@@ -1091,6 +1154,7 @@ ${recent}`);
       "Use quote only for a short snippet of their message you are answering. Only attach an image when you have a real data URL. Include note only for something worth keeping on your phone, memory only for a lasting fact, and goal only if you have no goal and one clearly fits.",
       "Complete multi-step tasks (browsing, buying, placing items, writing notes) across consecutive tool calls BEFORE sending a message to the user. Never send play-by-play progress messages like 'Catalogue's up, buying next' or 'Starting the buys now.' Send ONE concise message only after the full task is completed.",
       "Any text that accompanies a tool call is private intermediate reasoning and will not be shown to the user. Use tool calls until the task is genuinely finished.",
+      "Use structured tool calls only. Never print tool-call headers, HTML tags, or a tool name with JSON arguments in chat; the user must only see your final natural-language reply.",
       "Do not call schedule_followup_turn for work you can finish now; the runtime continues the tool loop automatically.",
     ].join("\n");
   }
@@ -1127,6 +1191,55 @@ ${recent}`);
     }).join("\n\n");
   }
 
+  // Tool results are fed back as real `tool` role messages when the provider
+  // returned structured tool calls, so the next turn sees the call/result pair
+  // the same way the provider API expects.
+  function toolHistoryContent(entry) {
+    const payload = entry && entry.ok === false
+      ? { ok: false, error: entry.error || "tool call failed" }
+      : (entry && entry.result !== undefined ? entry.result : { ok: true });
+    try {
+      return snip(JSON.stringify(payload), 4000);
+    } catch {
+      return snip(String(payload || ""), 4000);
+    }
+  }
+
+  function structuredHistoryCalls(rawCalls, actions, step) {
+    const normalized = (Array.isArray(rawCalls) ? rawCalls : [])
+      .map((call) => {
+        if (!call || typeof call !== "object") return null;
+        const fn = call.function && typeof call.function === "object" ? call.function : call;
+        const name = String(fn.name || "").trim();
+        if (!name) return null;
+        const args = fn.arguments !== undefined ? fn.arguments : (fn.args !== undefined ? fn.args : {});
+        return {
+          id: String(call.id || ""),
+          type: "function",
+          function: {
+            name,
+            arguments: typeof args === "string" ? args : JSON.stringify(args || {}),
+          },
+        };
+      })
+      .filter(Boolean);
+    const used = new Set();
+    return (Array.isArray(actions) ? actions : []).map((action, index) => {
+      const matchIndex = normalized.findIndex((call, position) => !used.has(position)
+        && call.function.name === action.name);
+      if (matchIndex >= 0) {
+        used.add(matchIndex);
+        const call = normalized[matchIndex];
+        return { ...call, id: call.id || `call_${step}_${index}` };
+      }
+      return {
+        id: `call_${step}_${index}`,
+        type: "function",
+        function: { name: action.name, arguments: JSON.stringify(action.args || {}) },
+      };
+    });
+  }
+
   function fallbackTaskSummary(results) {
     const notes = (Array.isArray(results) ? results : [])
       .filter((entry) => entry && entry.ok !== false)
@@ -1159,6 +1272,7 @@ ${recent}`);
       String(options.continuation || "").trim(),
       emailGuidance,
       webGuidance,
+      Lifecycle.AGENT_LEDGER_GUIDANCE,
       toolCallProtocolPrompt(),
       "Complete multi-step tasks (browsing, buying, placing items, writing notes) across consecutive tool calls BEFORE sending a message to the user. Never send play-by-play progress messages like 'Catalogue's up, buying next' or 'Starting the buys now.' Send ONE concise message only after the full task is completed.",
       "Text returned alongside tool actions is private intermediate reasoning and is not shown to the user.",
@@ -1168,12 +1282,22 @@ ${recent}`);
       `Tool schemas: ${toolSchemaBlock(status)}`,
     ].filter(Boolean).join("\n\n");
     const loopSystem = [system, loopGuidance].filter(Boolean).join("\n\n");
+    const toolDefinitions = toolDefinitionsForProvider(status);
+    const knownTools = new Set(MCP.TOOL_NAMES.map((name) => String(name).toLowerCase()));
     let transcript = prompt;
+    // Real user/assistant/tool turns for the structured tool-calling loop.
+    const history = [{ role: "user", content: prompt }];
     const allResults = [];
     let usage = null;
+    let pseudoRetryUsed = false;
 
     for (let step = 1; step <= MAX_AGENT_STEPS; step += 1) {
-      const result = await callModel(loopSystem, transcript, { continuation: loopGuidance });
+      const result = await callModel(loopSystem, transcript, {
+        continuation: loopGuidance,
+        tools: toolDefinitions,
+        toolChoice: "auto",
+        messages: history,
+      });
       if (!result) return { ok: false, error: "no-model", results: allResults };
       usage = result.usage;
       // Normalize before anything can reach the chat store. Native tool calls
@@ -1182,12 +1306,48 @@ ${recent}`);
       const out = turn.out || {};
       applyLogEntry(out, status);
 
-      const actions = modelActions(out, status);
+      let actions = modelActions(out, status);
+      if (!actions.length && Array.isArray(turn.pseudoToolCalls) && turn.pseudoToolCalls.length) {
+        // The model printed "- decorate_room {...}" style text. Execute only
+        // real MCP tool names found in those lines instead of showing them.
+        actions = turn.pseudoToolCalls
+          .filter((action) => action && knownTools.has(String(action.name).toLowerCase()))
+          .map((action) => ({
+            name: MCP.canonicalToolName ? MCP.canonicalToolName(action.name) : action.name,
+            args: action.args || {},
+          }));
+        if (actions.length) {
+          trace({
+            kind: "tool",
+            title: "Recovered tool calls from chat text",
+            detail: `${actions.length} structured call${actions.length === 1 ? "" : "s"} parsed server-side`,
+            meta: { tools: actions.map((action) => action.name) },
+          });
+        }
+      }
       const sendActions = actions.filter((action) => action.name === "send_message");
       const toolActions = actions.filter((action) => action.name !== "send_message");
+      if (turn.pseudoToolText && toolActions.length && !(Array.isArray(result.toolCalls) && result.toolCalls.length)) {
+        trace({
+          kind: "tool",
+          title: "Recovered tool calls from chat text",
+          detail: `${toolActions.length} structured call${toolActions.length === 1 ? "" : "s"} parsed server-side`,
+          meta: { tools: toolActions.map((action) => action.name) },
+        });
+      }
       if (!toolActions.length) {
         const candidate = String(turn.text || out.reply || out.message || sendActions[0]?.args?.text || "").trim();
         let text = sanitizeText(candidate);
+        // A pseudo-tool leak with no executable calls gets exactly one
+        // controlled retry that reminds the model to use structured calls.
+        if (!text && turn.pseudoToolText && !pseudoRetryUsed) {
+          pseudoRetryUsed = true;
+          const correction = "SYSTEM CORRECTION: Your last reply printed tool syntax or markup in chat instead of making structured tool calls. Never write tool-call headers, tool names with arguments, or bullet-pointed tool invocations in a message. Call the provided tools through the structured interface now, then reply with one short natural-language sentence and no tool syntax.";
+          history.push({ role: "user", content: correction });
+          transcript = `${prompt}\n\n${correction}`;
+          trace({ kind: "tool", title: "Retrying after a pseudo-tool leak", detail: "The model printed tool syntax instead of calling a tool." });
+          continue;
+        }
         if (!text && requireFinal) text = sanitizeText(fallbackTaskSummary(allResults));
         return {
           ok: true,
@@ -1203,6 +1363,25 @@ ${recent}`);
       const results = await runToolPass(toolActions, status, permissions.maxToolCalls, { multiStep: true });
       allResults.push(...results);
       const privateNote = sanitizeText(String(turn.text || out.reply || out.message || "")).trim();
+      const nativeCalls = Array.isArray(result.toolCalls) ? result.toolCalls : [];
+      if (nativeCalls.length && results.length) {
+        const calls = structuredHistoryCalls(nativeCalls, toolActions, step).slice(0, results.length);
+        history.push({ role: "assistant", content: "", tool_calls: calls });
+        results.forEach((entry, index) => {
+          history.push({
+            role: "tool",
+            tool_call_id: calls[index] ? calls[index].id : `call_${step}_${index}`,
+            name: entry.name,
+            content: toolHistoryContent(entry),
+          });
+        });
+      } else {
+        history.push({ role: "assistant", content: privateNote || "Working on it." });
+        history.push({
+          role: "user",
+          content: `TOOL RESULTS (private; not shown to the user):\n${toolResultBlock(results)}`,
+        });
+      }
       transcript = [
         prompt,
         `SILENT TOOL STEP ${step}/${MAX_AGENT_STEPS}`,
@@ -1377,7 +1556,7 @@ ${recent}`);
   const DESIRE_ACTION_NAMES = [
     "open_phone_app", "set_phone_wallpaper", "astore_install_app",
     "browse_akea", "buy_akea_item", "decorate_room", "move_decor_item",
-    "set_room_lighting", "paint_room_walls", "set_floor_texture", "add_calendar_event", "log_activity",
+    "set_room_lighting", "paint_room_walls", "set_floor_texture", "add_calendar_event", "log_activity", "write_agent_note",
   ];
   let desireCheckBusy = false;
 

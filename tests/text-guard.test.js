@@ -100,6 +100,36 @@ test("DSML parsing coerces JSON parameter values and strips the markup", () => {
   assert.equal(turn.plainText, "Before after");
 });
 
+test("parseAgentTurnOutput recovers pseudo-tool lines printed as chat text", () => {
+  const raw = '<b>tool calls:</b>\n- decorate_room {itemId:"light-halo-pendant", action:"place", surface:"CEILING", position:[0,3.06,0]}\n- buy_akea_item {itemId:"object-vase-iris"}';
+  const turn = guard.parseAgentTurnOutput(raw);
+  assert.deepEqual(turn.actions, [
+    {
+      name: "decorate_room",
+      args: { itemId: "light-halo-pendant", action: "place", surface: "CEILING", position: [0, 3.06, 0] },
+    },
+    { name: "buy_akea_item", args: { itemId: "object-vase-iris" } },
+  ]);
+  assert.equal(turn.text, "");
+  assert.equal(turn.pseudoToolText, true);
+  assert.equal(turn.discardedContent, true);
+});
+
+test("sanitizeUserFacingText strips bold tags and pseudo-tool blocks", () => {
+  const raw = '<b>tool calls:</b>\n- decorate_room {itemId:"plant", action:"place"}\n- buy_akea_item {itemId:"vase"}';
+  assert.equal(guard.sanitizeUserFacingText(raw), "");
+  assert.equal(guard.sanitizeUserFacingText("<b>All done.</b>"), "All done.");
+  assert.equal(
+    guard.sanitizeUserFacingText("- decorate_room {itemId:\"plant\", action:\"place\"}"),
+    "",
+  );
+  // A normal sentence that merely contains a tool name is not treated as a call.
+  assert.equal(
+    guard.sanitizeUserFacingText("I placed the plant with decorate_room and it looks good."),
+    "I placed the plant with decorate_room and it looks good.",
+  );
+});
+
 test("sanitizeUserFacingText never shows raw DSML markup", () => {
   assert.equal(guard.sanitizeUserFacingText('<｜｜DSML｜｜ calls>\n<｜｜DSML｜｜ invoke name="list_room_items">\n\n</｜｜DSML｜｜ invoke>\n</｜｜DSML｜｜ calls>'), "");
   assert.equal(guard.sanitizeUserFacingText('<｜DSML｜broken'), "");

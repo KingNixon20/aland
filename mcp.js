@@ -106,6 +106,34 @@
       },
     },
     {
+      name: "read_agent_notes",
+      group: "ledger",
+      description: "Read your private agent ledger, newest entries last. The ledger is a read-only record for the human: they can see it on the home screen but cannot edit it.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          query: { type: "string", maxLength: 120 },
+          limit: { type: "integer", minimum: 1, maximum: 50 },
+        },
+      },
+    },
+    {
+      name: "write_agent_note",
+      group: "ledger",
+      description: "Append one short, factual entry to your private agent ledger. Use it for meaningful self-directed events: browsing the web without being asked, meeting or chatting with a new person or agent, a discovery, a promise, or an action you chose yourself. The human can read the ledger but cannot edit it. Do not use it for routine housekeeping or private reasoning.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        required: ["text"],
+        properties: {
+          text: { type: "string", maxLength: 400 },
+          kind: { type: "string", enum: ["browse", "meeting", "discovery", "promise", "action", "other"] },
+          autonomous: { type: "boolean" },
+        },
+      },
+    },
+    {
       name: "list_code_files",
       group: "code",
       description: "List the files in the agent's private coding workspace, with their relative paths, sizes, and modified times.",
@@ -645,6 +673,14 @@
         return host.readLiveState();
       case "write_live_state":
         return host.writeLiveState({ content: String(args.content || "").slice(0, 6000) });
+      case "read_agent_notes":
+        return host.readAgentNotes({ query: textOf(args, "query", 120), limit: args.limit });
+      case "write_agent_note":
+        return host.writeAgentNote({
+          text: textOf(args, "text", 400),
+          kind: textOf(args, "kind", 20) || "other",
+          autonomous: args.autonomous === true,
+        });
       case "list_code_files":
         return host.listCodeFiles();
       case "read_code_file":

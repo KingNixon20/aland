@@ -45,6 +45,8 @@ test("permissions bound the tool loop per state", () => {
   assert.ok(lifecycle.canUseTool("AWAKE", "list_code_files"));
   assert.ok(lifecycle.canUseTool("AWAKE", "read_code_file"));
   assert.ok(lifecycle.canUseTool("AWAKE", "write_code_file"));
+  assert.ok(lifecycle.canUseTool("AWAKE", "read_agent_notes"));
+  assert.ok(lifecycle.canUseTool("AWAKE", "write_agent_note"));
 
   const asleep = lifecycle.permissionsFor("ASLEEP");
   assert.equal(asleep.canReply, false);

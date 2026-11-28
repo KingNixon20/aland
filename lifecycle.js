@@ -68,12 +68,15 @@
   const OUTREACH_COOLDOWN_MS = 6 * 60 * 60 * 1000;
   const MAX_UNPROMPTED_MESSAGES = 2;
 
+  const AGENT_LEDGER_GUIDANCE = "Agent ledger: after a self-directed event, call write_agent_note with one short factual entry. This includes browsing the web without being asked, meeting or chatting with a new person or agent, a discovery, a promise, or an action you chose yourself. The human can read the ledger but cannot edit it. Do not write routine housekeeping or private reasoning.";
+
   const TOOL_GROUPS = Object.freeze({
     room: ["move_decor_item", "remove_decor_item", "remove_all_decor_items", "list_room_items", "set_room_lighting", "paint_room_walls", "set_floor_texture"],
     akea: ["browse_akea", "buy_akea_item", "decorate_room"],
     journal: ["log_activity"],
     memory: ["remember", "recall_memories", "update_memory", "forget_memory"],
     workspace: ["read_live_state", "write_live_state"],
+    ledger: ["read_agent_notes", "write_agent_note"],
     code: ["list_code_files", "read_code_file", "write_code_file"],
     messaging: ["send_message"],
     followup: ["schedule_followup_turn"],
@@ -96,7 +99,7 @@
       canUseWeb: true,
       canWriteLiveState: true,
       maxToolCalls: 3,
-      groups: Object.freeze(["room", "akea", "journal", "memory", "workspace", "code", "messaging", "followup", "phone", "chess", "reddit", "time", "calendar", "calendarWrite", "web", "email"]),
+      groups: Object.freeze(["room", "akea", "journal", "memory", "workspace", "ledger", "code", "messaging", "followup", "phone", "chess", "reddit", "time", "calendar", "calendarWrite", "web", "email"]),
     }),
     ASLEEP: Object.freeze({
       allowLlm: true,
@@ -425,6 +428,11 @@
     const unread = Array.isArray(options.unread) ? options.unread : [];
     const aLog = Array.isArray(options.aLog) ? options.aLog : [];
     const memories = Array.isArray(options.memories) ? options.memories : [];
+    const agentNotes = Array.isArray(options.agentNotes) ? options.agentNotes : [];
+    const noteLines = agentNotes.slice(-6).map((note) => {
+      const text = cleanText(note && note.text, 200);
+      return text ? `- [${cleanText(note.kind, 20) || "other"}] ${text}` : "";
+    }).filter(Boolean).join("\n") || "(empty)";
     const recent = aLog.slice(-12).map((entry) => {
       const summary = typeof entry === "string" ? entry : entry && entry.summary;
       return summary ? `- ${cleanText(summary, 180)}` : "";
@@ -488,6 +496,7 @@
       `The time is ${formatClock(now)}. Provider: ${provider}.`,
       `Allowed MCP tools in this state: ${toolList}. Use at most ${permissions.maxToolCalls} tool call${permissions.maxToolCalls === 1 ? "" : "s"}.${roomToolHint}${emailToolHint}${webToolHint}`,
       taskRule,
+      AGENT_LEDGER_GUIDANCE,
       "Never send a chat message just to report routine room/lighting changes, quiet hours, that everything is tidied, or that nothing is pending; those belong in aLog. Unprompted chat is only for a brand-new external event or a genuinely useful check-in.",
       outreachHint,
       "Keep the payload compact. Never invent memories. Prefer doing nothing over busywork.",
@@ -501,6 +510,7 @@
       outreachDue ? "OUTREACH QUESTION: Would you like to send your human a message? It is optional. Use \"message\" or send_message if yes; otherwise leave it out." : "",
       `ROOM: ${roomLine}`,
       goal && goal.title ? `GOAL: ${cleanText(goal.title, 80)}${goal.description ? ` - ${cleanText(goal.description, 160)}` : ""}` : "GOAL: none",
+      `AGENT LEDGER (${agentNotes.length} entries, newest last):\n${noteLines}`,
       `UNREAD VISIT NOTES (${unread.length}):\n${unreadLines}`,
       status === AWAKE
         ? (emailConfigured
@@ -595,6 +605,7 @@
     LEGACY_STATE,
     DEFAULT_INTERVALS_SEC,
     MEMORY_LIMIT,
+    AGENT_LEDGER_GUIDANCE,
     TOOL_GROUPS,
     normalizeState,
     isState,

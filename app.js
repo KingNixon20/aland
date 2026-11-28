@@ -2,6 +2,11 @@ const STORAGE_KEY = "aland.state.v1";
 const TRACE_LIMIT = 200;
 const TOPUP_COOLDOWN_MS = 120000;
 const TRACE_KINDS = ["heartbeat", "provider", "response", "tool", "wallet", "chat", "activity", "system", "error"];
+const AGENT_NOTE_KINDS = ["browse", "meeting", "discovery", "promise", "action", "other"];
+// Kept before loadState(): it normalizes saved wallpaper and album data at boot.
+const WALLPAPER_PRESETS = Object.freeze(["sand", "dusk", "meadow", "midnight"]);
+const ALBUM_PHOTO_LIMIT = 8;
+const ALBUM_DATA_LIMIT = 1200000;
 
 /**
  * Mirrors the Home Visit schema. Visit notes live only in `state.visitMessages`
@@ -81,6 +86,7 @@ const DEFAULT_STATE = {
     lastAmbientAt: null,
   },
   aLog: [],
+  agentNotes: [],
   traceLog: [],
   billing: { totalTokens: 0, totalSpent: 0, calls: 0, accounting: "provider" },
   inbox: [],
@@ -344,10 +350,6 @@ function normalizeMemoryList(list) {
   return list.map((entry, index) => lifecycle.normalizeMemory(entry, index)).filter(Boolean);
 }
 
-const WALLPAPER_PRESETS = Object.freeze(["sand", "dusk", "meadow", "midnight"]);
-const ALBUM_PHOTO_LIMIT = 8;
-const ALBUM_DATA_LIMIT = 1200000;
-
 function albumPhotoId() {
   return window.crypto?.randomUUID ? `photo-${window.crypto.randomUUID()}` : `photo-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 }
@@ -496,6 +498,16 @@ function loadState() {
       phoneWorkspace: { ...defaults.phoneWorkspace, ...saved.phoneWorkspace },
       preferences: { ...defaults.preferences, ...saved.preferences },
       aLog: Array.isArray(saved.aLog) ? saved.aLog : [],
+      agentNotes: (Array.isArray(saved.agentNotes) ? saved.agentNotes : [])
+        .filter((note) => note && typeof note.text === "string" && note.text.trim())
+        .map((note, index) => ({
+          id: typeof note.id === "string" && note.id.trim() ? note.id.trim().slice(0, 80) : `note-${index}`,
+          text: note.text.trim().slice(0, 400),
+          kind: AGENT_NOTE_KINDS.includes(note.kind) ? note.kind : "other",
+          autonomous: note.autonomous === true,
+          at: typeof note.at === "string" && !Number.isNaN(Date.parse(note.at)) ? note.at : new Date().toISOString(),
+        }))
+        .slice(-200),
       traceLog: Array.isArray(saved.traceLog)
         ? saved.traceLog.map((entry) => normalizeTraceEntry(entry)).filter(Boolean).slice(-TRACE_LIMIT)
         : [],
@@ -1874,11 +1886,13 @@ function render() {
   document.querySelector("#status-text").textContent = ({ AWAKE: "is Awake & present", ASLEEP: "is Asleep", DEEP_SLEEP: "is in Deep Sleep" })[agent.status] || "is Asleep";
   document.querySelector("#status-icon").innerHTML = icon(agent.status === "AWAKE" ? "sun" : agent.status === "DEEP_SLEEP" ? "cloud-moon" : "moon");
   document.querySelector("#wake-button").innerHTML = agent.status === "AWAKE" ? `${icon("moon")}<span>Sleep</span>` : `${icon("sunrise")}<span>Wake</span>`;
-  const goal = agent.currentGoal;
-  document.querySelector("#goal-title").textContent = goal?.title || "No Active Goal";
-  document.querySelector("#goal-description").textContent = goal ? goal.description || "A new path, just beginning." : "Set a goal or let your ALander discover one...";
-  document.querySelector("#milestone-count").textContent = `${goal?.milestones?.length || 0} milestones`;
-  document.querySelector("#goal-progress").style.width = goal?.milestones?.length ? `${Math.round(goal.milestones.filter((item) => item.done).length / goal.milestones.length * 100)}%` : "0%";
+  const notes = Array.isArray(state.agentNotes) ? state.agentNotes : [];
+  const latestNote = notes.at(-1);
+  document.querySelector("#notes-latest").textContent = latestNote?.text || "No notes yet";
+  document.querySelector("#notes-preview").textContent = latestNote
+    ? `${noteKindLabel(latestNote.kind)} · ${formatNoteTime(latestNote.at)}`
+    : "Self-directed moments will appear here.";
+  document.querySelector("#notes-count").textContent = `${notes.length} ${notes.length === 1 ? "note" : "notes"}`;
   document.querySelector("#today-label").textContent = new Intl.DateTimeFormat(undefined, { weekday: "short", month: "short", day: "numeric" }).format(new Date());
   document.querySelector(".avatar-agent").setAttribute("aria-label", agent.name);
   renderRoomDecor();
@@ -2552,12 +2566,30 @@ function showLog() {
   showSheet("LIVE TRACE & USAGE", "Log", "Autonomous activity, heartbeats, provider traffic, and every token charged.", `<details class="log-autonomy" open><summary>Autonomy controls</summary>${autonomyControlsMarkup()}</details><div id="log-sheet-body">${logBodyMarkup()}</div>`);
 }
 
-function showGoal() {
-  const goal = state.agent.currentGoal;
-  const content = goal
-    ? `<div class="sheet-list"><div class="list-row"><span class="list-row-icon">${icon("target")}</span><span class="list-row-copy"><strong>${escapeHTML(goal.title)}</strong><small>${escapeHTML(goal.description || "No description yet")}</small></span></div>${goal.milestones.map((milestone, index) => `<button class="list-row milestone-row" data-milestone="${index}"><span class="list-row-icon">${icon(milestone.done ? "circle-check" : "circle")}</span><span class="list-row-copy"><strong>${escapeHTML(milestone.title)}</strong><small>${milestone.done ? "Complete" : "Not started"}</small></span></button>`).join("")}</div><form class="form-stack" id="milestone-form" style="margin-top:12px"><label class="field-label">Add a milestone<input class="field-input" name="milestone" maxlength="90" placeholder="A small next step" required /></label><button class="primary-action" type="submit">${icon("plus")}Add milestone</button></form><div class="action-row"><button class="secondary-action" data-clear-goal>${icon("trash-2")}Clear goal</button></div>`
-    : `<form class="form-stack" id="goal-form"><label class="field-label">What would you like to work towards?<input class="field-input" name="title" maxlength="80" placeholder="A small, meaningful goal" required /></label><label class="field-label">A little more about it<textarea class="field-textarea" name="description" maxlength="280" placeholder="Optional. Your ALander can discover the next step along the way."></textarea></label><button class="primary-action" type="submit">${icon("sparkles")}Set a goal</button></form>`;
-  showSheet("A PATH TO EXPLORE", goal ? "One step at a time" : "A first intention", goal ? "Milestones start at zero. Add only what feels useful." : "Start with a goal, or leave this space open for now.", content);
+function noteKindLabel(kind) {
+  const labels = {
+    browse: "Browsing the web",
+    meeting: "Meeting someone",
+    discovery: "Discovery",
+    promise: "Promise",
+    action: "Action",
+    other: "Note",
+  };
+  return labels[kind] || labels.other;
+}
+
+function formatNoteTime(value) {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "";
+  return new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }).format(date);
+}
+
+function showAgentNotes() {
+  const notes = Array.isArray(state.agentNotes) ? state.agentNotes : [];
+  const content = notes.length
+    ? `<div class="note-ledger">${notes.slice().reverse().map((note) => `<article class="agent-note"><header class="agent-note-head"><span class="agent-note-kind">${escapeHTML(noteKindLabel(note.kind))}</span><time datetime="${escapeHTML(note.at)}">${escapeHTML(formatNoteTime(note.at))}</time></header><p class="agent-note-text">${escapeHTML(note.text)}</p>${note.autonomous ? `<span class="agent-note-self">Self-directed</span>` : ""}</article>`).join("")}</div><p class="sheet-subtitle note-readonly-note">Only ${escapeHTML(state.agent.name)} can write to this ledger.</p>`
+    : emptyState("notebook-pen", "No notes yet", `${state.agent.name} has not written anything to the ledger yet.`);
+  showSheet("AGENT LEDGER", "Agent notes", "A read-only record your ALander keeps for itself and for you.", content);
 }
 
 function showWallet() {
@@ -2816,7 +2848,7 @@ document.addEventListener("click", (event) => {
   }
   if (target.matches("[data-view]")) { setView(target.dataset.view); return; }
   if (target.matches("[data-open]")) {
-    const actions = { alog: showActivity, log: showLog, goal: showGoal, wallet: showWallet, decor: showDecor, phone: showPhone, talent: showTalent, collections: showCollections, widget: showWidget, call: showCall };
+    const actions = { alog: showActivity, log: showLog, notes: showAgentNotes, wallet: showWallet, decor: showDecor, phone: showPhone, talent: showTalent, collections: showCollections, widget: showWidget, call: showCall };
     actions[target.dataset.open]?.();
     return;
   }
@@ -2853,13 +2885,6 @@ document.addEventListener("click", (event) => {
     window.ALandAuth?.deleteAccount?.().catch((error) => showToast(error.message || "Could not delete the account"));
     return;
   }
-  if (target.matches("[data-clear-goal]")) { state.agent.currentGoal = null; saveState(); render(); showGoal(); return; }
-  if (target.matches("[data-milestone]")) {
-    const index = Number(target.dataset.milestone);
-    const milestone = state.agent.currentGoal?.milestones[index];
-    if (milestone) milestone.done = !milestone.done;
-    saveState(); render(); showGoal(); return;
-  }
   if (target.matches("[data-visit-attach]")) { toggleVisitPopover(target); return; }
   if (target.matches("[data-visit-action]")) { handleVisitAction(target); return; }
   if (target.matches("[data-mic-toggle]")) { toggleDictation(target); return; }
@@ -2891,14 +2916,6 @@ document.addEventListener("submit", (event) => {
     if (input) input.value = "";
     visitDraft = "";
     syncDockDraft();
-  } else if (form.id === "goal-form") {
-    state.agent.currentGoal = { title: String(values.get("title")).trim(), description: String(values.get("description") || "").trim(), milestones: [] };
-    saveState(); render(); showGoal(); showToast("A first goal is set");
-  } else if (form.id === "milestone-form") {
-    const title = String(values.get("milestone")).trim();
-    if (!title || !state.agent.currentGoal) return;
-    state.agent.currentGoal.milestones.push({ title, done: false });
-    saveState(); render(); showGoal();
   } else if (form.id === "note-form") {
     state.phoneWorkspace.notes.push({ title: String(values.get("title")).trim(), body: String(values.get("body") || "").trim(), at: new Date().toISOString() });
     saveState(); renderPhoneSheet();

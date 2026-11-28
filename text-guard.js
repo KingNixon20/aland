@@ -31,6 +31,15 @@
   const DSML_SELF_INVOKE = /<\s*[|｜]{1,2}\s*DSML\s*[|｜]{1,2}\s*invoke\b([^>]*?)\/\s*>/gi;
   const DSML_PARAMETER = /<\s*[|｜]{1,2}\s*DSML\s*[|｜]{1,2}\s*parameter\b([^>]*)>([\s\S]*?)<\s*\/\s*[|｜]{1,2}\s*DSML\s*[|｜]{1,2}\s*parameter\s*>/gi;
   const DSML_CONTAINER = /<\s*[|｜]{1,2}\s*DSML\s*[|｜]{1,2}\s*(?:calls|function_calls|tool_calls)\b[^>]*>[\s\S]*?<\s*\/\s*[|｜]{1,2}\s*DSML\s*[|｜]{1,2}\s*(?:calls|function_calls|tool_calls)\s*>/gi;
+  // Some models print pseudo tool syntax as chat text, for example:
+  //   <b>tool calls:</b>
+  //   - decorate_room {itemId:"plant", action:"place"}
+  // These lines must never reach a chat bubble; they are parsed into real
+  // actions when possible and stripped otherwise.
+  const PSEUDO_TOOL_HEADER = /^\s*tool\s*calls?\s*:?\s*$/i;
+  const PSEUDO_TOOL_LINE = /^\s*[-*•]?\s*([a-z][a-z0-9_]{2,})\s*[({]\s*([\s\S]*?)\s*[)}]\s*$/i;
+  const CHAT_BREAK_TAG = /<\s*\/?\s*(?:br|p|div|li)\b[^>]*>/gi;
+  const CHAT_FORMAT_TAG = /<\s*\/?\s*(?:b|strong|i|em|u|s|span|small|code|pre|ul|ol)\b[^>]*>/gi;
 
 
   function asText(value) {
@@ -248,8 +257,84 @@
     return output;
   }
 
-  function tidyPlainText(text) {
+  // Chat bubbles render plain text, so literal formatting tags such as <b>
+  // show up as markup. Convert breaks and strip the small set of inline tags a
+  // provider may leak without touching ordinary prose like "2 < 3".
+  function stripChatMarkup(text) {
     return asText(text)
+      .replace(CHAT_BREAK_TAG, "\n")
+      .replace(CHAT_FORMAT_TAG, "")
+      .replace(/[ \t]+\n/g, "\n")
+      .replace(/\n{3,}/g, "\n\n")
+      .trim();
+  }
+
+  // Pseudo tool arguments are often emitted as a JavaScript-like object with
+  // unquoted keys: {itemId:"plant", action:"place", position:[0,1,2]}. Accept
+  // that shape so the call can still be executed through the real MCP tool.
+  function parseLooseArgs(rawArgs) {
+    const text = asText(rawArgs).trim();
+    if (!text) return {};
+    const candidates = [text];
+    if (!/^[\[{]/.test(text)) candidates.push(`{${text}}`);
+    for (const candidate of candidates) {
+      const direct = parseLoose(candidate);
+      if (direct && typeof direct === "object" && !Array.isArray(direct)) return direct;
+      const repaired = candidate
+        .replace(/([{,]\s*)([A-Za-z_$][\w$]*)\s*:/g, "$1\"$2\":")
+        .replace(/'((?:\\.|[^'\\])*)'/g, "\"$1\"");
+      if (repaired !== candidate) {
+        const parsed = parseLoose(repaired);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed;
+      }
+    }
+    return undefined;
+  }
+
+  function extractPseudoToolCalls(rawContent) {
+    const source = asText(rawContent);
+    if (!source.trim()) return { found: false, actions: [], cleaned: source };
+    const kept = [];
+    const actions = [];
+    let found = false;
+    for (const line of source.split(/\r?\n/)) {
+      const plain = stripChatMarkup(line).trim();
+      if (PSEUDO_TOOL_HEADER.test(plain)) {
+        found = true;
+        continue;
+      }
+      const match = plain.match(PSEUDO_TOOL_LINE);
+      if (match) {
+        const args = parseLooseArgs(match[2]);
+        if (args !== undefined) {
+          actions.push({ name: match[1].toLowerCase(), args });
+          found = true;
+          continue;
+        }
+      }
+      kept.push(line);
+    }
+    return {
+      found,
+      actions,
+      cleaned: tidyPlainText(stripChatMarkup(kept.join("\n"))),
+    };
+  }
+
+  function looksLikePseudoToolText(value) {
+    const source = asText(value);
+    if (!source.trim()) return false;
+    return source.split(/\r?\n/).some((line) => {
+      const plain = stripChatMarkup(line).trim();
+      if (!plain) return false;
+      if (PSEUDO_TOOL_HEADER.test(plain)) return true;
+      const match = plain.match(PSEUDO_TOOL_LINE);
+      return Boolean(match && parseLooseArgs(match[2]) !== undefined);
+    });
+  }
+
+  function tidyPlainText(text) {
+    return stripChatMarkup(asText(text))
       .replace(/```(?:json)?\s*```/gi, " ")
       .replace(/[ \t]+\n/g, "\n")
       .replace(/[ \t]{2,}/g, " ")
@@ -334,12 +419,16 @@
   function analyze(rawContent, depth) {
     const rawSource = asText(rawContent);
     const dsml = extractDsml(rawSource);
-    const source = dsml.found ? dsml.cleaned : rawSource;
+    // Pseudo tool text ("tool calls:" + "- decorate_room {...}") is parsed into
+    // real actions and removed from the visible text before any other handling.
+    const pseudo = extractPseudoToolCalls(dsml.found ? dsml.cleaned : rawSource);
+    const source = pseudo.found ? pseudo.cleaned : (dsml.found ? dsml.cleaned : rawSource);
     const { entries } = extractJsonEntries(source);
     const actions = dsml.actions.slice();
+    actions.push(...pseudo.actions);
     const metadata = {};
     let replyText = "";
-    let sawActionPayload = dsml.actions.length > 0;
+    let sawActionPayload = dsml.actions.length > 0 || pseudo.actions.length > 0;
     const machineRanges = [];
 
     for (const entry of entries) {
@@ -377,6 +466,7 @@
 
     let blocked = false;
     if (dsml.found && !dsml.actions.length) blocked = true;
+    if (pseudo.found && !pseudo.actions.length) blocked = true;
     const trimmed = source.trim();
     if (!entries.length && trimmed && /^[\[{]/.test(trimmed)) {
       const recovered = looseReply(trimmed);
@@ -409,6 +499,8 @@
       sawJson: entries.length > 0,
       sawActionPayload,
       sawDsml: dsml.found,
+      pseudoToolText: pseudo.found,
+      pseudoToolCalls: pseudo.actions,
       blocked,
       discardedContent: sawActionPayload || blocked,
       metadata,
@@ -435,6 +527,8 @@
         hasActions: native.length > 0,
         sawJson: false,
         sawActionPayload: true,
+        pseudoToolText: false,
+        pseudoToolCalls: [],
         blocked: false,
         discardedContent: true,
         nativeToolCalls: native,
@@ -463,6 +557,7 @@
     if (turn.sawActionPayload && !turn.replyText) return "";
     if (/^\s*[\[{]/.test(text) && (looksLikeToolPayload(text) || /"[^"]+"\s*:/.test(text))) return "";
     if (looksLikeToolPayload(text)) return "";
+    if (looksLikePseudoToolText(text)) return "";
     return text;
   }
 
@@ -471,7 +566,10 @@
     sanitizeUserFacingText,
     normalizeNativeToolCalls,
     looksLikeToolPayload,
+    looksLikePseudoToolText,
+    extractPseudoToolCalls,
     extractJsonEntries,
     extractDsml,
+    stripChatMarkup,
   };
 });
