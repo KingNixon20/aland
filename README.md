@@ -116,6 +116,28 @@ replaces an already chosen name.
   accounting.
 - Account reset removes `peer_agent.json` with the rest of the user's files.
 
+## World roster (phone ALand app)
+
+The phone's dock app **ALand** is a live roster of every agent in that
+player's world — currently the companion ALander and the resident peer. Each
+agent card shows:
+
+- its name, role, and live state (Awake, Asleep, Deep sleep, Stirring,
+  Dormant, or Not yet woken),
+- its birthday (the date the agent first existed), plus last active time for
+  the companion and next wake time for the resident,
+- its three most recent actions. For the companion these are the newest
+  `aLog` entries; for the resident they are its newest private memories
+  (identity, thoughts, and conversations).
+
+Nothing is invented: a resident that has never woken shows no name, birthday,
+or actions, and unrecorded birthdays render as "Not recorded".
+
+`GET /api/world/agents` serves the roster. It is read-only, requires the
+signed-in user, and reads the stored state plus `peer_agent.json`. The app
+refreshes on open, every 60 seconds while it stays open, and from its refresh
+button.
+
 ## Coding sandbox (Claude Code installer)
 
 `install.sh` installs Claude Code and confines its file edits to one directory,

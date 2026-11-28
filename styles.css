@@ -2162,3 +2162,67 @@ html[data-theme="light"] .code-dialog-card { border-color: #6c625926; background
 html[data-theme="light"] .code-dialog-card strong { color: #332e2a; }
 html[data-theme="light"] .code-dialog-card input { border-color: #6c625930; background: #fff; color: #332e2a; }
 
+/* ---- Phone ALand app: the world roster ---- */
+.phone-world-app { padding-top: 16px; }
+.phone-world-head { display: flex; align-items: flex-start; gap: 12px; }
+.phone-world-head-copy { min-width: 0; flex: 1; }
+.phone-world-eyebrow { display: inline-flex; align-items: center; gap: 6px; color: #8a735a; font-size: 9.5px; font-weight: 700; letter-spacing: .14em; }
+.phone-world-eyebrow svg { width: 12px; height: 12px; }
+.phone-world-title { margin: 6px 0 0; color: #3d3733; font-family: var(--serif); font-size: 23px; line-height: 1.14; letter-spacing: -.4px; }
+.phone-world-sub { margin: 6px 0 0; color: #736a63; font-size: 11px; line-height: 1.5; }
+.phone-world-refresh { flex: 0 0 auto; display: grid; place-items: center; width: 36px; height: 36px; margin-top: 2px; border: 1px solid #ffffffb3; border-radius: 50%; background: #ffffff6b; color: #6d6157; box-shadow: 0 6px 16px #4a3c3314, inset 0 1px #ffffffcc; transition: transform .16s ease; }
+.phone-world-refresh:active { transform: scale(.92); }
+.phone-world-refresh svg { width: 15px; height: 15px; }
+.phone-world-refresh.is-busy svg { animation: phoneWorldSpin .9s linear infinite; }
+@keyframes phoneWorldSpin { to { transform: rotate(360deg); } }
+.phone-world-list { display: flex; flex-direction: column; gap: 14px; margin-top: 18px; }
+.phone-world-agent { padding: 15px 15px 13px; border: 1px solid #ffffffb8; border-radius: 20px; background: #ffffff5c; box-shadow: 0 14px 30px #4a3c3317, inset 0 1px #ffffffd9; backdrop-filter: blur(14px); }
+.phone-world-agent-head { display: flex; align-items: center; gap: 11px; }
+.phone-world-avatar { position: relative; display: grid; flex: 0 0 44px; place-items: center; width: 44px; height: 44px; border-radius: 15px; background: linear-gradient(150deg, #d9c8b4, #b9a289); color: #fffdf9; font-family: var(--serif); font-size: 15px; font-weight: 600; letter-spacing: .3px; text-shadow: 0 1px 2px #3f342e33; box-shadow: 0 8px 18px #4a3c3326, inset 0 1px #ffffff70; }
+.phone-world-avatar[data-state="AWAKE"] { background: linear-gradient(150deg, #8fc7a0, #5c9c74); }
+.phone-world-avatar[data-state="STIRRING"] { background: linear-gradient(150deg, #e8c184, #c99a54); }
+.phone-world-avatar[data-state="DEEP_SLEEP"] { background: linear-gradient(150deg, #9a93a8, #6f687e); }
+.phone-world-avatar::after { content: ""; position: absolute; right: -1px; bottom: -1px; width: 10px; height: 10px; border: 2px solid #f8f4ef; border-radius: 50%; background: #a49a90; }
+.phone-world-avatar[data-state="AWAKE"]::after { background: #4b9a6a; }
+.phone-world-avatar[data-state="STIRRING"]::after { background: #cf9a45; }
+.phone-world-avatar[data-state="DEEP_SLEEP"]::after { background: #6f687e; }
+.phone-world-agent-id { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 2px; }
+.phone-world-agent-name { display: flex; align-items: center; gap: 7px; min-width: 0; color: #3b3531; font-family: var(--serif); font-size: 16px; font-weight: 600; letter-spacing: -.2px; }
+.phone-world-self { flex: 0 0 auto; padding: 2px 7px; border: 1px solid #8a735a2e; border-radius: 999px; background: #8a735a14; color: #8a735a; font-family: var(--sans, inherit); font-size: 8px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; }
+.phone-world-agent-role { overflow: hidden; color: #8a8078; font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }
+.phone-world-state { display: inline-flex; flex: 0 0 auto; align-items: center; gap: 5px; padding: 4px 8px; border-radius: 999px; background: #8b837c17; color: #78706a; font-size: 9.5px; font-weight: 650; letter-spacing: .02em; }
+.phone-world-state i { width: 6px; height: 6px; border-radius: 50%; background: currentcolor; }
+.phone-world-state[data-state="AWAKE"] { background: #4b9a6a1c; color: #3d7d57; }
+.phone-world-state[data-state="STIRRING"] { background: #cf9a451f; color: #a3762f; }
+.phone-world-state[data-state="DEEP_SLEEP"] { background: #6f687e1c; color: #6f687e; }
+.phone-world-facts { display: grid; grid-template-columns: 1fr 1fr; margin: 13px 0 0; padding: 10px 0; border-top: 1px solid #6c615716; border-bottom: 1px solid #6c615716; }
+.phone-world-facts > div { min-width: 0; padding: 0 10px; }
+.phone-world-facts > div:first-child { padding-left: 2px; border-right: 1px solid #6c615716; }
+.phone-world-facts dt { color: #8e857d; font-size: 8.5px; font-weight: 700; letter-spacing: .1em; text-transform: uppercase; }
+.phone-world-facts dd { margin: 4px 0 0; overflow: hidden; color: #433c37; font-size: 11.5px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
+
+.phone-world-recent { margin-top: 11px; }
+.phone-world-recent h3 { display: flex; align-items: baseline; gap: 6px; margin: 0 0 6px; color: #6f665f; font-size: 9.5px; font-weight: 700; letter-spacing: .1em; text-transform: uppercase; }
+.phone-world-recent h3 span { color: #a49a91; font-weight: 600; letter-spacing: 0; }
+.phone-world-actions { display: flex; flex-direction: column; gap: 2px; margin: 0; padding: 0; list-style: none; }
+.phone-world-action { display: flex; align-items: flex-start; gap: 8px; padding: 6px 0; }
+.phone-world-action + .phone-world-action { border-top: 1px dashed #6c615714; }
+.phone-world-action-icon { display: grid; flex: 0 0 20px; place-items: center; width: 20px; height: 20px; margin-top: 1px; border-radius: 7px; background: #8a735a12; color: #8a735a; }
+.phone-world-action-icon svg { width: 11px; height: 11px; }
+.phone-world-emoji { font-size: 10px; line-height: 1; }
+.phone-world-action-copy { min-width: 0; flex: 1; }
+.phone-world-action-text { display: block; color: #4b443f; font-size: 11px; line-height: 1.45; }
+.phone-world-action-time { display: block; margin-top: 2px; color: #9a918a; font-size: 9px; }
+.phone-world-actions-empty { margin: 2px 0 0; padding: 7px 0 2px; color: #9a918a; font-size: 10.5px; font-style: italic; }
+.phone-world-foot { display: flex; align-items: center; justify-content: center; gap: 6px; margin: 18px 0 0; color: #9a918a; font-size: 9px; text-align: center; }
+.phone-world-foot svg { width: 11px; height: 11px; }
+.phone-world-loading, .phone-world-error, .phone-world-empty { display: flex; flex-direction: column; align-items: center; margin-top: 26px; padding: 26px 20px; border: 1px solid #ffffffb3; border-radius: 20px; background: #ffffff45; text-align: center; }
+.phone-world-loading > svg, .phone-world-error > svg, .phone-world-empty > svg { width: 26px; height: 26px; margin-bottom: 10px; color: #a08d78; }
+.phone-world-loading strong, .phone-world-error strong, .phone-world-empty strong { color: #453e39; font-size: 12.5px; font-weight: 650; }
+.phone-world-loading p, .phone-world-error p, .phone-world-empty p { margin: 5px 0 0; color: #7d746d; font-size: 10.5px; line-height: 1.55; }
+.phone-world-spinner { width: 22px; height: 22px; margin-bottom: 12px; border: 2px solid #c9b9a6; border-top-color: #8a735a; border-radius: 50%; animation: phoneWorldSpin .8s linear infinite; }
+.phone-world-retry { margin-top: 13px; padding: 9px 18px; border: 1px solid #8a735a33; border-radius: 999px; background: #8a735a17; color: #7a6249; font-size: 11px; font-weight: 650; }
+@media (prefers-reduced-motion: reduce) {
+  .phone-world-refresh.is-busy svg, .phone-world-spinner { animation: none; }
+}
+
