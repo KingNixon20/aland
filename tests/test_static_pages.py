@@ -52,6 +52,17 @@ class StaticPageTests(unittest.TestCase):
         for asset in ('"/auth.js"', '"/setup.js"', '"/traits.js"'):
             self.assertIn(asset, sw)
 
+    def test_page_loader_is_wired(self):
+        self.assertEqual(server.PAGES.get("/loader.js"), "loader.js")
+        html = (ROOT / "index.html").read_text()
+        # The overlay must be in the initial HTML, ahead of the gate and app,
+        # so it paints before any script runs.
+        self.assertLess(html.index('id="app-loader"'), html.index('id="auth-gate"'))
+        self.assertLess(html.index('id="app-loader"'), html.index('id="app"'))
+        for marker in ('data-app-loader-fill', 'data-app-loader-status', 'src="loader.js'):
+            self.assertIn(marker, html)
+        self.assertIn('"/loader.js"', (ROOT / "sw.js").read_text())
+
     def test_manifest_is_installable(self):
         self.assertEqual(server.PAGES.get("/manifest.json"), "manifest.json")
         manifest = json.loads((ROOT / "manifest.json").read_text())
