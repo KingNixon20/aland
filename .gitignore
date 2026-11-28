@@ -3,6 +3,10 @@
 .env.*
 *.pem
 *.key
+*.secret
+*.token
+secrets/
+*credentials*.json
 
 # ALand local databases & user data
 data/
@@ -10,6 +14,9 @@ data/
 *.sqlite
 *.sqlite3
 *.jsonl
+provider.json
+*.log
+*.pid
 .aland-server.pid
 aland-server.log
 
