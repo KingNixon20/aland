@@ -94,6 +94,14 @@ CHAT_DEFAULT_USER = "default"
 CHAT_DEFAULT_THREAD = "default"
 CHAT_MESSAGE_LIMIT = 500
 CHAT_TEXT_MAX = 4000
+# Assistant chat text is plain text in the UI. Strip leaked markup and
+# pseudo-tool syntax ("<b>tool calls:</b>" / "- decorate_room {...}").
+CHAT_BREAK_TAG_RE = re.compile(r"<\s*/?\s*(?:br|p|div|li)\b[^>]*>", re.IGNORECASE)
+CHAT_FORMAT_TAG_RE = re.compile(
+    r"<\s*/?\s*(?:b|strong|i|em|u|s|span|small|code|pre|ul|ol)\b[^>]*>", re.IGNORECASE
+)
+PSEUDO_TOOL_HEADER_RE = re.compile(r"^\s*tool\s*calls?\s*:?\s*$", re.IGNORECASE)
+PSEUDO_TOOL_LINE_RE = re.compile(r"^\s*[-*•]?\s*([a-z][a-z0-9_]{2,})\s*[({].*[)}]\s*$", re.IGNORECASE)
 CHAT_DB_NAME = "chats.db"
 AUTH_DB_NAME = "aland.db"
 USERS_DIR_NAME = "users"
@@ -2543,6 +2551,35 @@ def send_agent_email(user_id, to, subject, body, reply_to_message_id=None):
 
 # ---- Per-user chat JSONL files -------------------------------------------
 
+def sanitize_chat_text(text):
+    """Removes leaked HTML tags and printed pseudo-tool syntax from agent text.
+
+    Real tool calls never belong in a chat bubble, so lines such as
+    `- decorate_room {itemId:"x", action:"place"}` are dropped before the
+    message is saved or returned. Natural prose is left intact.
+    """
+    if not isinstance(text, str):
+        return ""
+    kept = []
+    for line in text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        cleaned = CHAT_FORMAT_TAG_RE.sub("", line)
+        cleaned = CHAT_BREAK_TAG_RE.sub("\n", cleaned)
+        plain = " ".join(cleaned.split()).strip()
+        if PSEUDO_TOOL_HEADER_RE.match(plain):
+            continue
+        match = PSEUDO_TOOL_LINE_RE.match(plain)
+        if match:
+            body_start = plain.find("{")
+            if body_start < 0:
+                body_start = plain.find("(")
+            body = plain[body_start:] if body_start >= 0 else ""
+            looks_like_call = "{" in plain or "_" in match.group(1)
+            if looks_like_call and (":" in body or '"' in body or "'" in body):
+                continue
+        kept.append(cleaned.rstrip())
+    return "\n".join(kept).strip()
+
+
 def _chat_row_to_message(row):
     message = {
         "id": row[0],
@@ -2585,6 +2622,10 @@ def _read_chat_lines(user_id, channel):
                 except json.JSONDecodeError:
                     continue
                 if isinstance(entry, dict) and entry.get("id"):
+                    if entry.get("role") in ("agent", "system") and isinstance(entry.get("text"), str):
+                        entry["text"] = sanitize_chat_text(entry["text"])
+                    if not str(entry.get("text") or "").strip() and not isinstance(entry.get("attachment"), dict):
+                        continue
                     messages.append(entry)
     except FileNotFoundError:
         pass
@@ -3460,7 +3501,10 @@ def _normalize_chat_row(message, user_id, thread_id, saved_at):
     text = message.get("text")
     if not message_id or role not in ("user", "agent", "system") or not isinstance(text, str):
         return None
-    text = text.strip()[:CHAT_TEXT_MAX]
+    text = text.strip()
+    if role in ("agent", "system"):
+        text = sanitize_chat_text(text)
+    text = text[:CHAT_TEXT_MAX]
     attachment = message.get("attachment") if isinstance(message.get("attachment"), dict) else None
     if not text and not attachment:
         return None
@@ -3552,13 +3596,18 @@ def list_chat_messages(user_id=CHAT_DEFAULT_USER, thread_id=CHAT_DEFAULT_THREAD,
         conn.close()
     messages = []
     for row in reversed(rows):
+        text = row["text"]
+        if row["role"] in ("agent", "system"):
+            text = sanitize_chat_text(text)
         message = {
             "id": row["id"],
             "role": row["role"],
-            "text": row["text"],
+            "text": text,
             "createdAt": row["created_at"],
             "status": row["status"],
         }
+        if not str(text or "").strip() and not row["attachment_json"]:
+            continue
         if row["reply_to"]:
             message["replyTo"] = row["reply_to"]
         if row["tokens"] is not None:
@@ -3735,7 +3784,160 @@ def prompt_texts(body):
     )
 
 
-def build_provider_request(cfg, system, user, max_tokens=None, model_override=None):
+def normalize_tool_specs(tools):
+    """Accepts OpenAI- or Anthropic-style tool definitions and returns a
+    protocol-neutral list of {name, description, parameters} specs."""
+    specs = []
+    for tool in tools if isinstance(tools, list) else []:
+        if not isinstance(tool, dict):
+            continue
+        fn = tool.get("function") if isinstance(tool.get("function"), dict) else tool
+        name = str(fn.get("name") or "").strip()[:128]
+        if not name:
+            continue
+        parameters = fn.get("parameters") if isinstance(fn.get("parameters"), dict) else None
+        if parameters is None and isinstance(fn.get("input_schema"), dict):
+            parameters = fn["input_schema"]
+        specs.append({
+            "name": name,
+            "description": str(fn.get("description") or "")[:4000],
+            "parameters": parameters or {"type": "object", "properties": {}},
+        })
+    return specs
+
+
+def normalize_conversation_messages(messages, user):
+    """Normalizes assistant/tool-aware conversation turns for a provider call.
+
+    OpenAI-compatible APIs accept these roles directly. Anthropic and Gemini
+    convert them below so a structured tool loop can feed real tool outputs
+    back instead of flattening everything into one prompt string.
+    """
+    clean = []
+    for message in messages if isinstance(messages, list) else []:
+        if not isinstance(message, dict):
+            continue
+        role = str(message.get("role") or "").lower()
+        if role not in ("user", "assistant", "tool"):
+            continue
+        content = message.get("content")
+        if content is None:
+            content = ""
+        elif not isinstance(content, str):
+            content = json.dumps(content, ensure_ascii=False)
+        entry = {"role": role, "content": content}
+        if role == "assistant":
+            calls = message.get("tool_calls")
+            if isinstance(calls, list):
+                entry["tool_calls"] = [call for call in calls if isinstance(call, dict)]
+        if role == "tool":
+            call_id = str(message.get("tool_call_id") or "").strip()
+            if not call_id:
+                continue
+            entry["tool_call_id"] = call_id
+            name = str(message.get("name") or "").strip()
+            if name:
+                entry["name"] = name
+        clean.append(entry)
+    return clean or [{"role": "user", "content": user}]
+
+
+def _tool_arguments(arguments):
+    if isinstance(arguments, dict):
+        return arguments
+    if isinstance(arguments, str) and arguments.strip():
+        try:
+            parsed = json.loads(arguments)
+        except ValueError:
+            return {"input": arguments}
+        return parsed if isinstance(parsed, dict) else {"input": parsed}
+    return {}
+
+
+def _anthropic_conversation(messages):
+    blocks_by_role = []
+
+    def push(role, blocks):
+        if blocks_by_role and blocks_by_role[-1]["role"] == role:
+            blocks_by_role[-1]["content"].extend(blocks)
+        else:
+            blocks_by_role.append({"role": role, "content": blocks})
+
+    for message in messages:
+        role = message["role"]
+        content = message.get("content") or ""
+        if role == "assistant":
+            blocks = []
+            if content.strip():
+                blocks.append({"type": "text", "text": content})
+            for call in message.get("tool_calls") or []:
+                function = call.get("function") if isinstance(call.get("function"), dict) else {}
+                name = str(function.get("name") or "").strip()
+                if not name:
+                    continue
+                blocks.append({
+                    "type": "tool_use",
+                    "id": str(call.get("id") or "tool_%d" % len(blocks)),
+                    "name": name,
+                    "input": _tool_arguments(function.get("arguments")),
+                })
+            if not blocks:
+                blocks = [{"type": "text", "text": ""}]
+            push("assistant", blocks)
+        elif role == "tool":
+            push("user", [{
+                "type": "tool_result",
+                "tool_use_id": message.get("tool_call_id") or "",
+                "content": content,
+            }])
+        else:
+            push("user", [{"type": "text", "text": content}])
+    return blocks_by_role
+
+
+def _gemini_contents(messages):
+    contents = []
+
+    def push(role, parts):
+        if contents and contents[-1]["role"] == role:
+            contents[-1]["parts"].extend(parts)
+        else:
+            contents.append({"role": role, "parts": parts})
+
+    for message in messages:
+        role = message["role"]
+        content = message.get("content") or ""
+        if role == "assistant":
+            parts = []
+            if content.strip():
+                parts.append({"text": content})
+            for call in message.get("tool_calls") or []:
+                function = call.get("function") if isinstance(call.get("function"), dict) else {}
+                name = str(function.get("name") or "").strip()
+                if not name:
+                    continue
+                parts.append({"functionCall": {"name": name, "args": _tool_arguments(function.get("arguments"))}})
+            push("model", parts or [{"text": ""}])
+        elif role == "tool":
+            try:
+                response = json.loads(content) if content.strip() else {}
+            except ValueError:
+                response = {"result": content}
+            if not isinstance(response, dict):
+                response = {"result": response}
+            push("user", [{
+                "functionResponse": {
+                    "name": message.get("name") or "tool",
+                    "response": response,
+                },
+            }])
+        else:
+            push("user", [{"text": content}])
+    return contents
+
+
+def build_provider_request(cfg, system, user, max_tokens=None, model_override=None,
+                           tools=None, tool_choice=None, messages=None, stream=False):
     """Builds the upstream URL, headers, and payload for the chosen provider."""
     protocol = str(cfg.get("protocol") or cfg.get("kind") or "openai").lower()
     base = str(cfg.get("baseUrl") or "").rstrip("/")
@@ -3751,13 +3953,30 @@ def build_provider_request(cfg, system, user, max_tokens=None, model_override=No
     token_limit = max(50, min(2000, token_limit)) if token_limit else 0
     headers = {"content-type": JSON_TYPE}
     has_system = bool(str(system or "").strip())
+    specs = normalize_tool_specs(tools)
+    conversation = normalize_conversation_messages(messages, user)
+    if isinstance(tool_choice, str):
+        choice = tool_choice.strip().lower()
+    else:
+        choice = "auto" if specs else ""
     if protocol == "anthropic":
         url = base + "/v1/messages"
         headers["x-api-key"] = key
         headers["anthropic-version"] = "2023-06-01"
-        payload = {"model": model, "max_tokens": token_limit or 600, "messages": [{"role": "user", "content": user}]}
+        payload = {
+            "model": model,
+            "max_tokens": token_limit or 600,
+            "messages": _anthropic_conversation(conversation),
+        }
         if has_system:
             payload["system"] = system
+        if specs:
+            payload["tools"] = [
+                {"name": spec["name"], "description": spec["description"], "input_schema": spec["parameters"]}
+                for spec in specs
+            ]
+            if choice != "none":
+                payload["tool_choice"] = {"type": "any" if choice == "required" else "auto"}
     elif protocol == "gemini":
         model_name = model[len("models/"):] if model.startswith("models/") else model
         # Accept either the API root or the versioned root in the base URL.
@@ -3766,11 +3985,16 @@ def build_provider_request(cfg, system, user, max_tokens=None, model_override=No
         url = base + "/models/" + quote(model_name, safe="") + ":generateContent"
         headers["x-goog-api-key"] = key
         payload = {
-            "contents": [{"role": "user", "parts": [{"text": user}]}],
+            "contents": _gemini_contents(conversation),
             "generationConfig": {"maxOutputTokens": token_limit or 600},
         }
         if has_system:
             payload["systemInstruction"] = {"parts": [{"text": system}]}
+        if specs:
+            payload["tools"] = [{"functionDeclarations": specs}]
+            if choice != "none":
+                mode = "ANY" if choice == "required" else "AUTO"
+                payload["toolConfig"] = {"functionCallingConfig": {"mode": mode}}
     else:
         url = base + "/chat/completions"
         if key:
@@ -3779,15 +4003,34 @@ def build_provider_request(cfg, system, user, max_tokens=None, model_override=No
             headers["HTTP-Referer"] = "https://aland.local"
             headers["X-Title"] = "ALand"
         preset = PROVIDERS.get(provider_id, {})
-        messages = []
+        messages_out = []
         if has_system:
-            messages.append({"role": "system", "content": system})
-        messages.append({"role": "user", "content": user})
-        payload = {"model": model, "max_tokens": token_limit or preset.get("maxTokens", 600), "messages": messages}
+            messages_out.append({"role": "system", "content": system})
+        if isinstance(messages, list) and messages:
+            messages_out.extend(conversation)
+        else:
+            messages_out.append({"role": "user", "content": user})
+        payload = {"model": model, "max_tokens": token_limit or preset.get("maxTokens", 600), "messages": messages_out}
         if preset.get("thinking"):
             payload["thinking"] = {"type": "enabled"}
         if preset.get("reasoningEffort"):
             payload["reasoning_effort"] = preset["reasoningEffort"]
+        if specs:
+            payload["tools"] = [
+                {"type": "function", "function": {
+                    "name": spec["name"],
+                    "description": spec["description"],
+                    "parameters": spec["parameters"],
+                }}
+                for spec in specs
+            ]
+            if isinstance(tool_choice, dict):
+                payload["tool_choice"] = tool_choice
+            elif choice:
+                payload["tool_choice"] = choice
+        if stream:
+            payload["stream"] = True
+            payload["stream_options"] = {"include_usage": True}
     return url, headers, payload
 
 
@@ -3913,6 +4156,125 @@ def extract_provider_text(cfg, data):
         parts = (candidates[0].get("content") or {}).get("parts") or []
         return "".join(part.get("text", "") for part in parts if isinstance(part, dict))
     return (data.get("choices") or [{}])[0].get("message", {}).get("content", "") or ""
+
+
+def _normalize_tool_call(call, index=0):
+    """Returns an OpenAI-shaped tool call: {id, type, function:{name, arguments}}."""
+    if not isinstance(call, dict):
+        return None
+    function = call.get("function") if isinstance(call.get("function"), dict) else {}
+    name = str(function.get("name") or call.get("name") or "").strip()
+    if not name:
+        return None
+    arguments = function.get("arguments")
+    if arguments is None:
+        arguments = call.get("arguments", call.get("input", {}))
+    if not isinstance(arguments, str):
+        arguments = json.dumps(arguments if arguments is not None else {}, ensure_ascii=False)
+    return {
+        "id": str(call.get("id") or "call_%d" % index),
+        "type": "function",
+        "function": {"name": name, "arguments": arguments},
+    }
+
+
+def extract_provider_tool_calls(cfg, data):
+    """Extracts structured tool calls from an OpenAI, Anthropic, or Gemini reply."""
+    if not isinstance(data, dict):
+        return []
+    protocol = str(cfg.get("protocol") or cfg.get("kind") or "openai").lower()
+    calls = []
+    if protocol == "anthropic":
+        for block in data.get("content") or []:
+            if not isinstance(block, dict) or block.get("type") != "tool_use":
+                continue
+            calls.append(_normalize_tool_call({
+                "id": block.get("id"),
+                "function": {"name": block.get("name"), "arguments": block.get("input", {})},
+            }, len(calls)))
+    elif protocol == "gemini":
+        candidates = data.get("candidates") or []
+        parts = ((candidates[0].get("content") or {}).get("parts") or []) if candidates else []
+        for part in parts:
+            if not isinstance(part, dict) or not isinstance(part.get("functionCall"), dict):
+                continue
+            function = part["functionCall"]
+            calls.append(_normalize_tool_call({
+                "function": {"name": function.get("name"), "arguments": function.get("args", {})},
+            }, len(calls)))
+        if calls and not calls[0]["id"].startswith("call_"):
+            for index, call in enumerate(calls):
+                call["id"] = "call_%d" % index
+    else:
+        message = ((data.get("choices") or [{}])[0] or {}).get("message") or {}
+        for index, call in enumerate(message.get("tool_calls") or []):
+            normalized = _normalize_tool_call(call, index)
+            if normalized:
+                calls.append(normalized)
+        legacy = message.get("function_call")
+        if not calls and isinstance(legacy, dict):
+            normalized = _normalize_tool_call({"function": legacy}, 0)
+            if normalized:
+                calls.append(normalized)
+    return [call for call in calls if call]
+
+
+def accumulate_openai_stream(response):
+    """Consumes an OpenAI-compatible SSE stream and accumulates tool-call deltas.
+
+    Providers split `function.arguments` across chunks, so each delta is merged
+    by tool-call index until the stream completes. Returns (text, tool_calls,
+    usage).
+    """
+    content_parts = []
+    calls = {}
+    usage = None
+    for raw in response:
+        line = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else str(raw)
+        line = line.strip()
+        if not line.startswith("data:"):
+            continue
+        payload = line[5:].strip()
+        if payload == "[DONE]":
+            break
+        try:
+            chunk = json.loads(payload)
+        except ValueError:
+            continue
+        if not isinstance(chunk, dict):
+            continue
+        if isinstance(chunk.get("usage"), dict):
+            usage = chunk["usage"]
+        for choice in chunk.get("choices") or []:
+            if not isinstance(choice, dict):
+                continue
+            delta = choice.get("delta") if isinstance(choice.get("delta"), dict) else {}
+            if isinstance(delta.get("content"), str):
+                content_parts.append(delta["content"])
+            for item in delta.get("tool_calls") or []:
+                if not isinstance(item, dict):
+                    continue
+                index = item.get("index", 0)
+                entry = calls.setdefault(index, {
+                    "id": "",
+                    "type": "function",
+                    "function": {"name": "", "arguments": ""},
+                })
+                if item.get("id"):
+                    entry["id"] = str(item["id"])
+                function = item.get("function") if isinstance(item.get("function"), dict) else {}
+                if function.get("name"):
+                    entry["function"]["name"] += str(function["name"])
+                if function.get("arguments"):
+                    entry["function"]["arguments"] += str(function["arguments"])
+    ordered = []
+    for index in sorted(calls):
+        call = calls[index]
+        if not call["id"]:
+            call["id"] = "call_%d" % index
+        if call["function"]["name"]:
+            ordered.append(call)
+    return "".join(content_parts), ordered, usage
 
 
 def call_provider_text(cfg, system, user, max_tokens=None, model_override=None, timeout=90):
@@ -5109,17 +5471,33 @@ class Handler(BaseHTTPRequestHandler):
             return self._err(409, "provider API key is missing")
         body = self._body_json()
         system, user = prompt_texts(body)
-        if not user:
+        messages = body.get("messages") if isinstance(body.get("messages"), list) else None
+        if not user and not messages:
             raise ValueError("user text is required")
+        tools = body.get("tools") if isinstance(body.get("tools"), list) else None
+        tool_choice = body.get("tool_choice", body.get("toolChoice"))
+        stream = as_bool(body.get("stream"), False)
         max_tokens = body.get("max_tokens", body.get("maxTokens"))
         model_override = str(body.get("model") or "").strip()[:200] or None
+        protocol = str(cfg.get("protocol") or cfg.get("kind") or "openai").lower()
         try:
-            url, headers, payload = build_provider_request(cfg, system, user, max_tokens, model_override)
+            url, headers, payload = build_provider_request(
+                cfg, system, user, max_tokens, model_override,
+                tools=tools, tool_choice=tool_choice, messages=messages, stream=stream,
+            )
         except ValueError as error:
             return self._err(400, str(error))
         request = urlrequest.Request(url, data=json.dumps(payload).encode(), headers=headers, method="POST")
         try:
-            with urlrequest.urlopen(request, timeout=45) as response:
+            with urlrequest.urlopen(request, timeout=60) as response:
+                if stream and protocol == "openai":
+                    text, tool_calls, stream_usage = accumulate_openai_stream(response)
+                    usage = extract_provider_usage(cfg, {"usage": stream_usage}) if stream_usage else None
+                    return self._json(200, {
+                        "text": text or "",
+                        "toolCalls": tool_calls,
+                        "usage": usage,
+                    })
                 data = json.load(response)
         except urlerror.HTTPError as error:
             failure = provider_error_details(error)
@@ -5130,16 +5508,20 @@ class Handler(BaseHTTPRequestHandler):
             })
         except (urlerror.URLError, OSError, json.JSONDecodeError):
             return self._err(502, "could not reach the provider")
-        protocol = str(cfg.get("protocol") or cfg.get("kind") or "openai").lower()
         if protocol == "gemini" and not data.get("candidates"):
             blocked = (data.get("promptFeedback") or {}).get("blockReason")
             if blocked:
                 return self._err(502, "provider blocked the reply (%s)" % blocked)
         try:
             text = extract_provider_text(cfg, data)
+            tool_calls = extract_provider_tool_calls(cfg, data)
         except (AttributeError, TypeError, KeyError):
             return self._err(502, "provider returned an unexpected response")
-        self._json(200, {"text": text or "", "usage": extract_provider_usage(cfg, data)})
+        self._json(200, {
+            "text": text or "",
+            "toolCalls": tool_calls,
+            "usage": extract_provider_usage(cfg, data),
+        })
 
 
 def main():

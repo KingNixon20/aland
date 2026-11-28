@@ -10,6 +10,8 @@ data/
 *.sqlite
 *.sqlite3
 *.jsonl
+.aland-server.pid
+aland-server.log
 
 # Python
 __pycache__/

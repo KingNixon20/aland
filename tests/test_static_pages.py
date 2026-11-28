@@ -131,6 +131,22 @@ class StaticPageTests(unittest.TestCase):
             self.assertIn(marker, mcp)
         self.assertIn("addAlbumPhoto", app)
 
+    def test_agent_ledger_is_wired(self):
+        html = (ROOT / "index.html").read_text()
+        app = (ROOT / "app.js").read_text()
+        mcp = (ROOT / "mcp.js").read_text()
+        lifecycle = (ROOT / "lifecycle.js").read_text()
+        self.assertIn('data-open="notes"', html)
+        self.assertIn('id="notes-latest"', html)
+        self.assertIn("Agent Notes", html)
+        self.assertNotIn('data-open="goal"', html)
+        for marker in ("agentNotes:", "showAgentNotes", "noteKindLabel", "A read-only record"):
+            self.assertIn(marker, app)
+        for marker in ("read_agent_notes", "write_agent_note", "private agent ledger",
+                       "browsing the web without being asked"):
+            self.assertIn(marker, mcp)
+        self.assertIn("AGENT_LEDGER_GUIDANCE", lifecycle)
+
     def test_heartbeat_messages_are_guarded(self):
         server_py = (ROOT / "server.py").read_text()
         agent = (ROOT / "agent.js").read_text()

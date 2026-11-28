@@ -27,12 +27,12 @@
     <script src="traits.js" defer></script>
     <script src="lifecycle.js?v=7" defer></script>
     <script src="mcp.js?v=7" defer></script>
-    <script src="text-guard.js" defer></script>
+    <script src="text-guard.js?v=2" defer></script>
     <script src="app.js?v=9" defer></script>
     <script src="phone-os.js?v=10" defer></script>
     <script src="chat.js" defer></script>
     <script src="preferences.js?v=1" defer></script>
-    <script src="agent.js?v=10" defer></script>
+    <script src="agent.js?v=11" defer></script>
     <script src="auth.js?v=23" defer></script>
     <script src="setup.js?v=22" defer></script>
     <script src="sync.js" defer></script>
@@ -286,11 +286,11 @@
         <section class="dashboard-scroll" id="dashboard" aria-label="Home dashboard">
           <div class="dashboard-heading"><span>YOUR SPACE</span><span class="today-label" id="today-label"></span></div>
           <div class="bento-grid">
-            <button class="bento-card goal-card" data-open="goal">
-              <span class="card-head"><span class="card-kicker">Goal</span><i data-lucide="arrow-up-right"></i></span>
-              <strong class="goal-title" id="goal-title">No Active Goal</strong>
-              <span class="goal-empty"><span class="empty-radio"></span><span id="goal-description">Set a goal or let your ALander discover one...</span></span>
-              <span class="goal-foot"><span id="milestone-count">0 milestones</span><span class="tiny-progress"><span id="goal-progress"></span></span></span>
+            <button class="bento-card notes-card" data-open="notes">
+              <span class="card-head"><span class="card-kicker">Agent Notes</span><i data-lucide="notebook-pen"></i></span>
+              <strong class="notes-title" id="notes-latest">No notes yet</strong>
+              <span class="notes-preview" id="notes-preview">Self-directed moments will appear here.</span>
+              <span class="notes-foot"><span id="notes-count">0 notes</span><span class="notes-readonly">Read only</span></span>
             </button>
 
             <button class="bento-card wallet-card" data-open="wallet">

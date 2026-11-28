@@ -13,6 +13,8 @@ function fakeHost(overrides = {}) {
     forgetMemory(args) { this.calls.push(["forget_memory", args]); return { ok: true, removed: { id: args.id } }; },
     readLiveState() { return { ok: true, content: "# live" }; },
     writeLiveState(args) { this.calls.push(["write_live_state", args]); return { ok: true, length: args.content.length }; },
+    readAgentNotes(args) { this.calls.push(["read_agent_notes", args]); return { ok: true, notes: [{ id: "n1", text: "Browsed the web", kind: "browse" }], count: 1 }; },
+    writeAgentNote(args) { this.calls.push(["write_agent_note", args]); return { ok: true, note: { id: "n2", text: args.text, kind: args.kind, autonomous: args.autonomous }, count: 1 }; },
     listCodeFiles() { this.calls.push(["list_code_files", {}]); return { ok: true, files: [{ path: "README.md", size: 10 }] }; },
     readCodeFile(args) { this.calls.push(["read_code_file", args]); return { ok: true, file: { path: args.path, content: "# hi" } }; },
     writeCodeFile(args) { this.calls.push(["write_code_file", args]); return { ok: true, file: { path: args.path, size: args.content.length } }; },
@@ -342,6 +344,40 @@ test("open_phone_app is a stable AWAKE-only tool with a JSON app argument", asyn
   assert.match(invalid.error, /app is required/);
 });
 
+
+test("agent ledger tools are AWAKE-only and dispatch to the host", async () => {
+  const host = fakeHost();
+  const awakeTools = mcp.toolsForState("AWAKE").map((tool) => tool.name);
+  assert.ok(awakeTools.includes("read_agent_notes"));
+  assert.ok(awakeTools.includes("write_agent_note"));
+
+  const read = await mcp.invoke(host, "read_agent_notes", { query: "web", limit: 5 }, { state: "AWAKE" });
+  assert.equal(read.ok, true);
+  assert.equal(read.result.notes[0].kind, "browse");
+  assert.deepEqual(host.calls.at(-1), ["read_agent_notes", { query: "web", limit: 5 }]);
+
+  const write = await mcp.invoke(host, "write_agent_note", {
+    text: "Browsed the web for quiet rooms without being asked",
+    kind: "browse",
+    autonomous: true,
+  }, { state: "AWAKE" });
+  assert.equal(write.ok, true);
+  assert.deepEqual(host.calls.at(-1), ["write_agent_note", {
+    text: "Browsed the web for quiet rooms without being asked",
+    kind: "browse",
+    autonomous: true,
+  }]);
+
+  const invalidKind = await mcp.invoke(host, "write_agent_note", { text: "Hi", kind: "secret" }, { state: "AWAKE" });
+  assert.equal(invalidKind.ok, false);
+  assert.match(invalidKind.error, /kind must be one of/);
+
+  for (const name of ["read_agent_notes", "write_agent_note"]) {
+    const asleep = await mcp.invoke(host, name, { text: "Hi" }, { state: "ASLEEP" });
+    assert.equal(asleep.ok, false, name);
+    assert.match(asleep.error, /not available while ASLEEP/, name);
+  }
+});
 
 test("coding workspace tools are awake-only and dispatch to the host", async () => {
   const host = fakeHost();

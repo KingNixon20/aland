@@ -142,6 +142,103 @@ class ProviderRequestTests(unittest.TestCase):
         _url, _headers, payload = server.build_provider_request(gemini, "", "u")
         self.assertNotIn("systemInstruction", payload)
 
+    def test_openai_tools_and_tool_choice_are_forwarded(self):
+        cfg = server.resolve_provider_config({"provider": "deepseek", "apiKey": "k"})
+        tools = [{
+            "type": "function",
+            "function": {
+                "name": "decorate_room",
+                "description": "Place an item",
+                "parameters": {"type": "object", "properties": {"itemId": {"type": "string"}}},
+            },
+        }]
+        _url, _headers, payload = server.build_provider_request(
+            cfg, "sys", "place it", tools=tools, tool_choice="auto",
+        )
+        self.assertEqual(payload["tool_choice"], "auto")
+        self.assertEqual(payload["tools"][0]["function"]["name"], "decorate_room")
+        self.assertEqual(len(payload["tools"]), 1)
+
+    def test_anthropic_and_gemini_tools_are_adapted(self):
+        tools = [{
+            "type": "function",
+            "function": {
+                "name": "buy_akea_item",
+                "description": "Buy an item",
+                "parameters": {"type": "object", "properties": {"itemId": {"type": "string"}}},
+            },
+        }]
+        anthropic = server.resolve_provider_config({"provider": "anthropic", "apiKey": "k"})
+        _url, _headers, payload = server.build_provider_request(anthropic, "s", "u", tools=tools)
+        self.assertEqual(payload["tools"][0]["name"], "buy_akea_item")
+        self.assertEqual(payload["tools"][0]["input_schema"]["type"], "object")
+        self.assertEqual(payload["tool_choice"], {"type": "auto"})
+
+        gemini = server.resolve_provider_config({"provider": "gemini", "apiKey": "k"})
+        _url, _headers, payload = server.build_provider_request(gemini, "s", "u", tools=tools)
+        self.assertEqual(payload["tools"][0]["functionDeclarations"][0]["name"], "buy_akea_item")
+        self.assertEqual(payload["toolConfig"]["functionCallingConfig"]["mode"], "AUTO")
+
+    def test_tool_role_messages_are_preserved_for_openai(self):
+        cfg = server.resolve_provider_config({"provider": "deepseek", "apiKey": "k"})
+        messages = [
+            {"role": "user", "content": "Buy and place a plant."},
+            {
+                "role": "assistant", "content": "",
+                "tool_calls": [{
+                    "id": "call_1", "type": "function",
+                    "function": {"name": "buy_akea_item", "arguments": "{\"itemId\":\"plant\"}"},
+                }],
+            },
+            {"role": "tool", "tool_call_id": "call_1", "name": "buy_akea_item", "content": "{\"ok\":true}"},
+        ]
+        _url, _headers, payload = server.build_provider_request(
+            cfg, "sys", "ignored", messages=messages,
+        )
+        roles = [message["role"] for message in payload["messages"]]
+        self.assertEqual(roles, ["system", "user", "assistant", "tool"])
+        self.assertEqual(payload["messages"][2]["tool_calls"][0]["id"], "call_1")
+        self.assertEqual(payload["messages"][3]["tool_call_id"], "call_1")
+
+    def test_tool_calls_are_extracted_for_every_protocol(self):
+        openai = server.extract_provider_tool_calls(
+            {"protocol": "openai"},
+            {"choices": [{"message": {"content": "", "tool_calls": [{
+                "id": "call_1", "type": "function",
+                "function": {"name": "decorate_room", "arguments": "{\"action\":\"place\"}"},
+            }]}}]},
+        )
+        self.assertEqual(openai[0]["id"], "call_1")
+        self.assertEqual(openai[0]["function"]["name"], "decorate_room")
+
+        anthropic = server.extract_provider_tool_calls(
+            {"protocol": "anthropic"},
+            {"content": [{"type": "tool_use", "id": "tu_1", "name": "buy_akea_item", "input": {"itemId": "plant"}}]},
+        )
+        self.assertEqual(anthropic[0]["function"]["name"], "buy_akea_item")
+        self.assertEqual(json.loads(anthropic[0]["function"]["arguments"]), {"itemId": "plant"})
+
+        gemini = server.extract_provider_tool_calls(
+            {"protocol": "gemini"},
+            {"candidates": [{"content": {"parts": [{"functionCall": {"name": "decorate_room", "args": {"action": "place"}}}]}}]},
+        )
+        self.assertEqual(gemini[0]["function"]["name"], "decorate_room")
+
+    def test_streaming_tool_call_deltas_are_accumulated(self):
+        lines = [
+            b'data: {"choices":[{"delta":{"content":"Placing it. "}}]}\n',
+            b'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"decorate_room","arguments":"{\\"itemId\\":\\"plan"}}]}}]}\n',
+            b'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"t\\",\\"action\\":\\"place\\"}"}}]}}]}\n',
+            b'data: {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}\n',
+            b'data: [DONE]\n',
+        ]
+        text, calls, usage = server.accumulate_openai_stream(io.BytesIO(b"".join(lines)))
+        self.assertEqual(text, "Placing it. ")
+        self.assertEqual(calls[0]["id"], "call_1")
+        self.assertEqual(calls[0]["function"]["name"], "decorate_room")
+        self.assertEqual(json.loads(calls[0]["function"]["arguments"]), {"itemId": "plant", "action": "place"})
+        self.assertEqual(usage["total_tokens"], 15)
+
     def test_provider_reported_usage_is_normalized(self):
         openai = server.extract_provider_usage(
             {"protocol": "openai"},

@@ -117,6 +117,19 @@ async function runScenario(actions, options = {}) {
           { id: "plant-kaktus", name: "KAKTUS Cactus Trio", price: 11, category: "decor", owned: false, placed: false },
         ],
       }),
+      buyAkeaItem: async (itemId) => {
+        const item = { id: itemId, name: "KAKTUS Cactus Trio", price: 11 };
+        hostCalls.push(["buy_akea_item", itemId]);
+        state.phoneWorkspace.akeaOwned.push(item.id);
+        state.agent.cashBalance -= item.price;
+        return { ok: true, item, price: item.price, balance: state.agent.cashBalance };
+      },
+      decorateAkeaItem: async (itemId, action, options = {}) => {
+        const item = { id: itemId, name: "KAKTUS Cactus Trio" };
+        hostCalls.push(["decorate_room", itemId, action, options]);
+        if (action === "place") state.room.items.push({ itemId, ...options });
+        return { ok: true, action, item, ...options };
+      },
       setPhoneWallpaper: async (args) => {
         hostCalls.push(args);
         state.phoneWorkspace.wallpaper = { kind: "preset", preset: args.preset, at: new Date().toISOString() };
@@ -366,6 +379,90 @@ test("native tool calls run silently and discard the accompanying raw content", 
   assert.ok(!texts.some((text) => /"actions"|I will change/.test(text)));
 });
 
+test("chat turns send structured tools and feed tool role results back", async () => {
+  const { state, hostCalls, chatPrompts, chatCalls } = await runScenario([], {
+    firstResponse: {
+      text: "",
+      toolCalls: [{
+        id: "call_wallpaper",
+        type: "function",
+        function: { name: "set_phone_wallpaper", arguments: JSON.stringify({ preset: "meadow" }) },
+      }],
+    },
+    responses: [JSON.stringify({ reply: "Wallpaper changed to Meadow." })],
+  });
+  const first = chatPrompts[0];
+  assert.equal(first.tool_choice, "auto");
+  assert.ok(Array.isArray(first.tools), "tools are sent on the first turn");
+  assert.ok(first.tools.some((tool) => tool.function?.name === "set_phone_wallpaper"));
+  const second = chatPrompts[1];
+  assert.ok(Array.isArray(second.tools), "tools continue on later turns");
+  const assistant = second.messages.find((message) => message.role === "assistant" && message.tool_calls);
+  assert.ok(assistant, "assistant tool_calls are preserved in the conversation");
+  assert.equal(assistant.tool_calls[0].id, "call_wallpaper");
+  const toolMessage = second.messages.find((message) => message.role === "tool");
+  assert.equal(toolMessage.tool_call_id, "call_wallpaper");
+  assert.equal(toolMessage.name, "set_phone_wallpaper");
+  assert.deepEqual(hostCalls, [{ preset: "meadow", imageUrl: "", searchQuery: "", title: "", caption: "" }]);
+  assert.equal(chatCalls, 2);
+  const texts = state.messages.filter((message) => message.role === "agent").map((message) => message.text);
+  assert.deepEqual(texts, ["Wallpaper changed to Meadow."]);
+});
+
+test("buying and placing items in one prompt runs both structured tools", async () => {
+  const { state, hostCalls, chatPrompts, chatCalls } = await runScenario([], {
+    firstResponse: {
+      text: "",
+      toolCalls: [
+        {
+          id: "call_buy",
+          type: "function",
+          function: { name: "buy_akea_item", arguments: JSON.stringify({ itemId: "plant-kaktus" }) },
+        },
+        {
+          id: "call_place",
+          type: "function",
+          function: {
+            name: "decorate_room",
+            arguments: JSON.stringify({
+              itemId: "plant-kaktus", action: "place", position: [0, 0, 1], surface: "FLOOR",
+            }),
+          },
+        },
+      ],
+    },
+    responses: [JSON.stringify({ reply: "Bought the cactus and placed it by the window." })],
+  });
+  assert.equal(hostCalls.length, 2);
+  assert.deepEqual(hostCalls[0], ["buy_akea_item", "plant-kaktus"]);
+  assert.equal(hostCalls[1][0], "decorate_room");
+  assert.equal(hostCalls[1][1], "plant-kaktus");
+  assert.equal(hostCalls[1][2], "place");
+  assert.equal(JSON.stringify(hostCalls[1][3]), JSON.stringify({ position: [0, 0, 1], surface: "FLOOR" }));
+  assert.ok(state.phoneWorkspace.akeaOwned.includes("plant-kaktus"));
+  assert.ok(state.room.items.some((item) => item.itemId === "plant-kaktus"));
+  const second = chatPrompts[1];
+  const toolMessages = second.messages.filter((message) => message.role === "tool");
+  assert.deepEqual(toolMessages.map((message) => message.tool_call_id), ["call_buy", "call_place"]);
+  const texts = state.messages.filter((message) => message.role === "agent").map((message) => message.text);
+  assert.deepEqual(texts, ["Bought the cactus and placed it by the window."]);
+  assert.equal(chatCalls, 2);
+  assert.ok(!texts.some((text) => /tool calls|<b>|buy_akea_item|decorate_room|\{/.test(text)));
+});
+
+test("pseudo-tool text is executed through the real tool instead of reaching chat", async () => {
+  const { state, traces, hostCalls, chatCalls } = await runScenario([], {
+    firstResponse: '<b>tool calls:</b>\n- set_phone_wallpaper {preset:"meadow"}',
+    responses: [JSON.stringify({ reply: "The wallpaper is meadow now." })],
+  });
+  const texts = state.messages.filter((message) => message.role === "agent").map((message) => message.text);
+  assert.deepEqual(texts, ["The wallpaper is meadow now."]);
+  assert.deepEqual(hostCalls, [{ preset: "meadow", imageUrl: "", searchQuery: "", title: "", caption: "" }]);
+  assert.equal(chatCalls, 2);
+  assert.ok(traces.some((entry) => entry.title === "Recovered tool calls from chat text"));
+  assert.ok(!texts.some((text) => /tool calls|<b>|decorate_room|set_phone_wallpaper/.test(text)));
+});
+
 test("the system prompt is sent once per conversation and tool schemas continue", async () => {
   const { chatPrompts, chatCalls } = await runScenario(
     [{ name: "browse_akea", args: {} }],
@@ -454,6 +551,20 @@ test("coding workspace tools are visible to the model and tracked by the primer"
   assert.match(chatPrompts[0].system, /read_code_file/);
   assert.match(chatPrompts[0].system, /write_code_file/);
   assert.match(context.ALandHeartbeat.systemPromptState().signature, /write_code_file/);
+});
+
+test("the agent records a self-directed ledger note through the silent loop", async () => {
+  const { state, chatPrompts } = await runScenario([
+    { name: "write_agent_note", args: { text: "Browsed the web for quiet rooms without being asked", kind: "browse", autonomous: true } },
+  ], {
+    responses: [JSON.stringify({ reply: "Wrote that down." })],
+  });
+  assert.equal(state.agentNotes.length, 1);
+  assert.equal(state.agentNotes[0].kind, "browse");
+  assert.equal(state.agentNotes[0].autonomous, true);
+  assert.match(state.agentNotes[0].text, /quiet rooms/);
+  assert.match(chatPrompts[0].system, /write_agent_note/);
+  assert.match(chatPrompts[0].system, /browsing the web without being asked/i);
 });
 
 test("the agent can browse, read, and write coding workspace files", async () => {
