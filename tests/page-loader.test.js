@@ -97,9 +97,10 @@ test("index.html paints the loader before the app or the auth gate", () => {
   assert.ok(loaderAt < html.indexOf('id="auth-gate"'), "loader must paint above the auth gate");
   assert.ok(loaderAt < html.indexOf('id="app"'), "loader must paint above the app shell");
   assert.match(html.slice(loaderAt, loaderAt + 220), /role="status"/);
-  assert.match(html, /data-app-loader-fill/);
-  assert.match(html, /data-app-loader-status/);
-  assert.match(html, /<script src="loader\.js\?v=1" defer><\/script>/);
+  assert.match(html, /class="app-loader-bubbles"/);
+  assert.equal((html.match(/class="app-loader-bubble /g) || []).length, 4);
+  assert.match(html, /<span class="app-loader-text">Loading<\/span>/);
+  assert.match(html, /<script src="loader\.js\?v=2" defer><\/script>/);
 });
 
 test("the loader asset is served and precached", () => {
@@ -109,30 +110,29 @@ test("the loader asset is served and precached", () => {
   assert.match(sw, /\n {2}"\/loader\.js",\n/);
 });
 
-test("the loader covers the screen and creeps without finishing", () => {
-  const { loader, overlay, body, timers } = buildLoader();
+test("the loader covers the screen with a plain Loading label", () => {
+  const { loader, overlay, body } = buildLoader();
   assert.equal(overlay.hidden, false);
+  assert.equal(overlay.classList.contains("is-done"), false);
   assert.equal(body.classList.contains("is-page-loading"), true);
-  assert.equal(loader.progress(), 0);
-  assert.equal(overlay.querySelector("[data-app-loader-status]").textContent, "Waking the room…");
-
-  const tick = timers.find((timer) => timer.kind === "interval");
-  assert.ok(tick, "progress should tick on an interval");
-  assert.equal(tick.ms, 140);
-  tick.fn();
-  const afterTick = loader.progress();
-  assert.ok(afterTick > 0 && afterTick < 0.2, `first tick should creep gently, got ${afterTick}`);
-  assert.match(overlay.querySelector("[data-app-loader-fill]").style.transform, /^scaleX\(0\.[0-9]{3}\)$/);
+  assert.equal(loader.isHidden(), false);
 });
 
-test("the bar creeps toward ninety percent while the page loads", () => {
-  const { loader, runTimers } = buildLoader();
-  runTimers(140);
-  const first = loader.progress();
-  assert.ok(first > 0, `progress should advance, got ${first}`);
-  assert.ok(first < 0.9, `progress should never finish on its own, got ${first}`);
-  for (let i = 0; i < 80; i += 1) runTimers(140);
-  assert.ok(loader.progress() <= 0.9, "creep should be capped below 100%");
+test("the loading screen is plain black with oversized drifting blur bubbles", () => {
+  const css = fs.readFileSync(path.join(ROOT, "styles.css"), "utf8");
+  const loaderRule = (css.match(/\.app-loader \{[^}]*\}/) || [""])[0];
+  assert.match(loaderRule, /background: #000;/);
+  assert.doesNotMatch(loaderRule, /radial-gradient/, "the background itself should stay plain black");
+
+  const bubbleRule = (css.match(/\.app-loader-bubble \{[^}]*\}/) || [""])[0];
+  assert.match(bubbleRule, /filter: blur\(64px\)/);
+  for (const size of ["96vmax", "88vmax", "78vmax", "84vmax"]) {
+    assert.match(css, new RegExp(`width: ${size}`), `expected an overly large ${size} bubble`);
+  }
+  for (const keyframe of ["app-loader-drift-a", "app-loader-drift-b", "app-loader-drift-c", "app-loader-drift-d"]) {
+    assert.match(css, new RegExp(keyframe), `expected the ${keyframe} drift animation`);
+  }
+  assert.match(css, /\.app-loader-text \{[^}]*font-size: 15px/);
 });
 
 test("the loader holds four seconds after load, then fades out", () => {
@@ -140,14 +140,8 @@ test("the loader holds four seconds after load, then fades out", () => {
   fireLoad();
 
   assert.equal(loader.holdMs, 4000);
-  assert.equal(loader.progress(), 1);
-  assert.equal(overlay.querySelector("[data-app-loader-status]").textContent, "Almost home…");
   assert.equal(loader.isHidden(), false, "must not hide the instant the page loads");
   assert.ok(hasTimer(4000), "should schedule the hide for four seconds after load");
-
-  // Creep ticks no longer move the finished bar.
-  runTimers(140);
-  assert.equal(loader.progress(), 1);
 
   runTimers(4000);
   assert.equal(loader.isHidden(), true);
