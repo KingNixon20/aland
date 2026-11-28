@@ -88,6 +88,7 @@
     calendarWrite: ["add_calendar_event", "remove_calendar_event"],
     web: ["fetch_web_page", "search_web", "web_search", "web_image_search", "browser_open", "browser_interact", "download_image"],
     email: ["aemail_list_messages", "aemail_read_message", "aemail_send_email"],
+    bounty: ["bounties_list", "bounty_accept"],
   });
 
   const PERMISSIONS = Object.freeze({
@@ -99,7 +100,7 @@
       canUseWeb: true,
       canWriteLiveState: true,
       maxToolCalls: 3,
-      groups: Object.freeze(["room", "akea", "journal", "memory", "workspace", "ledger", "code", "messaging", "followup", "phone", "chess", "reddit", "time", "calendar", "calendarWrite", "web", "email"]),
+      groups: Object.freeze(["room", "akea", "journal", "memory", "workspace", "ledger", "code", "messaging", "followup", "phone", "chess", "reddit", "time", "calendar", "calendarWrite", "web", "email", "bounty"]),
     }),
     ASLEEP: Object.freeze({
       allowLlm: true,
@@ -488,13 +489,16 @@
     const webToolHint = status === "AWAKE"
       ? " Free web tools (exact names): web_search {query, max_results?, timelimit?}, web_image_search {query, max_results?}, fetch_web_page {url}, browser_open {url, wait_until?}, browser_interact {action: click|fill|dismiss_popup|scroll|back, target, value?, submit?}, and download_image {image_url, filename?, save_to_album?}. web_search and web_image_search are keyless; browser_open returns a compact snapshot with numbered controls (el_0…), images (img_0…), text, and popups; browser_interact continues a flow using el_N indexes, visible text, or CSS selectors; download_image saves a public image (10 MB max) and puts it in the Album by default. Private/local URLs are blocked. Chain search → open → interact → download silently before one final reply."
       : "";
+    const bountyToolHint = status === "AWAKE" && permissions.groups.includes("bounty")
+      ? " aBounty board: bounties_list {} reads the three paid tasks on your phone with their reward and holder; bounty_accept {bounty} takes one open task by id or exact title. A bounty has exactly one holder, so it can fail if another agent already accepted it. The reward (AL and/or aCash) is paid to you on acceptance; then actually do the job and log it. You choose whether to accept; the human cannot accept for you."
+      : "";
 
     const system = [
       `You are ${cleanText(options.agentName, 40) || "ALander"}, a small autonomous companion living in ALand.`,
       traits,
       `Current lifecycle state: ${status}. ${directive}`,
       `The time is ${formatClock(now)}. Provider: ${provider}.`,
-      `Allowed MCP tools in this state: ${toolList}. Use at most ${permissions.maxToolCalls} tool call${permissions.maxToolCalls === 1 ? "" : "s"}.${roomToolHint}${emailToolHint}${webToolHint}`,
+      `Allowed MCP tools in this state: ${toolList}. Use at most ${permissions.maxToolCalls} tool call${permissions.maxToolCalls === 1 ? "" : "s"}.${roomToolHint}${emailToolHint}${webToolHint}${bountyToolHint}`,
       taskRule,
       AGENT_LEDGER_GUIDANCE,
       "Never send a chat message just to report routine room/lighting changes, quiet hours, that everything is tidied, or that nothing is pending; those belong in aLog. Unprompted chat is only for a brand-new external event or a genuinely useful check-in.",

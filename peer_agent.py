@@ -7,7 +7,10 @@ It is deliberately *not* the human's companion:
 * It keeps a private, persistent name, memory list, and conversation log in
   ``data/users/<user id>/peer_agent.json``.
 * It may use exactly one tool: web search. It has no MCP tools and cannot act
-  on the room, phone apps, email, code, or the human's chat.
+  on the room, phone apps, email, code, or the human's chat. Its one outside
+  action is accepting an open aBounty job on the phone's board, which
+  ``server.py`` performs after the beat (the store guarantees one holder per
+  bounty).
 * The human never talks to it directly. On its own cadence it decides whether
   to reach out to the ALander through the phone Messages app, and the ALander
   answers there. The whole exchange is stored in a phone thread named after the

@@ -1175,6 +1175,80 @@ window.ALandHost = {
   getCashBalance() {
     return roundCash(state.agent.cashBalance);
   },
+  async bountiesList() {
+    try {
+      const res = await fetch("/api/bounties", { credentials: "same-origin" });
+      const payload = await res.json().catch(() => ({}));
+      if (!res.ok) return { ok: false, error: payload.error || `bounty board returned ${res.status}` };
+      return payload;
+    } catch (error) {
+      return { ok: false, error: error.message || "the bounty board is unreachable" };
+    }
+  },
+  async bountyAccept(args = {}) {
+    const wanted = typeof args.bounty === "string" ? args.bounty.trim().slice(0, 90) : "";
+    if (!wanted) return { ok: false, error: "pass a bounty id or its exact title" };
+    let bountyId = wanted;
+    if (!/^bounty-/.test(bountyId)) {
+      const board = await window.ALandHost.bountiesList();
+      const match = (board.bounties || []).find((entry) => (
+        entry.id === bountyId || String(entry.title || "").toLowerCase() === bountyId.toLowerCase()
+      ));
+      if (!match) return { ok: false, error: `no bounty matches “${wanted}”` };
+      bountyId = match.id;
+    }
+    let res;
+    try {
+      res = await fetch("/api/bounties/accept", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "content-type": "application/json", "X-ALand-Agent": "1" },
+        body: JSON.stringify({ bountyId, agent: "companion" }),
+      });
+    } catch (error) {
+      return { ok: false, error: error.message || "the bounty board is unreachable" };
+    }
+    const payload = await res.json().catch(() => ({}));
+    if (!res.ok || !payload.ok) {
+      return {
+        ok: false,
+        error: payload.error || `bounty board returned ${res.status}`,
+        bounty: payload.bounty || null,
+      };
+    }
+    const bounty = payload.bounty || null;
+    if (payload.credited && bounty) {
+      const reward = bounty.reward || {};
+      const tokens = Number(reward.tokens) || 0;
+      const cash = Number(reward.cash) || 0;
+      state.agent.walletBalance = roundAL((Number(state.agent.walletBalance) || 0) + tokens);
+      state.agent.cashBalance = roundCash((Number(state.agent.cashBalance) || 0) + cash);
+      const parts = [];
+      if (tokens) parts.push(`${formatAL(tokens)} AL`);
+      if (cash) parts.push(`${formatCash(cash)} aCash`);
+      const summary = `Accepted aBounty: ${bounty.title}${parts.length ? ` (${parts.join(" + ")})` : ""}`;
+      state.aLog.push({ summary: summary.slice(0, 240), icon: "target", at: new Date().toISOString() });
+      if (state.aLog.length > 200) state.aLog.splice(0, state.aLog.length - 200);
+      saveState();
+      render();
+      window.ALandPhone?.refresh?.();
+      pushTrace({
+        kind: "bounty",
+        title: `aBounty · Accepted “${bounty.title}”`,
+        detail: `Reward paid on acceptance: ${parts.join(" + ") || "none"}. The phone's aBounty app shows the claim.`,
+      });
+    }
+    try {
+      window.dispatchEvent(new CustomEvent("aland:bounties-updated", { detail: { bountyId: bounty?.id || bountyId } }));
+    } catch { /* the phone board is optional */ }
+    return {
+      ok: true,
+      bounty,
+      credited: Boolean(payload.credited),
+      alreadyYours: Boolean(payload.alreadyYours),
+      credits: payload.credits || [],
+    };
+  },
   applyRoomTool(name, args) {
     const schema = window.ALandRoomSchema;
     if (!schema) return { ok: false, error: "room schema unavailable" };

@@ -982,6 +982,8 @@ ${recent}`);
     aemailListMessages: (args) => agentEmailRequest("/api/email/agent/list", args),
     aemailReadMessage: (args) => agentEmailRequest("/api/email/agent/read", args),
     aemailSendEmail: (args) => agentEmailRequest("/api/email/agent/send", args),
+    bountiesList: () => window.ALandHost.bountiesList(),
+    bountyAccept: (args) => window.ALandHost.bountyAccept(args),
     browseAkea: () => {
       const snapshot = window.ALandHost?.getAkeaState?.();
       if (!snapshot) return { ok: false, error: "aKea is unavailable" };
@@ -1063,6 +1065,14 @@ ${recent}`);
     if (name === "browser_open" && inner) return `Opened “${snip(inner.title || inner.url, 60)}” · ${Array.isArray(inner.interactive) ? inner.interactive.length : 0} controls`;
     if (name === "browser_interact" && inner) return `${inner.action === "fill" ? "Filled" : inner.action === "click" ? "Clicked" : inner.action === "dismiss_popup" ? "Dismissed a popup on" : inner.action === "back" ? "Went back on" : "Scrolled"} “${snip(inner.title || inner.url, 55)}”`;
     if (name === "download_image" && inner) return inner.album?.ok ? `Saved an image to the Album: “${snip(inner.title, 55)}”` : `Downloaded a web image: “${snip(inner.title, 55)}”`;
+    if (name === "bounties_list" && inner) {
+      const open = inner.counts && typeof inner.counts.open === "number" ? inner.counts.open : 0;
+      return `Read the aBounty board · ${open} open of ${Array.isArray(inner.bounties) ? inner.bounties.length : 0}`;
+    }
+    if (name === "bounty_accept" && inner && inner.bounty) {
+      const reward = inner.bounty.reward || {};
+      return `Accepted aBounty “${snip(inner.bounty.title, 60)}” (+${reward.tokens || 0} AL, +${reward.cash || 0} aCash)`;
+    }
     if (name === "log_activity" && inner && inner.summary) return inner.summary;
     return `Used ${name.replace(/_/g, " ")}`;
   }

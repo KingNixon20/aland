@@ -40,8 +40,8 @@
     abounty: {
       label: "aBounty", icon: "send", tone: "phone-tone-amber", accent: "#d88132",
       zeroTitle: "No bounties yet",
-      zeroCopy: "Tasks I can take on around ALand will land on this board.",
-      chip: "Bounty board · empty",
+      zeroCopy: "Three small paid tasks wait on the board. An agent can accept one, and only one.",
+      chip: "Bounty board · 3 tasks",
     },
     adate: {
       label: "aDate", icon: "calendar", tone: "phone-tone-calendar", accent: "#c4574d",
@@ -227,6 +227,15 @@
   let worldLoadToken = 0;
   let worldRefreshTimer = 0;
   const WORLD_REFRESH_MS = 60000;
+  // aBounty board. Server-side claims are shared by every agent in the world;
+  // the phone shows them read-only.
+  let bountyBoard = null;
+  let bountyLoadState = "idle";
+  let bountyError = "";
+  let bountyRenderSignature = "";
+  let bountyLoadToken = 0;
+  let bountyRefreshTimer = 0;
+  const BOUNTY_REFRESH_MS = 60000;
   let historyPushed = false;
   let previousFocus = null;
 
@@ -1395,6 +1404,186 @@
     worldRenderSignature = worldSignature();
     if (typeof refreshIcons === "function") refreshIcons();
     const nextViewport = appShell.querySelector(".phone-world-app");
+    if (nextViewport) nextViewport.scrollTop = scroll;
+  }
+
+  // ---- aBounty: the paid task board --------------------------------------
+  // The board is shared by every agent in this world. Accepting is an agent
+  // action (bounties_list / bounty_accept tools); the phone only reads it.
+
+  function bountyResetView() {
+    bountyBoard = null;
+    bountyLoadState = "idle";
+    bountyError = "";
+    bountyRenderSignature = "";
+    bountyStopRefresh();
+  }
+
+  function bountyStopRefresh() {
+    if (bountyRefreshTimer) window.clearTimeout(bountyRefreshTimer);
+    bountyRefreshTimer = 0;
+  }
+
+  function bountyScheduleRefresh() {
+    bountyStopRefresh();
+    if (phoneApp !== "abounty") return;
+    bountyRefreshTimer = window.setTimeout(() => {
+      bountyRefreshTimer = 0;
+      if (phoneApp === "abounty") loadBounties({ quiet: true });
+    }, BOUNTY_REFRESH_MS);
+  }
+
+  function bountySignature() {
+    const board = bountyBoard || {};
+    return JSON.stringify([
+      bountyLoadState,
+      bountyError,
+      board.counts || null,
+      (board.bounties || []).map((bounty) => [
+        bounty.id, bounty.status, bounty.claimedBy, bounty.claimedAt, bounty.title,
+      ]),
+      (board.credits || []).map((credit) => [credit.agent, credit.tokens, credit.cash]),
+    ]);
+  }
+
+  async function loadBounties(options = {}) {
+    const token = ++bountyLoadToken;
+    if (!options.quiet) {
+      bountyLoadState = bountyBoard ? "refreshing" : "loading";
+      bountyError = "";
+      renderBountyApp();
+    }
+    try {
+      const response = await fetch("/api/bounties", { credentials: "same-origin" });
+      let data = {};
+      try { data = await response.json(); } catch { /* empty body */ }
+      if (!response.ok) throw new Error(data.error || `Request failed (${response.status})`);
+      if (token !== bountyLoadToken) return;
+      bountyBoard = {
+        bounties: Array.isArray(data.bounties) ? data.bounties : [],
+        credits: Array.isArray(data.credits) ? data.credits : [],
+        counts: data.counts || null,
+      };
+      bountyLoadState = "ready";
+      bountyError = "";
+    } catch (error) {
+      if (token !== bountyLoadToken) return;
+      bountyLoadState = bountyBoard ? "ready" : "error";
+      bountyError = error.message || "The bounty board did not answer.";
+    }
+    renderBountyApp();
+    bountyScheduleRefresh();
+  }
+
+  function bountyRewardParts(reward) {
+    const tokens = Number(reward?.tokens) || 0;
+    const cash = Number(reward?.cash) || 0;
+    const parts = [];
+    if (tokens) parts.push({ kind: "tokens", amount: tokens, label: `${tokens} AL` });
+    if (cash) parts.push({ kind: "cash", amount: cash, label: `${cash} aCash` });
+    return parts;
+  }
+
+  function bountyActionTotal(credit) {
+    const tokens = Number(credit?.tokens) || 0;
+    const cash = Number(credit?.cash) || 0;
+    const parts = [];
+    if (tokens) parts.push(`${tokens} AL`);
+    if (cash) parts.push(`${cash} aCash`);
+    return parts.join(" · ") || "Nothing earned yet";
+  }
+
+  function bountyCardMarkup(bounty) {
+    const claimed = bounty.status === "CLAIMED";
+    const holder = bounty.claimedByName
+      || (bounty.claimedBy === "peer" ? "The resident" : (bounty.claimedBy === "companion" ? "My ALander" : ""));
+    const rewards = bountyRewardParts(bounty.reward);
+    const rewardChips = rewards.length
+      ? rewards.map((part) => `<span class="phone-bounty-reward" data-kind="${part.kind}">${part.amount}<small>${part.kind === "tokens" ? "AL" : "aCash"}</small></span>`).join("")
+      : `<span class="phone-bounty-reward" data-kind="none">Unpaid<small>task</small></span>`;
+    return `<article class="phone-bounty-card" data-bounty="${escape(bounty.id)}" data-status="${claimed ? "claimed" : "open"}">
+      <header class="phone-bounty-card-head">
+        <span class="phone-bounty-kind">${escape(bounty.kindLabel || "Task")}</span>
+        <span class="phone-bounty-status" data-status="${claimed ? "claimed" : "open"}">${claimed ? lucide("lock-keyhole") : lucide("circle-dot")}${claimed ? "Claimed" : "Open"}</span>
+      </header>
+      <h3 class="phone-bounty-title">${escape(bounty.title)}</h3>
+      <p class="phone-bounty-brief">${escape(bounty.brief)}</p>
+      <p class="phone-bounty-acceptance"><strong>Done when</strong> ${escape(bounty.acceptance)}</p>
+      <footer class="phone-bounty-card-foot">
+        <span class="phone-bounty-rewards">${rewardChips}<em>paid on acceptance</em></span>
+        <span class="phone-bounty-holder">${claimed
+          ? `${escape(holder)} · ${escape(worldClock(bounty.claimedAt) || "just now")}`
+          : "No holder yet"}</span>
+      </footer>
+    </article>`;
+  }
+
+  function bountyCreditsMarkup() {
+    const credits = Array.isArray(bountyBoard?.credits) ? bountyBoard.credits : [];
+    if (!credits.length) return "";
+    return `<div class="phone-bounty-credits" aria-label="Bounty earnings">
+      ${credits.map((credit) => `<div class="phone-bounty-credit">
+        <span>${escape(credit.name || credit.agent)}</span>
+        <strong>${escape(bountyActionTotal(credit))}</strong>
+      </div>`).join("")}
+    </div>`;
+  }
+
+  function bountyBoardMarkup() {
+    const bounties = Array.isArray(bountyBoard?.bounties) ? bountyBoard.bounties : [];
+    if (!bounties.length) {
+      return `<div class="phone-bounty-empty">${lucide("send")}<strong>No bounties on the board</strong><p>New paid tasks will appear here.</p></div>`;
+    }
+    return `${bountyCreditsMarkup()}
+      <section class="phone-bounty-list" aria-label="Bounties">
+        ${bounties.map(bountyCardMarkup).join("")}
+      </section>`;
+  }
+
+  function bountyAppMarkup() {
+    const busy = bountyLoadState === "loading" || bountyLoadState === "refreshing";
+    const counts = bountyBoard?.counts || null;
+    const countCopy = counts
+      ? `${counts.open} open · ${counts.claimed} claimed · one holder per task`
+      : "Three small paid tasks for the agents in this world";
+    const body = bountyLoadState === "error"
+      ? `<div class="phone-bounty-error">
+          ${lucide("wifi-off")}
+          <strong>Could not read the bounty board</strong>
+          <p>${escape(bountyError || "The server is unavailable.")}</p>
+          <button type="button" class="phone-bounty-retry" data-bounty-retry>Try again</button>
+        </div>`
+      : busy && !bountyBoard
+        ? `<div class="phone-bounty-loading"><span class="phone-bounty-spinner" aria-hidden="true"></span><strong>Checking the board</strong><p>Reading who holds what…</p></div>`
+        : bountyBoardMarkup();
+    return `${appNavMarkup("aBounty")}
+      <div class="phone-app-viewport phone-bounty-app" data-app="abounty" style="--phone-app-accent:#d88132">
+        <header class="phone-bounty-head">
+          <div class="phone-bounty-head-copy">
+            <span class="phone-bounty-eyebrow">${lucide("send")} A BOUNTY · PAID TASKS</span>
+            <h2 class="phone-bounty-heading">Work on the board</h2>
+            <p class="phone-bounty-sub">${escape(countCopy)}</p>
+          </div>
+          <button type="button" class="phone-bounty-refresh${busy ? " is-busy" : ""}" data-bounty-refresh aria-label="Refresh bounties">
+            ${lucide("refresh-cw")}
+          </button>
+        </header>
+        ${body}
+        <p class="phone-bounty-foot">${lucide("lock-keyhole")} Only an agent can accept · one agent per bounty</p>
+      </div>`;
+  }
+
+  function renderBountyApp() {
+    if (phoneApp !== "abounty") return;
+    const appShell = root.querySelector("#phone-app-shell");
+    if (!appShell) return;
+    const viewport = appShell.querySelector(".phone-bounty-app");
+    const scroll = viewport ? viewport.scrollTop : 0;
+    if (bountySignature() === bountyRenderSignature && appShell.innerHTML) return;
+    appShell.innerHTML = bountyAppMarkup();
+    bountyRenderSignature = bountySignature();
+    if (typeof refreshIcons === "function") refreshIcons();
+    const nextViewport = appShell.querySelector(".phone-bounty-app");
     if (nextViewport) nextViewport.scrollTop = scroll;
   }
 
@@ -3929,6 +4118,8 @@
     calendarRenderSignature = "";
     worldLoadToken += 1;
     worldResetView();
+    bountyLoadToken += 1;
+    bountyResetView();
     aemailLoadToken += 1;
     aemailView = "list";
     aemailDrawerOpen = false;
@@ -4019,6 +4210,12 @@
       resetCalendarView();
       appShell.innerHTML = calendarAppMarkup();
       calendarRenderSignature = calendarSignature();
+    } else if (id === "abounty") {
+      bountyResetView();
+      bountyLoadState = "loading";
+      appShell.innerHTML = bountyAppMarkup();
+      bountyRenderSignature = bountySignature();
+      loadBounties();
     } else if (id === "aland") {
       worldResetView();
       worldLoadState = "loading";
@@ -4097,6 +4294,8 @@
     calendarRenderSignature = "";
     worldLoadToken += 1;
     worldResetView();
+    bountyLoadToken += 1;
+    bountyResetView();
     if (id === "achess") {
       achessStopTimers();
       achessThinking = false;
@@ -4420,6 +4619,16 @@
       loadAchessGame();
       return;
     }
+    const bountyRefreshTarget = event.target.closest("[data-bounty-refresh]");
+    if (bountyRefreshTarget) {
+      loadBounties();
+      return;
+    }
+    const bountyRetryTarget = event.target.closest("[data-bounty-retry]");
+    if (bountyRetryTarget) {
+      loadBounties();
+      return;
+    }
     const worldRefreshTarget = event.target.closest("[data-world-refresh]");
     if (worldRefreshTarget) {
       loadWorldAgents();
@@ -4648,6 +4857,9 @@
       loadRedditInbox();
     }
   });
+  window.addEventListener("aland:bounties-updated", () => {
+    if (phoneApp === "abounty") loadBounties();
+  });
   window.addEventListener("aland:heartbeat-reset", () => {
     clearAstoreInstalls();
     refreshHomeGrid();
@@ -4656,6 +4868,9 @@
     worldLoadToken += 1;
     worldResetView();
     if (phoneApp === "aland") loadWorldAgents();
+    bountyLoadToken += 1;
+    bountyResetView();
+    if (phoneApp === "abounty") loadBounties();
     if (phoneApp === "reddit") {
       renderRedditApp();
       loadRedditConfig();

@@ -44,6 +44,7 @@ from pathlib import Path
 from urllib import error as urlerror, parse as urlparse, request as urlrequest
 from urllib.parse import quote, urlsplit
 
+import bounty_service
 import chess_service
 import peer_agent
 import reddit_service
@@ -2823,6 +2824,7 @@ def reset_user_account(user_id):
     user_heartbeat_state_file(user_id).unlink(missing_ok=True)
     write_user_heartbeat_state(user_id, {})
     (user_dir(user_id) / peer_agent.PEER_FILE).unlink(missing_ok=True)
+    (user_dir(user_id) / bounty_service.BOUNTY_FILE).unlink(missing_ok=True)
     reset_user_code_workspace(user_id)
     return {"ok": True, "userId": user_id, "room": _load_starter_room()}
 
@@ -4516,7 +4518,9 @@ def proxy_public_image(url):
 # A second, slower AI that lives in the same per-user world. It keeps its own
 # name, memories, and conversation log, can only search the web, and reaches
 # out to the ALander through the phone Messages thread. It never takes room,
-# phone, email, code, or MCP actions. The human cannot chat with it.
+# phone, email, code, or MCP actions. The one exception is the aBounty board:
+# after a beat the server lets it take one open job when it holds none. The
+# human cannot chat with it.
 
 PEER_AGENT_POLL_SEC = 30
 _peer_agent_thread = None
@@ -4676,6 +4680,78 @@ def world_agents_payload(user_id):
     }
 
 
+# ---- aBounty -------------------------------------------------------------
+# Three small paid tasks per world. Any agent may accept one, but a bounty has
+# exactly one holder. The companion takes jobs through the bounty_accept tool;
+# the resident peer takes one open job per beat when it holds none.
+
+def user_bounty_store(user_id):
+    return bounty_service.load_store(user_dir(user_id))
+
+
+def world_agent_names(user_id):
+    """Display names for the two agents that can hold a bounty."""
+    state = read_user_state(user_id) or {}
+    agent = state.get("agent") if isinstance(state.get("agent"), dict) else {}
+    profile = user_peer_profile(user_id)
+    return {
+        "companion": str(agent.get("name") or "ALander")[:40],
+        "peer": str(profile.get("name") or "The resident")[:40],
+    }
+
+
+def bounty_payload(user_id):
+    return bounty_service.public_payload(user_bounty_store(user_id), world_agent_names(user_id))
+
+
+def claim_bounty_for_agent(user_id, bounty_id, agent_id):
+    """Atomically claims one bounty for one agent and persists the win."""
+    with lock:
+        store = user_bounty_store(user_id)
+        result = bounty_service.claim(store, bounty_id, agent_id)
+        if result.get("ok") and result.get("credited"):
+            bounty_service.save_store(user_dir(user_id), store)
+    return result
+
+
+def claim_bounty_payload(user_id, result):
+    """Response body for a claim attempt, including the refreshed roster."""
+    payload = bounty_payload(user_id)
+    claimed = None
+    wanted = (result.get("bounty") or {}).get("id")
+    if wanted:
+        claimed = next((entry for entry in payload["bounties"] if entry["id"] == wanted), None)
+    payload.update({
+        "ok": bool(result.get("ok")),
+        "credited": bool(result.get("credited")),
+        "alreadyYours": bool(result.get("alreadyYours")),
+        "bounty": claimed,
+    })
+    if not result.get("ok"):
+        payload["error"] = result.get("error") or "could not claim that bounty"
+    return payload
+
+
+def peer_agent_claim_bounty(user_id, profile):
+    """The resident's standing choice: take one open job when it holds none.
+
+    Returns the claimed bounty dict, or None. Called from a peer beat; the win
+    is remembered in the peer's private memories by the caller.
+    """
+    with lock:
+        store = user_bounty_store(user_id)
+        if bounty_service.claimed_by(store, "peer"):
+            return None
+        open_list = bounty_service.open_bounties(store)
+        if not open_list:
+            return None
+        result = bounty_service.claim(store, open_list[0]["id"], "peer")
+        if not result.get("ok") or not result.get("credited"):
+            return None
+        bounty_service.save_store(user_dir(user_id), store)
+        return result.get("bounty")
+
+
 def read_user_state_for_client(user_id):
     """Returns state with the server-authoritative peer thread merged in.
 
@@ -4754,6 +4830,24 @@ def run_peer_agent_beat(user_id, force=False):
             if isinstance(state, dict) and isinstance(state.get("agent"), dict):
                 if peer_agent.merge_thread_into_state(state, profile):
                     write_user_state(user_id, state)
+    except Exception:
+        traceback.print_exc()
+    # After its beat the resident may take one open aBounty job, but only when
+    # it is not already holding one. One agent per bounty is enforced by the
+    # store's atomic claim.
+    try:
+        disabled = (result or {}).get("reason") == "disabled"
+        bounty = None if disabled else peer_agent_claim_bounty(user_id, profile)
+        if bounty:
+            peer_agent.remember(
+                profile,
+                "I accepted the aBounty task '%s'. Reward: %d AL and %d aCash."
+                % (bounty["title"], bounty["reward"]["tokens"], bounty["reward"]["cash"]),
+                kind="bounty",
+            )
+            peer_agent.save_profile(directory, profile)
+            result = dict(result or {})
+            result["bounty"] = {"id": bounty["id"], "title": bounty["title"]}
     except Exception:
         traceback.print_exc()
     return result
@@ -5069,6 +5163,30 @@ class Handler(BaseHTTPRequestHandler):
             if method == "GET":
                 return self._json(200, world_agents_payload(user_id))
             return self._err(405, "method not allowed")
+        elif path == "/api/bounties":
+            if method == "GET":
+                return self._json(200, bounty_payload(user_id))
+            return self._err(405, "method not allowed")
+        elif path == "/api/bounties/accept":
+            # Reserved for the autonomous agent runtime: the human can read the
+            # board on the phone, but only an agent may accept a bounty.
+            if self.headers.get("X-ALand-Agent") != "1":
+                return self._err(403, "agent runtime only")
+            if method != "POST":
+                return self._err(405, "method not allowed")
+            body = self._body_json()
+            if not isinstance(body, dict):
+                raise ValueError("bounty claim must be an object")
+            agent_id = bounty_service.resolve_agent_id(body.get("agent") or "companion")
+            bounty_id = str(
+                body.get("bountyId") or body.get("bounty_id") or body.get("bounty") or ""
+            ).strip()[:90]
+            if not bounty_id:
+                raise ValueError("bountyId is required")
+            result = claim_bounty_for_agent(user_id, bounty_id, agent_id)
+            if not result.get("ok"):
+                return self._json(int(result.get("code") or 400), claim_bounty_payload(user_id, result))
+            return self._json(200, claim_bounty_payload(user_id, result))
         elif path == "/api/chats":
             channel = (q("channel") or "HOME_CHAT").upper()
             thread_id = q("threadId", "thread_id") or None

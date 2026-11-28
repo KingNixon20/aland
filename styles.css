@@ -2226,3 +2226,52 @@ html[data-theme="light"] .code-dialog-card input { border-color: #6c625930; back
   .phone-world-refresh.is-busy svg, .phone-world-spinner { animation: none; }
 }
 
+
+
+/* ---- Phone aBounty app: the paid task board ---- */
+.phone-bounty-app { padding-top: 16px; }
+.phone-bounty-head { display: flex; align-items: flex-start; gap: 12px; }
+.phone-bounty-head-copy { min-width: 0; flex: 1; }
+.phone-bounty-eyebrow { display: inline-flex; align-items: center; gap: 6px; color: #b4702c; font-size: 9.5px; font-weight: 700; letter-spacing: .14em; }
+.phone-bounty-eyebrow svg { width: 12px; height: 12px; }
+.phone-bounty-heading { margin: 6px 0 0; color: #3d3733; font-family: var(--serif); font-size: 23px; line-height: 1.14; letter-spacing: -.4px; }
+.phone-bounty-sub { margin: 6px 0 0; color: #736a63; font-size: 11px; line-height: 1.5; }
+.phone-bounty-refresh { flex: 0 0 auto; display: grid; place-items: center; width: 36px; height: 36px; margin-top: 2px; border: 1px solid #ffffffb3; border-radius: 50%; background: #ffffff6b; color: #6d6157; box-shadow: 0 6px 16px #4a3c3314, inset 0 1px #ffffffcc; transition: transform .16s ease; }
+.phone-bounty-refresh:active { transform: scale(.92); }
+.phone-bounty-refresh svg { width: 15px; height: 15px; }
+.phone-bounty-refresh.is-busy svg { animation: phoneWorldSpin .9s linear infinite; }
+.phone-bounty-credits { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 8px; margin-top: 16px; }
+.phone-bounty-credit { display: flex; flex-direction: column; gap: 3px; padding: 10px 12px; border: 1px solid #ffffffb3; border-radius: 14px; background: #ffffff52; box-shadow: inset 0 1px #ffffffcc; }
+.phone-bounty-credit span { overflow: hidden; color: #857a70; font-size: 8.5px; font-weight: 700; letter-spacing: .09em; text-overflow: ellipsis; text-transform: uppercase; white-space: nowrap; }
+.phone-bounty-credit strong { color: #4b443d; font-size: 11px; font-weight: 650; }
+.phone-bounty-list { display: flex; flex-direction: column; gap: 13px; margin-top: 14px; }
+.phone-bounty-card { padding: 15px 15px 13px; border: 1px solid #ffffffb8; border-radius: 20px; background: #ffffff5c; box-shadow: 0 14px 30px #4a3c3317, inset 0 1px #ffffffd9; backdrop-filter: blur(14px); }
+.phone-bounty-card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.phone-bounty-kind { padding: 3px 8px; border: 1px solid #d881322b; border-radius: 999px; background: #d8813212; color: #a5661f; font-size: 8.5px; font-weight: 700; letter-spacing: .09em; text-transform: uppercase; }
+.phone-bounty-status { display: inline-flex; align-items: center; gap: 4px; color: #3f8f61; font-size: 9.5px; font-weight: 650; }
+.phone-bounty-status svg { width: 11px; height: 11px; }
+.phone-bounty-status[data-status="claimed"] { color: #8a7f76; }
+.phone-bounty-title { margin: 10px 0 0; color: #3b3531; font-family: var(--serif); font-size: 16.5px; font-weight: 600; line-height: 1.28; letter-spacing: -.2px; }
+.phone-bounty-brief { margin: 7px 0 0; color: #655d57; font-size: 11px; line-height: 1.55; }
+.phone-bounty-acceptance { margin: 9px 0 0; padding: 9px 11px; border-left: 2px solid #d8813266; border-radius: 0 10px 10px 0; background: #d881320d; color: #7a6c5e; font-size: 10px; line-height: 1.5; }
+.phone-bounty-acceptance strong { display: block; margin-bottom: 2px; color: #a5661f; font-size: 8.5px; font-weight: 700; letter-spacing: .09em; text-transform: uppercase; }
+.phone-bounty-card-foot { display: flex; align-items: flex-end; justify-content: space-between; gap: 10px; margin-top: 12px; padding-top: 11px; border-top: 1px solid #6c615716; }
+.phone-bounty-rewards { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
+.phone-bounty-reward { display: inline-flex; align-items: baseline; gap: 3px; padding: 4px 9px; border-radius: 999px; background: #d881321c; color: #a5661f; font-size: 11px; font-weight: 700; }
+.phone-bounty-reward small { font-size: 8.5px; font-weight: 650; letter-spacing: .04em; }
+.phone-bounty-reward[data-kind="cash"] { background: #4f8a601c; color: #3f7a52; }
+.phone-bounty-reward[data-kind="none"] { background: #8b837c17; color: #857c74; }
+.phone-bounty-rewards em { color: #9a918a; font-size: 8.5px; font-style: normal; }
+.phone-bounty-holder { flex: 0 0 auto; color: #9a918a; font-size: 9px; text-align: right; }
+.phone-bounty-foot { display: flex; align-items: center; justify-content: center; gap: 6px; margin: 18px 0 0; color: #9a918a; font-size: 9px; text-align: center; }
+.phone-bounty-foot svg { width: 11px; height: 11px; }
+.phone-bounty-loading, .phone-bounty-error, .phone-bounty-empty { display: flex; flex-direction: column; align-items: center; margin-top: 24px; padding: 26px 20px; border: 1px solid #ffffffb3; border-radius: 20px; background: #ffffff45; text-align: center; }
+.phone-bounty-loading > svg, .phone-bounty-error > svg, .phone-bounty-empty > svg { width: 26px; height: 26px; margin-bottom: 10px; color: #c08a4f; }
+.phone-bounty-loading strong, .phone-bounty-error strong, .phone-bounty-empty strong { color: #453e39; font-size: 12.5px; font-weight: 650; }
+.phone-bounty-loading p, .phone-bounty-error p, .phone-bounty-empty p { margin: 5px 0 0; color: #7d746d; font-size: 10.5px; line-height: 1.55; }
+.phone-bounty-spinner { width: 22px; height: 22px; margin-bottom: 12px; border: 2px solid #e0c9ab; border-top-color: #d88132; border-radius: 50%; animation: phoneWorldSpin .8s linear infinite; }
+.phone-bounty-retry { margin-top: 13px; padding: 9px 18px; border: 1px solid #d8813233; border-radius: 999px; background: #d8813217; color: #a5661f; font-size: 11px; font-weight: 650; }
+@media (prefers-reduced-motion: reduce) {
+  .phone-bounty-refresh.is-busy svg, .phone-bounty-spinner { animation: none; }
+}
+
