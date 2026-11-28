@@ -1915,7 +1915,12 @@ ${recent}`);
       };
       if (!parsed.ok) {
         await Preferences.logDecision({ ...logEntry, decision: "error", error: parsed.error });
-        trace({ kind: "system", title: "Desire check returned invalid JSON", detail: parsed.error });
+        const snippet = snip(String(result.text || "").replace(/\s+/g, " ").trim(), 140);
+        trace({
+          kind: "system",
+          title: "Desire check returned invalid JSON",
+          detail: snippet ? `${parsed.error}: ${snippet}` : parsed.error,
+        });
         log("Desire check skipped: the decision was not valid JSON.", "cloud-off");
         return { skipped: "invalid-decision" };
       }
