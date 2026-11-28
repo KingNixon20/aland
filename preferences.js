@@ -231,18 +231,58 @@
     };
   }
 
+  function findBalancedObjectEnd(text, start) {
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    for (let index = start; index < text.length; index += 1) {
+      const char = text[index];
+      if (inString) {
+        if (escaped) escaped = false;
+        else if (char === "\\") escaped = true;
+        else if (char === "\"") inString = false;
+        continue;
+      }
+      if (char === "\"") { inString = true; continue; }
+      if (char === "{") depth += 1;
+      else if (char === "}") {
+        depth -= 1;
+        if (depth === 0) return index;
+        if (depth < 0) return -1;
+      }
+    }
+    return -1;
+  }
+
+  function tryParseJsonObject(slice) {
+    try { return JSON.parse(slice); } catch { /* try light repair */ }
+    const repaired = slice.replace(/,\s*([}\]])/g, "$1");
+    if (repaired !== slice) {
+      try { return JSON.parse(repaired); } catch { /* ignore */ }
+    }
+    return undefined;
+  }
+
   function parseDecision(text) {
     const raw = String(text || "").trim();
     if (!raw) return { ok: false, error: "empty decision", decision: { ...NO_ACT_DECISION } };
-    const fenced = raw.match(/```(?:json)?\s*([\s\S]*?)```/i);
+    const fenced = raw.match(/```(?:json)?\s*([\s\S]*?)(?:```|$)/i);
     const candidate = fenced ? fenced[1].trim() : raw;
-    const objectMatch = candidate.match(/\{[\s\S]*\}/);
-    if (!objectMatch) return { ok: false, error: "invalid decision JSON", decision: { ...NO_ACT_DECISION } };
-    try {
-      return normalizeDecision(JSON.parse(objectMatch[0]));
-    } catch {
-      return { ok: false, error: "invalid decision JSON", decision: { ...NO_ACT_DECISION } };
+    let sawObject = false;
+    for (let index = 0; index < candidate.length; index += 1) {
+      if (candidate[index] !== "{") continue;
+      const end = findBalancedObjectEnd(candidate, index);
+      if (end < 0) continue;
+      sawObject = true;
+      const parsed = tryParseJsonObject(candidate.slice(index, end + 1));
+      if (isObject(parsed)) return normalizeDecision(parsed);
+      index = end;
     }
+    if (!sawObject) {
+      const parsed = tryParseJsonObject(candidate);
+      if (isObject(parsed)) return normalizeDecision(parsed);
+    }
+    return { ok: false, error: "invalid decision JSON", decision: { ...NO_ACT_DECISION } };
   }
 
   function buildDesirePrompt(options) {

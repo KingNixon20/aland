@@ -110,6 +110,20 @@ test("parseDecision accepts strict JSON and rejects malformed decisions", () => 
     assert.equal(parsed.ok, false, bad);
     assert.equal(parsed.decision.act, false, bad);
   }
+
+  const trailingComma = Preferences.parseDecision('{"act": false, "action": null, "args": {}, "intensity": 1, "reason": "resting", "memory_append": null,}');
+  assert.equal(trailingComma.ok, true);
+  assert.equal(trailingComma.decision.act, false);
+  assert.equal(trailingComma.decision.reason, "resting");
+
+  const unclosedFence = Preferences.parseDecision('```json\n{"act": true, "action": "log_activity", "args": {"text": "tea"}, "intensity": 3, "reason": "break", "memory_append": null}');
+  assert.equal(unclosedFence.ok, true);
+  assert.equal(unclosedFence.decision.action, "log_activity");
+
+  const extraBraces = Preferences.parseDecision('Here is my decision:\n{"act": false, "action": null, "args": {}, "intensity": 1, "reason": "nothing to do", "memory_append": null}\nNote: {no action needed}.');
+  assert.equal(extraBraces.ok, true);
+  assert.equal(extraBraces.decision.act, false);
+  assert.equal(extraBraces.decision.reason, "nothing to do");
 });
 
 test("buildDesirePrompt includes the exact tool names, preferences and events", () => {
