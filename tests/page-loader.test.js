@@ -99,7 +99,7 @@ test("index.html paints the loader before the app or the auth gate", () => {
   assert.match(html.slice(loaderAt, loaderAt + 220), /role="status"/);
   assert.match(html, /class="app-loader-bubbles"/);
   assert.equal((html.match(/class="app-loader-bubble /g) || []).length, 4);
-  assert.match(html, /<span class="app-loader-text">Loading<\/span>/);
+  assert.match(html, /<span class="app-loader-text">Priming the mortal engine<\/span>/);
   assert.match(html, /<script src="loader\.js\?v=2" defer><\/script>/);
 });
 
@@ -132,7 +132,18 @@ test("the loading screen is plain black with oversized drifting blur bubbles", (
   for (const keyframe of ["app-loader-drift-a", "app-loader-drift-b", "app-loader-drift-c", "app-loader-drift-d"]) {
     assert.match(css, new RegExp(keyframe), `expected the ${keyframe} drift animation`);
   }
-  assert.match(css, /\.app-loader-text \{[^}]*font-size: 15px/);
+  // The motion has to be visible during a ~5s screen: fast loops, real travel.
+  assert.match(css, /animation: app-loader-drift-a 7s /);
+  assert.match(css, /animation: app-loader-drift-b 9s /);
+  const driftA = (css.match(/@keyframes app-loader-drift-a \{[^@]*\}/) || [""])[0];
+  assert.match(driftA, /translate3d\(-7vmax, -5vmax, 0\)/, "bubble A should start offset");
+  assert.match(driftA, /translate3d\(9vmax, 7vmax, 0\)/, "bubble A should travel far enough to see");
+  assert.match(driftA, /opacity: \.34/);
+  assert.match(driftA, /opacity: \.62/);
+  const driftB = (css.match(/@keyframes app-loader-drift-b \{[^@]*\}/) || [""])[0];
+  assert.match(driftB, /translate3d\(8vmax, 6vmax, 0\)/);
+  assert.match(driftB, /translate3d\(-9vmax, -6vmax, 0\)/);
+  assert.match(css, /\.app-loader-text \{[^}]*animation: app-loader-text-breathe 4\.5s/);
 });
 
 test("the loader holds four seconds after load, then fades out", () => {
