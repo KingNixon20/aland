@@ -63,6 +63,11 @@
     refreshIcons();
   }
 
+  function presetHasSavedKey(id) {
+    if (id === "custom") return false;
+    return Array.isArray(providerInfo?.savedProviders) && providerInfo.savedProviders.includes(id);
+  }
+
   function applyProviderPreset(id) {
     const preset = catalog.find((entry) => entry.id === id) || catalog[0];
     if (!preset) return;
@@ -71,8 +76,11 @@
     if (providerNote) providerNote.textContent = preset.note || "";
     if (providerKey) {
       providerKey.value = "";
-      providerKey.required = preset.requiresKey !== false;
-      providerKey.placeholder = preset.keyHint || "Paste your key";
+      const saved = presetHasSavedKey(preset.id);
+      providerKey.required = preset.requiresKey !== false && !saved;
+      providerKey.placeholder = saved
+        ? "Saved on the server. Leave blank to keep it."
+        : (preset.keyHint || "Paste your key");
     }
   }
 
@@ -94,17 +102,18 @@
   }
 
   async function loadProvider() {
+    providerInfo = null;
     try {
       const res = await fetch("/api/provider");
       if (!res.ok) throw new Error("provider status unavailable");
       const data = await res.json();
       if (Array.isArray(data.providers) && data.providers.length) catalog = data.providers;
+      providerInfo = data;
       if (data.configured) {
         showProviderConnected(data);
         return;
       }
     } catch { /* fall back to the built-in catalog and a blank form */ }
-    providerInfo = null;
     if (providerConnected) providerConnected.hidden = true;
     if (providerFields) providerFields.hidden = false;
     renderProviderCatalog();
@@ -149,7 +158,9 @@
     if (!base && !model && !key) return null;
     if (!base || !model) throw new Error("Provider base URL and model are both required, or leave the provider section blank.");
     const preset = catalog.find((entry) => entry.id === (providerSelect?.value || "")) || catalog[0];
-    if (preset?.requiresKey !== false && !key) throw new Error("Paste the API key for the selected provider, or leave the provider section blank.");
+    if (preset?.requiresKey !== false && !key && !presetHasSavedKey(preset.id)) {
+      throw new Error("Paste the API key for the selected provider, or leave the provider section blank.");
+    }
     const payload = {
       provider: providerSelect?.value || preset.id,
       baseUrl: base,

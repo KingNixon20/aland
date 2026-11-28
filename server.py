@@ -1828,12 +1828,15 @@ def write_user_provider_config(user_id, cfg):
 
 
 def clear_user_provider_config(user_id):
+    """Disconnects the active provider but keeps its archived API keys."""
+    saved_keys = provider_saved_api_keys(read_user_provider_config(user_id))
+    payload = json.dumps({"apiKeys": saved_keys}, separators=(",", ":")) if saved_keys else None
     conn = _auth_connection()
     try:
         with conn:
             conn.execute(
-                "UPDATE agent_profiles SET endpoint_config_json = NULL, updated_at = ? WHERE user_id = ?",
-                (_utc_now(), user_id),
+                "UPDATE agent_profiles SET endpoint_config_json = ?, updated_at = ? WHERE user_id = ?",
+                (payload, _utc_now(), user_id),
             )
     finally:
         conn.close()
@@ -3738,6 +3741,57 @@ def config_requires_key(cfg):
     return PROVIDERS[provider_id]["requiresKey"]
 
 
+def provider_key_slot(provider_id, base_url=""):
+    """Names the archive slot for a provider's API key.
+
+    Preset providers use the catalog id. Custom endpoints include the base URL
+    so switching between two custom servers does not overwrite either key.
+    """
+    name = str(provider_id or "").strip().lower()
+    if name == "custom":
+        base = str(base_url or "").strip().rstrip("/")[:280]
+        return "custom:" + base if base else "custom"
+    return name
+
+
+def provider_saved_api_keys(existing):
+    """Returns the per-provider API key archive stored with the provider config.
+
+    Older configs only have a single ``apiKey``. It is migrated into the archive
+    under the provider it belongs to, so the next provider switch keeps it.
+    """
+    prior = existing if isinstance(existing, dict) else {}
+    saved = {}
+    raw = prior.get("apiKeys")
+    if isinstance(raw, dict):
+        for slot, value in raw.items():
+            name = str(slot or "").strip()[:300]
+            key = str(value or "").strip()
+            if name and key:
+                saved[name] = key
+    legacy = str(prior.get("apiKey") or "").strip()
+    if legacy:
+        try:
+            prior_id = canonical_provider_id(
+                prior.get("provider"), prior.get("kind"), prior.get("baseUrl"),
+            )
+        except ValueError:
+            prior_id = ""
+        if prior_id:
+            saved.setdefault(provider_key_slot(prior_id, prior.get("baseUrl")), legacy)
+    return saved
+
+
+def provider_saved_provider_ids(existing):
+    """Lists provider ids that have an archived key, never the keys themselves."""
+    ids = []
+    for slot in provider_saved_api_keys(existing):
+        provider_id = "custom" if slot.startswith("custom") else slot
+        if provider_id in PROVIDERS and provider_id not in ids:
+            ids.append(provider_id)
+    return ids
+
+
 def resolve_provider_config(body, existing=None):
     """Validates a provider form payload and returns the durable config."""
     if not isinstance(body, dict):
@@ -3759,14 +3813,18 @@ def resolve_provider_config(body, existing=None):
     requires_key = preset["requiresKey"]
     if provider_id == "custom":
         requires_key = as_bool(body.get("requiresKey"), True)
-    key = str(body.get("apiKey") or "").strip()
     prior = existing if isinstance(existing, dict) else {}
-    if not key and prior.get("apiKey"):
-        prior_id = canonical_provider_id(prior.get("provider"), prior.get("kind"), prior.get("baseUrl"))
-        if prior_id == provider_id:
-            key = str(prior["apiKey"])
+    saved_keys = provider_saved_api_keys(prior)
+    slot = provider_key_slot(provider_id, base)
+    key = str(body.get("apiKey") or "").strip()
+    if not key:
+        key = saved_keys.get(slot, "")
     if requires_key and not key:
         raise ValueError("API key is required for %s" % preset["label"])
+    if not requires_key:
+        key = ""
+    if key:
+        saved_keys[slot] = key
     return {
         "provider": provider_id,
         "protocol": protocol,
@@ -5674,6 +5732,8 @@ class Handler(BaseHTTPRequestHandler):
                     "keyHint": preset.get("keyHint", ""),
                     "note": preset.get("note", ""),
                     "providers": provider_options(),
+                    # Ids only: the browser never receives archived API keys.
+                    "savedProviders": provider_saved_provider_ids(cfg),
                 })
             if method == "PUT":
                 body = self._body_json()

@@ -419,6 +419,76 @@ class ProviderRequestTests(unittest.TestCase):
         self.assertIsNone(server.extract_provider_usage({"protocol": "gemini"}, {"candidates": []}))
 
 
+class ProviderKeyArchiveTests(unittest.TestCase):
+    def test_switching_providers_keeps_each_provider_key(self):
+        gemini = server.resolve_provider_config({"provider": "gemini", "apiKey": "gem-key"})
+        self.assertEqual(gemini["apiKeys"], {"gemini": "gem-key"})
+
+        openrouter = server.resolve_provider_config(
+            {"provider": "openrouter", "apiKey": "or-key"}, gemini,
+        )
+        self.assertEqual(openrouter["apiKey"], "or-key")
+        self.assertEqual(openrouter["apiKeys"]["gemini"], "gem-key")
+        self.assertEqual(openrouter["apiKeys"]["openrouter"], "or-key")
+        self.assertEqual(
+            server.provider_saved_provider_ids(openrouter), ["gemini", "openrouter"],
+        )
+
+        back = server.resolve_provider_config({"provider": "gemini"}, openrouter)
+        self.assertEqual(back["provider"], "gemini")
+        self.assertEqual(back["apiKey"], "gem-key")
+        self.assertEqual(back["apiKeys"]["openrouter"], "or-key")
+
+    def test_legacy_single_key_is_migrated_into_the_archive(self):
+        legacy = {
+            "provider": "deepseek", "protocol": "openai", "kind": "openai",
+            "baseUrl": "https://api.deepseek.com", "model": "deepseek-flash",
+            "apiKey": "old-deepseek-key", "requiresKey": True,
+        }
+        switched = server.resolve_provider_config(
+            {"provider": "groq", "apiKey": "groq-key"}, legacy,
+        )
+        self.assertEqual(switched["apiKeys"], {
+            "deepseek": "old-deepseek-key", "groq": "groq-key",
+        })
+        back = server.resolve_provider_config({"provider": "deepseek"}, switched)
+        self.assertEqual(back["apiKey"], "old-deepseek-key")
+
+    def test_new_provider_without_any_saved_key_still_requires_a_key(self):
+        gemini = server.resolve_provider_config({"provider": "gemini", "apiKey": "gem-key"})
+        with self.assertRaises(ValueError):
+            server.resolve_provider_config({"provider": "openrouter"}, gemini)
+
+    def test_custom_endpoint_keys_are_archived_per_base_url(self):
+        first = server.resolve_provider_config({
+            "provider": "custom", "kind": "openai",
+            "baseUrl": "https://a.example/v1", "model": "model-a", "apiKey": "key-a",
+        })
+        second = server.resolve_provider_config({
+            "provider": "custom", "kind": "openai",
+            "baseUrl": "https://b.example/v1", "model": "model-b", "apiKey": "key-b",
+        }, first)
+        back = server.resolve_provider_config({
+            "provider": "custom", "kind": "openai",
+            "baseUrl": "https://a.example/v1", "model": "model-a",
+        }, second)
+        self.assertEqual(back["apiKey"], "key-a")
+        self.assertEqual(
+            server.provider_key_slot("custom", "https://a.example/v1"),
+            "custom:https://a.example/v1",
+        )
+        self.assertNotEqual(
+            server.provider_key_slot("custom", "https://a.example/v1"),
+            server.provider_key_slot("custom", "https://b.example/v1"),
+        )
+
+    def test_keyless_provider_does_not_reuse_an_archived_key(self):
+        gemini = server.resolve_provider_config({"provider": "gemini", "apiKey": "gem-key"})
+        ollama = server.resolve_provider_config({"provider": "ollama"}, gemini)
+        self.assertEqual(ollama["apiKey"], "")
+        self.assertEqual(ollama["apiKeys"]["gemini"], "gem-key")
+
+
 class ProviderErrorTests(unittest.TestCase):
     @staticmethod
     def http_error(status, body):
