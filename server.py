@@ -52,7 +52,7 @@ import web_tools_service
 ROOT = Path(__file__).resolve().parent
 PAGES = {"/": "index.html", "/index.html": "index.html", "/app.js": "app.js",
          "/agent.js": "agent.js", "/sync.js": "sync.js", "/styles.css": "styles.css",
-         "/chat.js": "chat.js", "/phone-os.js": "phone-os.js",
+         "/chat.js": "chat.js", "/phone-os.js": "phone-os.js", "/loader.js": "loader.js",
          "/preferences.js": "preferences.js",
          "/lifecycle.js": "lifecycle.js", "/mcp.js": "mcp.js", "/text-guard.js": "text-guard.js",
          "/room-schema.js": "room-schema.js", "/akea.js": "akea.js", "/calendar-schema.js": "calendar-schema.js", "/room3d.js": "room3d.js", "/tokenizer.js": "tokenizer.js",

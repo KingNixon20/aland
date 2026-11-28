@@ -17,7 +17,8 @@
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;450;500;550;600;650;700&family=Space+Grotesk:wght@400;500;600;700&display=swap" rel="stylesheet" />
-    <link rel="stylesheet" href="styles.css?v=10" />
+    <link rel="stylesheet" href="styles.css?v=11" />
+    <script src="loader.js?v=1" defer></script>
     <script src="https://unpkg.com/lucide@0.468.0/dist/umd/lucide.min.js" defer></script>
     <script src="room-schema.js?v=2" defer></script>
     <script src="akea.js?v=2" defer></script>
@@ -39,6 +40,16 @@
     <script type="module" src="room3d.js?v=3"></script>
   </head>
   <body class="auth-locked">
+    <div class="app-loader" id="app-loader" role="status" aria-live="polite" aria-label="Loading ALand">
+      <div class="app-loader-inner">
+        <span class="app-loader-mark" aria-hidden="true">✳</span>
+        <span class="app-loader-kicker">ALand</span>
+        <strong class="app-loader-title">Opening your home</strong>
+        <span class="app-loader-track" aria-hidden="true"><span class="app-loader-fill" data-app-loader-fill></span></span>
+        <span class="app-loader-status" data-app-loader-status>Waking the room…</span>
+      </div>
+    </div>
+    <noscript><style>#app-loader { display: none; }</style></noscript>
     <div class="auth-gate" id="auth-gate" role="dialog" aria-modal="true" aria-labelledby="auth-title">
       <div class="auth-wall" aria-hidden="true">
         <span class="auth-blob auth-blob-amber"></span>
