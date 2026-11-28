@@ -446,6 +446,16 @@ test("agent message reveal delay is 0.5s per word and capped at 20s", async () =
 });
 
 
+test("coding workspace tools are visible to the model and tracked by the primer", async () => {
+  const { chatPrompts, context } = await runScenario([], {
+    firstResponse: JSON.stringify({ reply: "Ready." }),
+  });
+  assert.match(chatPrompts[0].system, /list_code_files/);
+  assert.match(chatPrompts[0].system, /read_code_file/);
+  assert.match(chatPrompts[0].system, /write_code_file/);
+  assert.match(context.ALandHeartbeat.systemPromptState().signature, /write_code_file/);
+});
+
 test("the agent can browse, read, and write coding workspace files", async () => {
   const { state, apiCalls, chatCalls } = await runScenario([
     { name: "list_code_files", args: {} },
