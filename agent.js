@@ -13,6 +13,12 @@
   // so pause model calls until the account is topped up instead of burning
   // heartbeats and filling the journal with identical failures.
   const PROVIDER_PAYMENT_BACKOFF_MS = 15 * 60 * 1000;
+  // Gemini free-tier keys reject bursts from the same second. Calls are spaced
+  // in the client so a desire check and the following heartbeat cannot collide.
+  const MODEL_CALL_MIN_SPACING_MS = 1800;
+  const RATE_LIMIT_MAX_RETRIES = 3;
+  const RATE_LIMIT_BASE_DELAY_MS = 2000;
+  const RATE_LIMIT_MAX_DELAY_MS = 15000;
   const XP_PER_MESSAGE = 10;
   const AGENT_WORD_DELAY_MS = 500;
   const AGENT_MAX_REVEAL_DELAY_MS = 20000;
@@ -49,6 +55,8 @@
 
   let providerInfo = { configured: false };
   let providerCooldownUntil = 0;
+  let lastModelCallAt = 0;
+  let rateLimitedUntil = 0;
   let busy = false;
   let timer = null;
   const MAX_FOLLOWUP_DEPTH = 2;
@@ -309,6 +317,36 @@
     return protocol === "anthropic" || protocol === "gemini" ? protocol : "openai";
   }
 
+  function isGeminiProvider() {
+    return providerProtocol() === "gemini"
+      || /generativelanguage\.googleapis\.com/i.test(String(providerInfo.baseUrl || ""));
+  }
+
+  function sleep(ms) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+
+  async function waitForModelCallSlot() {
+    if (!isGeminiProvider()) return;
+    const readyAt = Math.max(lastModelCallAt + MODEL_CALL_MIN_SPACING_MS, rateLimitedUntil);
+    const wait = readyAt - Date.now();
+    if (wait > 0) await sleep(wait);
+  }
+
+  function isProviderRateLimitError(error) {
+    return Boolean(error && (
+      error.code === "PROVIDER_RATE_LIMITED" || Number(error.providerStatus) === 429
+    ));
+  }
+
+  function providerRateLimitDelay(attempt) {
+    const base = Math.min(
+      RATE_LIMIT_MAX_DELAY_MS,
+      RATE_LIMIT_BASE_DELAY_MS * (2 ** Math.max(0, attempt - 1)),
+    );
+    return Math.round(base * (0.85 + Math.random() * 0.3));
+  }
+
   function toolDefinitionsForProvider(status) {
     try {
       return MCP.adaptToolsForProvider(providerProtocol(), status);
@@ -358,59 +396,88 @@
       detail: `Model ${model} · ${includeSystem ? "system prompt sent" : "conversation already primed"} · waiting for provider-reported usage.`,
       meta: { model, system: requestSystem, user: requestUser, systemPromptSent: includeSystem },
     });
-    const ctrl = new AbortController();
-    const timeout = setTimeout(() => ctrl.abort(), 60000);
-    try {
-      const res = await fetch("/api/chat", {
-        method: "POST",
-        signal: ctrl.signal,
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          system: requestSystem,
-          user: requestUser,
-          ...(messages ? { messages } : {}),
-          ...(tools.length ? { tools, tool_choice: options.toolChoice || "auto" } : {}),
-          ...(Number.isFinite(maxTokens) && maxTokens > 0 ? { max_tokens: maxTokens } : {}),
-          ...(modelOverride ? { model: modelOverride } : {}),
-          ...(options.purpose ? { purpose: options.purpose } : {}),
-        }),
-      });
-      if (!res.ok) {
-        const failure = await res.json().catch(() => ({}));
-        const error = new Error(failure.error || `server returned ${res.status}`);
-        if (failure.code) error.code = failure.code;
-        if (failure.providerStatus) error.providerStatus = failure.providerStatus;
+    let rateLimitAttempt = 0;
+    while (true) {
+      await waitForModelCallSlot();
+      lastModelCallAt = Date.now();
+      const ctrl = new AbortController();
+      const timeout = setTimeout(() => ctrl.abort(), 60000);
+      try {
+        const res = await fetch("/api/chat", {
+          method: "POST",
+          signal: ctrl.signal,
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            system: requestSystem,
+            user: requestUser,
+            ...(messages ? { messages } : {}),
+            ...(tools.length ? { tools, tool_choice: options.toolChoice || "auto" } : {}),
+            ...(Number.isFinite(maxTokens) && maxTokens > 0 ? { max_tokens: maxTokens } : {}),
+            ...(modelOverride ? { model: modelOverride } : {}),
+            ...(options.purpose ? { purpose: options.purpose } : {}),
+          }),
+        });
+        if (!res.ok) {
+          const failure = await res.json().catch(() => ({}));
+          const error = new Error(failure.error || `server returned ${res.status}`);
+          if (failure.code) error.code = failure.code;
+          if (failure.providerStatus) error.providerStatus = failure.providerStatus;
+          if (isProviderRateLimitError(error) && rateLimitAttempt < RATE_LIMIT_MAX_RETRIES) {
+            rateLimitAttempt += 1;
+            const delay = providerRateLimitDelay(rateLimitAttempt);
+            rateLimitedUntil = Math.max(rateLimitedUntil, Date.now() + delay);
+            trace({
+              kind: "system",
+              title: "Provider rate limit · backing off",
+              detail: `Retrying in ${Math.round(delay / 1000)}s (attempt ${rateLimitAttempt}/${RATE_LIMIT_MAX_RETRIES}).`,
+            });
+            await sleep(delay);
+            continue;
+          }
+          throw error;
+        }
+        const payload = await res.json();
+        const text = payload.text || "";
+        const toolCalls = nativeToolCallsFromPayload(payload);
+        if (toolCalls.length && providerInfo.nativeTools !== true) providerInfo.nativeTools = true;
+        const usage = normalizeProviderUsage(payload.usage);
+        if (includeSystem && options.forceSystem !== true) markSystemPromptSent(status);
+        const billed = usage && usage.total > 0
+          ? window.ALandBilling?.charge?.(usage.total, { reason: `${label} call`, usageSource: "provider" })
+          : null;
+        trace({
+          kind: "response",
+          title: `Reply from ${label}`,
+          detail: usage
+            ? `${usage.prompt} prompt + ${usage.completion} reply tokens reported by ${label}${billed ? ` · ${usage.total} tokens billed` : ""}`
+            : `${label} did not report token usage · nothing counted locally.`,
+          ...(usage && usage.completion > 0 ? { tokens: usage.completion } : {}),
+          ...(usage ? { usageSource: "provider" } : {}),
+          meta: { response: text, toolCalls, systemPromptSent: includeSystem },
+        });
+        return { text, usage, toolCalls, systemPromptSent: includeSystem };
+      } catch (error) {
+        if (isProviderRateLimitError(error) && rateLimitAttempt < RATE_LIMIT_MAX_RETRIES) {
+          rateLimitAttempt += 1;
+          const delay = providerRateLimitDelay(rateLimitAttempt);
+          rateLimitedUntil = Math.max(rateLimitedUntil, Date.now() + delay);
+          trace({
+            kind: "system",
+            title: "Provider rate limit · backing off",
+            detail: `Retrying in ${Math.round(delay / 1000)}s (attempt ${rateLimitAttempt}/${RATE_LIMIT_MAX_RETRIES}).`,
+          });
+          await sleep(delay);
+          continue;
+        }
+        if (isProviderPaymentError(error) && Date.now() >= providerCooldownUntil) {
+          providerCooldownUntil = Date.now() + PROVIDER_PAYMENT_BACKOFF_MS;
+          log("Provider balance is empty (402). Model calls paused for 15 minutes; top up the provider account to resume.", "cloud-off");
+        }
+        trace({ kind: "error", title: `Provider error · ${label}`, detail: String((error && error.message) || error) });
         throw error;
+      } finally {
+        clearTimeout(timeout);
       }
-      const payload = await res.json();
-      const text = payload.text || "";
-      const toolCalls = nativeToolCallsFromPayload(payload);
-      if (toolCalls.length && providerInfo.nativeTools !== true) providerInfo.nativeTools = true;
-      const usage = normalizeProviderUsage(payload.usage);
-      if (includeSystem && options.forceSystem !== true) markSystemPromptSent(status);
-      const billed = usage && usage.total > 0
-        ? window.ALandBilling?.charge?.(usage.total, { reason: `${label} call`, usageSource: "provider" })
-        : null;
-      trace({
-        kind: "response",
-        title: `Reply from ${label}`,
-        detail: usage
-          ? `${usage.prompt} prompt + ${usage.completion} reply tokens reported by ${label}${billed ? ` · ${usage.total} tokens billed` : ""}`
-          : `${label} did not report token usage · nothing counted locally.`,
-        ...(usage && usage.completion > 0 ? { tokens: usage.completion } : {}),
-        ...(usage ? { usageSource: "provider" } : {}),
-        meta: { response: text, toolCalls, systemPromptSent: includeSystem },
-      });
-      return { text, usage, toolCalls, systemPromptSent: includeSystem };
-    } catch (error) {
-      if (isProviderPaymentError(error) && Date.now() >= providerCooldownUntil) {
-        providerCooldownUntil = Date.now() + PROVIDER_PAYMENT_BACKOFF_MS;
-        log("Provider balance is empty (402). Model calls paused for 15 minutes; top up the provider account to resume.", "cloud-off");
-      }
-      trace({ kind: "error", title: `Provider error · ${label}`, detail: String((error && error.message) || error) });
-      throw error;
-    } finally {
-      clearTimeout(timeout);
     }
   }
 

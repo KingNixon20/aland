@@ -179,6 +179,91 @@ class ProviderRequestTests(unittest.TestCase):
         self.assertEqual(payload["tools"][0]["functionDeclarations"][0]["name"], "buy_akea_item")
         self.assertEqual(payload["toolConfig"]["functionCallingConfig"]["mode"], "AUTO")
 
+    def test_gemini_tool_schemas_drop_unsupported_json_schema_keys(self):
+        parameters = {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$id": "urn:example:tool",
+            "type": "object",
+            "title": "Placement",
+            "additionalProperties": False,
+            "required": ["item", "where"],
+            "definitions": {
+                "point": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "properties": {
+                        "x": {"type": "number"},
+                        "y": {"type": "number"},
+                    },
+                },
+            },
+            "properties": {
+                "item": {"type": "string"},
+                "where": {"$ref": "#/definitions/point"},
+                "tags": {
+                    "type": "array",
+                    "items": {"type": "string", "additionalProperties": False},
+                },
+                "mode": {
+                    "anyOf": [
+                        {"type": "string"},
+                        {"type": "object", "additionalProperties": False},
+                    ],
+                },
+                "empty": {"type": "object", "additionalProperties": False},
+            },
+        }
+        tools = [{
+            "type": "function",
+            "function": {
+                "name": "place_item",
+                "description": "Place an item",
+                "parameters": parameters,
+            },
+        }]
+
+        def assert_clean(schema):
+            self.assertIsInstance(schema, dict)
+            for key in ("additionalProperties", "$schema", "$id", "$defs", "definitions", "$ref"):
+                self.assertNotIn(key, schema)
+            for child in (schema.get("properties") or {}).values():
+                assert_clean(child)
+            if isinstance(schema.get("items"), dict):
+                assert_clean(schema["items"])
+            for branch in ("anyOf", "oneOf", "allOf"):
+                for item in schema.get(branch) or []:
+                    assert_clean(item)
+
+        gemini = server.resolve_provider_config({"provider": "gemini", "apiKey": "k"})
+        _url, _headers, payload = server.build_provider_request(gemini, "s", "u", tools=tools)
+        declaration = payload["tools"][0]["functionDeclarations"][0]
+        self.assertEqual(declaration["name"], "place_item")
+        clean = declaration["parameters"]
+        assert_clean(clean)
+        self.assertEqual(clean["title"], "Placement")
+        self.assertEqual(
+            clean["properties"]["where"],
+            {"type": "object", "properties": {"x": {"type": "number"}, "y": {"type": "number"}}},
+        )
+        self.assertEqual(clean["properties"]["empty"], {"type": "object", "properties": {}})
+        self.assertEqual(
+            clean["properties"]["mode"]["anyOf"][1],
+            {"type": "object", "properties": {}},
+        )
+        self.assertEqual(clean["properties"]["tags"]["items"], {"type": "string"})
+
+        # The original schema is untouched for OpenAI/DeepSeek providers.
+        self.assertIs(parameters["additionalProperties"], False)
+        self.assertEqual(parameters["properties"]["where"], {"$ref": "#/definitions/point"})
+        openai = server.resolve_provider_config({"provider": "deepseek", "apiKey": "k"})
+        _url, _headers, openai_payload = server.build_provider_request(
+            openai, "s", "u", tools=tools,
+        )
+        self.assertIs(
+            openai_payload["tools"][0]["function"]["parameters"]["additionalProperties"],
+            False,
+        )
+
     def test_tool_role_messages_are_preserved_for_openai(self):
         cfg = server.resolve_provider_config({"provider": "deepseek", "apiKey": "k"})
         messages = [

@@ -3787,6 +3787,112 @@ def prompt_texts(body):
     )
 
 
+_GEMINI_UNSUPPORTED_SCHEMA_KEYS = (
+    "additionalProperties", "$schema", "$id", "$defs", "definitions",
+)
+
+
+def _collect_schema_definitions(value, found=None):
+    """Collects local $defs/definitions entries from a JSON schema tree."""
+    if found is None:
+        found = {}
+    if isinstance(value, dict):
+        for key in ("$defs", "definitions"):
+            definitions = value.get(key)
+            if isinstance(definitions, dict):
+                for name, definition in definitions.items():
+                    if isinstance(definition, dict):
+                        found.setdefault(str(name), definition)
+        for child in value.values():
+            if isinstance(child, (dict, list)):
+                _collect_schema_definitions(child, found)
+    elif isinstance(value, list):
+        for child in value:
+            if isinstance(child, (dict, list)):
+                _collect_schema_definitions(child, found)
+    return found
+
+
+def _schema_ref_target(ref, definitions):
+    """Returns the local definition a JSON pointer $ref names, if any."""
+    if not isinstance(ref, str) or not ref.startswith("#/"):
+        return None
+    pointer = ref[2:].replace("~1", "/").replace("~0", "~")
+    parts = pointer.split("/") if pointer else []
+    if len(parts) < 2 or parts[0] not in ("$defs", "definitions"):
+        return None
+    return definitions.get(parts[1])
+
+
+def sanitize_schema_for_gemini(schema, definitions=None, seen_refs=None, depth=0):
+    """Returns a Gemini-compatible copy of a tool parameter schema.
+
+    Gemini's native function_declarations reject standard JSON Schema keywords
+    such as ``additionalProperties``. The original schema is never mutated so
+    OpenAI/DeepSeek/Anthropic requests keep their full schema.
+    """
+    if not isinstance(schema, dict):
+        return {}
+    if depth > 40:
+        return {}
+    if definitions is None:
+        definitions = _collect_schema_definitions(schema)
+    seen_refs = seen_refs or set()
+    ref = schema.get("$ref")
+    if isinstance(ref, str):
+        target = _schema_ref_target(ref, definitions)
+        if target is not None and ref not in seen_refs:
+            resolved = sanitize_schema_for_gemini(
+                target, definitions, seen_refs | {ref}, depth + 1,
+            )
+            siblings = {
+                key: value for key, value in schema.items()
+                if key != "$ref" and key not in _GEMINI_UNSUPPORTED_SCHEMA_KEYS
+            }
+            return sanitize_schema_for_gemini(
+                {**resolved, **siblings}, definitions, seen_refs | {ref}, depth + 1,
+            )
+        # Unresolved or cyclic refs are dropped; remaining siblings survive.
+    clean = {}
+    for key, value in schema.items():
+        if key in _GEMINI_UNSUPPORTED_SCHEMA_KEYS:
+            continue
+        if key == "properties" and isinstance(value, dict):
+            clean[key] = {
+                str(name): sanitize_schema_for_gemini(
+                    child, definitions, seen_refs, depth + 1,
+                )
+                for name, child in value.items()
+            }
+        elif key == "items" and isinstance(value, dict):
+            clean[key] = sanitize_schema_for_gemini(
+                value, definitions, seen_refs, depth + 1,
+            )
+        elif key in ("anyOf", "oneOf", "allOf") and isinstance(value, list):
+            clean[key] = [
+                sanitize_schema_for_gemini(item, definitions, seen_refs, depth + 1)
+                if isinstance(item, dict) else item
+                for item in value
+            ]
+        elif isinstance(value, dict):
+            clean[key] = sanitize_schema_for_gemini(
+                value, definitions, seen_refs, depth + 1,
+            )
+        elif isinstance(value, list):
+            clean[key] = [
+                sanitize_schema_for_gemini(item, definitions, seen_refs, depth + 1)
+                if isinstance(item, dict) else item
+                for item in value
+            ]
+        else:
+            clean[key] = value
+    if clean.get("type") == "object" and not isinstance(clean.get("properties"), dict):
+        clean["properties"] = {}
+    if isinstance(clean.get("required"), list) and not clean["required"]:
+        clean.pop("required", None)
+    return clean
+
+
 def normalize_tool_specs(tools):
     """Accepts OpenAI- or Anthropic-style tool definitions and returns a
     protocol-neutral list of {name, description, parameters} specs."""
@@ -3994,7 +4100,17 @@ def build_provider_request(cfg, system, user, max_tokens=None, model_override=No
         if has_system:
             payload["systemInstruction"] = {"parts": [{"text": system}]}
         if specs:
-            payload["tools"] = [{"functionDeclarations": specs}]
+            # Gemini rejects standard JSON Schema keywords such as
+            # additionalProperties/$schema/$ref. Only this branch is sanitized;
+            # OpenAI-compatible and Anthropic requests keep the original schema.
+            payload["tools"] = [{"functionDeclarations": [
+                {
+                    "name": spec["name"],
+                    "description": spec["description"],
+                    "parameters": sanitize_schema_for_gemini(spec["parameters"]),
+                }
+                for spec in specs
+            ]}]
             if choice != "none":
                 mode = "ANY" if choice == "required" else "AUTO"
                 payload["toolConfig"] = {"functionCallingConfig": {"mode": mode}}
