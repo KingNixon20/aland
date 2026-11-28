@@ -15,7 +15,7 @@
   const XP_PER_MESSAGE = 10;
   const AGENT_WORD_DELAY_MS = 500;
   const AGENT_MAX_REVEAL_DELAY_MS = 20000;
-  const SYSTEM_PROMPT_VERSION = "5";
+  const SYSTEM_PROMPT_VERSION = "6";
   // A long pause since the last exchange starts a fresh conversation, so the
   // full persona/context prompt is sent once for the new session.
   const NEW_CONVERSATION_GAP_MS = 6 * 60 * 60 * 1000;
@@ -207,6 +207,7 @@
   // heartbeat burns context for no benefit, so it is only sent when a new
   // conversation begins or when the memory/live file has been cleared or tidied.
   function systemPromptSignature(status) {
+    const toolNames = MCP.toolsForState(status).map((tool) => tool.name).join(",");
     return [
       SYSTEM_PROMPT_VERSION,
       state.agent.name || "ALander",
@@ -216,6 +217,7 @@
       providerInfo.provider || "",
       providerInfo.model || "",
       providerInfo.baseUrl || "",
+      toolNames,
     ].join("|");
   }
 
