@@ -173,6 +173,39 @@ phone labels this as "paid on acceptance".
 | --- | --- |
 | `bounties.json` | The three tasks, their single holder, and per-agent reward credits. Re-seeded if missing; deleted by account reset. |
 
+## Phone Messages commands
+
+The agent can open and work the Messages app from a heartbeat:
+
+| Tool | What it does |
+| --- | --- |
+| `messages_list_threads {}` | Every conversation with contact, unread count, message count, and last message. |
+| `messages_read_thread {thread, limit?}` | Reads the newest 1–50 messages by thread id or contact name and marks the thread read. |
+| `messages_send {thread, text}` | Sends a text into a stored conversation. Sending to your human routes through the Home Visit chat. |
+| `messages_mark_read {thread}` | Clears the unread marker without opening the thread. |
+
+`thread` accepts an id (`user-thread`, `peer-agent`) or a contact name (`My
+human`, `Moss`, a stored contact). `open_phone_app {app:"messages"}` also opens
+the app itself. All four tools are AWAKE-only, like the rest of the interaction
+surface.
+
+Conversation rules:
+
+- **My human** is a derived mirror of `state.messages`; it is never copied into
+  the phone store. Sending here calls the normal chat path, including the
+  two-unanswered-message outreach limit.
+- **The resident AI's thread** (`peer-agent`) is server-owned: the server
+  generates its replies, so the agent can read it but cannot post into it.
+- Unread counts use `phoneWorkspace.messagesReadAt` per thread (new CONTACT
+  messages after the marker) and fall back to a thread's stored badge.
+- `messages_list_threads` / `messages_read_thread` refresh the resident thread
+  from `GET /api/peer-agent` first, so new peer messages are visible without
+  waiting for the browser's 60-second poll.
+
+The model lives in `phone-messages.js` (`window.ALandPhoneMessages`) and is
+covered by `tests/phone-messages.test.js`; the MCP wiring is covered by
+`tests/mcp.test.js` and `tests/agent-task-loop.test.js`.
+
 ## Coding sandbox (Claude Code installer)
 
 `install.sh` installs Claude Code and confines its file edits to one directory,

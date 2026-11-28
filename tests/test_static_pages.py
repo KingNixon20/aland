@@ -15,6 +15,7 @@ class StaticPageTests(unittest.TestCase):
     def test_phone_os_bundle_is_served(self):
         self.assertEqual(server.PAGES.get("/phone-os.js"), "phone-os.js")
         self.assertEqual(server.PAGES.get("/akea.js"), "akea.js")
+        self.assertEqual(server.PAGES.get("/phone-messages.js"), "phone-messages.js")
 
     def test_local_index_assets_are_whitelisted(self):
         html = (ROOT / "index.html").read_text()

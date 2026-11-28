@@ -94,7 +94,7 @@ const DEFAULT_STATE = {
   visitMessages: [],
   messages: [],
   room: null,
-  phoneWorkspace: { notes: [], drafts: [], contacts: [], messagesThreads: [], calendarEvents: [], liveState: "", liveStateUpdatedAt: null, installedApps: [], akeaPurchases: [], akeaOwned: [], akeaPlacements: [], wallpaper: { kind: "preset", preset: "sand", at: null }, albumPhotos: [] },
+  phoneWorkspace: { notes: [], drafts: [], contacts: [], messagesThreads: [], messagesReadAt: {}, calendarEvents: [], liveState: "", liveStateUpdatedAt: null, installedApps: [], akeaPurchases: [], akeaOwned: [], akeaPlacements: [], wallpaper: { kind: "preset", preset: "sand", at: null }, albumPhotos: [] },
   preferences: { widgetVisible: true, ambientSound: false, theme: "dark" },
 };
 
@@ -549,6 +549,16 @@ function loadState() {
     next.phoneWorkspace.messagesThreads = Array.isArray(next.phoneWorkspace.messagesThreads)
       ? next.phoneWorkspace.messagesThreads.map(normalizePhoneThread).filter(Boolean)
       : [];
+    const readMarks = next.phoneWorkspace.messagesReadAt;
+    next.phoneWorkspace.messagesReadAt = {};
+    if (readMarks && typeof readMarks === "object" && !Array.isArray(readMarks)) {
+      for (const [threadId, readAt] of Object.entries(readMarks).slice(0, 60)) {
+        if (typeof threadId === "string" && threadId.trim()
+          && typeof readAt === "string" && !Number.isNaN(Date.parse(readAt))) {
+          next.phoneWorkspace.messagesReadAt[threadId.trim().slice(0, 80)] = new Date(readAt).toISOString();
+        }
+      }
+    }
     next.phoneWorkspace.calendarEvents = window.ALandCalendar
       ? window.ALandCalendar.normalizeEvents(next.phoneWorkspace.calendarEvents)
       : (Array.isArray(next.phoneWorkspace.calendarEvents) ? next.phoneWorkspace.calendarEvents : []);

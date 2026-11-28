@@ -7,7 +7,7 @@
  *   - /api/* always goes to the network and is never cached.
  *   - Known CDN assets (Lucide and Google Fonts) are cached for offline use.
  */
-const VERSION = "v51";
+const VERSION = "v52";
 const CACHE_PREFIX = "aland-pwa-";
 const SHELL_CACHE = `${CACHE_PREFIX}shell-${VERSION}`;
 const RUNTIME_CACHE = `${CACHE_PREFIX}runtime-${VERSION}`;
@@ -27,6 +27,7 @@ const SHELL_URLS = [
   "/chat.js",
   "/preferences.js",
   "/phone-os.js",
+  "/phone-messages.js",
   "/lifecycle.js",
   "/mcp.js",
   "/text-guard.js",

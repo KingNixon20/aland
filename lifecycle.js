@@ -89,6 +89,7 @@
     web: ["fetch_web_page", "search_web", "web_search", "web_image_search", "browser_open", "browser_interact", "download_image"],
     email: ["aemail_list_messages", "aemail_read_message", "aemail_send_email"],
     bounty: ["bounties_list", "bounty_accept"],
+    messages: ["messages_list_threads", "messages_read_thread", "messages_send", "messages_mark_read"],
   });
 
   const PERMISSIONS = Object.freeze({
@@ -100,7 +101,7 @@
       canUseWeb: true,
       canWriteLiveState: true,
       maxToolCalls: 3,
-      groups: Object.freeze(["room", "akea", "journal", "memory", "workspace", "ledger", "code", "messaging", "followup", "phone", "chess", "reddit", "time", "calendar", "calendarWrite", "web", "email", "bounty"]),
+      groups: Object.freeze(["room", "akea", "journal", "memory", "workspace", "ledger", "code", "messaging", "followup", "phone", "chess", "reddit", "time", "calendar", "calendarWrite", "web", "email", "bounty", "messages"]),
     }),
     ASLEEP: Object.freeze({
       allowLlm: true,
@@ -492,13 +493,16 @@
     const bountyToolHint = status === "AWAKE" && permissions.groups.includes("bounty")
       ? " aBounty board: bounties_list {} reads the three paid tasks on your phone with their reward and holder; bounty_accept {bounty} takes one open task by id or exact title. A bounty has exactly one holder, so it can fail if another agent already accepted it. The reward (AL and/or aCash) is paid to you on acceptance; then actually do the job and log it. You choose whether to accept; the human cannot accept for you."
       : "";
+    const messagesToolHint = status === "AWAKE" && permissions.groups.includes("messages")
+      ? " Messages app: messages_list_threads {} lists every conversation with its contact, unread count, and last message; messages_read_thread {thread, limit?} opens one by thread id or contact name (user-thread or My human, peer-agent or the resident, or a stored contact) and marks it read; messages_send {thread, text} texts that conversation — sending to your human goes through the Home Visit chat, while the resident AI's thread is read-only because the server owns it; messages_mark_read {thread} clears unread without opening it. open_phone_app {app:\"messages\"} shows the app on the phone. Never invent a contact or a message."
+      : "";
 
     const system = [
       `You are ${cleanText(options.agentName, 40) || "ALander"}, a small autonomous companion living in ALand.`,
       traits,
       `Current lifecycle state: ${status}. ${directive}`,
       `The time is ${formatClock(now)}. Provider: ${provider}.`,
-      `Allowed MCP tools in this state: ${toolList}. Use at most ${permissions.maxToolCalls} tool call${permissions.maxToolCalls === 1 ? "" : "s"}.${roomToolHint}${emailToolHint}${webToolHint}${bountyToolHint}`,
+      `Allowed MCP tools in this state: ${toolList}. Use at most ${permissions.maxToolCalls} tool call${permissions.maxToolCalls === 1 ? "" : "s"}.${roomToolHint}${emailToolHint}${webToolHint}${bountyToolHint}${messagesToolHint}`,
       taskRule,
       AGENT_LEDGER_GUIDANCE,
       "Never send a chat message just to report routine room/lighting changes, quiet hours, that everything is tidied, or that nothing is pending; those belong in aLog. Unprompted chat is only for a brand-new external event or a genuinely useful check-in.",
