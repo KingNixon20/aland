@@ -59,7 +59,7 @@ class StaticPageTests(unittest.TestCase):
         # so it paints before any script runs.
         self.assertLess(html.index('id="app-loader"'), html.index('id="auth-gate"'))
         self.assertLess(html.index('id="app-loader"'), html.index('id="app"'))
-        for marker in ('app-loader-bubbles', 'app-loader-text', '>Loading<', 'src="loader.js'):
+        for marker in ('app-loader-bubbles', 'app-loader-text', '>Priming the mortal engine<', 'src="loader.js'):
             self.assertIn(marker, html)
         self.assertIn('"/loader.js"', (ROOT / "sw.js").read_text())
 

@@ -1297,16 +1297,17 @@ body.is-page-loading .app-shell, body.is-page-loading .auth-gate { pointer-event
 .app-loader.is-done { opacity: 0; visibility: hidden; pointer-events: none; }
 .app-loader[hidden] { display: none; }
 .app-loader-bubbles { position: absolute; inset: 0; overflow: hidden; pointer-events: none; }
-.app-loader-bubble { position: absolute; border-radius: 50%; filter: blur(64px); opacity: .55; mix-blend-mode: screen; will-change: transform; }
-.app-loader-bubble-amber { width: 96vmax; height: 96vmax; top: -48vmax; left: -32vmax; background: radial-gradient(circle at 50% 50%, #e9a55d 0%, #b56b3400 62%); animation: app-loader-drift-a 24s ease-in-out infinite alternate; }
-.app-loader-bubble-indigo { width: 88vmax; height: 88vmax; right: -34vmax; bottom: -42vmax; background: radial-gradient(circle at 50% 50%, #6a79c9 0%, #3b477d00 64%); animation: app-loader-drift-b 30s ease-in-out infinite alternate; }
-.app-loader-bubble-teal { width: 78vmax; height: 78vmax; top: -36vmax; right: -26vmax; background: radial-gradient(circle at 50% 50%, #4f9d92 0%, #24564f00 60%); animation: app-loader-drift-c 35s ease-in-out infinite alternate; opacity: .45; }
-.app-loader-bubble-rose { width: 84vmax; height: 84vmax; bottom: -46vmax; left: -30vmax; background: radial-gradient(circle at 50% 50%, #c05d7a 0%, #6a2a3d00 62%); animation: app-loader-drift-d 27s ease-in-out infinite alternate; opacity: .4; }
-.app-loader-text { position: relative; z-index: 1; max-width: 100%; padding: 0 24px; color: #f5f2ed; font-family: var(--sans); font-size: 15px; font-weight: 500; letter-spacing: .22em; text-align: center; text-shadow: 0 1px 22px #000000c9; }
-@keyframes app-loader-drift-a { from { transform: translate3d(0, 0, 0) scale(1); } to { transform: translate3d(4vmax, 3vmax, 0) scale(1.06); } }
-@keyframes app-loader-drift-b { from { transform: translate3d(0, 0, 0) scale(1.04); } to { transform: translate3d(-5vmax, -3vmax, 0) scale(1); } }
-@keyframes app-loader-drift-c { from { transform: translate3d(0, 0, 0) scale(1); } to { transform: translate3d(-3vmax, 4vmax, 0) scale(1.05); } }
-@keyframes app-loader-drift-d { from { transform: translate3d(0, 0, 0) scale(1.05); } to { transform: translate3d(3vmax, -4vmax, 0) scale(1); } }
+.app-loader-bubble { position: absolute; border-radius: 50%; filter: blur(64px); mix-blend-mode: screen; will-change: transform, opacity; }
+.app-loader-bubble-amber { width: 96vmax; height: 96vmax; top: -46vmax; left: -34vmax; background: radial-gradient(circle at 50% 50%, #e9a55d 0%, #b56b3400 62%); animation: app-loader-drift-a 7s ease-in-out infinite alternate; }
+.app-loader-bubble-indigo { width: 88vmax; height: 88vmax; right: -34vmax; bottom: -40vmax; background: radial-gradient(circle at 50% 50%, #6a79c9 0%, #3b477d00 64%); animation: app-loader-drift-b 9s ease-in-out infinite alternate; }
+.app-loader-bubble-teal { width: 78vmax; height: 78vmax; top: -34vmax; right: -24vmax; background: radial-gradient(circle at 50% 50%, #4f9d92 0%, #24564f00 60%); animation: app-loader-drift-c 8s ease-in-out infinite alternate; }
+.app-loader-bubble-rose { width: 84vmax; height: 84vmax; bottom: -44vmax; left: -28vmax; background: radial-gradient(circle at 50% 50%, #c05d7a 0%, #6a2a3d00 62%); animation: app-loader-drift-d 10s ease-in-out infinite alternate; }
+.app-loader-text { position: relative; z-index: 1; max-width: 100%; padding: 0 24px; color: #f5f2ed; font-family: var(--sans); font-size: 15px; font-weight: 500; letter-spacing: .22em; text-align: center; text-shadow: 0 1px 22px #000000c9; animation: app-loader-text-breathe 4.5s ease-in-out infinite; }
+@keyframes app-loader-drift-a { from { transform: translate3d(-7vmax, -5vmax, 0) scale(.95); opacity: .34; } to { transform: translate3d(9vmax, 7vmax, 0) scale(1.14); opacity: .62; } }
+@keyframes app-loader-drift-b { from { transform: translate3d(8vmax, 6vmax, 0) scale(1.12); opacity: .3; } to { transform: translate3d(-9vmax, -6vmax, 0) scale(.96); opacity: .58; } }
+@keyframes app-loader-drift-c { from { transform: translate3d(-8vmax, 7vmax, 0) scale(1); opacity: .28; } to { transform: translate3d(9vmax, -7vmax, 0) scale(1.1); opacity: .55; } }
+@keyframes app-loader-drift-d { from { transform: translate3d(7vmax, -6vmax, 0) scale(1.1); opacity: .3; } to { transform: translate3d(-8vmax, 7vmax, 0) scale(.94); opacity: .6; } }
+@keyframes app-loader-text-breathe { 0%, 100% { opacity: .7; } 50% { opacity: 1; } }
 
 /* ---- macOS-style entry gate ------------------------------------------- */
 body.auth-locked { overflow: hidden; }
