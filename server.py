@@ -3787,9 +3787,10 @@ def prompt_texts(body):
     )
 
 
-_GEMINI_UNSUPPORTED_SCHEMA_KEYS = (
+UNSUPPORTED_GEMINI_SCHEMA_KEYS = frozenset({
     "additionalProperties", "$schema", "$id", "$defs", "definitions",
-)
+    "title", "default", "$ref",
+})
 
 
 def _collect_schema_definitions(value, found=None):
@@ -3847,7 +3848,7 @@ def sanitize_schema_for_gemini(schema, definitions=None, seen_refs=None, depth=0
             )
             siblings = {
                 key: value for key, value in schema.items()
-                if key != "$ref" and key not in _GEMINI_UNSUPPORTED_SCHEMA_KEYS
+                if key != "$ref" and key not in UNSUPPORTED_GEMINI_SCHEMA_KEYS
             }
             return sanitize_schema_for_gemini(
                 {**resolved, **siblings}, definitions, seen_refs | {ref}, depth + 1,
@@ -3855,7 +3856,7 @@ def sanitize_schema_for_gemini(schema, definitions=None, seen_refs=None, depth=0
         # Unresolved or cyclic refs are dropped; remaining siblings survive.
     clean = {}
     for key, value in schema.items():
-        if key in _GEMINI_UNSUPPORTED_SCHEMA_KEYS:
+        if key in UNSUPPORTED_GEMINI_SCHEMA_KEYS:
             continue
         if key == "properties" and isinstance(value, dict):
             clean[key] = {
@@ -3886,11 +3887,98 @@ def sanitize_schema_for_gemini(schema, definitions=None, seen_refs=None, depth=0
             ]
         else:
             clean[key] = value
-    if clean.get("type") == "object" and not isinstance(clean.get("properties"), dict):
-        clean["properties"] = {}
+    if clean.get("type") == "object" and clean.get("properties") == {}:
+        clean.pop("properties", None)
     if isinstance(clean.get("required"), list) and not clean["required"]:
         clean.pop("required", None)
     return clean
+
+
+def clean_gemini_schema(node):
+    """Recursively removes every Gemini-incompatible JSON Schema key.
+
+    Keys inside a ``properties`` mapping are argument names, not schema
+    keywords, so a tool argument legitimately named ``title`` is preserved.
+    """
+    if isinstance(node, list):
+        return [clean_gemini_schema(item) for item in node]
+    if isinstance(node, dict):
+        cleaned = {}
+        for key, value in node.items():
+            if key == "properties" and isinstance(value, dict):
+                cleaned[key] = {
+                    str(name): clean_gemini_schema(child)
+                    for name, child in value.items()
+                }
+            elif key in UNSUPPORTED_GEMINI_SCHEMA_KEYS:
+                continue
+            else:
+                cleaned[key] = clean_gemini_schema(value)
+        if cleaned.get("type") == "object" and cleaned.get("properties") == {}:
+            cleaned.pop("properties", None)
+        return cleaned
+    return node
+
+
+def _gemini_schema_unsupported_keys(node, found=None):
+    """Finds unsupported schema keywords without mistaking argument names."""
+    if found is None:
+        found = set()
+    if isinstance(node, list):
+        for item in node:
+            _gemini_schema_unsupported_keys(item, found)
+    elif isinstance(node, dict):
+        for key, value in node.items():
+            if key == "properties" and isinstance(value, dict):
+                for child in value.values():
+                    _gemini_schema_unsupported_keys(child, found)
+                continue
+            if key in UNSUPPORTED_GEMINI_SCHEMA_KEYS:
+                found.add(key)
+            _gemini_schema_unsupported_keys(value, found)
+    return found
+
+
+def finalize_gemini_tools(payload):
+    """Final guard applied immediately before a Gemini request is serialized.
+
+    Re-cleans every outgoing function declaration so no unsupported schema key
+    can reach Google's API, and omits ``parameters`` for parameterless tools.
+    """
+    if not isinstance(payload, dict):
+        return payload
+    tools = payload.get("tools")
+    for tool in tools if isinstance(tools, list) else []:
+        if not isinstance(tool, dict):
+            continue
+        declarations = tool.get("functionDeclarations")
+        if not isinstance(declarations, list):
+            continue
+        for declaration in declarations:
+            if not isinstance(declaration, dict):
+                continue
+            parameters = declaration.get("parameters")
+            if not isinstance(parameters, dict):
+                continue
+            cleaned = clean_gemini_schema(parameters)
+            if cleaned.get("type") == "object" and not cleaned.get("properties"):
+                declaration.pop("parameters", None)
+            else:
+                declaration["parameters"] = cleaned
+    remaining = set()
+    for tool in tools if isinstance(tools, list) else []:
+        if not isinstance(tool, dict):
+            continue
+        for declaration in tool.get("functionDeclarations") or []:
+            if not isinstance(declaration, dict):
+                continue
+            _gemini_schema_unsupported_keys(declaration.get("parameters"), remaining)
+    if remaining:
+        raise ValueError(
+            "Gemini tool payload still contains unsupported keys: %s"
+            % ", ".join(sorted(remaining))
+        )
+    return payload
 
 
 def normalize_tool_specs(tools):
@@ -4114,6 +4202,8 @@ def build_provider_request(cfg, system, user, max_tokens=None, model_override=No
             if choice != "none":
                 mode = "ANY" if choice == "required" else "AUTO"
                 payload["toolConfig"] = {"functionCallingConfig": {"mode": mode}}
+        # Final guard even if tool definitions arrive from another code path.
+        finalize_gemini_tools(payload)
     else:
         url = base + "/chat/completions"
         if key:
@@ -4403,6 +4493,8 @@ def call_provider_text(cfg, system, user, max_tokens=None, model_override=None, 
     RuntimeError with a readable message so callers can log and retry.
     """
     url, headers, payload = build_provider_request(cfg, system, user, max_tokens, model_override)
+    if str(cfg.get("protocol") or cfg.get("kind") or "").lower() == "gemini":
+        finalize_gemini_tools(payload)
     request = urlrequest.Request(url, data=json.dumps(payload).encode(), headers=headers, method="POST")
     try:
         with urlrequest.urlopen(request, timeout=timeout) as response:
@@ -5867,6 +5959,8 @@ class Handler(BaseHTTPRequestHandler):
                 cfg, system, user, max_tokens, model_override,
                 tools=tools, tool_choice=tool_choice, messages=messages, stream=stream,
             )
+            if protocol == "gemini":
+                finalize_gemini_tools(payload)
         except ValueError as error:
             return self._err(400, str(error))
         request = urlrequest.Request(url, data=json.dumps(payload).encode(), headers=headers, method="POST")

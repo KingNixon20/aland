@@ -224,7 +224,8 @@ class ProviderRequestTests(unittest.TestCase):
 
         def assert_clean(schema):
             self.assertIsInstance(schema, dict)
-            for key in ("additionalProperties", "$schema", "$id", "$defs", "definitions", "$ref"):
+            for key in ("additionalProperties", "$schema", "$id", "$defs", "definitions",
+                        "title", "default", "$ref"):
                 self.assertNotIn(key, schema)
             for child in (schema.get("properties") or {}).values():
                 assert_clean(child)
@@ -240,16 +241,13 @@ class ProviderRequestTests(unittest.TestCase):
         self.assertEqual(declaration["name"], "place_item")
         clean = declaration["parameters"]
         assert_clean(clean)
-        self.assertEqual(clean["title"], "Placement")
+        self.assertNotIn("title", clean)
         self.assertEqual(
             clean["properties"]["where"],
             {"type": "object", "properties": {"x": {"type": "number"}, "y": {"type": "number"}}},
         )
-        self.assertEqual(clean["properties"]["empty"], {"type": "object", "properties": {}})
-        self.assertEqual(
-            clean["properties"]["mode"]["anyOf"][1],
-            {"type": "object", "properties": {}},
-        )
+        self.assertEqual(clean["properties"]["empty"], {"type": "object"})
+        self.assertEqual(clean["properties"]["mode"]["anyOf"][1], {"type": "object"})
         self.assertEqual(clean["properties"]["tags"]["items"], {"type": "string"})
 
         # The original schema is untouched for OpenAI/DeepSeek providers.
@@ -263,6 +261,70 @@ class ProviderRequestTests(unittest.TestCase):
             openai_payload["tools"][0]["function"]["parameters"]["additionalProperties"],
             False,
         )
+
+    def test_gemini_finalizer_omits_parameterless_tools_and_strips_defaults(self):
+        payload = {
+            "tools": [{
+                "functionDeclarations": [
+                    {
+                        "name": "no_args",
+                        "description": "No arguments",
+                        "parameters": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "properties": {},
+                        },
+                    },
+                    {
+                        "name": "with_args",
+                        "description": "One argument",
+                        "parameters": {
+                            "type": "object",
+                            "title": "Args",
+                            "default": {},
+                            "additionalProperties": False,
+                            "properties": {
+                                "mode": {"type": "string", "title": "Mode", "default": "auto"},
+                            },
+                        },
+                    },
+                ],
+            }],
+        }
+        server.finalize_gemini_tools(payload)
+        declarations = payload["tools"][0]["functionDeclarations"]
+        self.assertNotIn("parameters", declarations[0])
+        self.assertEqual(declarations[1]["parameters"], {
+            "type": "object",
+            "properties": {"mode": {"type": "string"}},
+        })
+        encoded = json.dumps(payload)
+        for key in ("additionalProperties", "title", "default"):
+            self.assertNotIn('"%s"' % key, encoded)
+
+    def test_gemini_keeps_argument_names_that_match_schema_keywords(self):
+        tools = [{
+            "type": "function",
+            "function": {
+                "name": "set_wallpaper",
+                "description": "Set a wallpaper",
+                "parameters": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "properties": {
+                        "title": {"type": "string", "default": "My wallpaper"},
+                        "default": {"type": "string"},
+                    },
+                },
+            },
+        }]
+        gemini = server.resolve_provider_config({"provider": "gemini", "apiKey": "k"})
+        _url, _headers, payload = server.build_provider_request(gemini, "s", "u", tools=tools)
+        parameters = payload["tools"][0]["functionDeclarations"][0]["parameters"]
+        self.assertEqual(parameters["properties"], {
+            "title": {"type": "string"},
+            "default": {"type": "string"},
+        })
 
     def test_tool_role_messages_are_preserved_for_openai(self):
         cfg = server.resolve_provider_config({"provider": "deepseek", "apiKey": "k"})
