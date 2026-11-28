@@ -4535,6 +4535,147 @@ def peer_agent_payload(user_id):
     }
 
 
+# ---- ALand world roster --------------------------------------------------
+# The phone's ALand app shows every agent that lives in this player's world:
+# the companion on the phone and the resident peer. Each entry carries its
+# live state, its last three actions, and its birthday (the date the agent
+# first existed). Everything is read from real stored data; nothing is
+# invented for agents that have not woken yet.
+
+AGENT_STATE_LABELS = {
+    "AWAKE": "Awake",
+    "ASLEEP": "Asleep",
+    "DEEP_SLEEP": "Deep sleep",
+    "STIRRING": "Stirring",
+}
+WORLD_ACTION_LIMIT = 3
+WORLD_ACTION_CHARS = 280
+WORLD_STIRRING_SEC = 30 * 60
+
+
+def _agent_birthday(*candidates):
+    """Returns the first parseable timestamp as a YYYY-MM-DD birthday."""
+    for value in candidates:
+        parsed = peer_agent.parse_time(value)
+        if parsed is not None:
+            return parsed.strftime("%Y-%m-%d")
+    return ""
+
+
+def _action_text(value, limit=WORLD_ACTION_CHARS):
+    text = str(value if value is not None else "").replace("\r", " ").replace("\n", " ")
+    text = re.sub(r"\s+", " ", text).strip()
+    return text[:limit]
+
+
+def companion_recent_actions(state, limit=WORLD_ACTION_LIMIT):
+    """The companion's latest aLog entries, newest first."""
+    log = state.get("aLog") if isinstance(state, dict) else None
+    actions = []
+    for entry in reversed(log if isinstance(log, list) else []):
+        if not isinstance(entry, dict):
+            continue
+        text = _action_text(entry.get("summary"))
+        if not text:
+            continue
+        actions.append({
+            "at": entry.get("at") if peer_agent.parse_time(entry.get("at")) else "",
+            "text": text,
+            "kind": "log",
+            "icon": _action_text(entry.get("icon"), 24),
+        })
+        if len(actions) >= limit:
+            break
+    return actions
+
+
+def peer_recent_actions(profile, limit=WORLD_ACTION_LIMIT):
+    """The resident's latest memories, newest first (it only thinks and talks)."""
+    memories = profile.get("memories") if isinstance(profile, dict) else None
+    actions = []
+    for entry in reversed(memories if isinstance(memories, list) else []):
+        if not isinstance(entry, dict):
+            continue
+        text = _action_text(entry.get("text"))
+        if not text:
+            continue
+        actions.append({
+            "at": entry.get("at") if peer_agent.parse_time(entry.get("at")) else "",
+            "text": text,
+            "kind": _action_text(entry.get("kind"), 24) or "thought",
+            "icon": "sparkles",
+        })
+        if len(actions) >= limit:
+            break
+    return actions
+
+
+def peer_state_snapshot(profile, now=None):
+    """Maps the resident's slow heartbeat onto a phone-friendly state."""
+    profile = profile if isinstance(profile, dict) else {}
+    config = profile.get("config") if isinstance(profile.get("config"), dict) else {}
+    next_at = peer_agent.parse_time(profile.get("nextBeatAt"))
+    current = now or datetime.now(timezone.utc)
+    if not config.get("enabled", True):
+        return "ASLEEP", "Dormant", next_at
+    if next_at is None:
+        return "AWAKE", "Waking", None
+    if next_at <= current:
+        return "AWAKE", "Waking", next_at
+    if (next_at - current).total_seconds() <= WORLD_STIRRING_SEC:
+        return "STIRRING", "Stirring", next_at
+    return "ASLEEP", "Asleep", next_at
+
+
+def world_agents_payload(user_id):
+    """Roster for the phone's ALand app: every agent in this world."""
+    state = read_user_state(user_id) or {}
+    agent = state.get("agent") if isinstance(state.get("agent"), dict) else {}
+    user = get_user_by_id(user_id) or {}
+    status = str(agent.get("status") or "ASLEEP").strip().upper()
+    if status not in AGENT_STATE_LABELS:
+        status = "ASLEEP"
+    companion = {
+        "id": "companion",
+        "name": _action_text(agent.get("name"), 40) or "ALander",
+        "role": "Companion",
+        "roleLabel": "This phone's ALander",
+        "isSelf": True,
+        "state": status,
+        "stateLabel": AGENT_STATE_LABELS[status],
+        "birthday": _agent_birthday(agent.get("createdAt"), user.get("createdAt")),
+        "lastActiveAt": agent.get("lastActiveAt"),
+        "nextBeatAt": None,
+        "actions": companion_recent_actions(state),
+    }
+
+    peer_file_exists = (user_dir(user_id) / peer_agent.PEER_FILE).exists()
+    profile = user_peer_profile(user_id)
+    peer_status, peer_label, next_beat = peer_state_snapshot(profile)
+    if not peer_file_exists:
+        peer_status, peer_label = "ASLEEP", "Not yet woken"
+    peer = {
+        "id": "peer",
+        "name": _action_text(profile.get("name"), 40) or ("The resident" if peer_file_exists else ""),
+        "role": "Resident",
+        "roleLabel": "Independent resident AI",
+        "isSelf": False,
+        "state": peer_status,
+        "stateLabel": peer_label,
+        "birthday": _agent_birthday(profile.get("createdAt")) if peer_file_exists else "",
+        "lastActiveAt": profile.get("lastBeatAt"),
+        "nextBeatAt": next_beat.strftime("%Y-%m-%dT%H:%M:%S.000Z") if next_beat else None,
+        "actions": peer_recent_actions(profile) if peer_file_exists else [],
+    }
+    agents = [companion, peer]
+    return {
+        "ok": True,
+        "generatedAt": peer_agent.utc_now(),
+        "count": len(agents),
+        "agents": agents,
+    }
+
+
 def read_user_state_for_client(user_id):
     """Returns state with the server-authoritative peer thread merged in.
 
@@ -4921,6 +5062,12 @@ class Handler(BaseHTTPRequestHandler):
                     profile["nextBeatAt"] = peer_agent.utc_now()
                 peer_agent.save_profile(user_dir(user_id), profile)
                 return self._json(200, peer_agent_payload(user_id))
+            return self._err(405, "method not allowed")
+        elif path == "/api/world/agents":
+            # Roster for the phone's ALand app: every agent in this world with
+            # its live state, last three actions, and birthday.
+            if method == "GET":
+                return self._json(200, world_agents_payload(user_id))
             return self._err(405, "method not allowed")
         elif path == "/api/chats":
             channel = (q("channel") or "HOME_CHAT").upper()

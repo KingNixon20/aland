@@ -112,8 +112,8 @@
     aland: {
       label: "ALand", icon: "globe-2", tone: "phone-tone-aland", accent: "#8a735a",
       zeroTitle: "The world is quiet",
-      zeroCopy: "My portal to community rooms, other ALanders, and bounties will open here.",
-      chip: "Portal · idle",
+      zeroCopy: "Every agent in my ALand world, what it is doing right now, and the little things it just did.",
+      chip: "World roster · live",
     },
     live: {
       label: "Live Monitor", icon: "activity", tone: "phone-tone-live", accent: "#4c4850",
@@ -218,6 +218,15 @@
   let aemailLoadToken = 0;
   let aemailSearchTimer = 0;
   let aemailFetchedQuery = "";
+  // ALand world roster. The server is the source of truth for every agent's
+  // state, birthday, and recent actions; the phone only renders the snapshot.
+  let worldAgents = [];
+  let worldLoadState = "idle";
+  let worldError = "";
+  let worldRenderSignature = "";
+  let worldLoadToken = 0;
+  let worldRefreshTimer = 0;
+  const WORLD_REFRESH_MS = 60000;
   let historyPushed = false;
   let previousFocus = null;
 
@@ -1183,6 +1192,210 @@
         </div>
         <p class="phone-app-foot">Coming soon · ${escape(app.label)}</p>
       </div>`;
+  }
+
+  // ---- ALand: everyone in the world --------------------------------------
+  // The dock's ALand app is a live roster: every agent in this ALander's
+  // world, its current state, the last three things it did, and its birthday.
+  // Only the server decides those facts; unknown values stay blank instead of
+  // being invented.
+
+  function worldResetView() {
+    worldAgents = [];
+    worldLoadState = "idle";
+    worldError = "";
+    worldRenderSignature = "";
+    worldStopRefresh();
+  }
+
+  function worldStopRefresh() {
+    if (worldRefreshTimer) window.clearTimeout(worldRefreshTimer);
+    worldRefreshTimer = 0;
+  }
+
+  function worldScheduleRefresh() {
+    worldStopRefresh();
+    if (phoneApp !== "aland") return;
+    worldRefreshTimer = window.setTimeout(() => {
+      worldRefreshTimer = 0;
+      if (phoneApp === "aland") loadWorldAgents({ quiet: true });
+    }, WORLD_REFRESH_MS);
+  }
+
+  async function worldRequest(path) {
+    const response = await fetch(path, { credentials: "same-origin" });
+    let data = {};
+    try { data = await response.json(); } catch { /* empty body */ }
+    if (!response.ok) {
+      const error = new Error(data.error || `Request failed (${response.status})`);
+      error.status = response.status;
+      throw error;
+    }
+    return data;
+  }
+
+  function worldSignature() {
+    return JSON.stringify([
+      worldLoadState,
+      worldError,
+      worldAgents.map((agent) => [
+        agent.id, agent.name, agent.state, agent.stateLabel, agent.birthday,
+        agent.lastActiveAt, agent.nextBeatAt,
+        (agent.actions || []).map((action) => [action.at, action.text]),
+      ]),
+    ]);
+  }
+
+  async function loadWorldAgents(options = {}) {
+    const token = ++worldLoadToken;
+    if (!options.quiet) {
+      worldLoadState = worldAgents.length ? "refreshing" : "loading";
+      worldError = "";
+      renderWorldApp();
+    }
+    try {
+      const data = await worldRequest("/api/world/agents");
+      if (token !== worldLoadToken) return;
+      worldAgents = Array.isArray(data.agents) ? data.agents : [];
+      worldLoadState = "ready";
+      worldError = "";
+    } catch (error) {
+      if (token !== worldLoadToken) return;
+      worldLoadState = worldAgents.length ? "ready" : "error";
+      worldError = error.message || "The world did not answer.";
+    }
+    renderWorldApp();
+    worldScheduleRefresh();
+  }
+
+  function worldClock(value) {
+    if (value === null || value === undefined || value === "") return "";
+    const date = new Date(value);
+    if (Number.isNaN(date.getTime())) return "";
+    if (typeof messageListTime === "function") return messageListTime(date.toISOString());
+    return new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" }).format(date);
+  }
+
+  function worldBirthdayText(value) {
+    if (!value) return "Not recorded";
+    const date = new Date(`${value}T12:00:00`);
+    if (Number.isNaN(date.getTime())) return "Not recorded";
+    return new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", year: "numeric" }).format(date);
+  }
+
+  function worldActionIcon(action) {
+    const name = String(action?.icon || "").trim();
+    if (name && /^[a-z0-9-]+$/i.test(name)) return lucide(name);
+    if (name) return `<span class="phone-world-emoji" aria-hidden="true">${escape(name)}</span>`;
+    return lucide("sparkles");
+  }
+
+  function worldMonogram(agent) {
+    const name = String(agent?.name || "").trim();
+    if (!name) return "?";
+    const words = name.split(/\s+/).filter(Boolean);
+    if (words.length > 1) return `${words[0][0]}${words[1][0]}`.toUpperCase();
+    return name.slice(0, 2).toUpperCase();
+  }
+
+  function worldActionMarkup(action) {
+    const time = worldClock(action.at);
+    return `<li class="phone-world-action">
+      <span class="phone-world-action-icon" aria-hidden="true">${worldActionIcon(action)}</span>
+      <span class="phone-world-action-copy">
+        <span class="phone-world-action-text">${escape(action.text)}</span>
+        ${time ? `<time class="phone-world-action-time">${escape(time)}</time>` : ""}
+      </span>
+    </li>`;
+  }
+
+  function worldAgentMarkup(agent) {
+    const actions = Array.isArray(agent.actions) ? agent.actions.slice(0, 3) : [];
+    const state = String(agent.state || "ASLEEP");
+    const selfTag = agent.isSelf ? `<span class="phone-world-self">This phone</span>` : "";
+    const activityLabel = agent.isSelf ? "Last active" : "Next wake";
+    const activityValue = agent.isSelf ? worldClock(agent.lastActiveAt) : worldClock(agent.nextBeatAt);
+    const actionList = actions.length
+      ? `<ol class="phone-world-actions">${actions.map(worldActionMarkup).join("")}</ol>`
+      : `<p class="phone-world-actions-empty">No actions recorded yet.</p>`;
+    return `<article class="phone-world-agent" data-world-agent="${escape(agent.id)}" data-state="${escape(state)}">
+      <header class="phone-world-agent-head">
+        <span class="phone-world-avatar" data-state="${escape(state)}" aria-hidden="true">${escape(worldMonogram(agent))}</span>
+        <span class="phone-world-agent-id">
+          <span class="phone-world-agent-name">${escape(agent.name || "Unnamed resident")}${selfTag}</span>
+          <span class="phone-world-agent-role">${escape(agent.roleLabel || agent.role || "Agent")}</span>
+        </span>
+        <span class="phone-world-state" data-state="${escape(state)}"><i aria-hidden="true"></i>${escape(agent.stateLabel || state)}</span>
+      </header>
+      <dl class="phone-world-facts">
+        <div><dt>Birthday</dt><dd>${escape(worldBirthdayText(agent.birthday))}</dd></div>
+        <div><dt>${activityLabel}</dt><dd>${escape(activityValue || "Not yet")}</dd></div>
+      </dl>
+      <div class="phone-world-recent">
+        <h3>Recent actions <span>${actions.length}/3</span></h3>
+        ${actionList}
+      </div>
+    </article>`;
+  }
+
+  function worldRosterMarkup() {
+    if (!worldAgents.length) {
+      return `<div class="phone-world-empty">
+        ${lucide("globe-2")}
+        <strong>No agents in the world yet</strong>
+        <p>The roster fills in as soon as an agent wakes in ALand.</p>
+      </div>`;
+    }
+    return `<section class="phone-world-list" aria-label="Agents in the world">
+      ${worldAgents.map(worldAgentMarkup).join("")}
+    </section>`;
+  }
+
+  function worldAppMarkup() {
+    const busy = worldLoadState === "loading" || worldLoadState === "refreshing";
+    const awake = worldAgents.filter((agent) => agent.state === "AWAKE").length;
+    const countCopy = worldAgents.length
+      ? `${worldAgents.length} ${worldAgents.length === 1 ? "agent" : "agents"} in this world${awake ? ` · ${awake} awake now` : ""}`
+      : "Every agent that shares my world";
+    const body = worldLoadState === "error"
+      ? `<div class="phone-world-error">
+          ${lucide("wifi-off")}
+          <strong>Could not read the world</strong>
+          <p>${escape(worldError || "The server is unavailable.")}</p>
+          <button type="button" class="phone-world-retry" data-world-retry>Try again</button>
+        </div>`
+      : busy && !worldAgents.length
+        ? `<div class="phone-world-loading"><span class="phone-world-spinner" aria-hidden="true"></span><strong>Looking across ALand</strong><p>Checking who is awake…</p></div>`
+        : worldRosterMarkup();
+    return `${appNavMarkup("ALand")}
+      <div class="phone-app-viewport phone-world-app" data-app="aland" style="--phone-app-accent:#8a735a">
+        <header class="phone-world-head">
+          <div class="phone-world-head-copy">
+            <span class="phone-world-eyebrow">${lucide("globe-2")} THE ALAND WORLD</span>
+            <h2 class="phone-world-title">Agents in the world</h2>
+            <p class="phone-world-sub">${escape(countCopy)}</p>
+          </div>
+          <button type="button" class="phone-world-refresh${busy ? " is-busy" : ""}" data-world-refresh aria-label="Refresh agents">
+            ${lucide("refresh-cw")}
+          </button>
+        </header>
+        ${body}
+        <p class="phone-world-foot">${lucide("radio")} Live snapshot · refreshes while this app stays open</p>
+      </div>`;
+  }
+
+  function renderWorldApp() {
+    if (phoneApp !== "aland") return;
+    const appShell = root.querySelector("#phone-app-shell");
+    if (!appShell) return;
+    const viewport = appShell.querySelector(".phone-world-app");
+    const scroll = viewport ? viewport.scrollTop : 0;
+    if (worldSignature() === worldRenderSignature && appShell.innerHTML) return;
+    appShell.innerHTML = worldAppMarkup();
+    worldRenderSignature = worldSignature();
+    if (typeof refreshIcons === "function") refreshIcons();
+    const nextViewport = appShell.querySelector(".phone-world-app");
+    if (nextViewport) nextViewport.scrollTop = scroll;
   }
 
   // ---- aChess: 1v1 against ALander ---------------------------------------
@@ -3714,6 +3927,8 @@
     akeaDetailId = null;
     albumRenderSignature = "";
     calendarRenderSignature = "";
+    worldLoadToken += 1;
+    worldResetView();
     aemailLoadToken += 1;
     aemailView = "list";
     aemailDrawerOpen = false;
@@ -3804,6 +4019,12 @@
       resetCalendarView();
       appShell.innerHTML = calendarAppMarkup();
       calendarRenderSignature = calendarSignature();
+    } else if (id === "aland") {
+      worldResetView();
+      worldLoadState = "loading";
+      appShell.innerHTML = worldAppMarkup();
+      worldRenderSignature = worldSignature();
+      loadWorldAgents();
     } else if (id === "aemail") {
       aemailFolder = "inbox";
       aemailQuery = "";
@@ -3874,6 +4095,8 @@
     akeaDetailId = null;
     albumRenderSignature = "";
     calendarRenderSignature = "";
+    worldLoadToken += 1;
+    worldResetView();
     if (id === "achess") {
       achessStopTimers();
       achessThinking = false;
@@ -4197,6 +4420,16 @@
       loadAchessGame();
       return;
     }
+    const worldRefreshTarget = event.target.closest("[data-world-refresh]");
+    if (worldRefreshTarget) {
+      loadWorldAgents();
+      return;
+    }
+    const worldRetryTarget = event.target.closest("[data-world-retry]");
+    if (worldRetryTarget) {
+      loadWorldAgents();
+      return;
+    }
     const installTarget = event.target.closest("[data-phone-install]");
     if (installTarget) {
       startInstallApp(installTarget.dataset.phoneInstall);
@@ -4420,6 +4653,9 @@
     refreshHomeGrid();
     achessResetView();
     redditResetView();
+    worldLoadToken += 1;
+    worldResetView();
+    if (phoneApp === "aland") loadWorldAgents();
     if (phoneApp === "reddit") {
       renderRedditApp();
       loadRedditConfig();
