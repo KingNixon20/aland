@@ -159,6 +159,9 @@
   let astoreSearchCategory = "all";
   let astoreDetailId = null;
   let astoreRenderSignature = "";
+  let astoreJustInstalledApp = null;
+  const astoreInstalls = new Map();
+  const ASTORE_INSTALL_DURATION_MS = 2200;
   // aChess match state lives on the server; this is only render/view state.
   let achessGame = null;
   let achessStats = { wins: 0, losses: 0, draws: 0 };
@@ -249,6 +252,18 @@
 
   function isInstalled(id) {
     return installedApps().includes(id);
+  }
+
+  function astoreInstallEntry(id) {
+    return astoreInstalls.get(id) || null;
+  }
+
+  function astoreIsInstalling(id) {
+    return astoreInstalls.has(id);
+  }
+
+  function astoreInstallProgress(id) {
+    return astoreInstallEntry(id)?.progress || 0;
   }
 
   function akeaCatalog() {
@@ -847,7 +862,7 @@
   function gridOrder() {
     const order = [...GRID_ORDER];
     for (const id of INSTALLABLE_ORDER) {
-      if (!isInstalled(id) || order.includes(id)) continue;
+      if ((!isInstalled(id) && !astoreIsInstalling(id)) || order.includes(id)) continue;
       const storeIndex = order.indexOf("astore");
       order.splice(storeIndex >= 0 ? storeIndex + 1 : order.length, 0, id);
     }
@@ -857,8 +872,12 @@
   function gridEntriesMarkup() {
     return gridOrder().map((id) => {
       const app = APPS[id];
-      return `<button class="phone-app" type="button" data-phone-app="${id}" aria-label="Open ${escape(app.label)}">
-        ${appIconMarkup(id)}
+      const installing = astoreIsInstalling(id) && !isInstalled(id);
+      const justInstalled = astoreJustInstalledApp === id;
+      const progress = installing ? astoreInstallProgress(id) : 0;
+      const icon = appIconMarkup(id);
+      return `<button class="phone-app${installing ? " is-installing" : ""}${justInstalled ? " is-just-installed" : ""}" type="button" data-phone-app="${id}" aria-label="${installing ? `Installing ${escape(app.label)}, ${Math.round(progress * 100)} percent` : `Open ${escape(app.label)}`}"${installing ? ' aria-disabled="true"' : ""}>
+        ${installing ? `<span class="phone-app-install-wrap">${icon}${astoreHomeInstallMarkup(id, progress)}</span>` : icon}
         <span class="phone-app-label">${escape(app.label)}</span>
       </button>`;
     }).join("");
@@ -2889,7 +2908,8 @@
   function astoreAppStatus(item) {
     if (!item) return "available";
     if (item.kind === "builtin") return "builtin";
-    return isInstalled(item.app) ? "installed" : "available";
+    if (isInstalled(item.app)) return "installed";
+    return astoreIsInstalling(item.app) ? "installing" : "available";
   }
 
   function astoreInstalledApps() {
@@ -2916,7 +2936,28 @@
     });
   }
 
+  function astoreInstallRingMarkup(id, progress, extra) {
+    const value = Math.max(0, Math.min(1, Number(progress) || 0));
+    const percent = Math.round(value * 100);
+    return `<span class="${classes("astore-install-ring", extra)}" data-astore-install-progress="${escape(id)}" data-astore-install-percent="${percent}" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${percent}" style="--astore-install-progress:${value}">
+      <svg viewBox="0 0 32 32" aria-hidden="true">
+        <circle class="astore-install-track" cx="16" cy="16" r="13" pathLength="100"></circle>
+        <circle class="astore-install-fill" cx="16" cy="16" r="13" pathLength="100" stroke-dasharray="100" stroke-dashoffset="${100 - percent}"></circle>
+      </svg>
+      <span class="astore-install-stop" aria-hidden="true"></span>
+    </span>`;
+  }
+
+  function astoreHomeInstallMarkup(id, progress) {
+    const label = APPS[id]?.label || "app";
+    return `<span class="phone-app-install-overlay" aria-label="Installing ${escape(label)}">${astoreInstallRingMarkup(id, progress, "astore-install-ring-home")}</span>`;
+  }
+
   function astoreAppPill(item) {
+    if (astoreIsInstalling(item.app) && !isInstalled(item.app)) {
+      const name = item.name;
+      return `<button class="astore-pill is-installing" type="button" data-astore-cancel="${escape(item.app)}" aria-label="Cancel installing ${escape(name)}">${astoreInstallRingMarkup(item.app, astoreInstallProgress(item.app), "astore-install-ring-pill")}</button>`;
+    }
     const status = astoreAppStatus(item);
     if (status === "installed") {
       return `<button class="astore-pill is-open" type="button" data-phone-app="${escape(item.app)}">OPEN</button>`;
@@ -2924,7 +2965,7 @@
     if (status === "builtin") {
       return `<button class="astore-pill is-builtin" type="button" data-phone-app="${escape(item.app)}">OPEN</button>`;
     }
-    return `<button class="astore-pill" type="button" data-astore-install="${escape(item.app)}">GET</button>`;
+    return `<button class="astore-pill" type="button" data-astore-install="${escape(item.app)}" aria-label="Get ${escape(item.name)}">GET</button>`;
   }
 
   function astoreIconMarkup(item, extra) {
@@ -3017,7 +3058,7 @@
   function astoreRowMarkup(item) {
     const palette = item.palette || { primary: "#1f5fbf", accent: "#78a9ff" };
     const status = astoreAppStatus(item);
-    const statusText = status === "builtin" ? "Built in" : status === "installed" ? "Installed" : "Free";
+    const statusText = status === "builtin" ? "Built in" : status === "installed" ? "Installed" : status === "installing" ? "Installing" : "Free";
     return `<article class="astore-row" data-astore-item="${escape(item.id)}" role="button" tabindex="0" style="--astore-primary:${escape(palette.primary)};--astore-accent:${escape(palette.accent || palette.primary)}">
       ${astoreIconMarkup(item)}
       <span class="astore-row-copy">
@@ -3073,8 +3114,14 @@
 
   function astoreUpdatesMarkup() {
     const installed = astoreInstalledApps();
-    return `<div class="astore-owned-summary astore-updates-summary"><strong>${installed.length}</strong><span>apps installed</span><small>Everything on my phone is on its latest version.</small></div>
-      ${astoreEmptyMarkup("circle-check", "All caught up", "There are no updates waiting. New app versions will appear here.")}
+    const installing = astoreApps().filter((item) => astoreIsInstalling(item.app) && !isInstalled(item.app));
+    return `<div class="astore-owned-summary astore-updates-summary"><strong>${installed.length}</strong><span>apps installed</span><small>${installing.length ? `${installing.length} ${installing.length === 1 ? "app is" : "apps are"} installing now.` : "Everything on my phone is on its latest version."}</small></div>
+      ${installing.length ? `<section class="astore-section">${astoreSectionHeadMarkup("Installing", `${installing.length} in progress`)}<div class="astore-list">${installing.map((item) => `<article class="astore-row astore-row-installing" data-astore-item="${escape(item.id)}" role="button" tabindex="0">
+        ${astoreIconMarkup(item)}
+        <span class="astore-row-copy"><strong>${escape(item.name)}</strong><small>Downloading from aStore</small><em>${escape(item.category)} · ${Math.round(astoreInstallProgress(item.app) * 100)}%</em></span>
+        ${astoreAppPill(item)}
+      </article>`).join("")}</div></section>` : ""}
+      ${installing.length ? "" : astoreEmptyMarkup("circle-check", "All caught up", "There are no updates waiting. New app versions will appear here.")}
       ${installed.length ? `<section class="astore-section">${astoreSectionHeadMarkup("Up to date", `${installed.length} checked`)}<div class="astore-list">${installed.map((item) => `<article class="astore-row" data-phone-app="${escape(item.app)}" role="button" tabindex="0">
         ${astoreIconMarkup(item)}
         <span class="astore-row-copy"><strong>${escape(item.name)}</strong><small>Latest version installed</small><em>${escape(item.category)}</em></span>
@@ -3109,7 +3156,7 @@
     if (!item) return "";
     const palette = item.palette || { primary: "#1f5fbf", accent: "#78a9ff" };
     const status = astoreAppStatus(item);
-    const statusText = status === "builtin" ? "Built in" : status === "installed" ? "Installed" : "Available";
+    const statusText = status === "builtin" ? "Built in" : status === "installed" ? "Installed" : status === "installing" ? "Installing" : "Available";
     return `<div class="astore-detail" data-astore-detail>
       <button class="astore-detail-scrim" type="button" data-astore-detail-close aria-label="Close app details"></button>
       <article class="astore-sheet" role="dialog" aria-modal="true" aria-label="${escape(item.name)}">
@@ -3138,7 +3185,7 @@
               <div><small>Category</small><strong>${escape(item.category)}</strong></div>
               <div><small>Status</small><strong>${escape(statusText)}</strong></div>
             </div>
-            <div class="astore-sheet-note">${lucide("smartphone")}<span><strong>On ${escape(agentName())}'s phone</strong><small>${item.kind === "builtin" ? "This app is part of the phone and cannot be removed." : status === "installed" ? "Installed on my phone and ready to open." : "Free to install. It will appear on my home screen."}</small></span></div>
+            <div class="astore-sheet-note">${lucide("smartphone")}<span><strong>On ${escape(agentName())}'s phone</strong><small>${item.kind === "builtin" ? "This app is part of the phone and cannot be removed." : status === "installed" ? "Installed on my phone and ready to open." : status === "installing" ? `Installing now, ${Math.round(astoreInstallProgress(item.app) * 100)} percent. It will appear on my home screen when ready.` : "Free to install. It will appear on my home screen."}</small></span></div>
           </div>
         </div>
       </article>
@@ -3197,10 +3244,124 @@
     renderAstoreApp({ toTop: true, focusSearch: tab === "search" });
   }
 
+  function astoreCancelEntry(entry) {
+    if (!entry) return;
+    if (entry.kind === "raf" && typeof window.cancelAnimationFrame === "function") {
+      window.cancelAnimationFrame(entry.raf);
+    } else if (entry.kind === "timer" && typeof window.clearTimeout === "function") {
+      window.clearTimeout(entry.raf);
+    }
+  }
+
+  function astoreQueueInstallTick(id) {
+    const entry = astoreInstallEntry(id);
+    if (!entry) return;
+    if (typeof window.requestAnimationFrame === "function") {
+      entry.kind = "raf";
+      entry.raf = window.requestAnimationFrame((timestamp) => astoreInstallTick(id, timestamp));
+      return;
+    }
+    entry.kind = "timer";
+    entry.raf = window.setTimeout(() => astoreInstallTick(id, Date.now()), 50);
+  }
+
+  function astoreInstallTick(id, timestamp) {
+    const entry = astoreInstallEntry(id);
+    if (!entry) return;
+    if (entry.startedAt === null) entry.startedAt = timestamp;
+    const elapsed = Math.max(0, timestamp - entry.startedAt);
+    entry.progress = Math.min(1, elapsed / ASTORE_INSTALL_DURATION_MS);
+    astoreUpdateInstallProgress(id);
+    if (entry.progress >= 1) {
+      astoreFinishInstall(id);
+      return;
+    }
+    astoreQueueInstallTick(id);
+  }
+
+  function astoreTimersRunSynchronously() {
+    if (typeof window.setTimeout !== "function") return true;
+    let fired = false;
+    const timer = window.setTimeout(() => { fired = true; }, 0);
+    if (!fired) return false;
+    if (typeof window.clearTimeout === "function") window.clearTimeout(timer);
+    return true;
+  }
+
+  function astoreUpdateInstallProgress(id) {
+    const entry = astoreInstallEntry(id);
+    if (!entry) return;
+    const percent = Math.round(entry.progress * 100);
+    const rings = typeof root.querySelectorAll === "function"
+      ? Array.from(root.querySelectorAll("[data-astore-install-progress]"))
+      : [];
+    for (const ring of rings) {
+      if (ring?.dataset?.astoreInstallProgress !== id) continue;
+      ring.dataset.astoreInstallPercent = String(percent);
+      ring.setAttribute("aria-valuenow", String(percent));
+      ring.style?.setProperty("--astore-install-progress", String(entry.progress));
+      const fill = ring.querySelector ? ring.querySelector(".astore-install-fill") : null;
+      if (fill) fill.setAttribute("stroke-dashoffset", String(100 - percent));
+    }
+    const tile = root.querySelector(`.phone-app[data-phone-app="${id}"]`);
+    if (tile) {
+      const label = APPS[id]?.label || "app";
+      tile.setAttribute("aria-label", `Installing ${label}, ${percent} percent`);
+    }
+  }
+
+  function astoreFinishInstall(id) {
+    const entry = astoreInstallEntry(id);
+    if (!entry) return;
+    astoreInstalls.delete(id);
+    astoreCancelEntry(entry);
+    installApp(id);
+  }
+
+  function startInstallApp(id) {
+    if (!INSTALLABLE_ORDER.includes(id) || isInstalled(id) || astoreIsInstalling(id)) return;
+    const canAnimate = typeof window.requestAnimationFrame === "function" || !astoreTimersRunSynchronously();
+    if (reduceMotion || !canAnimate) {
+      installApp(id);
+      return;
+    }
+    astoreInstalls.set(id, { app: id, progress: 0, startedAt: null, raf: 0, kind: "" });
+    refreshHomeGrid();
+    renderAstoreApp();
+    astoreQueueInstallTick(id);
+  }
+
+  function cancelInstallApp(id) {
+    const entry = astoreInstallEntry(id);
+    if (!entry) return;
+    astoreInstalls.delete(id);
+    astoreCancelEntry(entry);
+    refreshHomeGrid();
+    renderAstoreApp();
+    if (typeof showToast === "function") showToast(`${APPS[id]?.label || "App"} install cancelled`);
+  }
+
+  function clearAstoreInstalls() {
+    for (const entry of astoreInstalls.values()) astoreCancelEntry(entry);
+    astoreInstalls.clear();
+    astoreJustInstalledApp = null;
+  }
+
   function installApp(id) {
-    if (!["akea", "achess", "reddit"].includes(id) || isInstalled(id)) return;
+    if (!INSTALLABLE_ORDER.includes(id) || isInstalled(id)) return;
     const label = APPS[id]?.label || id;
+    const pending = astoreInstallEntry(id);
+    if (pending) {
+      astoreInstalls.delete(id);
+      astoreCancelEntry(pending);
+    }
     state.phoneWorkspace.installedApps = [...new Set([...installedApps(), id])];
+    astoreJustInstalledApp = id;
+    if (typeof window.setTimeout === "function") {
+      window.setTimeout(() => {
+        if (astoreJustInstalledApp === id) astoreJustInstalledApp = null;
+      }, 900);
+    }
     saveState();
     refreshHomeGrid();
     renderAstoreApp();
@@ -3584,6 +3745,7 @@
 
   function openApp(id) {
     if (!phoneOpen || !APPS[id]) return;
+    if (INSTALLABLE_ORDER.includes(id) && !isInstalled(id)) return;
     const appShell = root.querySelector("#phone-app-shell");
     if (!appShell) return;
     if (root.classList.contains("is-booting")) finishBoot();
@@ -3911,7 +4073,12 @@
     }
     const astoreInstall = event.target.closest("[data-astore-install]");
     if (astoreInstall) {
-      installApp(astoreInstall.dataset.astoreInstall);
+      startInstallApp(astoreInstall.dataset.astoreInstall);
+      return;
+    }
+    const astoreCancel = event.target.closest("[data-astore-cancel]");
+    if (astoreCancel) {
+      cancelInstallApp(astoreCancel.dataset.astoreCancel);
       return;
     }
     const astoreDetailClose = event.target.closest("[data-astore-detail-close]");
@@ -4032,7 +4199,7 @@
     }
     const installTarget = event.target.closest("[data-phone-install]");
     if (installTarget) {
-      installApp(installTarget.dataset.phoneInstall);
+      startInstallApp(installTarget.dataset.phoneInstall);
       return;
     }
     const akeaDetailClose = event.target.closest("[data-akea-detail-close]");
@@ -4249,6 +4416,8 @@
     }
   });
   window.addEventListener("aland:heartbeat-reset", () => {
+    clearAstoreInstalls();
+    refreshHomeGrid();
     achessResetView();
     redditResetView();
     if (phoneApp === "reddit") {
@@ -4274,6 +4443,8 @@
     refreshHomeGrid,
     isOpen: () => phoneOpen,
     currentApp: () => phoneApp,
+    isInstalling: (id) => astoreIsInstalling(id),
+    installProgress: (id) => astoreInstallProgress(id),
   };
 
   // Older cached app shells may not include akea.js in index.html. Load it as
