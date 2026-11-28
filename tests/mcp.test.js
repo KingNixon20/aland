@@ -68,6 +68,7 @@ test("the MCP registry exposes all lifecycle tool groups", () => {
     "aemail_list_messages", "aemail_read_message", "aemail_send_email",
     "web_search", "web_image_search", "browser_open", "browser_interact", "download_image",
     "bounties_list", "bounty_accept",
+    "messages_list_threads", "messages_read_thread", "messages_send", "messages_mark_read",
   ]) {
     assert.ok(mcp.TOOL_NAMES.includes(name), name);
   }
@@ -440,5 +441,52 @@ test("bounty tools are awake-only and dispatch to the host", async () => {
   const missing = await mcp.invoke(host, "bounty_accept", {}, { state: "AWAKE" });
   assert.equal(missing.ok, false);
   assert.match(missing.error, /bounty is required/);
+});
+
+
+test("messages tools are awake-only and dispatch to the host", async () => {
+  const host = fakeHost();
+  host.messagesListThreads = () => {
+    host.calls.push(["messages_list_threads", {}]);
+    return { ok: true, count: 2, unreadTotal: 1, threads: [] };
+  };
+  host.messagesReadThread = (args) => {
+    host.calls.push(["messages_read_thread", args]);
+    return { ok: true, total: 3, messages: [], thread: { id: "user-thread" } };
+  };
+  host.messagesSend = (args) => {
+    host.calls.push(["messages_send", args]);
+    return { ok: true, thread: { id: "user-thread" }, message: { text: args.text } };
+  };
+  host.messagesMarkRead = (args) => {
+    host.calls.push(["messages_mark_read", args]);
+    return { ok: true, threadId: args.thread };
+  };
+
+  const list = await mcp.invoke(host, "messages_list_threads", {}, { state: "AWAKE" });
+  assert.equal(list.ok, true);
+  assert.equal(list.result.unreadTotal, 1);
+
+  const read = await mcp.invoke(host, "messages_read_thread", { thread: "My human", limit: 5 }, { state: "AWAKE" });
+  assert.equal(read.ok, true);
+  assert.deepEqual(host.calls.at(-1), ["messages_read_thread", { thread: "My human", limit: 5 }]);
+
+  const sent = await mcp.invoke(host, "send_phone_message", { thread: "My human", text: "Hello" }, { state: "AWAKE" });
+  assert.equal(sent.ok, true);
+  assert.equal(sent.requestedTool, "send_phone_message");
+  assert.deepEqual(host.calls.at(-1), ["messages_send", { thread: "My human", text: "Hello" }]);
+
+  const marked = await mcp.invoke(host, "messages_mark_read", { thread: "peer-agent" }, { state: "AWAKE" });
+  assert.equal(marked.ok, true);
+
+  for (const name of ["messages_list_threads", "messages_read_thread", "messages_send", "messages_mark_read"]) {
+    const asleep = await mcp.invoke(host, name, { thread: "My human", text: "x" }, { state: "ASLEEP" });
+    assert.equal(asleep.ok, false, name);
+    assert.match(asleep.error, /not available while ASLEEP/, name);
+  }
+
+  const missing = await mcp.invoke(host, "messages_send", { thread: "My human" }, { state: "AWAKE" });
+  assert.equal(missing.ok, false);
+  assert.match(missing.error, /text is required/);
 });
 

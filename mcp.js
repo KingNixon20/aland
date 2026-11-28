@@ -590,6 +590,53 @@
         },
       },
     },
+    {
+      name: "messages_list_threads",
+      group: "messages",
+      description: "Check the Messages app on your phone: every conversation with its contact, unread count, message count, and last message. Use open_phone_app {app:\"messages\"} to show the app itself.",
+      parameters: { type: "object", additionalProperties: false, properties: {} },
+    },
+    {
+      name: "messages_read_thread",
+      group: "messages",
+      description: "Open one Messages conversation and read its latest messages. Pass a thread id or contact name (user-thread / My human, peer-agent / the resident, or a stored contact). Reading marks it as read. The resident AI's thread is read-only.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        required: ["thread"],
+        properties: {
+          thread: { type: "string", maxLength: 80 },
+          limit: { type: "integer", minimum: 1, maximum: 50 },
+        },
+      },
+    },
+    {
+      name: "messages_send",
+      group: "messages",
+      description: "Send a text message from the Messages app. Use a thread id or contact name. Sending to your human goes through the Home Visit chat; sending into the resident AI's thread is refused because the server owns it and answers automatically.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        required: ["thread", "text"],
+        properties: {
+          thread: { type: "string", maxLength: 80 },
+          text: { type: "string", maxLength: 2000 },
+        },
+      },
+    },
+    {
+      name: "messages_mark_read",
+      group: "messages",
+      description: "Clear one Messages conversation's unread marker without opening it. Pass a thread id or contact name.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        required: ["thread"],
+        properties: {
+          thread: { type: "string", maxLength: 80 },
+        },
+      },
+    },
   ];
 
   const AGENT_BLOCKED_ROOM_TOOLS = new Set(["place_decor_item"]);
@@ -628,6 +675,13 @@
     bounty_board: "bounties_list",
     accept_bounty: "bounty_accept",
     take_bounty: "bounty_accept",
+    list_messages: "messages_list_threads",
+    message_threads: "messages_list_threads",
+    read_messages: "messages_read_thread",
+    read_message_thread: "messages_read_thread",
+    send_phone_message: "messages_send",
+    text_contact: "messages_send",
+    mark_messages_read: "messages_mark_read",
   });
 
   function canonicalToolName(name) {
@@ -822,6 +876,17 @@
         return host.bountiesList();
       case "bounty_accept":
         return host.bountyAccept({ bounty: textOf(args, "bounty", 90) });
+      case "messages_list_threads":
+        return host.messagesListThreads();
+      case "messages_read_thread":
+        return host.messagesReadThread({ thread: textOf(args, "thread", 80), limit: args.limit });
+      case "messages_send":
+        return host.messagesSend({
+          thread: textOf(args, "thread", 80),
+          text: args.text === undefined ? "" : String(args.text).slice(0, 2000),
+        });
+      case "messages_mark_read":
+        return host.messagesMarkRead({ thread: textOf(args, "thread", 80) });
       case "aemail_list_messages":
         return host.aemailListMessages({
           folder: textOf(args, "folder", 20) || "inbox",

@@ -44,6 +44,10 @@ test("permissions bound the tool loop per state", () => {
   assert.ok(lifecycle.canUseTool("AWAKE", "reddit_submit_post"));
   assert.ok(lifecycle.canUseTool("AWAKE", "bounties_list"));
   assert.ok(lifecycle.canUseTool("AWAKE", "bounty_accept"));
+  assert.ok(lifecycle.canUseTool("AWAKE", "messages_list_threads"));
+  assert.ok(lifecycle.canUseTool("AWAKE", "messages_read_thread"));
+  assert.ok(lifecycle.canUseTool("AWAKE", "messages_send"));
+  assert.ok(lifecycle.canUseTool("AWAKE", "messages_mark_read"));
   assert.ok(lifecycle.canUseTool("AWAKE", "list_code_files"));
   assert.ok(lifecycle.canUseTool("AWAKE", "read_code_file"));
   assert.ok(lifecycle.canUseTool("AWAKE", "write_code_file"));
@@ -77,6 +81,8 @@ test("permissions bound the tool loop per state", () => {
   assert.equal(lifecycle.canUseTool("ASLEEP", "reddit_chats"), false);
   assert.equal(lifecycle.canUseTool("ASLEEP", "bounties_list"), false);
   assert.equal(lifecycle.canUseTool("ASLEEP", "bounty_accept"), false);
+  assert.equal(lifecycle.canUseTool("ASLEEP", "messages_list_threads"), false);
+  assert.equal(lifecycle.canUseTool("ASLEEP", "messages_send"), false);
   assert.ok(lifecycle.canUseTool("ASLEEP", "list_calendar_events"));
   assert.equal(lifecycle.canUseTool("ASLEEP", "add_calendar_event"), false);
 

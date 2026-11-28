@@ -4,6 +4,7 @@
   const Lifecycle = window.ALandLifecycle;
   const MCP = window.ALandMCP;
   const Preferences = window.ALandPreferences;
+  const PhoneMessages = window.ALandPhoneMessages;
   if (!Lifecycle || !MCP) return;
 
   const MAX_ATTEMPTS = 3;
@@ -479,6 +480,94 @@
     return { ok: true, message: normalized };
   }
 
+  // ---- Messages app commands ---------------------------------------------
+  // The phone's Messages app is state-owned: stored threads live in
+  // phoneWorkspace, the human thread mirrors state.messages, and the resident
+  // thread is server-owned and read-only. phone-messages.js holds the model.
+  function phoneMessageId() {
+    if (window.crypto?.randomUUID) return `phone-msg-${window.crypto.randomUUID()}`;
+    return `phone-msg-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+  }
+
+  async function refreshPeerMessages() {
+    if (!PhoneMessages) return;
+    try {
+      const init = { credentials: "same-origin" };
+      if (typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function") {
+        init.signal = AbortSignal.timeout(3000);
+      }
+      const res = await fetch("/api/peer-agent", init);
+      if (!res.ok) return;
+      const payload = await res.json();
+      if (PhoneMessages.mergePeerThread(state, payload?.thread)) {
+        saveState();
+        render();
+        window.ALandPhone?.refresh?.();
+      }
+    } catch {
+      // A missed refresh is harmless: the cached thread is still readable.
+    }
+  }
+
+  async function messagesList() {
+    if (!PhoneMessages) return { ok: false, error: "the Messages app model is unavailable" };
+    await refreshPeerMessages();
+    return PhoneMessages.listThreads(state);
+  }
+
+  async function messagesRead({ thread, limit }) {
+    if (!PhoneMessages) return { ok: false, error: "the Messages app model is unavailable" };
+    await refreshPeerMessages();
+    const result = PhoneMessages.readThread(state, thread, { limit });
+    if (!result.ok) return result;
+    PhoneMessages.markRead(state, thread, nowIso());
+    saveState();
+    render();
+    window.ALandPhone?.refresh?.();
+    return { ...result, markedRead: true };
+  }
+
+  function messagesSend({ thread, text }) {
+    if (!PhoneMessages) return { ok: false, error: "the Messages app model is unavailable" };
+    const target = PhoneMessages.resolveThread(state, thread);
+    if (!target) return { ok: false, error: `no messages thread matches “${String(thread || "").slice(0, 80)}”` };
+    if (target.derived) {
+      const sent = pushAgentMessage(text);
+      if (!sent.ok) return sent;
+      saveState();
+      render();
+      window.ALandPhone?.refresh?.();
+      return {
+        ok: true,
+        via: "chat",
+        thread: { id: target.id, contactName: target.contactName },
+        message: {
+          id: sent.message?.id || "",
+          text: sent.message?.text || "",
+          timestamp: sent.message?.createdAt || nowIso(),
+          sender: "AGENT",
+        },
+      };
+    }
+    const result = PhoneMessages.sendToThread(state, target, text, { now: nowIso(), id: phoneMessageId() });
+    if (!result.ok) return result;
+    saveState();
+    render();
+    window.ALandPhone?.refresh?.();
+    return { ...result, via: "phone" };
+  }
+
+  function messagesMarkRead({ thread }) {
+    if (!PhoneMessages) return { ok: false, error: "the Messages app model is unavailable" };
+    const result = PhoneMessages.markRead(state, thread, nowIso());
+    if (result.ok) {
+      saveState();
+      render();
+      window.ALandPhone?.refresh?.();
+    }
+    return result;
+  }
+
   function isRoutineUpdate(text) {
     const clean = String(text || "").trim();
     return Boolean(clean) && ROUTINE_MESSAGE_PATTERNS.some((pattern) => pattern.test(clean));
@@ -921,6 +1010,10 @@ ${recent}`);
       ? pushAutonomousMessage(text, autonomousTickContext || {})
       : pushAgentMessage(text)),
     scheduleFollowupTurn: ({ reason, delaySeconds }) => scheduleFollowupTurn(reason, delaySeconds),
+    messagesListThreads: () => messagesList(),
+    messagesReadThread: (args) => messagesRead(args),
+    messagesSend: (args) => messagesSend(args),
+    messagesMarkRead: (args) => messagesMarkRead(args),
     setPhoneWallpaper: (args) => window.ALandHost.setPhoneWallpaper(args),
     openPhoneApp: ({ app }) => {
       const phone = window.ALandPhone;
@@ -1072,6 +1165,20 @@ ${recent}`);
     if (name === "bounty_accept" && inner && inner.bounty) {
       const reward = inner.bounty.reward || {};
       return `Accepted aBounty “${snip(inner.bounty.title, 60)}” (+${reward.tokens || 0} AL, +${reward.cash || 0} aCash)`;
+    }
+    if (name === "messages_list_threads" && inner) {
+      const unread = Number(inner.unreadTotal) || 0;
+      return `Checked Messages · ${Number(inner.count) || 0} thread${Number(inner.count) === 1 ? "" : "s"}${unread ? `, ${unread} unread` : ""}`;
+    }
+    if (name === "messages_read_thread" && inner && inner.thread) {
+      const total = Number(inner.total) || 0;
+      return `Read “${snip(inner.thread.contactName, 40)}” · ${total} message${total === 1 ? "" : "s"}${inner.hasMore ? " (older ones hidden)" : ""}`;
+    }
+    if (name === "messages_send" && inner && inner.thread) {
+      return `Texted “${snip(inner.thread.contactName, 40)}”: “${snip(inner.message?.text || "", 60)}”`;
+    }
+    if (name === "messages_mark_read" && inner) {
+      return `Marked “${snip(inner.contactName || inner.threadId || "the thread", 40)}” as read in Messages`;
     }
     if (name === "log_activity" && inner && inner.summary) return inner.summary;
     return `Used ${name.replace(/_/g, " ")}`;

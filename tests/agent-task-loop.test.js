@@ -6,6 +6,7 @@ const vm = require("node:vm");
 const Lifecycle = require("../lifecycle.js");
 const MCP = require("../mcp.js");
 const TextGuard = require("../text-guard.js");
+const PhoneMessages = require("../phone-messages.js");
 
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const jsonResponse = (payload) => ({ ok: true, status: 200, async json() { return payload; } });
@@ -29,7 +30,10 @@ async function runScenario(actions, options = {}) {
     }],
     memories: [], aLog: [],
     phoneWorkspace: {
-      notes: [], drafts: [], contacts: [], messagesThreads: [], calendarEvents: [],
+      notes: [], drafts: [], contacts: [],
+      messagesThreads: Array.isArray(options.messagesThreads) ? options.messagesThreads : [],
+      messagesReadAt: {},
+      calendarEvents: [],
       liveState: "", liveStateUpdatedAt: null, installedApps: ["akea"],
       akeaPurchases: [], akeaOwned: [], akeaPlacements: [],
       wallpaper: { kind: "preset", preset: "sand", at: null }, albumPhotos: [],
@@ -97,6 +101,7 @@ async function runScenario(actions, options = {}) {
     document: { addEventListener() {}, hidden: false },
     ALandLifecycle: Lifecycle,
     ALandMCP: MCP,
+    ALandPhoneMessages: PhoneMessages,
     ALandTextGuard: TextGuard,
     ALandTrace: { push: (entry) => traces.push(entry) },
     ALandBilling: {},
@@ -585,5 +590,43 @@ test("the agent can browse, read, and write coding workspace files", async () =>
   assert.equal(chatCalls, 2);
   const texts = state.messages.filter((message) => message.role === "agent").map((message) => message.text);
   assert.deepEqual(texts, ["Saved src/app.py in the coding workspace."]);
+});
+
+
+test("the agent can check its Messages app and text the human", async () => {
+  const { state, chatPrompts } = await runScenario(
+    [
+      { name: "messages_list_threads", args: {} },
+      { name: "messages_send", args: { thread: "My human", text: "I read my messages." } },
+    ],
+    { responses: [JSON.stringify({ reply: "Checked my messages and replied." })] },
+  );
+  assert.match(chatPrompts[1].user, /TOOL messages_list_threads SUCCEEDED/);
+  assert.match(chatPrompts[1].user, /TOOL messages_send SUCCEEDED/);
+  const texts = state.messages.filter((message) => message.role === "agent").map((message) => message.text);
+  assert.ok(texts.includes("I read my messages."), texts.join(" | "));
+  assert.ok(texts.includes("Checked my messages and replied."));
+});
+
+test("reading a thread marks it read and the resident thread refuses sends", async () => {
+  const peerThread = {
+    id: "peer-agent", contactId: "peer-agent", contactName: "Moss", contactRole: "NPC",
+    updatedAt: "2026-11-27T08:30:00.000Z",
+    messages: [{ id: "p1", sender: "CONTACT", text: "I read about tides.", timestamp: "2026-11-27T08:30:00.000Z" }],
+  };
+  const { state, chatPrompts } = await runScenario(
+    [
+      { name: "messages_read_thread", args: { thread: "My human", limit: 5 } },
+      { name: "messages_send", args: { thread: "Moss", text: "Hello" } },
+    ],
+    {
+      responses: [JSON.stringify({ reply: "Read my thread; the resident's is read-only." })],
+      messagesThreads: [peerThread],
+    },
+  );
+  assert.match(chatPrompts[1].user, /TOOL messages_read_thread SUCCEEDED/);
+  assert.match(chatPrompts[1].user, /TOOL messages_send FAILED/);
+  assert.ok(state.phoneWorkspace.messagesReadAt["user-thread"]);
+  assert.equal(state.phoneWorkspace.messagesThreads[0].messages.length, 1);
 });
 
