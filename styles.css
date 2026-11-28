@@ -610,9 +610,17 @@ button { -webkit-tap-highlight-color: transparent; }
 .phone-tone-x { background: linear-gradient(145deg, #fffefa, #e8e3db); color: #1f1d1c; }
 .phone-x-mark { font-family: var(--serif); font-size: 29px; font-weight: 600; letter-spacing: -2px; line-height: 1; }
 
-.phone-page-dots { display: flex; justify-content: center; gap: 5px; padding: 15px 0 2px; }
-.phone-page-dot { width: 5px; height: 5px; border-radius: 50%; background: #ffffff5c; transition: width .22s, background .22s; }
+/* ---- Home pager: swipeable pages with an iOS-style dot indicator ---- */
+.phone-home-pager { display: flex; flex: 1; min-height: 0; overflow-x: auto; overflow-y: hidden; overscroll-behavior-x: contain; scroll-snap-type: x mandatory; scrollbar-width: none; -webkit-overflow-scrolling: touch; }
+.phone-home-pager::-webkit-scrollbar { display: none; }
+.phone-home-page { display: flex; flex: 0 0 100%; width: 100%; min-width: 0; scroll-snap-align: center; scroll-snap-stop: always; }
+.phone-home-page > .phone-home-scroll { width: 100%; min-width: 0; }
+.phone-page-dots { display: flex; flex: 0 0 auto; align-items: center; justify-content: center; gap: 5px; padding: 9px 0 7px; }
+.phone-page-dot { width: 5px; height: 5px; border-radius: 50%; background: #ffffff5c; transition: width .26s cubic-bezier(.2, .9, .3, 1.2), background .26s ease, box-shadow .26s ease; }
 .phone-page-dot.is-active { width: 14px; border-radius: 3px; background: #fffdea; box-shadow: 0 1px 4px #4a3c3340; }
+@media (prefers-reduced-motion: reduce) {
+  .phone-page-dot { transition: none; }
+}
 .phone-dock-wrap { flex: 0 0 auto; padding: 6px 18px calc(14px + env(safe-area-inset-bottom)); }
 .phone-dock { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; padding: 10px 12px; border: 1px solid rgba(255, 255, 255, .35); border-radius: 28px; background: rgba(255, 255, 255, .19); box-shadow: inset 0 1px #ffffff6b, 0 14px 32px #493c342e; backdrop-filter: blur(20px) saturate(1.25); }
 .phone-dock-app { display: grid; width: 54px; height: 54px; place-items: center; justify-self: center; padding: 0; border: 0; background: transparent; cursor: pointer; transition: transform .18s; }
@@ -909,6 +917,7 @@ button { -webkit-tap-highlight-color: transparent; }
 .phone-os.is-open .phone-app:nth-child(7) { animation-delay: .21s; }
 .phone-os.is-open .phone-app:nth-child(8) { animation-delay: .245s; }
 .phone-os.is-open .phone-dock-wrap { animation: phone-rise-in .58s cubic-bezier(.16, 1, .3, 1) .16s both; }
+.phone-os.is-open .phone-page-dots { animation: phone-rise-in .5s cubic-bezier(.16, 1, .3, 1) .18s both; }
 @media (max-height: 700px) and (max-width: 699px) {
   .phone-os-top { padding: calc(9px + env(safe-area-inset-top)) 15px 5px; }
   .phone-home-scroll { padding: 5px 15px 3px; }
@@ -919,7 +928,7 @@ button { -webkit-tap-highlight-color: transparent; }
   .phone-app-icon.phone-app-hero-icon { width: 76px; height: 76px; border-radius: 22px; }
   .phone-app-icon.phone-app-hero-icon svg { width: 33px; height: 33px; }
   .phone-app-label { font-size: 9.5px; }
-  .phone-page-dots { padding-top: 10px; }
+  .phone-page-dots { padding: 6px 0 5px; }
   .phone-dock-wrap { padding-bottom: calc(10px + env(safe-area-inset-bottom)); }
   .phone-dock { padding: 8px 10px; }
   .phone-dock-app { width: 50px; height: 50px; }

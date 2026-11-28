@@ -131,6 +131,12 @@
 
   let phoneOpen = false;
   let phoneApp = null;
+  // Home screen paging: page 0 holds the widgets and app grid, page 1 is a
+  // deliberately blank screen to swipe to. The dots under the pager track it.
+  const HOME_PAGE_COUNT = 2;
+  let homePage = 0;
+  let homePagerFrame = 0;
+  let homePagerScrollHandler = null;
   let bootTimer = 0;
   let bootStepTimers = [];
   let pendingLaunchApp = null;
@@ -861,11 +867,75 @@
   function appGridMarkup() {
     return `<nav class="phone-app-grid" aria-label="My apps">
       ${gridEntriesMarkup()}
-    </nav>
-    <div class="phone-page-dots" aria-label="Home screen 1 of 2">
-      <span class="phone-page-dot is-active"></span>
-      <span class="phone-page-dot"></span>
+    </nav>`;
+  }
+
+  function pageDotsMarkup() {
+    const dots = Array.from({ length: HOME_PAGE_COUNT }, (_, index) =>
+      `<span class="phone-page-dot${index === 0 ? " is-active" : ""}" aria-hidden="true"></span>`).join("");
+    return `<div class="phone-page-dots" data-phone-page-dots aria-label="Home screen 1 of ${HOME_PAGE_COUNT}">${dots}</div>`;
+  }
+
+  function homePagerMarkup() {
+    return `<div class="phone-home-pager" data-phone-pager role="group" aria-label="Home screens">
+      <section class="phone-home-page" data-phone-page="0">
+        <div class="phone-home-scroll">
+          ${widgetRowMarkup()}
+          ${appGridMarkup()}
+        </div>
+      </section>
+      <section class="phone-home-page phone-home-page-blank" data-phone-page="1" aria-label="Empty home screen">
+        <div class="phone-home-scroll" aria-hidden="true"></div>
+      </section>
     </div>`;
+  }
+
+  function homePagerElement() {
+    return root.querySelector("[data-phone-pager]");
+  }
+
+  // Keep the dots in sync with whichever page the horizontal pager settled on.
+  function syncHomePageDots(index) {
+    const next = Math.max(0, Math.min(HOME_PAGE_COUNT - 1, index));
+    homePage = next;
+    root.querySelectorAll(".phone-page-dot").forEach((dot, position) => {
+      dot.classList.toggle("is-active", position === next);
+    });
+    const dots = root.querySelector("[data-phone-page-dots]");
+    if (dots) dots.setAttribute("aria-label", `Home screen ${next + 1} of ${HOME_PAGE_COUNT}`);
+  }
+
+  function bindHomePager() {
+    const pager = homePagerElement();
+    if (!pager) return;
+    if (homePagerScrollHandler) {
+      pager.removeEventListener?.("scroll", homePagerScrollHandler);
+      homePagerScrollHandler = null;
+    }
+    homePagerScrollHandler = () => {
+      if (homePagerFrame) return;
+      const schedule = typeof window.requestAnimationFrame === "function"
+        ? window.requestAnimationFrame.bind(window)
+        : (callback) => window.setTimeout(callback, 16);
+      homePagerFrame = schedule(() => {
+        homePagerFrame = 0;
+        const width = pager.clientWidth || 0;
+        if (!width) return;
+        syncHomePageDots(Math.round(pager.scrollLeft / width));
+      });
+    };
+    pager.addEventListener?.("scroll", homePagerScrollHandler, { passive: true });
+    // Each mount starts a fresh pager, so page 1 is always the opening screen.
+    syncHomePageDots(0);
+  }
+
+  // Re-align the snap position after a viewport resize without animating.
+  function alignHomePager() {
+    if (!phoneOpen || phoneApp) return;
+    const pager = homePagerElement();
+    if (!pager) return;
+    const width = pager.clientWidth || 0;
+    if (width) pager.scrollLeft = homePage * width;
   }
 
   function refreshHomeGrid() {
@@ -1049,10 +1119,8 @@
       <div class="phone-os-glow" aria-hidden="true"></div>
       ${headerMarkup()}
       <div class="phone-os-home">
-        <div class="phone-home-scroll">
-          ${widgetRowMarkup()}
-          ${appGridMarkup()}
-        </div>
+        ${homePagerMarkup()}
+        ${pageDotsMarkup()}
         ${dockMarkup()}
       </div>
       ${bootMarkup()}`;
@@ -3400,6 +3468,7 @@
 
   function mountHome() {
     root.innerHTML = `${homeMarkup()}<div class="phone-os-app" id="phone-app-shell" aria-hidden="true"></div>`;
+    bindHomePager();
     refresh();
     if (typeof refreshIcons === "function") refreshIcons();
   }
@@ -4135,6 +4204,29 @@
 
   window.addEventListener("aland:state-change", refresh);
   window.addEventListener("aland:heartbeat-reset", refresh);
+  window.addEventListener("resize", alignHomePager);
+
+  // Desktop/keyboard parity for the touch pager: arrows slide between pages.
+  document.addEventListener("keydown", (event) => {
+    if (!phoneOpen || phoneApp || appMenuState) return;
+    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+    const target = event.target;
+    const tag = target && target.tagName ? String(target.tagName).toLowerCase() : "";
+    if (tag === "input" || tag === "textarea" || target?.isContentEditable) return;
+    const pager = homePagerElement();
+    if (!pager) return;
+    const width = pager.clientWidth || 0;
+    if (!width) return;
+    const step = event.key === "ArrowRight" ? 1 : -1;
+    const next = Math.max(0, Math.min(HOME_PAGE_COUNT - 1, homePage + step));
+    if (next === homePage) return;
+    event.preventDefault();
+    if (typeof pager.scrollTo === "function") {
+      pager.scrollTo({ left: next * width, behavior: reduceMotion ? "auto" : "smooth" });
+    } else {
+      pager.scrollLeft = next * width;
+    }
+  });
 
   window.addEventListener("aland:chess-updated", (event) => {
     const detail = event?.detail || {};
