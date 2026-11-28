@@ -47,8 +47,40 @@
         <span class="app-loader-bubble app-loader-bubble-teal"></span>
         <span class="app-loader-bubble app-loader-bubble-rose"></span>
       </div>
-      <span class="app-loader-text">Priming the mortal engine</span>
+      <span class="app-loader-text" id="app-loader-text">Waking the house spirit</span>
     </div>
+    <script>
+      // The overlay lives in the markup so it paints instantly. Pick its line
+      // here — before that first paint — and never repeat the previous load.
+      (() => {
+        const lines = [
+          "Waking the house spirit",
+          "Bribing the pixels",
+          "Polishing the soul socket",
+          "Reticulating splines",
+          "Uncrumpling the timeline",
+          "Feeding the boiler",
+          "Counting the ghosts",
+          "Stretching the fourth wall",
+          "Warming the homunculus",
+          "Asking the house nicely",
+          "Dusting the universe",
+          "Tuning the afterlife"
+        ];
+        const node = document.getElementById("app-loader-text");
+        if (!node || !lines.length) return;
+        let index = Math.floor(Math.random() * lines.length);
+        try {
+          const stored = window.localStorage.getItem("aland.loader.line");
+          const last = stored === null ? NaN : Number(stored);
+          if (lines.length > 1 && Number.isInteger(last) && last === index) {
+            index = (index + 1 + Math.floor(Math.random() * (lines.length - 1))) % lines.length;
+          }
+          window.localStorage.setItem("aland.loader.line", String(index));
+        } catch { /* storage is optional */ }
+        node.textContent = lines[index];
+      })();
+    </script>
     <noscript><style>#app-loader { display: none; }</style></noscript>
     <div class="auth-gate" id="auth-gate" role="dialog" aria-modal="true" aria-labelledby="auth-title">
       <div class="auth-wall" aria-hidden="true">

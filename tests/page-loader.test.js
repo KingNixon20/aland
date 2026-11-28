@@ -90,6 +90,29 @@ function buildLoader({ readyState = "interactive" } = {}) {
   };
 }
 
+function pickLoaderLine({ random = () => 0.42, storage = new Map() } = {}) {
+  const html = fs.readFileSync(path.join(ROOT, "index.html"), "utf8");
+  const match = html.match(/<script>([\s\S]*?aland\.loader\.line[\s\S]*?)<\/script>/);
+  assert.ok(match, "index.html should pick the loader line inline, before first paint");
+  const node = { textContent: "" };
+  const context = {
+    console,
+    Math: { floor: Math.floor, random },
+    Number,
+    String,
+    document: { getElementById: (id) => (id === "app-loader-text" ? node : null) },
+    window: null,
+  };
+  context.window = context;
+  context.localStorage = {
+    getItem: (key) => (storage.has(key) ? storage.get(key) : null),
+    setItem: (key, value) => { storage.set(key, String(value)); },
+  };
+  vm.createContext(context);
+  vm.runInContext(match[1], context, { filename: "app-loader-line.js" });
+  return { text: node.textContent, script: match[1] };
+}
+
 test("index.html paints the loader before the app or the auth gate", () => {
   const html = fs.readFileSync(path.join(ROOT, "index.html"), "utf8");
   const loaderAt = html.indexOf('id="app-loader"');
@@ -99,7 +122,7 @@ test("index.html paints the loader before the app or the auth gate", () => {
   assert.match(html.slice(loaderAt, loaderAt + 220), /role="status"/);
   assert.match(html, /class="app-loader-bubbles"/);
   assert.equal((html.match(/class="app-loader-bubble /g) || []).length, 4);
-  assert.match(html, /<span class="app-loader-text">Priming the mortal engine<\/span>/);
+  assert.match(html, /<span class="app-loader-text" id="app-loader-text">[^<]+<\/span>/);
   assert.match(html, /<script src="loader\.js\?v=2" defer><\/script>/);
 });
 
@@ -110,7 +133,7 @@ test("the loader asset is served and precached", () => {
   assert.match(sw, /\n {2}"\/loader\.js",\n/);
 });
 
-test("the loader covers the screen with a plain Loading label", () => {
+test("the loader covers the screen with a witty label", () => {
   const { loader, overlay, body } = buildLoader();
   assert.equal(overlay.hidden, false);
   assert.equal(overlay.classList.contains("is-done"), false);
@@ -144,6 +167,23 @@ test("the loading screen is plain black with oversized drifting blur bubbles", (
   assert.match(driftB, /translate3d\(8vmax, 6vmax, 0\)/);
   assert.match(driftB, /translate3d\(-9vmax, -6vmax, 0\)/);
   assert.match(css, /\.app-loader-text \{[^}]*animation: app-loader-text-breathe 4\.5s/);
+});
+
+test("the loader shows a different witty line on every load", () => {
+  const storage = new Map();
+  const first = pickLoaderLine({ random: () => 0.42, storage });
+  const second = pickLoaderLine({ random: () => 0.42, storage });
+
+  assert.ok(first.text && second.text, "the picker should always write a line");
+  assert.notEqual(first.text, second.text, "a repeat of the previous load should be skipped");
+  assert.doesNotMatch(`${first.text} ${second.text}`, /Priming the mortal engine/);
+
+  const pool = [...first.script.matchAll(/"([^"]+)"/g)]
+    .map((match) => match[1])
+    .filter((line) => line !== "aland.loader.line" && line !== "app-loader-text");
+  assert.ok(new Set(pool).size >= 10, `expected a pool of witty lines, got ${new Set(pool).size}`);
+  assert.ok(pool.includes(first.text), `${first.text} should come from the pool`);
+  assert.ok(pool.includes(second.text), `${second.text} should come from the pool`);
 });
 
 test("the loader holds four seconds after load, then fades out", () => {
