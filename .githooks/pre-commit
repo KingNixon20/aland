@@ -1,0 +1,63 @@
+#!/bin/sh
+# Blocks local data files and credential-looking content from being committed.
+# Installed with: git config core.hooksPath .githooks
+set -eu
+
+files=$(git diff --cached --name-only --diff-filter=ACM)
+[ -n "$files" ] || exit 0
+
+blocked=""
+for path in $files; do
+  case "$path" in
+    data/*|*/data/*|secrets/*|*/secrets/*) add_blocked=1 ;;
+    .env|*/.env|.env.local|*/.env.local|.env.*.local|*/.env.*.local) add_blocked=1 ;;
+    *.db|*.sqlite|*.sqlite3|*.jsonl|*.log|*.pid) add_blocked=1 ;;
+    *.pem|*.key|*.secret|*.token|*credentials*.json) add_blocked=1 ;;
+    provider.json|*/provider.json|id_rsa*|id_ed25519*) add_blocked=1 ;;
+    *) add_blocked=0 ;;
+  esac
+  if [ "$add_blocked" -eq 1 ]; then
+    blocked="$blocked
+  $path"
+  fi
+done
+
+if [ -n "$blocked" ]; then
+  printf '%s\n' "Commit blocked: local data or secret files must not be committed:$blocked" >&2
+  exit 1
+fi
+
+scan=$(mktemp) || exit 1
+trap 'rm -f "$scan"' EXIT
+git diff --cached --no-ext-diff --unified=0 -- $files \
+  | grep '^+' | grep -v '^+++' > "$scan" || true
+
+patterns='AIza[0-9A-Za-z_-]{20,}'
+patterns="$patterns|sk-ant-[0-9A-Za-z_-]{20,}"
+patterns="$patterns|sk-proj-[0-9A-Za-z_-]{20,}"
+patterns="$patterns|sk-[0-9A-Za-z]{32,}"
+patterns="$patterns|gsk_[0-9A-Za-z]{20,}"
+patterns="$patterns|hf_[0-9A-Za-z]{20,}"
+patterns="$patterns|xai-[0-9A-Za-z]{20,}"
+patterns="$patterns|ghp_[0-9A-Za-z]{30,}"
+patterns="$patterns|github_pat_[0-9A-Za-z_]{30,}"
+patterns="$patterns|AKIA[0-9A-Z]{16}"
+patterns="$patterns|xox[baprs]-[0-9A-Za-z-]{10,}"
+patterns="$patterns|-----BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY-----"
+
+if grep -aEq "$patterns" "$scan"; then
+  printf '%s\n' "Commit blocked: staged changes contain something that looks like an API key." >&2
+  printf '%s\n' "Remove the credential (and rotate it if it was real) before committing." >&2
+  exit 1
+fi
+
+# Catch arbitrary provider keys stored in JSON/YAML-style assignments. Known
+# documentation placeholders are ignored so examples remain committable.
+generic=$(grep -aEoi '"(api_?key|apiKey|access_?token|secret|password)"[[:space:]]*:[[:space:]]*"[^"]{24,}"' "$scan" \
+  | grep -aEvi 'example|placeholder|your[ _-]?(api[ _-]?)?key|fake|dummy|redacted|changeme|<[^>]+>' \
+  || true)
+if [ -n "$generic" ]; then
+  printf '%s\n' "Commit blocked: staged changes contain an API key or secret assignment." >&2
+  printf '%s\n' "Remove the credential (and rotate it if it was real) before committing." >&2
+  exit 1
+fi
