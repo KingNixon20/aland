@@ -205,6 +205,31 @@ class AuthStoreTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             server.complete_onboarding(user["id"], {"agentName": ""})
 
+    def test_provider_keys_survive_switching_and_disconnect(self):
+        user = self._user()
+        gemini = server.resolve_provider_config({"provider": "gemini", "apiKey": "gem-key"})
+        server.write_user_provider_config(user["id"], gemini)
+        openrouter = server.resolve_provider_config(
+            {"provider": "openrouter", "apiKey": "or-key"},
+            server.read_user_provider_config(user["id"]),
+        )
+        server.write_user_provider_config(user["id"], openrouter)
+        saved = server.read_user_provider_config(user["id"])
+        self.assertEqual(saved["apiKey"], "or-key")
+        self.assertEqual(saved["apiKeys"]["gemini"], "gem-key")
+
+        server.clear_user_provider_config(user["id"])
+        disconnected = server.read_user_provider_config(user["id"])
+        self.assertFalse(server.account_snapshot(user["id"])["providerConfigured"])
+        self.assertNotIn("baseUrl", disconnected)
+        self.assertEqual(disconnected["apiKeys"]["gemini"], "gem-key")
+        self.assertEqual(disconnected["apiKeys"]["openrouter"], "or-key")
+
+        reconnected = server.resolve_provider_config({"provider": "gemini"}, disconnected)
+        server.write_user_provider_config(user["id"], reconnected)
+        self.assertEqual(server.read_user_provider_config(user["id"])["apiKey"], "gem-key")
+        self.assertTrue(server.account_snapshot(user["id"])["providerConfigured"])
+
     def test_delete_account_removes_rows_files_and_sessions(self):
         alice = self._user("alice", "alice@example.com")
         bob = self._user("bob", "bob@example.com")

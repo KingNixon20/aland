@@ -2096,12 +2096,21 @@ ${recent}`);
     return Boolean(providerInfo.configured && providerInfo.provider === id);
   }
 
+  // Custom endpoints are archived per base URL, so only treat the active custom
+  // endpoint as having a reusable key in the form.
+  function providerHasSavedKey(id) {
+    if (id === "custom") return providerIsSavedId("custom");
+    if (providerIsSavedId(id)) return true;
+    return Array.isArray(providerInfo.savedProviders) && providerInfo.savedProviders.includes(id);
+  }
+
   function keyPlaceholder(preset) {
-    const requiresKey = providerIsSavedId(preset.id)
+    const saved = providerHasSavedKey(preset.id);
+    const requiresKey = saved && providerIsSavedId(preset.id)
       ? providerInfo.requiresKey !== false
       : preset.requiresKey !== false;
     if (!requiresKey) return "Not needed for this provider";
-    if (providerIsSavedId(preset.id)) return "Saved on the server. Leave blank to keep it.";
+    if (saved) return "Saved on the server. Leave blank to keep it.";
     return preset.keyHint || "Paste your API key";
   }
 
@@ -2126,7 +2135,7 @@ ${recent}`);
     if (key) {
       // Never carry a key typed for one provider over to another provider.
       if (!providerIsSavedId(preset.id)) key.value = "";
-      key.required = preset.requiresKey !== false && !providerIsSavedId(preset.id)
+      key.required = preset.requiresKey !== false && !providerHasSavedKey(preset.id)
         && !(isCustom && keyless && keyless.value === "false");
       key.placeholder = keyPlaceholder(preset);
     }
@@ -2143,7 +2152,7 @@ ${recent}`);
     const options = catalog.map((preset) => `<option value="${escapeHTML(preset.id)}" ${preset.id === providerId ? "selected" : ""}>${escapeHTML(preset.label)}</option>`).join("");
     const protocols = PROVIDER_PROTOCOLS.map(([value, label]) => `<option value="${value}" ${value === protocol ? "selected" : ""}>${label}</option>`).join("");
     const savedKeyless = configured && providerInfo.requiresKey === false;
-    const keyRequired = current.requiresKey !== false && !providerIsSavedId(current.id);
+    const keyRequired = current.requiresKey !== false && !providerHasSavedKey(current.id);
     const content = `<form class="form-stack" id="provider-form">
       <label class="field-label">Provider<select class="field-select" name="provider" data-provider-id>${options}</select></label>
       <p class="sheet-subtitle" data-provider-note>${escapeHTML(current.note || "")}</p>
@@ -2166,7 +2175,7 @@ ${recent}`);
     if (event.target.matches("[data-provider-keyless]")) {
       const form = event.target.form;
       const key = form && form.querySelector("[data-provider-key]");
-      if (key) key.required = event.target.value !== "false" && !providerIsSavedId("custom");
+      if (key) key.required = event.target.value !== "false" && !providerHasSavedKey("custom");
     }
   });
 
