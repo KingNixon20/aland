@@ -566,7 +566,14 @@
       const res = await fetch("/api/peer-agent", init);
       if (!res.ok) return;
       const payload = await res.json();
-      if (PhoneMessages.mergePeerThread(state, payload?.thread)) {
+      const threads = Array.isArray(payload?.threads)
+        ? payload.threads
+        : (payload?.thread ? [payload.thread] : []);
+      let changed = false;
+      for (const thread of threads) {
+        if (PhoneMessages.mergePeerThread(state, thread)) changed = true;
+      }
+      if (changed) {
         saveState();
         render();
         window.ALandPhone?.refresh?.();

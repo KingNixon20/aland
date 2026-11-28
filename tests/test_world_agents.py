@@ -96,14 +96,17 @@ class WorldAgentsEndpointTests(unittest.TestCase):
         )
         self.assertEqual(companion["actions"][2]["icon"], "\U0001F319")
 
-        # No resident profile exists yet: blank identity, no invented birthday
-        # or actions, and a state label that says so.
+        # A fresh world starts with one unnamed autonomous resident. It has not
+        # chosen a name or spoken yet, so its identity and actions stay blank.
         peer = payload["agents"][1]
         self.assertEqual(peer["id"], "peer")
+        self.assertTrue(peer["isResident"])
+        self.assertEqual(peer["threadId"], "peer-agent")
         self.assertEqual(peer["name"], "")
-        self.assertEqual(peer["birthday"], "")
+        self.assertRegex(peer["birthday"], r"^\d{4}-\d{2}-\d{2}$")
         self.assertEqual(peer["actions"], [])
-        self.assertEqual(peer["stateLabel"], "Not yet woken")
+        self.assertIn(peer["state"], ("AWAKE", "STIRRING", "ASLEEP"))
+        self.assertEqual(peer["config"]["enabled"], True)
 
     def test_resident_profile_adds_birthday_actions_and_slow_state(self):
         profile = peer_agent.new_profile("2026-06-01T09:00:00.000Z")

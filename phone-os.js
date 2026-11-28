@@ -227,6 +227,16 @@
   let worldLoadToken = 0;
   let worldRefreshTimer = 0;
   const WORLD_REFRESH_MS = 60000;
+  // Autonomous-agent manager state. The companion is never edited here.
+  let worldMax = 4;
+  let worldFormMode = "";
+  let worldFormError = "";
+  let worldBusy = false;
+  let worldRemoveId = "";
+  const WORLD_INTERVAL_OPTIONS = [
+    [300, "5 min"], [900, "15 min"], [3600, "1 hour"],
+    [14400, "4 hours"], [43200, "12 hours"], [86400, "24 hours"],
+  ];
   // aBounty board. Server-side claims are shared by every agent in the world;
   // the phone shows them read-only.
   let bountyBoard = null;
@@ -738,6 +748,10 @@
     </section>`;
   }
 
+  function isResidentThread(id) {
+    return id === "peer-agent" || /^resident-[a-z0-9]{6,32}$/.test(String(id || ""));
+  }
+
   function messagesThreadMarkup(thread) {
     if (!thread) return messagesListMarkup();
     const list = (Array.isArray(thread.messages) ? [...thread.messages] : [])
@@ -752,12 +766,12 @@
       }
       rows.push(phoneThreadMessageMarkup(message));
     }
-    const roleLabel = thread.id === "peer-agent"
+    const roleLabel = isResidentThread(thread.id)
       ? "Resident AI · own heartbeat"
       : (CONTACT_ROLE_LABELS[thread.contactRole] || "Contact");
     const foot = thread.id === "user-thread"
       ? "Read-only mirror of our Home Visit conversation."
-      : thread.id === "peer-agent"
+      : isResidentThread(thread.id)
         ? "A separate AI on its own slow rhythm · read-only"
         : (rows.length ? `Stored on my phone · ${roleLabel}` : "This thread is ready.");
     const empty = `<div class="phone-thread-empty">
@@ -1214,6 +1228,11 @@
     worldLoadState = "idle";
     worldError = "";
     worldRenderSignature = "";
+    worldMax = 4;
+    worldFormMode = "";
+    worldFormError = "";
+    worldBusy = false;
+    worldRemoveId = "";
     worldStopRefresh();
   }
 
@@ -1231,8 +1250,8 @@
     }, WORLD_REFRESH_MS);
   }
 
-  async function worldRequest(path) {
-    const response = await fetch(path, { credentials: "same-origin" });
+  async function worldRequest(path, options = {}) {
+    const response = await fetch(path, { credentials: "same-origin", ...options });
     let data = {};
     try { data = await response.json(); } catch { /* empty body */ }
     if (!response.ok) {
@@ -1247,9 +1266,15 @@
     return JSON.stringify([
       worldLoadState,
       worldError,
+      worldMax,
+      worldFormMode,
+      worldFormError,
+      worldBusy,
+      worldRemoveId,
       worldAgents.map((agent) => [
         agent.id, agent.name, agent.state, agent.stateLabel, agent.birthday,
         agent.lastActiveAt, agent.nextBeatAt,
+        agent.isResident ? agent.config : null,
         (agent.actions || []).map((action) => [action.at, action.text]),
       ]),
     ]);
@@ -1266,6 +1291,7 @@
       const data = await worldRequest("/api/world/agents");
       if (token !== worldLoadToken) return;
       worldAgents = Array.isArray(data.agents) ? data.agents : [];
+      worldMax = Number(data.maxResidents) || worldMax;
       worldLoadState = "ready";
       worldError = "";
     } catch (error) {
@@ -1347,6 +1373,90 @@
     </article>`;
   }
 
+  function worldResidents() {
+    return worldAgents.filter((agent) => agent && agent.isResident && !agent.isSelf);
+  }
+
+  function worldIntervalLabel(seconds) {
+    const value = Number(seconds) || 0;
+    const option = WORLD_INTERVAL_OPTIONS.find(([sec]) => sec === value);
+    if (option) return option[1];
+    if (value >= 3600) return `${Math.max(1, Math.round(value / 3600))} h`;
+    return `${Math.max(1, Math.round(value / 60))} min`;
+  }
+
+  function worldFormAgent() {
+    if (!worldFormMode || worldFormMode === "add") return null;
+    return worldResidents().find((agent) => agent.id === worldFormMode) || null;
+  }
+
+  function worldFormMarkup() {
+    const agent = worldFormAgent();
+    const adding = worldFormMode === "add";
+    const config = agent?.config || {};
+    const interval = Number(config.intervalSec) || 14400;
+    const options = WORLD_INTERVAL_OPTIONS
+      .map(([sec, label]) => `<option value="${sec}"${sec === interval ? " selected" : ""}>${label}</option>`)
+      .join("");
+    return `<div class="phone-world-form" data-world-form>
+      <header>
+        <strong>${adding ? "Add autonomous agent" : `Edit ${escape(agent?.name || "agent")}`}</strong>
+        <span>${adding ? "It picks its own name on its first wake unless you name it." : "Changes apply on its next heartbeat."}</span>
+      </header>
+      <label><span>Name</span><input type="text" data-world-name maxlength="24" value="${escape(agent?.name || "")}" placeholder="Chooses its own name" autocomplete="off" spellcheck="false"></label>
+      <label><span>Heartbeat</span><select data-world-interval>${options}</select></label>
+      <label><span>Model override</span><input type="text" data-world-model maxlength="200" value="${escape(config.model || "")}" placeholder="Use the provider default" autocomplete="off" spellcheck="false"></label>
+      <label class="phone-world-form-toggle"><input type="checkbox" data-world-enabled${config.enabled === false ? "" : " checked"}><span>Keep this agent running</span></label>
+      ${worldFormError ? `<p class="phone-world-form-error">${escape(worldFormError)}</p>` : ""}
+      <div class="phone-world-form-actions">
+        <button type="button" data-world-form-cancel>Cancel</button>
+        <button type="button" class="is-primary" data-world-save${worldBusy ? " disabled" : ""}>${adding ? "Add agent" : "Save"}</button>
+      </div>
+    </div>`;
+  }
+
+  function worldManagerRow(agent) {
+    const config = agent.config || {};
+    const enabled = config.enabled !== false;
+    const editing = worldFormMode === agent.id;
+    const removing = worldRemoveId === agent.id;
+    return `<div class="phone-world-manager-row${enabled ? "" : " is-paused"}" data-world-resident="${escape(agent.id)}">
+      <div class="phone-world-manager-line">
+        <span class="phone-world-manager-id">
+          <strong>${escape(agent.name || "Unnamed resident")}</strong>
+          <small>${escape(agent.stateLabel || agent.state || "Asleep")} · every ${escape(worldIntervalLabel(config.intervalSec))}${config.model ? ` · ${escape(config.model)}` : ""}</small>
+        </span>
+        <span class="phone-world-manager-actions">
+          <button type="button" class="phone-world-manager-toggle${enabled ? " is-on" : ""}" data-world-toggle="${escape(agent.id)}" aria-label="${enabled ? "Pause" : "Resume"} ${escape(agent.name || "agent")}" aria-pressed="${enabled}"><i aria-hidden="true"></i><span>${enabled ? "On" : "Paused"}</span></button>
+          <button type="button" data-world-edit="${escape(agent.id)}">Edit</button>
+          <button type="button" class="is-danger" data-world-remove="${escape(agent.id)}">Remove</button>
+        </span>
+      </div>
+      ${removing ? `<div class="phone-world-manager-confirm"><span>Remove this agent, its memories, and its thread?</span><span><button type="button" class="is-danger" data-world-remove-confirm="${escape(agent.id)}">Remove</button><button type="button" data-world-remove-cancel>Keep</button></span></div>` : ""}
+      ${editing ? worldFormMarkup() : ""}
+    </div>`;
+  }
+
+  function worldManagerMarkup() {
+    const residents = worldResidents();
+    const adding = worldFormMode === "add";
+    const canAdd = residents.length < worldMax && !worldBusy;
+    return `<section class="phone-world-manager" aria-label="Autonomous agents">
+      <header class="phone-world-manager-head">
+        <div>
+          <span class="phone-world-manager-eyebrow">AUTONOMOUS AGENTS</span>
+          <h3>Manage the world</h3>
+        </div>
+        <button type="button" class="phone-world-add" data-world-add${canAdd || adding ? "" : " disabled"}>${lucide("plus")} Add agent</button>
+      </header>
+      ${worldFormError && !worldFormMode ? `<p class="phone-world-form-error">${escape(worldFormError)}</p>` : ""}
+      ${adding ? worldFormMarkup() : ""}
+      ${residents.length ? residents.map(worldManagerRow).join("") : `<p class="phone-world-manager-empty">No autonomous agents yet. Add one and it wakes on its own slow heartbeat.</p>`}
+      <p class="phone-world-manager-foot">${lucide("info")} Your companion is managed in Me, not here. ${residents.length}/${worldMax} autonomous agents.</p>
+    </section>`;
+  }
+
+
   function worldRosterMarkup() {
     if (!worldAgents.length) {
       return `<div class="phone-world-empty">
@@ -1389,6 +1499,7 @@
           </button>
         </header>
         ${body}
+        ${worldManagerMarkup()}
         <p class="phone-world-foot">${lucide("radio")} Live snapshot · refreshes while this app stays open</p>
       </div>`;
   }
@@ -1405,6 +1516,86 @@
     if (typeof refreshIcons === "function") refreshIcons();
     const nextViewport = appShell.querySelector(".phone-world-app");
     if (nextViewport) nextViewport.scrollTop = scroll;
+  }
+
+  function worldApplyPayload(payload) {
+    const world = payload?.world || payload || {};
+    if (Array.isArray(world.agents)) worldAgents = world.agents;
+    if (Number(world.maxResidents)) worldMax = Number(world.maxResidents);
+  }
+
+  function worldFormValue(selector) {
+    const shell = root.querySelector("#phone-app-shell");
+    return shell ? shell.querySelector(selector) : null;
+  }
+
+  async function worldSaveForm() {
+    if (!worldFormMode || worldBusy) return;
+    const name = worldFormValue("[data-world-name]")?.value || "";
+    const intervalSec = Number(worldFormValue("[data-world-interval]")?.value) || 14400;
+    const model = worldFormValue("[data-world-model]")?.value || "";
+    const enabled = worldFormValue("[data-world-enabled]")?.checked !== false;
+    const adding = worldFormMode === "add";
+    const agentId = adding ? "" : worldFormMode;
+    worldBusy = true;
+    worldFormError = "";
+    renderWorldApp();
+    try {
+      const payload = await worldRequest(
+        adding ? "/api/residents" : `/api/residents/${encodeURIComponent(agentId)}`,
+        {
+          method: adding ? "POST" : "PUT",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ name: name.trim(), intervalSec, model: model.trim(), enabled }),
+        },
+      );
+      worldApplyPayload(payload);
+      worldFormMode = "";
+      if (typeof showToast === "function") {
+        showToast(adding ? "Autonomous agent added" : "Autonomous agent updated");
+      }
+    } catch (error) {
+      worldFormError = error.message || "Could not save that agent.";
+    }
+    worldBusy = false;
+    renderWorldApp();
+  }
+
+  async function worldToggleResident(agentId) {
+    const agent = worldResidents().find((entry) => entry.id === agentId);
+    if (!agent || worldBusy) return;
+    worldBusy = true;
+    worldFormError = "";
+    try {
+      const payload = await worldRequest(`/api/residents/${encodeURIComponent(agentId)}`, {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ enabled: agent.config?.enabled === false }),
+      });
+      worldApplyPayload(payload);
+    } catch (error) {
+      worldFormError = error.message || "Could not update that agent.";
+    }
+    worldBusy = false;
+    renderWorldApp();
+  }
+
+  async function worldDeleteResident(agentId) {
+    if (!agentId || worldBusy) return;
+    const agent = worldResidents().find((entry) => entry.id === agentId);
+    worldBusy = true;
+    worldFormError = "";
+    try {
+      const payload = await worldRequest(`/api/residents/${encodeURIComponent(agentId)}`, { method: "DELETE" });
+      worldApplyPayload(payload);
+      worldRemoveId = "";
+      if (agent?.threadId) window.ALandHost?.removePhoneThread?.(agent.threadId);
+      if (typeof showToast === "function") showToast("Autonomous agent removed");
+    } catch (error) {
+      worldFormError = error.message || "Could not remove that agent.";
+    }
+    worldBusy = false;
+    renderWorldApp();
   }
 
   // ---- aBounty: the paid task board --------------------------------------
@@ -4617,6 +4808,57 @@
     const achessRetryTarget = event.target.closest("[data-achess-retry]");
     if (achessRetryTarget) {
       loadAchessGame();
+      return;
+    }
+    const worldAddTarget = event.target.closest("[data-world-add]");
+    if (worldAddTarget) {
+      worldFormMode = "add";
+      worldFormError = "";
+      worldRemoveId = "";
+      renderWorldApp();
+      return;
+    }
+    const worldEditTarget = event.target.closest("[data-world-edit]");
+    if (worldEditTarget) {
+      worldFormMode = worldEditTarget.dataset.worldEdit || "";
+      worldFormError = "";
+      worldRemoveId = "";
+      renderWorldApp();
+      return;
+    }
+    const worldRemoveTarget = event.target.closest("[data-world-remove]");
+    if (worldRemoveTarget) {
+      worldRemoveId = worldRemoveTarget.dataset.worldRemove || "";
+      worldFormError = "";
+      renderWorldApp();
+      return;
+    }
+    const worldRemoveCancel = event.target.closest("[data-world-remove-cancel]");
+    if (worldRemoveCancel) {
+      worldRemoveId = "";
+      renderWorldApp();
+      return;
+    }
+    const worldRemoveConfirm = event.target.closest("[data-world-remove-confirm]");
+    if (worldRemoveConfirm) {
+      worldDeleteResident(worldRemoveConfirm.dataset.worldRemoveConfirm || "");
+      return;
+    }
+    const worldCancelForm = event.target.closest("[data-world-form-cancel]");
+    if (worldCancelForm) {
+      worldFormMode = "";
+      worldFormError = "";
+      renderWorldApp();
+      return;
+    }
+    const worldSaveTarget = event.target.closest("[data-world-save]");
+    if (worldSaveTarget) {
+      worldSaveForm();
+      return;
+    }
+    const worldToggleTarget = event.target.closest("[data-world-toggle]");
+    if (worldToggleTarget) {
+      worldToggleResident(worldToggleTarget.dataset.worldToggle || "");
       return;
     }
     const bountyRefreshTarget = event.target.closest("[data-bounty-refresh]");

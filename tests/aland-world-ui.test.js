@@ -260,3 +260,186 @@ test("an unborn resident shows no invented birthday or actions", async () => {
   assert.match(markup, /No actions recorded yet/);
   assert.doesNotMatch(markup, /Birthday<\/dt><dd>[A-Z][a-z]{2} \d/);
 });
+
+function jsonResponse(payload) {
+  return { ok: true, status: 200, async json() { return payload; } };
+}
+
+function resident(id, overrides = {}) {
+  return {
+    id,
+    name: "",
+    roleLabel: "Autonomous resident AI",
+    isResident: true,
+    isSelf: false,
+    threadId: id === "peer" ? "peer-agent" : id,
+    state: "ASLEEP",
+    stateLabel: "Asleep",
+    birthday: "2026-11-28",
+    lastActiveAt: null,
+    nextBeatAt: "2026-12-01T00:00:00.000Z",
+    actions: [],
+    config: { enabled: true, intervalSec: 14400, maxTokens: 700, model: "" },
+    ...overrides,
+  };
+}
+
+function managerServer() {
+  const agents = [
+    {
+      id: "companion", name: "Theo", roleLabel: "This phone's ALander", isSelf: true,
+      state: "AWAKE", stateLabel: "Awake", birthday: "2026-11-27",
+      lastActiveAt: null, nextBeatAt: null, actions: [],
+    },
+    resident("peer", { name: "Moss" }),
+    resident("resident-abcd1234", { state: "AWAKE", stateLabel: "Waking", config: { enabled: true, intervalSec: 3600, maxTokens: 700, model: "small-model" } }),
+  ];
+  const calls = [];
+
+  async function fetchImpl(url, init = {}) {
+    const method = String(init.method || "GET").toUpperCase();
+    const body = init.body ? JSON.parse(init.body) : null;
+    calls.push({ url, method, body });
+    if (url === "/api/world/agents") {
+      return jsonResponse({ ok: true, maxResidents: 4, agents });
+    }
+    if (url === "/api/residents" && method === "POST") {
+      const id = "resident-new1234";
+      agents.push(resident(id, {
+        name: String(body?.name || ""),
+        state: "AWAKE",
+        stateLabel: "Waking",
+        config: {
+          enabled: body?.enabled !== false,
+          intervalSec: Number(body?.intervalSec) || 14400,
+          maxTokens: 700,
+          model: String(body?.model || ""),
+        },
+      }));
+      return jsonResponse({ ok: true, resident: agents.at(-1), world: { ok: true, maxResidents: 4, agents } });
+    }
+    if (url.startsWith("/api/residents/") && method === "PUT") {
+      const id = decodeURIComponent(url.split("/").pop());
+      const agent = agents.find((entry) => entry.id === id);
+      if (agent) {
+        if (body?.name !== undefined) agent.name = body.name;
+        if (body?.enabled !== undefined) agent.config.enabled = body.enabled;
+        if (body?.intervalSec !== undefined) agent.config.intervalSec = body.intervalSec;
+        if (body?.model !== undefined) agent.config.model = body.model;
+      }
+      return jsonResponse({ ok: true, resident: agent || null, world: { ok: true, maxResidents: 4, agents } });
+    }
+    if (url.startsWith("/api/residents/") && method === "DELETE") {
+      const id = decodeURIComponent(url.split("/").pop());
+      const index = agents.findIndex((entry) => entry.id === id);
+      if (index >= 0) agents.splice(index, 1);
+      return jsonResponse({ ok: true, resident: null, world: { ok: true, maxResidents: 4, agents } });
+    }
+    return jsonResponse({ ok: true, agents });
+  }
+
+  return { fetch: fetchImpl, calls, agents };
+}
+
+const flush = () => new Promise((resolve) => setImmediate(resolve));
+
+
+test("ALand manages autonomous agents and leaves the companion out", async () => {
+  const server = managerServer();
+  const { root } = await openWorld({ fetch: server.fetch });
+  const markup = root.querySelector("#phone-app-shell").innerHTML;
+  const manager = markup.split('<section class="phone-world-manager"')[1] || "";
+  assert.match(manager, /Manage the world/);
+  assert.match(manager, /AUTONOMOUS AGENTS/);
+  assert.match(manager, /data-world-resident="peer"/);
+  assert.match(manager, /data-world-resident="resident-abcd1234"/);
+  assert.doesNotMatch(manager, /data-world-resident="companion"/);
+  assert.match(manager, /every 4 hours/);
+  assert.match(manager, /every 1 hour/);
+  assert.match(manager, /Unnamed resident/);
+  assert.match(manager, /2\/4 autonomous agents/);
+  assert.match(manager, /data-world-add/);
+  assert.match(manager, /data-world-edit="resident-abcd1234"/);
+  assert.match(manager, /data-world-remove="resident-abcd1234"/);
+});
+
+test("adding an agent posts the form and renders the new resident", async () => {
+  const server = managerServer();
+  const { root, listeners } = await openWorld({ fetch: server.fetch });
+  listeners.root.click(click(targetFor("[data-world-add]", {})));
+  let markup = root.querySelector("#phone-app-shell").innerHTML;
+  assert.match(markup, /Add autonomous agent/);
+  assert.match(markup, /data-world-form/);
+  assert.match(markup, /data-world-name/);
+  assert.match(markup, /data-world-interval/);
+
+  const shell = root.querySelector("#phone-app-shell");
+  shell.querySelector("[data-world-name]").value = "Sage";
+  shell.querySelector("[data-world-interval]").value = "3600";
+  shell.querySelector("[data-world-model]").value = "";
+  shell.querySelector("[data-world-enabled]").checked = true;
+  listeners.root.click(click(targetFor("[data-world-save]", {})));
+  await flush();
+  await flush();
+
+  const posted = server.calls.find((call) => call.method === "POST");
+  assert.equal(posted.url, "/api/residents");
+  assert.deepEqual(posted.body, { name: "Sage", intervalSec: 3600, model: "", enabled: true });
+  markup = root.querySelector("#phone-app-shell").innerHTML;
+  assert.match(markup, /data-world-resident="resident-new1234"/);
+  assert.match(markup, /Sage/);
+  assert.doesNotMatch(markup, /data-world-form/);
+});
+
+test("editing an agent sends its new settings", async () => {
+  const server = managerServer();
+  const { root, listeners } = await openWorld({ fetch: server.fetch });
+  listeners.root.click(click(targetFor("[data-world-edit]", { worldEdit: "resident-abcd1234" })));
+  let markup = root.querySelector("#phone-app-shell").innerHTML;
+  assert.match(markup, /Edit agent/);
+
+  const shell = root.querySelector("#phone-app-shell");
+  shell.querySelector("[data-world-name]").value = "Juniper";
+  shell.querySelector("[data-world-interval]").value = "900";
+  shell.querySelector("[data-world-model]").value = "small-model";
+  shell.querySelector("[data-world-enabled]").checked = false;
+  listeners.root.click(click(targetFor("[data-world-save]", {})));
+  await flush();
+  await flush();
+
+  const put = server.calls.find((call) => call.method === "PUT");
+  assert.equal(put.url, "/api/residents/resident-abcd1234");
+  assert.deepEqual(put.body, { name: "Juniper", intervalSec: 900, model: "small-model", enabled: false });
+  markup = root.querySelector("#phone-app-shell").innerHTML;
+  assert.match(markup, /Juniper/);
+  assert.doesNotMatch(markup, /data-world-form/);
+});
+
+test("pausing an agent updates it and shows the paused state", async () => {
+  const server = managerServer();
+  const { root, listeners } = await openWorld({ fetch: server.fetch });
+  listeners.root.click(click(targetFor("[data-world-toggle]", { worldToggle: "peer" })));
+  await flush();
+  await flush();
+  const put = server.calls.find((call) => call.method === "PUT" && call.url.endsWith("/peer"));
+  assert.deepEqual(put.body, { enabled: false });
+  assert.match(root.querySelector("#phone-app-shell").innerHTML, /Paused/);
+});
+
+test("removing an agent asks for confirmation then deletes it", async () => {
+  const server = managerServer();
+  const { root, listeners } = await openWorld({ fetch: server.fetch });
+  listeners.root.click(click(targetFor("[data-world-remove]", { worldRemove: "resident-abcd1234" })));
+  let markup = root.querySelector("#phone-app-shell").innerHTML;
+  assert.match(markup, /Remove this agent, its memories, and its thread\?/);
+
+  listeners.root.click(click(targetFor("[data-world-remove-confirm]", { worldRemoveConfirm: "resident-abcd1234" })));
+  await flush();
+  await flush();
+  const deleted = server.calls.find((call) => call.method === "DELETE");
+  assert.equal(deleted.url, "/api/residents/resident-abcd1234");
+  markup = root.querySelector("#phone-app-shell").innerHTML;
+  assert.doesNotMatch(markup, /data-world-resident="resident-abcd1234"/);
+  assert.match(markup, /1\/4 autonomous agents/);
+});
+
