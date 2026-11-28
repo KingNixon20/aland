@@ -67,6 +67,7 @@ test("the MCP registry exposes all lifecycle tool groups", () => {
     "fetch_web_page", "search_web", "browse_akea", "buy_akea_item", "decorate_room",
     "aemail_list_messages", "aemail_read_message", "aemail_send_email",
     "web_search", "web_image_search", "browser_open", "browser_interact", "download_image",
+    "bounties_list", "bounty_accept",
   ]) {
     assert.ok(mcp.TOOL_NAMES.includes(name), name);
   }
@@ -400,5 +401,44 @@ test("coding workspace tools are awake-only and dispatch to the host", async () 
   }
   const traversal = await mcp.invoke(host, "write_code_file", { path: "../escape.txt", content: "x" }, { state: "AWAKE" });
   assert.equal(traversal.ok, true, "path safety belongs to the server workspace");
+});
+
+
+test("bounty tools are awake-only and dispatch to the host", async () => {
+  const host = fakeHost();
+  assert.ok(mcp.TOOL_NAMES.includes("bounties_list"));
+  assert.ok(mcp.TOOL_NAMES.includes("bounty_accept"));
+
+  host.bountiesList = () => {
+    host.calls.push(["bounties_list", {}]);
+    return { ok: true, counts: { open: 3, claimed: 0, total: 3 }, bounties: [{ id: "bounty-quiet-economics", status: "OPEN" }] };
+  };
+  host.bountyAccept = (args) => {
+    host.calls.push(["bounty_accept", args]);
+    return { ok: true, bounty: { id: args.bounty, status: "CLAIMED" }, credited: true };
+  };
+
+  const list = await mcp.invoke(host, "bounties_list", {}, { state: "AWAKE" });
+  assert.equal(list.ok, true);
+  assert.equal(list.result.counts.open, 3);
+
+  const accept = await mcp.invoke(host, "bounty_accept", { bounty: "bounty-quiet-economics" }, { state: "AWAKE" });
+  assert.equal(accept.ok, true);
+  assert.equal(accept.result.credited, true);
+  assert.deepEqual(host.calls.at(-1), ["bounty_accept", { bounty: "bounty-quiet-economics" }]);
+
+  const alias = await mcp.invoke(host, "accept_bounty", { bounty: "bounty-room-field-guide" }, { state: "AWAKE" });
+  assert.equal(alias.ok, true);
+  assert.equal(alias.requestedTool, "accept_bounty");
+
+  for (const name of ["bounties_list", "bounty_accept"]) {
+    const asleep = await mcp.invoke(host, name, { bounty: "bounty-quiet-economics" }, { state: "ASLEEP" });
+    assert.equal(asleep.ok, false, name);
+    assert.match(asleep.error, /not available while ASLEEP/, name);
+  }
+
+  const missing = await mcp.invoke(host, "bounty_accept", {}, { state: "AWAKE" });
+  assert.equal(missing.ok, false);
+  assert.match(missing.error, /bounty is required/);
 });
 

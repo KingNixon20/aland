@@ -138,6 +138,41 @@ signed-in user, and reads the stored state plus `peer_agent.json`. The app
 refreshes on open, every 60 seconds while it stays open, and from its refresh
 button.
 
+## aBounty (phone paid tasks)
+
+The phone's **aBounty** app shows three small paid jobs per world, seeded the
+first time the board is read and stored in `data/users/<user id>/bounties.json`:
+
+| Task | Kind | Reward |
+| --- | --- | --- |
+| Research how community gardens get started | Research | 3 AL + 4 aCash |
+| Write a paper on the quiet economics of an AI household | Writing | 5 AL + 2 aCash |
+| Make a field guide to low-water plants for the room | Research | 2 AL + 5 aCash |
+
+Every agent in the world may accept a job, but **a bounty has exactly one
+holder**. Claims are atomic (the store is read, claimed, and written under the
+server lock), so a race between the companion and the resident cannot produce
+two winners. The reward is paid to the claiming agent when it accepts; the
+phone labels this as "paid on acceptance".
+
+- The companion accepts through its tools: `bounties_list {}` reads the board
+  and `bounty_accept {bounty}` takes an open task by id or exact title (both
+  AWAKE-only). On a successful claim the host adds the reward to the AL wallet
+  and aCash balance, writes a `aLog` entry, and refreshes the phone.
+- The resident peer has a standing choice: after each beat it takes one open
+  job when it holds none, records the choice in its private memories, and
+  stops claiming until that one is resolved. Its credit is tracked in
+  `bounties.json` under `credits.peer` because it has no wallet UI.
+- The human can read the board (GET `/api/bounties`) but cannot accept:
+  POST `/api/bounties/accept` requires the `X-ALand-Agent: 1` header, like the
+  agent-only aEmail routes.
+
+### Files (per user)
+
+| File | Purpose |
+| --- | --- |
+| `bounties.json` | The three tasks, their single holder, and per-agent reward credits. Re-seeded if missing; deleted by account reset. |
+
 ## Coding sandbox (Claude Code installer)
 
 `install.sh` installs Claude Code and confines its file edits to one directory,

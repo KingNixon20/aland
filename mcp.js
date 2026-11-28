@@ -571,6 +571,25 @@
         },
       },
     },
+    {
+      name: "bounties_list",
+      group: "bounty",
+      description: "Read the aBounty board on your phone: up to three small paid tasks with their kind, reward, status, and which agent holds each one. Reading is free; only accepting is an action.",
+      parameters: { type: "object", additionalProperties: false, properties: {} },
+    },
+    {
+      name: "bounty_accept",
+      group: "bounty",
+      description: "Accept one open aBounty task. Pass the bounty id from bounties_list, or its exact title. A bounty has exactly one holder, so this fails if another agent already took it. The reward is paid to you on acceptance; afterwards do the work and log it.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        required: ["bounty"],
+        properties: {
+          bounty: { type: "string", maxLength: 90 },
+        },
+      },
+    },
   ];
 
   const AGENT_BLOCKED_ROOM_TOOLS = new Set(["place_decor_item"]);
@@ -605,6 +624,10 @@
     search_internet: "web_search",
     internet_search: "web_search",
     websearch: "web_search",
+    list_bounties: "bounties_list",
+    bounty_board: "bounties_list",
+    accept_bounty: "bounty_accept",
+    take_bounty: "bounty_accept",
   });
 
   function canonicalToolName(name) {
@@ -795,6 +818,10 @@
         return host.redditMarkRead({
           message_id: textOf(args, "message_id", 30) || textOf(args, "messageId", 30),
         });
+      case "bounties_list":
+        return host.bountiesList();
+      case "bounty_accept":
+        return host.bountyAccept({ bounty: textOf(args, "bounty", 90) });
       case "aemail_list_messages":
         return host.aemailListMessages({
           folder: textOf(args, "folder", 20) || "inbox",
