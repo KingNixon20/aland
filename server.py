@@ -48,6 +48,7 @@ import bounty_service
 import chess_service
 import peer_agent
 import reddit_service
+import resident_service
 import web_tools_service
 
 ROOT = Path(__file__).resolve().parent
@@ -847,6 +848,7 @@ def create_user(username, display_name, email, password):
     seed_user_preferences(user_id, now=now)
     write_user_heartbeat_state(user_id, {})
     seed_user_code_workspace(user_id)
+    resident_service.ensure_legacy(user_dir(user_id))
     return get_user_by_id(user_id)
 
 
@@ -2828,6 +2830,8 @@ def reset_user_account(user_id):
     user_heartbeat_state_file(user_id).unlink(missing_ok=True)
     write_user_heartbeat_state(user_id, {})
     (user_dir(user_id) / peer_agent.PEER_FILE).unlink(missing_ok=True)
+    shutil.rmtree(user_dir(user_id) / resident_service.RESIDENTS_DIR, ignore_errors=True)
+    resident_service.ensure_legacy(user_dir(user_id))
     (user_dir(user_id) / bounty_service.BOUNTY_FILE).unlink(missing_ok=True)
     reset_user_code_workspace(user_id)
     return {"ok": True, "userId": user_id, "room": _load_starter_room()}
@@ -3833,6 +3837,7 @@ def resolve_provider_config(body, existing=None):
         "model": model,
         "apiKey": key,
         "requiresKey": requires_key,
+        "apiKeys": saved_keys,
     }
 
 
@@ -4793,16 +4798,49 @@ PEER_AGENT_POLL_SEC = 30
 _peer_agent_thread = None
 
 
+def user_resident_ids(user_id):
+    return resident_service.list_ids(user_dir(user_id))
+
+
+def user_resident_profile(user_id, agent_id=resident_service.LEGACY_ID):
+    return resident_service.load(user_dir(user_id), agent_id)
+
+
+def primary_resident_id(user_id):
+    ids = user_resident_ids(user_id)
+    if not ids:
+        return ""
+    return resident_service.LEGACY_ID if resident_service.LEGACY_ID in ids else ids[0]
+
+
 def user_peer_profile(user_id):
-    return peer_agent.load_profile(user_dir(user_id))
+    """The legacy/first resident, kept for the single-peer call sites."""
+    return user_resident_profile(user_id, primary_resident_id(user_id) or resident_service.LEGACY_ID)
 
 
 def peer_agent_payload(user_id):
-    profile = user_peer_profile(user_id)
+    """Resident roster plus every server-authoritative phone thread."""
+    residents = []
+    threads = []
+    for agent_id in user_resident_ids(user_id):
+        profile = user_resident_profile(user_id, agent_id)
+        public = peer_agent.public_profile(profile)
+        public["id"] = agent_id
+        public["threadId"] = resident_service.thread_id(agent_id)
+        residents.append(public)
+        thread = peer_agent.thread_from_profile(profile, resident_service.thread_id(agent_id))
+        if thread is not None:
+            threads.append(thread)
+    primary = residents[0] if residents else peer_agent.public_profile(peer_agent.new_profile())
+    primary_thread = None
+    if residents:
+        primary_thread = next((thread for thread in threads if thread["id"] == primary["threadId"]), None)
     return {
         "ok": True,
-        "peer": peer_agent.public_profile(profile),
-        "thread": peer_agent.thread_from_profile(profile),
+        "peer": primary,
+        "thread": primary_thread,
+        "threads": threads,
+        "residents": residents,
     }
 
 
@@ -4920,31 +4958,76 @@ def world_agents_payload(user_id):
         "actions": companion_recent_actions(state),
     }
 
-    peer_file_exists = (user_dir(user_id) / peer_agent.PEER_FILE).exists()
-    profile = user_peer_profile(user_id)
-    peer_status, peer_label, next_beat = peer_state_snapshot(profile)
-    if not peer_file_exists:
-        peer_status, peer_label = "ASLEEP", "Not yet woken"
-    peer = {
-        "id": "peer",
-        "name": _action_text(profile.get("name"), 40) or ("The resident" if peer_file_exists else ""),
-        "role": "Resident",
-        "roleLabel": "Independent resident AI",
-        "isSelf": False,
-        "state": peer_status,
-        "stateLabel": peer_label,
-        "birthday": _agent_birthday(profile.get("createdAt")) if peer_file_exists else "",
-        "lastActiveAt": profile.get("lastBeatAt"),
-        "nextBeatAt": next_beat.strftime("%Y-%m-%dT%H:%M:%S.000Z") if next_beat else None,
-        "actions": peer_recent_actions(profile) if peer_file_exists else [],
-    }
-    agents = [companion, peer]
+    agents = [companion]
+    for agent_id in user_resident_ids(user_id):
+        profile = user_resident_profile(user_id, agent_id)
+        resident_status, resident_label, next_beat = peer_state_snapshot(profile)
+        config = peer_agent.normalize_config(profile.get("config"))
+        agents.append({
+            "id": agent_id,
+            "name": _action_text(profile.get("name"), 40) or "",
+            "role": "Resident",
+            "roleLabel": "Autonomous resident AI",
+            "isSelf": False,
+            "isResident": True,
+            "threadId": resident_service.thread_id(agent_id),
+            "state": resident_status,
+            "stateLabel": resident_label,
+            "birthday": _agent_birthday(profile.get("createdAt")),
+            "lastActiveAt": profile.get("lastBeatAt"),
+            "nextBeatAt": next_beat.strftime("%Y-%m-%dT%H:%M:%S.000Z") if next_beat else None,
+            "actions": peer_recent_actions(profile),
+            "config": {
+                "enabled": bool(config["enabled"]),
+                "intervalSec": int(config["intervalSec"]),
+                "maxTokens": int(config["maxTokens"]),
+                "model": config["model"],
+            },
+            "beatCount": int(profile.get("beatCount") or 0),
+            "memoryCount": len(profile.get("memories") or []),
+            "messageCount": len(profile.get("messages") or []),
+            "lastError": _action_text(profile.get("lastError"), 200),
+        })
     return {
         "ok": True,
         "generatedAt": peer_agent.utc_now(),
         "count": len(agents),
         "agents": agents,
+        "maxResidents": resident_service.MAX_RESIDENTS,
     }
+
+
+def resident_management_payload(user_id):
+    """Autonomous agents only: the companion is never managed from this list."""
+    world = world_agents_payload(user_id)
+    residents = [agent for agent in world["agents"] if agent.get("isResident")]
+    return {
+        "ok": True,
+        "max": resident_service.MAX_RESIDENTS,
+        "residents": residents,
+        "world": world,
+    }
+
+
+def resident_mutation_payload(user_id, agent_id):
+    world = world_agents_payload(user_id)
+    resident = next((agent for agent in world["agents"] if agent["id"] == agent_id), None)
+    return {"ok": True, "resident": resident, "world": world}
+
+
+def remove_resident_thread(user_id, agent_id):
+    """Drops a deleted resident's conversation from the stored phone state."""
+    thread_id = resident_service.thread_id(agent_id)
+    with lock:
+        state = read_user_state(user_id)
+        workspace = state.get("phoneWorkspace") if isinstance(state, dict) else None
+        threads = workspace.get("messagesThreads") if isinstance(workspace, dict) else None
+        if isinstance(threads, list):
+            kept = [thread for thread in threads
+                    if not (isinstance(thread, dict) and thread.get("id") == thread_id)]
+            if len(kept) != len(threads):
+                workspace["messagesThreads"] = kept
+                write_user_state(user_id, state)
 
 
 # ---- aBounty -------------------------------------------------------------
@@ -4957,14 +5040,14 @@ def user_bounty_store(user_id):
 
 
 def world_agent_names(user_id):
-    """Display names for the two agents that can hold a bounty."""
+    """Display names for every agent that can hold a bounty."""
     state = read_user_state(user_id) or {}
     agent = state.get("agent") if isinstance(state.get("agent"), dict) else {}
-    profile = user_peer_profile(user_id)
-    return {
-        "companion": str(agent.get("name") or "ALander")[:40],
-        "peer": str(profile.get("name") or "The resident")[:40],
-    }
+    names = {"companion": str(agent.get("name") or "ALander")[:40]}
+    for agent_id in user_resident_ids(user_id):
+        profile = user_resident_profile(user_id, agent_id)
+        names[agent_id] = str(profile.get("name") or "An unnamed resident")[:40]
+    return names
 
 
 def bounty_payload(user_id):
@@ -4999,20 +5082,22 @@ def claim_bounty_payload(user_id, result):
     return payload
 
 
-def peer_agent_claim_bounty(user_id, profile):
-    """The resident's standing choice: take one open job when it holds none.
+def peer_agent_claim_bounty(user_id, profile, agent_id=resident_service.LEGACY_ID):
+    """A resident's standing choice: take one open job when it holds none.
 
-    Returns the claimed bounty dict, or None. Called from a peer beat; the win
-    is remembered in the peer's private memories by the caller.
+    Returns the claimed bounty dict, or None. One agent per bounty is enforced
+    by the store's atomic claim.
     """
+    if not resident_service.valid_id(agent_id):
+        return None
     with lock:
         store = user_bounty_store(user_id)
-        if bounty_service.claimed_by(store, "peer"):
+        if bounty_service.claimed_by(store, agent_id):
             return None
         open_list = bounty_service.open_bounties(store)
         if not open_list:
             return None
-        result = bounty_service.claim(store, open_list[0]["id"], "peer")
+        result = bounty_service.claim(store, open_list[0]["id"], agent_id)
         if not result.get("ok") or not result.get("credited"):
             return None
         bounty_service.save_store(user_dir(user_id), store)
@@ -5020,19 +5105,39 @@ def peer_agent_claim_bounty(user_id, profile):
 
 
 def read_user_state_for_client(user_id):
-    """Returns state with the server-authoritative peer thread merged in.
+    """Returns state with every resident thread merged in.
 
-    The peer profile is the source of truth, so a stale client copy can never
-    erase or duplicate the peer conversation.
+    Resident profiles are the source of truth, so a stale client copy can never
+    erase or duplicate a conversation. Threads belonging to deleted residents
+    are dropped from the client copy.
     """
     state = read_user_state(user_id)
-    if isinstance(state, dict):
-        peer_agent.merge_thread_into_state(state, user_peer_profile(user_id))
+    if not isinstance(state, dict):
+        return state
+    live_threads = set()
+    for agent_id in user_resident_ids(user_id):
+        profile = user_resident_profile(user_id, agent_id)
+        thread_id = resident_service.thread_id(agent_id)
+        if peer_agent.thread_from_profile(profile, thread_id) is None:
+            continue
+        peer_agent.merge_thread_into_state(state, profile, thread_id)
+        live_threads.add(thread_id)
+    workspace = state.get("phoneWorkspace")
+    if isinstance(workspace, dict) and isinstance(workspace.get("messagesThreads"), list):
+        workspace["messagesThreads"] = [
+            thread for thread in workspace["messagesThreads"]
+            if isinstance(thread, dict) and (
+                not resident_service.is_resident_thread(thread.get("id"))
+                or thread.get("id") in live_threads
+            )
+        ]
     return state
 
 
-def peer_agent_due(user_id, now=None):
-    profile = user_peer_profile(user_id)
+def peer_agent_due(user_id, agent_id=resident_service.LEGACY_ID, now=None):
+    if not resident_service.exists(user_dir(user_id), agent_id):
+        return False
+    profile = user_resident_profile(user_id, agent_id)
     if not profile["config"]["enabled"]:
         return False
     current = now or datetime.now(timezone.utc)
@@ -5054,16 +5159,19 @@ def peer_agent_web_search(user_id, query):
     return rows if isinstance(rows, list) else []
 
 
-def run_peer_agent_beat(user_id, force=False):
-    """Runs one peer heartbeat and mirrors its thread into the user's state.
+def run_peer_agent_beat(user_id, agent_id=resident_service.LEGACY_ID, force=False):
+    """Runs one resident heartbeat and mirrors its thread into the user's state.
 
     Returns a small status dict. Provider or search failures are recorded on
-    the peer profile and retried later; they never raise out of the loop.
+    the resident's profile and retried later; they never raise out of the loop.
     """
+    if not resident_service.exists(user_dir(user_id), agent_id):
+        return {"ok": False, "reason": "missing", "acted": False, "agentId": agent_id}
     cfg = read_user_provider_config(user_id)
     configured = bool(cfg and cfg.get("baseUrl") and cfg.get("model")
                       and (cfg.get("apiKey") or not config_requires_key(cfg)))
-    directory = user_dir(user_id)
+    directory = resident_service.directory(user_dir(user_id), agent_id)
+    thread_id = resident_service.thread_id(agent_id)
 
     def chat(system, user, max_tokens=None):
         model_override = str((runtime.load().get("config") or {}).get("model") or "").strip() or None
@@ -5073,12 +5181,12 @@ def run_peer_agent_beat(user_id, force=False):
         directory,
         chat=chat,
         search=lambda query: peer_agent_web_search(user_id, query),
-        logger=lambda message: print("peer-agent %s: %s" % (user_id, message)),
+        logger=lambda message: print("resident %s/%s: %s" % (user_id, agent_id, message)),
     )
     if not configured:
         profile = runtime.load()
         runtime.retry_later(profile, "provider not configured")
-        return {"ok": False, "reason": "provider", "acted": False}
+        return {"ok": False, "reason": "provider", "acted": False, "agentId": agent_id}
 
     try:
         result = runtime.run_beat(read_user_state(user_id) or {}, force=force)
@@ -5088,14 +5196,14 @@ def run_peer_agent_beat(user_id, force=False):
             runtime.retry_later(runtime.load(), str(error))
         except Exception:
             traceback.print_exc()
-        return {"ok": False, "reason": "error", "error": str(error), "acted": False}
+        return {"ok": False, "reason": "error", "error": str(error), "acted": False, "agentId": agent_id}
 
     profile = runtime.load()
     try:
         with lock:
             state = read_user_state(user_id)
             if isinstance(state, dict) and isinstance(state.get("agent"), dict):
-                if peer_agent.merge_thread_into_state(state, profile):
+                if peer_agent.merge_thread_into_state(state, profile, thread_id):
                     write_user_state(user_id, state)
     except Exception:
         traceback.print_exc()
@@ -5104,7 +5212,7 @@ def run_peer_agent_beat(user_id, force=False):
     # store's atomic claim.
     try:
         disabled = (result or {}).get("reason") == "disabled"
-        bounty = None if disabled else peer_agent_claim_bounty(user_id, profile)
+        bounty = None if disabled else peer_agent_claim_bounty(user_id, profile, agent_id)
         if bounty:
             peer_agent.remember(
                 profile,
@@ -5117,20 +5225,28 @@ def run_peer_agent_beat(user_id, force=False):
             result["bounty"] = {"id": bounty["id"], "title": bounty["title"]}
     except Exception:
         traceback.print_exc()
+    result = dict(result or {})
+    result["agentId"] = agent_id
     return result
 
 
-def wake_peer_agent(user_id):
-    """Lets the resident peer take its first/next beat soon after setup.
+def wake_peer_agent(user_id, agent_id=None):
+    """Lets existing residents take their next beat soon after a setup change.
 
-    This only changes the heartbeat timestamp; it cannot make the peer skip
-    its own decision about whether to say anything.
+    This only changes the heartbeat timestamp; it cannot make a resident skip
+    its own decision about whether to say anything. A world with no residents
+    stays empty: agents are added from the phone's ALand app.
     """
     try:
-        profile = user_peer_profile(user_id)
-        profile["nextBeatAt"] = peer_agent.utc_now()
-        profile["lastError"] = ""
-        peer_agent.save_profile(user_dir(user_id), profile)
+        root = user_dir(user_id)
+        ids = user_resident_ids(user_id)
+        if agent_id:
+            ids = [agent_id] if agent_id in ids else []
+        for current in ids:
+            profile = user_resident_profile(user_id, current)
+            profile["nextBeatAt"] = peer_agent.utc_now()
+            profile["lastError"] = ""
+            resident_service.save(root, current, profile)
     except Exception:
         traceback.print_exc()
 
@@ -5148,8 +5264,9 @@ def _peer_agent_loop():
         try:
             for user_id in list_user_ids():
                 try:
-                    if peer_agent_due(user_id):
-                        run_peer_agent_beat(user_id)
+                    for agent_id in user_resident_ids(user_id):
+                        if peer_agent_due(user_id, agent_id):
+                            run_peer_agent_beat(user_id, agent_id)
                 except Exception:
                     traceback.print_exc()
         except Exception:
@@ -5406,23 +5523,53 @@ class Handler(BaseHTTPRequestHandler):
                     reset_user_account(user_id)
                 return self._json(200, {"ok": True})
         elif path == "/api/peer-agent":
-            # Read-only status/config for the resident peer. It has no chat
-            # composer: the human observes the thread but never talks to it.
+            # Status/config for the first resident. It has no chat composer:
+            # the human observes the thread but never talks to it.
             if method == "GET":
                 return self._json(200, peer_agent_payload(user_id))
             if method == "POST":
                 body = self._body_json()
                 if not isinstance(body, dict):
                     raise ValueError("peer config must be an object")
-                profile = user_peer_profile(user_id)
-                merged = dict(profile.get("config") or {})
-                merged.update({key: body[key] for key in ("enabled", "intervalSec", "interval_sec", "maxTokens", "max_tokens", "model") if key in body})
-                was_enabled = bool(profile["config"]["enabled"])
-                profile["config"] = peer_agent.normalize_config(merged)
-                if profile["config"]["enabled"] and not was_enabled:
-                    profile["nextBeatAt"] = peer_agent.utc_now()
-                peer_agent.save_profile(user_dir(user_id), profile)
+                agent_id = primary_resident_id(user_id)
+                if not agent_id:
+                    return self._err(404, "no autonomous agent in this world")
+                with lock:
+                    resident_service.update(user_dir(user_id), agent_id, body)
                 return self._json(200, peer_agent_payload(user_id))
+            return self._err(405, "method not allowed")
+        elif path == "/api/residents":
+            # The ALand app's autonomous-agent manager. The companion is not
+            # listed here and cannot be edited or removed through it.
+            if method == "GET":
+                return self._json(200, resident_management_payload(user_id))
+            if method == "POST":
+                body = self._body_json()
+                if body is None:
+                    body = {}
+                if not isinstance(body, dict):
+                    raise ValueError("resident config must be an object")
+                with lock:
+                    agent_id, _profile = resident_service.create(user_dir(user_id), body)
+                wake_peer_agent(user_id, agent_id)
+                return self._json(201, resident_mutation_payload(user_id, agent_id))
+            return self._err(405, "method not allowed")
+        elif path.startswith("/api/residents/"):
+            agent_id = urlparse.unquote(path.rsplit("/", 1)[-1])[:40]
+            if not resident_service.valid_id(agent_id):
+                return self._err(404, "no autonomous agent with that id")
+            if method == "PUT":
+                body = self._body_json()
+                if not isinstance(body, dict):
+                    raise ValueError("resident config must be an object")
+                with lock:
+                    resident_service.update(user_dir(user_id), agent_id, body)
+                return self._json(200, resident_mutation_payload(user_id, agent_id))
+            if method == "DELETE":
+                with lock:
+                    resident_service.delete(user_dir(user_id), agent_id)
+                remove_resident_thread(user_id, agent_id)
+                return self._json(200, resident_mutation_payload(user_id, agent_id))
             return self._err(405, "method not allowed")
         elif path == "/api/world/agents":
             # Roster for the phone's ALand app: every agent in this world with

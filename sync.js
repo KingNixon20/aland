@@ -59,7 +59,10 @@
       const res = await fetch("/api/peer-agent");
       if (!res.ok) return;
       const payload = await res.json();
-      applyPeerThread(payload?.thread);
+      const threads = Array.isArray(payload?.threads)
+        ? payload.threads
+        : (payload?.thread ? [payload.thread] : []);
+      for (const thread of threads) applyPeerThread(thread);
     } catch { /* a missed poll is harmless; the next one catches up */ }
   }
 

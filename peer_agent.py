@@ -519,8 +519,9 @@ def parse_decision(raw):
 
 # ---- Phone thread --------------------------------------------------------
 
-def thread_from_profile(profile):
+def thread_from_profile(profile, thread_id=None):
     """Builds the phone Messages thread for the peer, or None if empty."""
+    thread_id = str(thread_id or THREAD_ID)[:80]
     name = profile.get("name") or ""
     messages = []
     for entry in profile.get("messages", []):
@@ -537,8 +538,8 @@ def thread_from_profile(profile):
         return None
     last = messages[-1]
     return {
-        "id": THREAD_ID,
-        "contactId": THREAD_CONTACT_ID,
+        "id": thread_id,
+        "contactId": thread_id,
         "contactName": name or "The resident",
         "contactRole": THREAD_CONTACT_ROLE,
         "lastMessagePreview": last["text"][:240],
@@ -548,11 +549,12 @@ def thread_from_profile(profile):
     }
 
 
-def merge_thread_into_state(state, profile):
+def merge_thread_into_state(state, profile, thread_id=None):
     """Replaces the peer thread inside a phone workspace. Returns True if changed."""
     if not isinstance(state, dict):
         return False
-    thread = thread_from_profile(profile)
+    thread_id = str(thread_id or THREAD_ID)[:80]
+    thread = thread_from_profile(profile, thread_id)
     workspace = state.get("phoneWorkspace")
     if not isinstance(workspace, dict):
         if thread is None:
@@ -562,9 +564,9 @@ def merge_thread_into_state(state, profile):
     threads = workspace.get("messagesThreads")
     if not isinstance(threads, list):
         threads = []
-    kept = [entry for entry in threads if isinstance(entry, dict) and entry.get("id") != THREAD_ID]
+    kept = [entry for entry in threads if isinstance(entry, dict) and entry.get("id") != thread_id]
     if thread is not None:
-        existing = next((entry for entry in threads if isinstance(entry, dict) and entry.get("id") == THREAD_ID), None)
+        existing = next((entry for entry in threads if isinstance(entry, dict) and entry.get("id") == thread_id), None)
         if existing == thread and len(kept) == len(threads) - 1:
             return False
         kept.append(thread)

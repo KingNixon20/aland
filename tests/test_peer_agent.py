@@ -191,7 +191,8 @@ class PeerAgentClientWiringTests(unittest.TestCase):
         self.assertIn("applyPeerThread", sync)
         self.assertIn("startPeerPolling", sync)
         phone = (root / "phone-os.js").read_text(encoding="utf-8")
-        self.assertIn('thread.id === "peer-agent"', phone)
+        self.assertIn("function isResidentThread", phone)
+        self.assertIn('"peer-agent"', phone)
         self.assertIn("Resident AI", phone)
         self.assertIn("read-only", phone)
         # The peer thread must never grow a composer in the phone UI.

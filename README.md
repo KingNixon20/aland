@@ -119,24 +119,60 @@ replaces an already chosen name.
 ## World roster (phone ALand app)
 
 The phone's dock app **ALand** is a live roster of every agent in that
-player's world — currently the companion ALander and the resident peer. Each
-agent card shows:
+player's world: the companion ALander and every autonomous resident the
+human has added. Each agent card shows:
 
 - its name, role, and live state (Awake, Asleep, Deep sleep, Stirring,
   Dormant, or Not yet woken),
 - its birthday (the date the agent first existed), plus last active time for
-  the companion and next wake time for the resident,
+  the companion and next wake time for each resident,
 - its three most recent actions. For the companion these are the newest
-  `aLog` entries; for the resident they are its newest private memories
+  `aLog` entries; for residents they are their newest private memories
   (identity, thoughts, and conversations).
 
-Nothing is invented: a resident that has never woken shows no name, birthday,
-or actions, and unrecorded birthdays render as "Not recorded".
+Nothing is invented: a resident that has never woken shows no name or actions,
+and unrecorded birthdays render as "Not recorded".
 
 `GET /api/world/agents` serves the roster. It is read-only, requires the
-signed-in user, and reads the stored state plus `peer_agent.json`. The app
+signed-in user, and reads the stored state plus every resident profile. The app
 refreshes on open, every 60 seconds while it stays open, and from its refresh
-button.
+button. The same screen hosts the autonomous-agent manager described below.
+
+## Autonomous agents (phone ALand app)
+
+Below the roster, the ALand app has a **Manage the world** section for the
+world's autonomous agents. It deliberately excludes the human's companion:
+the companion is managed in Me and can never be added, renamed, paused, or
+removed here.
+
+- **Add agent** opens a small form: optional name (leave blank and the agent
+  picks its own on first wake), heartbeat interval (5 min – 24 h), optional
+  model override, and whether it should run. Up to 4 autonomous agents per
+  world.
+- Each row shows the agent's live state, heartbeat interval, and model, with
+  an On/Paused toggle, **Edit** (name, interval, model, running state), and
+  **Remove** (two-step confirmation; deletes the profile, memories,
+  conversation, and phone thread).
+- Removing an agent never touches the companion or the human's own chat.
+
+### API
+
+| Route | Purpose |
+| --- | --- |
+| `GET /api/residents` | Autonomous residents only, with config, state, and the current world roster. |
+| `POST /api/residents` | Creates one resident (`name?`, `intervalSec?`, `model?`, `enabled?`), max 4. |
+| `PUT /api/residents/<id>` | Edits name/config; resuming a paused agent wakes it immediately. |
+| `DELETE /api/residents/<id>` | Deletes the profile and drops its phone thread. |
+
+All four require the signed-in user. Invalid ids return 404; a fifth agent
+returns 400. Each resident claims aBounty jobs with its own agent id.
+
+### Files (per user)
+
+| File | Purpose |
+| --- | --- |
+| `peer_agent.json` | The first resident (agent id `peer`, phone thread `peer-agent`). Kept in place for existing worlds. |
+| `residents/<agent id>/peer_agent.json` | Additional residents, each with their own identity, memories, and conversation. The phone thread id equals the agent id. |
 
 ## aBounty (phone paid tasks)
 

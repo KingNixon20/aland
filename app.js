@@ -1185,6 +1185,22 @@ window.ALandHost = {
   getCashBalance() {
     return roundCash(state.agent.cashBalance);
   },
+  removePhoneThread(threadId) {
+    const id = typeof threadId === "string" ? threadId.trim().slice(0, 80) : "";
+    const threads = state.phoneWorkspace?.messagesThreads;
+    if (!id || !Array.isArray(threads)) return { ok: false, error: "no thread to remove" };
+    const kept = threads.filter((thread) => thread && thread.id !== id);
+    if (kept.length === threads.length) return { ok: true, removed: 0 };
+    state.phoneWorkspace.messagesThreads = kept;
+    const marks = state.phoneWorkspace.messagesReadAt;
+    if (marks && typeof marks === "object" && Object.prototype.hasOwnProperty.call(marks, id)) {
+      delete marks[id];
+    }
+    saveState();
+    render();
+    window.ALandPhone?.refresh?.();
+    return { ok: true, removed: threads.length - kept.length };
+  },
   async bountiesList() {
     try {
       const res = await fetch("/api/bounties", { credentials: "same-origin" });

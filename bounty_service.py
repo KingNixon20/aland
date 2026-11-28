@@ -23,7 +23,8 @@ from pathlib import Path
 
 BOUNTY_FILE = "bounties.json"
 MAX_SUMMARY_CHARS = 400
-AGENT_IDS = ("companion", "peer")
+AGENT_ID_RE = re.compile(r"^(?:companion|peer|resident-[a-z0-9]{6,32})$")
+DEFAULT_AGENT_IDS = ("companion", "peer")
 
 KIND_LABELS = {
     "research": "Research",
@@ -107,8 +108,8 @@ def _clean_text(value, limit):
 
 def resolve_agent_id(value):
     """Returns a supported agent id, or an empty string."""
-    text = _clean_text(value, 20).lower()
-    return text if text in AGENT_IDS else ""
+    text = _clean_text(value, 40).lower()
+    return text if AGENT_ID_RE.match(text) else ""
 
 
 def new_store(now=None):
@@ -133,7 +134,7 @@ def new_store(now=None):
         "createdAt": at,
         "updatedAt": at,
         "bounties": bounties,
-        "credits": {agent: {"tokens": 0, "cash": 0} for agent in AGENT_IDS},
+        "credits": {agent: {"tokens": 0, "cash": 0} for agent in DEFAULT_AGENT_IDS},
     }
 
 def _amount(value, maximum):
@@ -200,12 +201,16 @@ def normalize_store(raw, now=None):
     store["bounties"] = bounties
 
     credits = raw.get("credits") if isinstance(raw.get("credits"), dict) else {}
-    for agent in AGENT_IDS:
-        source = credits.get(agent) if isinstance(credits.get(agent), dict) else {}
-        store["credits"][agent] = {
+    normalized_credits = {agent: {"tokens": 0, "cash": 0} for agent in DEFAULT_AGENT_IDS}
+    for agent, source in list(credits.items())[:40]:
+        agent_id = resolve_agent_id(agent)
+        if not agent_id or not isinstance(source, dict):
+            continue
+        normalized_credits[agent_id] = {
             "tokens": _amount(source.get("tokens"), 10000),
             "cash": _amount(source.get("cash"), 10000),
         }
+    store["credits"] = normalized_credits
     return store
 
 
@@ -298,8 +303,12 @@ def public_payload(store, names=None):
             "rewardedAt": bounty.get("rewardedAt"),
             "createdAt": bounty.get("createdAt"),
         })
+    holders = list(DEFAULT_AGENT_IDS)
+    for agent in list(names.keys()) + list((store.get("credits") or {}).keys()):
+        if isinstance(agent, str) and resolve_agent_id(agent) and agent not in holders:
+            holders.append(agent)
     credits = []
-    for agent in AGENT_IDS:
+    for agent in holders:
         entry = (store.get("credits") or {}).get(agent) or {}
         credits.append({
             "agent": agent,

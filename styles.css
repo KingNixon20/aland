@@ -2275,3 +2275,47 @@ html[data-theme="light"] .code-dialog-card input { border-color: #6c625930; back
   .phone-bounty-refresh.is-busy svg, .phone-bounty-spinner { animation: none; }
 }
 
+
+/* ---- Phone ALand app: autonomous agent manager ---- */
+.phone-world-manager { margin-top: 18px; padding: 14px 14px 12px; border: 1px solid #ffffffb8; border-radius: 20px; background: #ffffff4a; box-shadow: inset 0 1px #ffffffd9, 0 12px 26px #4a3c3312; }
+.phone-world-manager-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
+.phone-world-manager-eyebrow { color: #8a735a; font-size: 8.5px; font-weight: 700; letter-spacing: .14em; }
+.phone-world-manager-head h3 { margin: 5px 0 0; color: #3d3733; font-family: var(--serif); font-size: 16px; font-weight: 600; letter-spacing: -.2px; }
+.phone-world-add { display: inline-flex; flex: 0 0 auto; align-items: center; gap: 4px; padding: 7px 12px; border: 1px solid #8a735a30; border-radius: 999px; background: #8a735a14; color: #7a6249; font-size: 10px; font-weight: 650; }
+.phone-world-add svg { width: 12px; height: 12px; }
+.phone-world-add[disabled] { opacity: .45; }
+.phone-world-manager-row { margin-top: 10px; padding-top: 10px; border-top: 1px solid #6c615714; }
+.phone-world-manager-row.is-paused .phone-world-manager-id strong { color: #8b8179; }
+.phone-world-manager-line { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.phone-world-manager-id { min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.phone-world-manager-id strong { overflow: hidden; color: #423b35; font-size: 11.5px; font-weight: 650; text-overflow: ellipsis; white-space: nowrap; }
+.phone-world-manager-id small { overflow: hidden; color: #8b8179; font-size: 9px; text-overflow: ellipsis; white-space: nowrap; }
+.phone-world-manager-actions { display: flex; flex: 0 0 auto; align-items: center; gap: 5px; }
+.phone-world-manager-actions button { padding: 5px 8px; border: 1px solid #6c615722; border-radius: 999px; background: #ffffff80; color: #6d6259; font-size: 9px; font-weight: 650; }
+.phone-world-manager-actions button.is-danger, .phone-world-manager-confirm button.is-danger { border-color: #b4543b33; background: #b4543b12; color: #a24a34; }
+.phone-world-manager-toggle { display: inline-flex; align-items: center; gap: 4px; }
+.phone-world-manager-toggle i { width: 6px; height: 6px; border-radius: 50%; background: #a49a90; }
+.phone-world-manager-toggle.is-on i { background: #4b9a6a; box-shadow: 0 0 0 3px #4b9a6a1f; }
+.phone-world-manager-confirm { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 8px; padding: 8px 10px; border-radius: 12px; background: #b4543b0f; color: #7d4a3b; font-size: 9.5px; }
+.phone-world-manager-confirm > span:last-child { display: flex; flex: 0 0 auto; gap: 5px; }
+.phone-world-manager-confirm button { padding: 5px 9px; border: 1px solid #6c615722; border-radius: 999px; background: #ffffffb3; color: #6d6259; font-size: 9px; font-weight: 650; }
+.phone-world-manager-empty { margin: 12px 0 0; color: #8b8179; font-size: 10.5px; line-height: 1.5; }
+.phone-world-manager-foot { display: flex; align-items: flex-start; gap: 5px; margin: 12px 0 0; color: #9a918a; font-size: 8.5px; line-height: 1.45; }
+.phone-world-manager-foot svg { flex: 0 0 auto; width: 10px; height: 10px; margin-top: 1px; }
+.phone-world-form { margin-top: 10px; padding: 11px 11px 10px; border: 1px solid #8a735a24; border-radius: 14px; background: #fffdf9b3; }
+.phone-world-form header { display: flex; flex-direction: column; gap: 2px; margin-bottom: 9px; }
+.phone-world-form header strong { color: #453e39; font-size: 11.5px; font-weight: 650; }
+.phone-world-form header span { color: #8b8179; font-size: 9px; line-height: 1.45; }
+.phone-world-form label { display: flex; flex-direction: column; gap: 3px; margin-top: 8px; }
+.phone-world-form label > span { color: #857a70; font-size: 8.5px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; }
+.phone-world-form input[type="text"], .phone-world-form select { width: 100%; padding: 7px 9px; border: 1px solid #6c615726; border-radius: 10px; outline: 0; background: #fff; color: #3d3733; font-size: 11px; }
+.phone-world-form input[type="text"]:focus, .phone-world-form select:focus { border-color: #8a735a66; box-shadow: 0 0 0 3px #8a735a17; }
+.phone-world-form-toggle { flex-direction: row !important; align-items: center; gap: 7px !important; margin-top: 11px; }
+.phone-world-form-toggle input { width: 15px; height: 15px; accent-color: #8a735a; }
+.phone-world-form-toggle span { letter-spacing: 0 !important; text-transform: none !important; font-size: 10px !important; font-weight: 600 !important; color: #5f564f !important; }
+.phone-world-form-error { margin: 9px 0 0; color: #a24a34; font-size: 9.5px; line-height: 1.45; }
+.phone-world-form-actions { display: flex; justify-content: flex-end; gap: 7px; margin-top: 11px; }
+.phone-world-form-actions button { padding: 7px 13px; border: 1px solid #6c615722; border-radius: 999px; background: #ffffffb3; color: #6d6259; font-size: 10px; font-weight: 650; }
+.phone-world-form-actions button.is-primary { border-color: #8a735a3d; background: #8a735a; color: #fffdf9; }
+.phone-world-form-actions button[disabled] { opacity: .55; }
+
