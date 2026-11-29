@@ -51,7 +51,7 @@ Edit `heartbeat_state.json` → `config` (or send it to
 | `min_intensity` | `3` | Minimum intensity (1–5) required to act. A lower value makes the agent bolder; `3` keeps actions meaningful. |
 | `max_autonomous_per_day` | `5` | Hard UTC-daily cap on executed actions. The count resets at UTC midnight. `0` disables actions while leaving the preference store intact. |
 | `decay_days` | `7` | Preferences older than this lose one intensity point per decay pass; entries that reach 0 are dropped. Decay runs at most once per window. |
-| `max_tokens` | `300` | Upper bound for the desire-check reply. Keep it small; the decision is strict JSON. |
+| `max_tokens` | `800` | Upper bound for the desire-check reply. Values below `800` are raised for the desire call because reasoning models otherwise spend the budget on hidden thinking and return empty or truncated JSON. |
 | `model` | `""` | Optional cheaper model id for the desire check. Empty uses the configured provider model. |
 
 Failed actions append a low-intensity `aversion` entry and set a short cooldown

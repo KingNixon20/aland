@@ -191,6 +191,14 @@ test("invalid desire JSON is an error with no cooldown and no preference write",
   assert.match(preferences.store.decisions[0].error, /invalid decision JSON/);
 });
 
+test("provider-style almost-JSON is repaired and still executes", async () => {
+  const { hostCalls, preferences } = await runDesire({
+    desireText: "{act: true, action: 'open_phone_app', args: {app: 'akea'}, intensity: 4, reason: 'curious', memory_append: None}",
+  });
+  assert.deepEqual(hostCalls, [["open_phone_app", "akea"]]);
+  assert.equal(preferences.store.decisions.find((entry) => entry.decision === "act").executed, true);
+});
+
 test("a failing tool appends a low-intensity aversion and sets a short cooldown", async () => {
   const { preferences } = await runDesire({ desireText: actText(), toolFails: true });
   assert.equal(preferences.store.appends.length, 1);
@@ -220,9 +228,17 @@ test("the daily cap blocks the desire check entirely", async () => {
   assert.equal(used.store.state.daily_count, 5);
 });
 
-test("the desire check uses a small max_tokens budget", async () => {
+test("the desire check uses a small-but-safe max_tokens budget", async () => {
   const { chatPrompts } = await runDesire();
   const desire = chatPrompts.find((prompt) => prompt.purpose === "desire");
-  assert.equal(desire.max_tokens, 300);
+  assert.equal(desire.max_tokens, 800);
+  assert.equal(desire.json_mode, true);
+});
+
+test("an older 300-token config is raised to the safe floor", async () => {
+  const preferences = createStore({ state: { config: { max_tokens: 300 } } });
+  const { chatPrompts } = await runDesire({ preferences });
+  const desire = chatPrompts.find((prompt) => prompt.purpose === "desire");
+  assert.equal(desire.max_tokens, 800);
 });
 

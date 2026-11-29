@@ -23,7 +23,7 @@
     min_intensity: 3,
     max_autonomous_per_day: 5,
     decay_days: 7,
-    max_tokens: 300,
+    max_tokens: 800,
     model: "",
   });
   const AGENT_HEADERS = { "content-type": "application/json", "X-ALand-Agent": "1" };
@@ -202,26 +202,69 @@
     memory_append: null,
   });
 
-  // Strict validation for the desire-check JSON. Anything malformed becomes a
-  // safe no-act decision so the heartbeat can continue without side effects.
+  function pickField(raw, names) {
+    for (const name of names) {
+      if (raw[name] !== undefined) return raw[name];
+    }
+    const wanted = names.map((name) => name.toLowerCase());
+    for (const key of Object.keys(raw)) {
+      if (wanted.includes(key.toLowerCase())) return raw[key];
+    }
+    return undefined;
+  }
+
+  function normalizeAct(value) {
+    if (typeof value === "boolean") return value;
+    if (typeof value === "number") return value !== 0;
+    if (typeof value === "string") {
+      const text = value.trim().toLowerCase();
+      if (["true", "yes", "y", "1", "act", "acting"].includes(text)) return true;
+      if (["false", "no", "n", "0", "no-act", "noact", "idle", "skip"].includes(text)) return false;
+    }
+    return undefined;
+  }
+
+  // Structural validation for the desire-check JSON. The model is asked for
+  // strict JSON, but providers often bend the shape (string booleans, "tool" or
+  // "arguments" aliases, numbers as strings). Normalize those without ever
+  // taking an action the model did not clearly ask for.
   function normalizeDecision(raw) {
     if (!isObject(raw)) return { ok: false, error: "decision must be a JSON object", decision: { ...NO_ACT_DECISION } };
-    if (typeof raw.act !== "boolean") return { ok: false, error: "act must be a boolean", decision: { ...NO_ACT_DECISION } };
-    const intensity = Number(raw.intensity);
-    if (!Number.isInteger(intensity) || intensity < 1 || intensity > 5) {
-      return { ok: false, error: "intensity must be an integer from 1 to 5", decision: { ...NO_ACT_DECISION } };
+    const act = normalizeAct(pickField(raw, ["act", "should_act", "shouldAct"]));
+    if (act === undefined) return { ok: false, error: "act must be a boolean", decision: { ...NO_ACT_DECISION } };
+    const intensityRaw = pickField(raw, ["intensity", "urgency", "strength"]);
+    let intensity;
+    if (intensityRaw === undefined || intensityRaw === null || String(intensityRaw).trim() === "") {
+      if (act) return { ok: false, error: "intensity must be an integer from 1 to 5", decision: { ...NO_ACT_DECISION } };
+      intensity = 1;
+    } else {
+      const numeric = Number(intensityRaw);
+      if (!Number.isFinite(numeric) || numeric < 1 || numeric > 5) {
+        return { ok: false, error: "intensity must be an integer from 1 to 5", decision: { ...NO_ACT_DECISION } };
+      }
+      intensity = Math.round(numeric);
     }
-    const action = raw.action === null || raw.action === undefined ? null : cleanText(raw.action, 80) || null;
-    if (raw.act && !action) return { ok: false, error: "act=true requires an action", decision: { ...NO_ACT_DECISION } };
-    const args = isObject(raw.args) ? raw.args : {};
-    const reason = cleanText(raw.reason || "", MAX_NOTE);
-    const memory = raw.memory_append === null || raw.memory_append === undefined
+    const rawAction = pickField(raw, ["action", "tool", "tool_name", "toolName"]);
+    const action = rawAction === null || rawAction === undefined
       ? null
-      : cleanText(raw.memory_append, MAX_NOTE) || null;
+      : cleanText(String(rawAction).replace(/^[\s"'`]+|[\s"'`]+$/g, ""), 80) || null;
+    if (act && !action) return { ok: false, error: "act=true requires an action", decision: { ...NO_ACT_DECISION } };
+    let args = pickField(raw, ["args", "arguments", "parameters", "input"]);
+    if (typeof args === "string") {
+      const parsedArgs = tryParseLooseCandidate(args);
+      args = isObject(parsedArgs) ? parsedArgs : {};
+    } else if (!isObject(args)) {
+      args = {};
+    }
+    const reason = cleanText(pickField(raw, ["reason", "why", "rationale"]) || "", MAX_NOTE);
+    const memoryRaw = pickField(raw, ["memory_append", "memoryAppend", "memory"]);
+    const memory = memoryRaw === null || memoryRaw === undefined
+      ? null
+      : cleanText(memoryRaw, MAX_NOTE) || null;
     return {
       ok: true,
       decision: {
-        act: raw.act,
+        act,
         action,
         args,
         intensity,
@@ -255,7 +298,7 @@
   }
 
   function tryParseJsonObject(slice) {
-    try { return JSON.parse(slice); } catch { /* try light repair */ }
+    try { return JSON.parse(slice); } catch { /* try repairs below */ }
     const repaired = slice.replace(/,\s*([}\]])/g, "$1");
     if (repaired !== slice) {
       try { return JSON.parse(repaired); } catch { /* ignore */ }
@@ -263,24 +306,213 @@
     return undefined;
   }
 
+  function findLooseObjectEnd(text, start) {
+    let depth = 0;
+    let quote = "";
+    let escaped = false;
+    for (let index = start; index < text.length; index += 1) {
+      const char = text[index];
+      if (quote) {
+        if (escaped) escaped = false;
+        else if (char === "\\") escaped = true;
+        else if (char === quote) quote = "";
+        continue;
+      }
+      if (char === '"' || char === "'") { quote = char; continue; }
+      if (char === "{") depth += 1;
+      else if (char === "}") {
+        depth -= 1;
+        if (depth === 0) return index;
+        if (depth < 0) return -1;
+      }
+    }
+    return -1;
+  }
+
+  // Providers love typographic punctuation. Normalize it before parsing so a
+  // curly-quoted object is still accepted.
+  function normalizeLooseSource(value) {
+    return String(value || "")
+      .replace(/^\uFEFF/, "")
+      .replace(/[\u200B-\u200D\uFEFF]/g, "")
+      .replace(/\u00A0/g, " ")
+      .replace(/[\u201C\u201D\u2033]/g, '"')
+      .replace(/[\u2018\u2019\u2032]/g, "'");
+  }
+
+  // Rewrites an almost-JSON object literal into strict JSON. Handles single
+  // quotes, unquoted keys, comments, Python literals (True/False/None), raw
+  // newlines inside strings, trailing commas, and replies truncated mid-value.
+  // It never throws: unclosed strings and brackets are closed at the end.
+  function looseJsonToStrict(text) {
+    const source = String(text || "");
+    const stack = [];
+    let out = "";
+    let index = 0;
+    const readString = (quote) => {
+      let value = "";
+      index += 1;
+      while (index < source.length) {
+        const char = source[index];
+        if (char === "\\") {
+          const next = source[index + 1];
+          if (next === undefined) { index += 1; continue; }
+          if (next === quote || next === "\\" || next === "/") { value += next; index += 2; continue; }
+          if (next === "n") { value += "\n"; index += 2; continue; }
+          if (next === "r") { value += "\r"; index += 2; continue; }
+          if (next === "t") { value += "\t"; index += 2; continue; }
+          if (next === "b") { value += "\b"; index += 2; continue; }
+          if (next === "f") { value += "\f"; index += 2; continue; }
+          if (next === "u") {
+            const hex = source.slice(index + 2, index + 6);
+            if (/^[0-9a-fA-F]{4}$/.test(hex)) {
+              value += String.fromCharCode(parseInt(hex, 16));
+              index += 6;
+              continue;
+            }
+          }
+          value += next;
+          index += 2;
+          continue;
+        }
+        if (char === quote) { index += 1; break; }
+        value += char;
+        index += 1;
+      }
+      return JSON.stringify(value);
+    };
+    while (index < source.length) {
+      const char = source[index];
+      if (char === '"' || char === "'") { out += readString(char); continue; }
+      if (char === "/" && source[index + 1] === "/") {
+        index += 2;
+        while (index < source.length && source[index] !== "\n") index += 1;
+        continue;
+      }
+      if (char === "/" && source[index + 1] === "*") {
+        index += 2;
+        while (index < source.length && !(source[index] === "*" && source[index + 1] === "/")) index += 1;
+        index = Math.min(source.length, index + 2);
+        continue;
+      }
+      if (char === ",") {
+        let look = index + 1;
+        while (look < source.length && /\s/.test(source[look])) look += 1;
+        if (source[look] === "}" || source[look] === "]") { index += 1; continue; }
+        out += char;
+        index += 1;
+        continue;
+      }
+      if (char === "{" || char === "[") {
+        stack.push(char === "{" ? "}" : "]");
+        out += char;
+        index += 1;
+        continue;
+      }
+      if (char === "}" || char === "]") {
+        if (stack.length && stack[stack.length - 1] === char) stack.pop();
+        out += char;
+        index += 1;
+        continue;
+      }
+      if (/[A-Za-z_$]/.test(char)) {
+        let end = index + 1;
+        while (end < source.length && /[A-Za-z0-9_$]/.test(source[end])) end += 1;
+        const word = source.slice(index, end);
+        let look = end;
+        while (look < source.length && /\s/.test(source[look])) look += 1;
+        const lower = word.toLowerCase();
+        if (source[look] === ":") {
+          out += JSON.stringify(word);
+        } else if (lower === "true" || lower === "tru") {
+          out += "true";
+        } else if (lower === "false" || lower === "fals") {
+          out += "false";
+        } else if (lower === "null" || lower === "none" || lower === "nil" || lower === "nul") {
+          out += "null";
+        } else if (lower === "nan" || lower === "infinity" || lower === "inf") {
+          out += "null";
+        } else {
+          // An unquoted enum-like value is safest as a string.
+          out += JSON.stringify(word);
+        }
+        index = end;
+        continue;
+      }
+      out += char;
+      index += 1;
+    }
+    while (stack.length) out += stack.pop();
+    return out;
+  }
+
+
+  function tryParseLooseCandidate(candidate) {
+    const strict = tryParseJsonObject(candidate);
+    if (isObject(strict)) return strict;
+    const repaired = looseJsonToStrict(candidate);
+    const parsed = tryParseJsonObject(repaired);
+    if (isObject(parsed)) return parsed;
+    for (let index = 0; index < repaired.length; index += 1) {
+      if (repaired[index] !== "{") continue;
+      const end = findBalancedObjectEnd(repaired, index);
+      if (end < 0) continue;
+      const inner = tryParseJsonObject(repaired.slice(index, end + 1));
+      if (isObject(inner)) return inner;
+      index = end;
+    }
+    return undefined;
+  }
+
+  function decisionCandidates(text) {
+    const source = normalizeLooseSource(text);
+    const candidates = [];
+    const push = (value) => {
+      const trimmed = String(value || "").trim();
+      if (trimmed && !candidates.includes(trimmed)) candidates.push(trimmed);
+    };
+    push(source);
+    const fence = /```[a-zA-Z0-9_-]*\s*\n?([\s\S]*?)(?:```|$)/g;
+    let match;
+    while ((match = fence.exec(source))) push(match[1]);
+    for (let index = 0; index < source.length; index += 1) {
+      if (source[index] !== "{") continue;
+      const end = findLooseObjectEnd(source, index);
+      push(source.slice(index, end < 0 ? source.length : end + 1));
+    }
+    return candidates;
+  }
+
+  // Unwraps common provider shapes such as {"decision": {...}} or [{...}] so a
+  // helpful-but-wrapped reply is not discarded.
+  function unwrapDecisionObject(value, depth = 0) {
+    if (depth > 4 || !value || typeof value !== "object") return null;
+    if (Array.isArray(value)) {
+      for (const item of value) {
+        const found = unwrapDecisionObject(item, depth + 1);
+        if (found) return found;
+      }
+      return null;
+    }
+    if (Object.keys(value).some((key) => key.toLowerCase() === "act")) return value;
+    for (const key of ["decision", "desire", "result", "data", "output", "response", "json", "content"]) {
+      const found = unwrapDecisionObject(value[key], depth + 1);
+      if (found) return found;
+    }
+    for (const child of Object.values(value)) {
+      const found = unwrapDecisionObject(child, depth + 1);
+      if (found) return found;
+    }
+    return null;
+  }
+
   function parseDecision(text) {
     const raw = String(text || "").trim();
     if (!raw) return { ok: false, error: "empty decision", decision: { ...NO_ACT_DECISION } };
-    const fenced = raw.match(/```(?:json)?\s*([\s\S]*?)(?:```|$)/i);
-    const candidate = fenced ? fenced[1].trim() : raw;
-    let sawObject = false;
-    for (let index = 0; index < candidate.length; index += 1) {
-      if (candidate[index] !== "{") continue;
-      const end = findBalancedObjectEnd(candidate, index);
-      if (end < 0) continue;
-      sawObject = true;
-      const parsed = tryParseJsonObject(candidate.slice(index, end + 1));
-      if (isObject(parsed)) return normalizeDecision(parsed);
-      index = end;
-    }
-    if (!sawObject) {
-      const parsed = tryParseJsonObject(candidate);
-      if (isObject(parsed)) return normalizeDecision(parsed);
+    for (const candidate of decisionCandidates(raw)) {
+      const parsed = tryParseLooseCandidate(candidate);
+      const decision = unwrapDecisionObject(parsed);
+      if (decision) return normalizeDecision(decision);
     }
     return { ok: false, error: "invalid decision JSON", decision: { ...NO_ACT_DECISION } };
   }

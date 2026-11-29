@@ -415,6 +415,7 @@
             ...(Number.isFinite(maxTokens) && maxTokens > 0 ? { max_tokens: maxTokens } : {}),
             ...(modelOverride ? { model: modelOverride } : {}),
             ...(options.purpose ? { purpose: options.purpose } : {}),
+            ...(options.jsonMode ? { json_mode: true } : {}),
           }),
         });
         if (!res.ok) {
@@ -1888,11 +1889,16 @@ ${recent}`);
 
       let result;
       try {
+        // Reasoning models spend output tokens on hidden thinking. A tiny
+        // budget makes them return an empty or truncated decision, so never
+        // drop below the safe floor even if an older config still says 300.
+        const desireMaxTokens = Math.max(800, Number(config.max_tokens) || 0);
         result = await callModel(prompt.system, prompt.user, {
           forceSystem: true,
-          maxTokens: config.max_tokens,
+          maxTokens: desireMaxTokens,
           model: config.model,
           purpose: "desire",
+          jsonMode: true,
         });
       } catch (error) {
         const detail = String((error && error.message) || error).slice(0, 240);

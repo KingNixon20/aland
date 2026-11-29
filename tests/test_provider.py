@@ -326,6 +326,19 @@ class ProviderRequestTests(unittest.TestCase):
             "default": {"type": "string"},
         })
 
+    def test_json_mode_requests_structured_provider_output(self):
+        openai = server.resolve_provider_config({"provider": "openrouter", "apiKey": "k"})
+        _url, _headers, payload = server.build_provider_request(openai, "s", "u", json_mode=True)
+        self.assertEqual(payload["response_format"], {"type": "json_object"})
+
+        gemini = server.resolve_provider_config({"provider": "gemini", "apiKey": "k"})
+        _url, _headers, payload = server.build_provider_request(gemini, "s", "u", json_mode=True)
+        self.assertEqual(payload["generationConfig"]["responseMimeType"], "application/json")
+
+        anthropic = server.resolve_provider_config({"provider": "anthropic", "apiKey": "k"})
+        _url, _headers, payload = server.build_provider_request(anthropic, "s", "u", json_mode=True)
+        self.assertNotIn("response_format", payload)
+
     def test_tool_role_messages_are_preserved_for_openai(self):
         cfg = server.resolve_provider_config({"provider": "deepseek", "apiKey": "k"})
         messages = [
