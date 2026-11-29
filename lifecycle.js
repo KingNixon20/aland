@@ -67,6 +67,7 @@
   const MESSAGING_IDLE_MS = 6 * 60 * 60 * 1000;
   const OUTREACH_COOLDOWN_MS = 6 * 60 * 60 * 1000;
   const MAX_UNPROMPTED_MESSAGES = 2;
+  const HEARTBEAT_OK = "HEARTBEAT_OK";
 
   const AGENT_LEDGER_GUIDANCE = "Agent ledger: after a self-directed event, call write_agent_note with one short factual entry. This includes browsing the web without being asked, meeting or chatting with a new person or agent, a discovery, a promise, or an action you chose yourself. The human can read the ledger but cannot edit it. Do not write routine housekeeping or private reasoning.";
 
@@ -422,6 +423,119 @@
     });
   }
 
+  // Heartbeat prompts use a stable, human-readable timestamp such as
+  // "Saturday, Nov 28, 2026 · 7:16 PM CST".
+  function formatHeartbeatTime(date) {
+    const value = date instanceof Date ? date : new Date(date);
+    if (Number.isNaN(value.getTime())) return "unknown time";
+    const weekday = value.toLocaleDateString(undefined, { weekday: "long" });
+    const month = value.toLocaleDateString(undefined, { month: "short" });
+    const time = value.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
+    let zone = "";
+    try {
+      const parts = new Intl.DateTimeFormat(undefined, { timeZoneName: "short" }).formatToParts(value);
+      const found = parts.find((part) => part.type === "timeZoneName");
+      if (found) zone = found.value;
+    } catch { /* older runtimes can omit the zone */ }
+    return `${weekday}, ${month} ${value.getDate()}, ${value.getFullYear()} · ${time}${zone ? ` ${zone}` : ""}`;
+  }
+
+  function relativeTime(from, now) {
+    const then = Date.parse(from || "");
+    if (!Number.isFinite(then)) return "never";
+    const minutes = Math.max(0, Math.round((now.getTime() - then) / 60000));
+    if (minutes < 1) return "just now";
+    if (minutes < 60) return `${minutes}m ago`;
+    const hours = Math.round(minutes / 60);
+    if (hours < 48) return `${hours}h ago`;
+    return `${Math.round(hours / 24)}d ago`;
+  }
+
+  function walletLine(value) {
+    const number = Number(value);
+    return Number.isFinite(number) ? `${Math.max(0, Math.round(number * 100) / 100)} AL` : "unknown";
+  }
+
+  function orderLine(order) {
+    if (typeof order === "string") return cleanText(order, 160);
+    if (!order || typeof order !== "object") return "";
+    const rawId = order.number || order.id || order.orderId || order.order_id;
+    const name = order.title || order.name || order.item || order.itemName || order.product;
+    const statusText = String(order.paymentStatus || order.status || order.state || "");
+    const paid = order.paid === true || /\bpaid\b/i.test(statusText);
+    const parts = [];
+    if (rawId !== undefined && rawId !== null && String(rawId).trim()) {
+      const id = String(rawId).trim();
+      parts.push(/^#|^order/i.test(id) ? id : `Order #${id}`);
+    }
+    if (name) parts.push(`"${cleanText(String(name), 100)}"`);
+    const label = parts.join(" - ");
+    if (paid) return label ? `${label}, paid` : "paid";
+    if (statusText && !/^(pending|open)$/i.test(statusText.trim())) {
+      const status = cleanText(statusText, 40);
+      return label ? `${label}, ${status}` : status;
+    }
+    return label;
+  }
+
+  function pendingOrders(value) {
+    if (typeof value === "number") return Math.max(0, Math.round(value));
+    const list = Array.isArray(value) ? value : [];
+    return list.filter((order) => {
+      const status = String((order && (order.status || order.state)) || "").toLowerCase();
+      return !/(fulfilled|shipped|delivered|complete|completed|cancelled|canceled|refunded)/.test(status);
+    }).map(orderLine).filter(Boolean);
+  }
+
+  function goalsLine(value) {
+    const list = Array.isArray(value) ? value : (value ? [value] : []);
+    const goals = list.map((goal) => {
+      if (typeof goal === "string") return cleanText(goal, 160);
+      if (!goal || typeof goal !== "object") return "";
+      const title = cleanText(goal.title || goal.text || goal.name || "", 120);
+      if (!title) return "";
+      const detail = cleanText(goal.description || goal.detail || "", 160);
+      return detail ? `${title} - ${detail}` : title;
+    }).filter(Boolean);
+    return goals.slice(0, 4).join("; ") || "none";
+  }
+
+  function relationshipsLine(value) {
+    const fallback = "User (Partner/Creator — close, casual tone)";
+    if (typeof value === "string") return cleanText(value, 300) || fallback;
+    const entries = Array.isArray(value)
+      ? value
+      : (value && typeof value === "object" ? Object.keys(value).map((name) => ({ name, detail: value[name] })) : []);
+    const lines = entries.map((entry) => {
+      if (typeof entry === "string") return cleanText(entry, 160);
+      if (!entry || typeof entry !== "object") return "";
+      const name = cleanText(entry.name || entry.label || entry.who || "", 60);
+      const detail = typeof entry.detail === "string" ? entry.detail : "";
+      const role = cleanText(entry.role || entry.relationship || entry.type || detail, 100);
+      const tone = cleanText(entry.tone || entry.style || "", 60);
+      if (name && (role || tone)) return `${name} (${[role, tone].filter(Boolean).join(" — ")})`;
+      if (name) return name;
+      return "";
+    }).filter(Boolean);
+    return lines.slice(0, 4).join("; ") || fallback;
+  }
+
+  function recentConversation(messages) {
+    const list = (Array.isArray(messages) ? messages : [])
+      .filter((message) => message && (message.role === "user" || message.role === "agent"))
+      .slice(-3);
+    if (!list.length) return ["(no recent conversation)"];
+    return list.map((message, index) => {
+      const who = message.role === "agent" ? "Agent" : "User";
+      const at = Date.parse(message.createdAt || "");
+      const time = Number.isFinite(at)
+        ? new Date(at).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" })
+        : "unknown time";
+      const text = cleanText(message.text || message.attachment?.label || "", 180) || "(no text)";
+      return `${index + 1}. ${who} (${time}): "${text}"`;
+    });
+  }
+
   function buildTickContext(input) {
     const options = input || {};
     const status = normalizeState(options.state);
@@ -552,6 +666,56 @@
     };
   }
 
+  // The autonomous heartbeat prompt is intentionally different from a chat
+  // turn: the model sees a compact status board and must either act silently
+  // with tools or reply exactly HEARTBEAT_OK.
+  function buildHeartbeatPrompt(input) {
+    const options = input || {};
+    const status = normalizeState(options.state);
+    const now = options.now ? new Date(options.now) : new Date();
+    const agent = options.agent && typeof options.agent === "object" ? options.agent : {};
+    const unread = Array.isArray(options.unread) ? options.unread : [];
+    const messages = Array.isArray(options.messages) ? options.messages : [];
+    const emailUnread = Array.isArray(options.emailUnread) ? options.emailUnread : [];
+    const lastAgent = messages.filter((message) => message && message.role === "agent").slice(-1)[0];
+    const lastProactive = options.lastProactiveAt || agent.lastProactiveAt || (lastAgent && lastAgent.createdAt) || "";
+    const ordersValue = options.abayOrders !== undefined ? options.abayOrders : agent.abayOrders;
+    const orders = pendingOrders(ordersValue);
+    const goalsValue = options.goals !== undefined
+      ? options.goals
+      : (agent.goals !== undefined ? agent.goals : agent.currentGoal);
+    const relationshipsValue = options.relationships !== undefined
+      ? options.relationships
+      : (agent.relationships !== undefined ? agent.relationships : options.relationshipTree);
+    const unreadCount = options.unreadCount !== undefined
+      ? Math.max(0, Math.round(Number(options.unreadCount) || 0))
+      : unread.length;
+    const orderText = typeof orders === "number"
+      ? String(orders)
+      : (orders.length ? `${orders.length} (${orders.slice(0, 3).join("; ")})` : "0");
+    return [
+      "[HEARTBEAT TICK]",
+      `Time: ${formatHeartbeatTime(now)}`,
+      `State: ${status} | Wallet: ${walletLine(options.walletBalance !== undefined ? options.walletBalance : agent.walletBalance)} | Last proactive message: ${relativeTime(lastProactive, now)}`,
+      "",
+      "[INBOX & QUEUES]",
+      `- Unread chat messages: ${unreadCount}`,
+      `- Pending aBay orders: ${orderText}`,
+      `- Unread emails: ${emailUnread.length}`,
+      "",
+      "[ACTIVE GOALS & RELATIONSHIPS]",
+      `- Goals: ${goalsLine(goalsValue)}`,
+      `- Relationship tree: ${relationshipsLine(relationshipsValue)}`,
+      "",
+      "[RECENT USER CONVERSATION (LAST 3)]",
+      ...recentConversation(messages),
+      "",
+      "[INSTRUCTIONS]",
+      "Act silently using tools if there is pending work (e.g., fulfill orders, check emails, pursue active goals). Do NOT message the user unless replying to an unread message, reporting a major completed milestone, or cooldown (30m) has elapsed with something genuinely useful. If no action or message is needed, respond only with: HEARTBEAT_OK",
+    ].join("\n");
+  }
+
+
   function buildLiveStateFile(input) {
     const options = input || {};
     const status = normalizeState(options.state);
@@ -632,6 +796,10 @@
     shouldConsolidate,
     consolidateMemories,
     buildTickContext,
+    buildHeartbeatPrompt,
+    formatHeartbeatTime,
+    relativeTime,
+    HEARTBEAT_OK,
     buildLiveStateFile,
     messagingStatus,
     outreachBudget,

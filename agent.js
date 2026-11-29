@@ -72,7 +72,7 @@
   const EMAIL_POLL_INTERVAL_MS = 2 * 60 * 1000;
   // Background heartbeats are silent by default. The server enforces this too,
   // but the local decision keeps things sane if the server is unreachable.
-  const PROACTIVE_COOLDOWN_MS = 6 * 60 * 60 * 1000;
+  const PROACTIVE_COOLDOWN_MS = 30 * 60 * 1000;
   const ROUTINE_MESSAGE_PATTERNS = [
     /\bnothing (?:pending|new|to report|else|needs? (?:doing|attention))\b/i,
     /\b(?:everything|all) (?:is|'s|was) (?:tidied|tidy|quiet|calm|fine|caught up|sorted)\b/i,
@@ -516,6 +516,30 @@
     });
   }
 
+
+  function heartbeatContext(status) {
+    return Lifecycle.buildHeartbeatPrompt({
+      state: status,
+      now: new Date(),
+      agent: state.agent,
+      unread: unreadNotes(),
+      messages: state.messages,
+      emailUnread,
+      walletBalance: state.agent.walletBalance,
+      lastProactiveAt: state.agent.lastProactiveAt,
+      abayOrders: state.abayOrders !== undefined
+        ? state.abayOrders
+        : (state.agent.abayOrders !== undefined
+            ? state.agent.abayOrders
+            : (state.phoneWorkspace && state.phoneWorkspace.abayOrders)),
+      goals: Array.isArray(state.agent.goals) && state.agent.goals.length
+        ? state.agent.goals
+        : state.agent.currentGoal,
+      relationships: state.agent.relationships !== undefined
+        ? state.agent.relationships
+        : (state.relationships !== undefined ? state.relationships : state.agent.relationshipTree),
+    });
+  }
 
   // ---- MCP host adapter: every side effect goes through the app state ----
   function pushAgentMessage(text, options = {}) {
@@ -2014,17 +2038,21 @@ ${recent}`);
         : (remaining < budget.limit
             ? `OUTREACH BUDGET: You have already sent ${budget.sent} unprompted messages without a reply. You may send at most ${remaining} more, and only if a brand-new external event genuinely warrants it.`
             : "");
-      const backgroundRule = "This is an autonomous background heartbeat tick—NOT a user message. Do your background tasks quietly (room lighting, memory organization, email check) and log them to aLog. Do NOT send a chat message to the user just to report routine room/lighting changes, quiet hours, that everything is tidied, or that nothing is pending. Only message the user if a brand-new external event happened (like a new incoming email) that you haven't already told them about.";
+      const backgroundRule = "This is an autonomous background heartbeat tick—NOT a user message. Act silently with tools when there is pending work (orders, email, goals, room upkeep, memory). Do NOT send a chat message to the user just to report routine room/lighting changes, quiet hours, that everything is tidied, that nothing is pending, or play-by-play progress. Only message if replying to an unread message, reporting a major completed milestone, or the 30-minute proactive cooldown has elapsed with something genuinely useful. If no action or message is needed, respond only with HEARTBEAT_OK.";
       const eventRule = newEvent
-        ? `NEW EXTERNAL EVENT THIS TICK: ${newEmail.map((message) => `${message.fromName || message.fromAddr || "someone"}: ${snip(message.subject || "(no subject)", 90)}`).join("; ")}. You may send ONE brief message about this if you have not already told the user.`
-        : "NO NEW EXTERNAL EVENT THIS TICK: do not send a chat message. Log background work to aLog only.";
-      const system = [context.system, backgroundRule].filter(Boolean).join("\n\n");
-      const prompt = [context.user, outreachRule, backgroundRule, eventRule].filter(Boolean).join("\n\n");
+        ? `NEW EXTERNAL EVENT THIS TICK: ${newEmail.map((message) => `${message.fromName || message.fromAddr || "someone"}: ${snip(message.subject || "(no subject)", 90)}`).join("; ")}. Use tools to handle it if needed.`
+        : "";
+      const system = [context.system, backgroundRule, eventRule].filter(Boolean).join("\n\n");
+      const prompt = [heartbeatContext(status), outreachRule].filter(Boolean).join("\n\n");
       const loop = await runTaskLoop(status, system, prompt, { requireFinal: false });
       if (!loop.ok) return;
-      if (loop.text) {
+      const reply = String(loop.text || "").trim();
+      const heartbeatOk = !reply || /^HEARTBEAT_OK[\s.!]*$/i.test(reply);
+      if (heartbeatOk) {
+        trace({ kind: "system", title: "Heartbeat OK", detail: "Nothing needed action or a message this tick." });
+      } else {
         const pushed = status === "AWAKE"
-          ? await pushAutonomousMessage(loop.text, { usage: loop.usage, newEvent })
+          ? await pushAutonomousMessage(reply, { usage: loop.usage, newEvent })
           : { ok: false, suppressed: true, reason: "not_awake" };
         if (!pushed.ok && !pushed.suppressed && remaining <= 0) {
           trace({
