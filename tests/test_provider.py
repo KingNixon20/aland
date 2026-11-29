@@ -122,6 +122,74 @@ class ProviderRequestTests(unittest.TestCase):
         self.assertGreaterEqual(payload["max_tokens"], 2000)
         self.assertEqual(server.canonical_provider_id("deep-seek"), "deepseek")
 
+    def test_thinking_mode_replays_reasoning_content_on_tool_turns(self):
+        cfg = server.resolve_provider_config({"provider": "deepseek", "apiKey": "k"})
+        messages = [
+            {"role": "user", "content": "Please remember this."},
+            {
+                "role": "assistant", "content": "",
+                "reasoning_content": "I should store this in memory before replying.",
+                "tool_calls": [{
+                    "id": "call_1", "type": "function",
+                    "function": {"name": "remember", "arguments": '{"text":"tea"}'},
+                }],
+            },
+            {"role": "tool", "tool_call_id": "call_1", "name": "remember", "content": "saved"},
+        ]
+        _url, _headers, payload = server.build_provider_request(
+            cfg, "sys", "", messages=messages,
+            tools=[{"name": "remember", "description": "Store a memory", "parameters": {"type": "object"}}],
+        )
+        assistant = [
+            message for message in payload["messages"]
+            if message.get("role") == "assistant" and message.get("tool_calls")
+        ][0]
+        self.assertEqual(assistant["reasoning_content"], "I should store this in memory before replying.")
+        self.assertIn("reasoning_content", assistant)
+
+    def test_thinking_mode_fills_missing_reasoning_content_with_empty_string(self):
+        cfg = server.resolve_provider_config({"provider": "deepseek", "apiKey": "k"})
+        messages = [
+            {"role": "user", "content": "Please remember this."},
+            {
+                "role": "assistant", "content": "",
+                "tool_calls": [{
+                    "id": "call_1", "type": "function",
+                    "function": {"name": "remember", "arguments": '{"text":"tea"}'},
+                }],
+            },
+            {"role": "tool", "tool_call_id": "call_1", "name": "remember", "content": "saved"},
+        ]
+        _url, _headers, payload = server.build_provider_request(cfg, "sys", "", messages=messages)
+        assistant = [
+            message for message in payload["messages"]
+            if message.get("role") == "assistant" and message.get("tool_calls")
+        ][0]
+        self.assertEqual(assistant["reasoning_content"], "")
+
+    def test_provider_reasoning_is_extracted_from_responses_and_streams(self):
+        openai = server.extract_provider_reasoning(
+            {"protocol": "openai"},
+            {"choices": [{"message": {"content": "Done", "reasoning_content": "hidden chain"}}]},
+        )
+        self.assertEqual(openai, "hidden chain")
+        fallback = server.extract_provider_reasoning(
+            {"protocol": "openai"},
+            {"choices": [{"message": {"content": "Done", "reasoning": "alt chain"}}]},
+        )
+        self.assertEqual(fallback, "alt chain")
+        lines = [
+            b'data: {"choices":[{"delta":{"reasoning_content":"think "}}]}\n',
+            b'data: {"choices":[{"delta":{"reasoning_content":"more "}}]}\n',
+            b'data: {"choices":[{"delta":{"content":"answer"}}]}\n',
+            b'data: [DONE]\n',
+        ]
+        text, _calls, _usage, _finish, reasoning = server.accumulate_openai_stream(
+            io.BytesIO(b"".join(lines))
+        )
+        self.assertEqual(text, "answer")
+        self.assertEqual(reasoning, "think more ")
+
     def test_tool_turns_allow_an_8192_token_output_budget(self):
         cfg = server.resolve_provider_config({"provider": "deepseek", "apiKey": "k"})
         _url, _headers, payload = server.build_provider_request(
@@ -443,13 +511,14 @@ class ProviderRequestTests(unittest.TestCase):
             b'data: {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}\n',
             b'data: [DONE]\n',
         ]
-        text, calls, usage, finish_reason = server.accumulate_openai_stream(io.BytesIO(b"".join(lines)))
+        text, calls, usage, finish_reason, reasoning = server.accumulate_openai_stream(io.BytesIO(b"".join(lines)))
         self.assertEqual(text, "Placing it. ")
         self.assertEqual(calls[0]["id"], "call_1")
         self.assertEqual(calls[0]["function"]["name"], "decorate_room")
         self.assertEqual(json.loads(calls[0]["function"]["arguments"]), {"itemId": "plant", "action": "place"})
         self.assertEqual(usage["total_tokens"], 15)
         self.assertEqual(finish_reason, "stop")
+        self.assertEqual(reasoning, "")
 
     def test_streaming_truncation_records_the_length_finish_reason(self):
         lines = [
@@ -457,7 +526,7 @@ class ProviderRequestTests(unittest.TestCase):
             b'data: {"choices":[{"delta":{},"finish_reason":"length"}]}\n',
             b'data: [DONE]\n',
         ]
-        _text, calls, _usage, finish_reason = server.accumulate_openai_stream(io.BytesIO(b"".join(lines)))
+        _text, calls, _usage, finish_reason, _reasoning = server.accumulate_openai_stream(io.BytesIO(b"".join(lines)))
         self.assertEqual(finish_reason, "length")
         normalized = server._normalize_tool_call(calls[0], 0)
         self.assertEqual(normalized["argumentsError"], server.TOOL_ARGUMENTS_ERROR)

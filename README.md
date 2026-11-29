@@ -229,7 +229,7 @@ Provider presets include sensible base URLs and starter model IDs. Free tiers an
 
 `mcp.js` is an in-process MCP registry, not a separate daemon. It exposes **80 tool schemas** (7 room tools + 73 local tools), adapts them for OpenAI, Anthropic, or Gemini function declarations, validates arguments, and dispatches calls through host adapters in `agent.js`. The model never receives direct filesystem or shell access: each adapter calls a validated server API or bounded browser-side host function.
 
-Tool loops request up to **8192 output tokens**, and the provider router forwards each streamed `tool_calls` delta by index while reporting the provider's finish reason. If arguments are truncated or are not valid JSON, the loop feeds a structured truncation error back to the model and retries with `webapp_write_file` one file at a time instead of executing empty `args {}`.
+Tool loops request up to **8192 output tokens**, and the provider router forwards each streamed `tool_calls` delta by index while reporting the provider's finish reason. Thinking models are supported: the provider's `reasoning_content` (or `reasoning`) is captured from the response, replayed verbatim on every assistant tool-call turn, and an empty string is used when the provider omitted it. The request builder asserts this before posting, which keeps DeepSeek thinking mode from rejecting the follow-up tool result with a `400`. If arguments are truncated or are not valid JSON, the loop feeds a structured truncation error back to the model and retries with `webapp_write_file` one file at a time instead of executing empty `args {}`.
 
 Tool availability is lifecycle-gated:
 
