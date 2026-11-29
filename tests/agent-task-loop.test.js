@@ -48,6 +48,7 @@ async function runScenario(actions, options = {}) {
   const chatPrompts = [];
   const hostCalls = [];
   const apiCalls = [];
+  const billingCalls = [];
   const responses = [
     options.firstResponse !== undefined ? options.firstResponse : JSON.stringify({ reply: options.reply || "", actions }),
     ...(options.responses || []),
@@ -76,7 +77,7 @@ async function runScenario(actions, options = {}) {
           text,
           ...(toolCalls ? { toolCalls } : {}),
           ...(entry && typeof entry === "object" && entry.finishReason ? { finishReason: entry.finishReason } : {}),
-          usage: { prompt: 10, completion: 5, total: 15 },
+          usage: entry && typeof entry === "object" && entry.usage ? entry.usage : { prompt: 10, completion: 5, total: 15 },
         });
       }
       if (value.includes("/api/web/")) {
@@ -132,7 +133,12 @@ async function runScenario(actions, options = {}) {
     ALandPhoneMessages: PhoneMessages,
     ALandTextGuard: TextGuard,
     ALandTrace: { push: (entry) => traces.push(entry) },
-    ALandBilling: {},
+    ALandBilling: {
+      charge: (tokens, meta) => {
+        billingCalls.push([tokens, meta]);
+        return { billable: tokens, total: tokens, cost: 0 };
+      },
+    },
     ALandHost: {
       chatMessageId: () => `agent-${++messageSequence}`,
       normalizeChatMessage: (message, index) => ({
@@ -185,7 +191,7 @@ async function runScenario(actions, options = {}) {
   await wait(25);
   context.ALandHeartbeat.tick();
   await wait(options.waitMs || 200);
-  return { state, traces, chatPrompts, hostCalls, apiCalls, chatCalls, context, getChatCalls: () => chatCalls };
+  return { state, traces, chatPrompts, hostCalls, apiCalls, chatCalls, billingCalls, context, getChatCalls: () => chatCalls };
 }
 test("multi-step chat keeps intermediate steps silent and sends one final message", async () => {
   const { state, chatPrompts, chatCalls } = await runScenario(
@@ -874,5 +880,20 @@ test("a response truncated before a complete tool call triggers one corrective r
   assert.equal(files.body.slug, "quiet-timer");
   assert.deepEqual(files.body.files, [{ path: "styles.css", content: "body { color: #111; }" }]);
   assert.match(chatPrompts[1].user, /TOOL webapp_write_file SUCCEEDED/);
+});
+
+test("cached prompt tokens reach the activity trace and billing call", async () => {
+  const { traces, billingCalls } = await runScenario([], {
+    firstResponse: {
+      text: JSON.stringify({ reply: "Hi." }),
+      usage: { prompt: 1000, completion: 20, total: 1020, cached: 900 },
+    },
+  });
+  const response = traces.find((entry) => entry.kind === "response");
+  assert.ok(response);
+  assert.match(response.detail, /900 cached \/ 100 new prompt/);
+  assert.equal(billingCalls[0][0], 1020);
+  assert.equal(billingCalls[0][1].prompt, 1000);
+  assert.equal(billingCalls[0][1].cached, 900);
 });
 
