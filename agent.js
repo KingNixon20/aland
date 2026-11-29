@@ -268,10 +268,13 @@
     }
   }
 
-  function log(summary, iconName = "sparkles") {
+  function log(summary, iconName = "sparkles", url = "") {
     const text = sanitizeText(summary).replace(/\s+/g, " ").trim().slice(0, 240);
     if (!text) return;
-    state.aLog.push({ summary: text, icon: iconName, at: nowIso() });
+    const entry = { summary: text, icon: iconName, at: nowIso() };
+    const link = String(url || "").trim().slice(0, 1000);
+    if (/^(https?:\/\/|\/apps\/)/.test(link)) entry.url = link;
+    state.aLog.push(entry);
     if (state.aLog.length > 200) state.aLog.splice(0, state.aLog.length - 200);
     try { window.ALandTrace?.changed?.(); } catch { /* logging must never break a tick */ }
   }
@@ -974,6 +977,34 @@ ${recent}`);
     }
   }
 
+  // Web-app tools are server-side and tenant-scoped. Keep structured
+  // verification diagnostics on failures so the agent can fix the exact issue.
+  async function webappRequest(path, options = {}) {
+    try {
+      const response = await fetch(path, {
+        credentials: "same-origin",
+        ...options,
+        headers: {
+          ...(options.body ? { "content-type": "application/json" } : {}),
+          ...(options.headers || {}),
+        },
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok && data.ok !== false) {
+        return { ok: false, ...data, error: data.error || `server returned ${response.status}` };
+      }
+      return { ...data, ok: data.ok !== false };
+    } catch (error) {
+      return { ok: false, error: String((error && error.message) || error) };
+    }
+  }
+
+  function notifyWebappChanged(path) {
+    try {
+      window.dispatchEvent(new CustomEvent("aland:code-updated", { detail: { path } }));
+    } catch { /* the workspace UI is optional */ }
+  }
+
   async function agentEmailRequest(path, payload) {
     try {
       const res = await fetch(path, {
@@ -1105,6 +1136,60 @@ ${recent}`);
       }
       return result;
     },
+    webappScaffold: async ({ slug, title, description, template }) => {
+      const result = await webappRequest("/api/webapps/scaffold", {
+        method: "POST",
+        body: JSON.stringify({ slug, title, description, template }),
+      });
+      if (result.ok) notifyWebappChanged(`sites/${result.slug || slug}/index.html`);
+      return result;
+    },
+    webappWriteFiles: async ({ slug, files }) => {
+      const result = await webappRequest("/api/webapps/files", {
+        method: "POST",
+        body: JSON.stringify({ slug, files }),
+      });
+      if (result.ok) notifyWebappChanged(`sites/${slug}/`);
+      return result;
+    },
+    webappReadFile: ({ slug, path }) => webappRequest(
+      `/api/webapps/file?slug=${encodeURIComponent(slug || "")}&path=${encodeURIComponent(path || "")}`,
+    ),
+    webappListFiles: ({ slug }) => webappRequest(`/api/webapps/files?slug=${encodeURIComponent(slug || "")}`),
+    webappVerify: ({ slug }) => webappRequest("/api/webapps/verify", {
+      method: "POST",
+      body: JSON.stringify({ slug }),
+    }),
+    webappPublish: async ({ slug, publish }) => {
+      const result = await webappRequest("/api/webapps/publish", {
+        method: "POST",
+        body: JSON.stringify({ slug, publish: publish === true }),
+      });
+      if (result.ok) {
+        const title = result.site?.title || slug;
+        if (publish === true) {
+          const url = result.public_url || result.site?.public_url || "";
+          log(`Published web app “${title}”`, "globe", url);
+          trace({
+            kind: "system",
+            title: `Published web app “${title}”`,
+            detail: url || "Live under /apps/",
+            meta: { tool: "webapp_publish", url },
+          });
+        } else {
+          log(`Took web app “${title}” offline`, "cloud-off");
+        }
+      }
+      return result;
+    },
+    webappPackageZip: async ({ slug }) => {
+      const result = await webappRequest("/api/webapps/package", {
+        method: "POST",
+        body: JSON.stringify({ slug }),
+      });
+      if (result.ok) log(`Packaged web app “${slug}” as ${result.relative_path || `${slug}.zip`}`, "package");
+      return result;
+    },
     sendMessage: ({ text }) => (autonomousMessageBudget !== null
       ? pushAutonomousMessage(text, autonomousTickContext || {})
       : pushAgentMessage(text)),
@@ -1227,6 +1312,13 @@ ${recent}`);
     if (name === "list_code_files" && inner) return `Listed ${Array.isArray(inner.files) ? inner.files.length : 0} coding workspace files`;
     if (name === "read_code_file" && inner && inner.file) return `Read ${inner.file.path} from the coding workspace`;
     if (name === "write_code_file" && inner && inner.file) return `Wrote ${inner.file.path} in the coding workspace`;
+    if (name === "webapp_scaffold" && inner) return `Scaffolded web app “${inner.title || inner.slug}”`;
+    if (name === "webapp_write_files" && inner) return `Wrote ${inner.count || 0} file${inner.count === 1 ? "" : "s"} into ${inner.slug}`;
+    if (name === "webapp_read_file" && inner && inner.file) return `Read ${inner.file.path} from ${inner.slug}`;
+    if (name === "webapp_list_files" && inner) return `Listed ${inner.count || 0} file${inner.count === 1 ? "" : "s"} in ${inner.slug}`;
+    if (name === "webapp_verify" && inner) return inner.ok ? `Verified ${inner.slug} · ready to publish` : `Verification failed for ${inner.slug} · ${Array.isArray(inner.errors) ? inner.errors[0] : "fix the errors"}`;
+    if (name === "webapp_publish" && inner) return inner.published ? `Published ${inner.slug}${inner.public_url ? ` at ${inner.public_url}` : ""}` : `Took ${inner.slug} offline`;
+    if (name === "webapp_package_zip" && inner) return `Packaged ${inner.slug} (${inner.files || 0} files)`;
     if (name === "set_phone_wallpaper" && inner) return inner.photo ? `Set a web photo as the phone wallpaper: “${snip(inner.photo.title, 60)}”` : `Set the phone wallpaper to ${inner.preset || "a new look"}`;
     if (name === "open_phone_app" && inner) return `Opened ${inner.label || inner.app || "an app"} on my phone${inner.queued ? " (ready on the next unlock)" : ""}`;
     if (name === "astore_install_app" && inner) return `Installed ${inner.name || inner.appId || "an app"} from aStore`;
@@ -1364,6 +1456,7 @@ ${recent}`);
       "The person chats with you in a private one-to-one thread. Reply warmly and briefly (under 80 words).",
       `Available MCP tools right now: ${tools}. Use at most ${Lifecycle.permissionsFor(status).maxToolCalls}.`,
       "Coding workspace tools (list_code_files, read_code_file, write_code_file) only touch your private per-user sandbox. Use them when the human asks you to create, inspect, or update code. Paths are relative to the workspace root (for example src/app.py), and you may not reach outside it.",
+      "Web apps: when the human asks you to build, publish, or package a web app, use webapp_scaffold → webapp_write_files → webapp_verify → webapp_publish. Write all files in one webapp_write_files call, fix every verification error, and only then publish. Slugs are 3-40 lowercase letters, numbers, or hyphens. webapp_package_zip creates a sellable zip under your aBay folder. Published apps live at the returned public_url; webapp_publish {publish:false} takes one offline without deleting its files. Published sites run in an opaque-origin sandbox: never rely on cookies, localStorage, or ALand APIs; keep state in memory and use only relative site assets.",
       ...(webTools.length
         ? [`Web tools are enabled: ${webTools.join(", ")}. Use download_image (not web_download_image) for images. Never claim a web tool is unavailable while ${status}.`]
         : []),
@@ -1494,6 +1587,7 @@ ${recent}`);
       "Text returned alongside tool actions is private intermediate reasoning and is not shown to the user.",
       "If a tool fails, use its exact error and the tool schemas below to correct the call and continue silently.",
       "Coding workspace: use list_code_files to browse, read_code_file to inspect, and write_code_file to create or replace a file. All paths are relative to the sandbox root; never claim a path outside it.",
+      "Web apps: use webapp_scaffold, then webapp_write_files with every file in one call, then webapp_verify, then webapp_publish. Fix verification errors before publishing. webapp_package_zip packages a verified site as a zip for aBay or sale. Never publish broken HTML/JS, and use publish:false only to take a site offline. Published apps are sandboxed: do not use cookies, localStorage, or ALand APIs; keep state in memory and use relative site assets.",
       "Do not call schedule_followup_turn for work you can finish now; continue this loop instead.",
       `Tool schemas: ${toolSchemaBlock(status)}`,
     ].filter(Boolean).join("\n\n");

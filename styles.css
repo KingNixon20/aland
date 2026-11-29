@@ -444,6 +444,8 @@ button { -webkit-tap-highlight-color: transparent; }
 .log-entry-head strong { color: #e3ded7; font-size: 10.5px; font-weight: 600; }
 .log-entry-head time { flex: 0 0 auto; color: #706d73; font-size: 8.5px; }
 .log-entry p { margin: 3px 0 0; color: #8f8b92; font-size: 9.5px; line-height: 1.45; overflow-wrap: anywhere; }
+.log-entry-link { display: inline-block; margin-top: 5px; color: #f4c777; font-size: 9.5px; font-weight: 600; text-decoration: none; border-bottom: 1px solid #f4c77766; }
+.log-entry-link:hover { color: #ffe1a0; border-bottom-color: #ffe1a0; }
 .log-badges { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 6px; }
 .log-badges span { padding: 3px 6px; border-radius: 5px; background: #ffffff08; color: #aaa4ab; font-size: 8px; }
 .log-payload { margin-top: 6px; }
@@ -863,6 +865,7 @@ button { -webkit-tap-highlight-color: transparent; }
 .phone-alog-entry-copy { min-width: 0; flex: 1; }
 .phone-alog-entry-copy strong { display: block; overflow-wrap: anywhere; color: #403935; font-size: 10.5px; font-weight: 550; line-height: 1.45; }
 .phone-alog-entry-copy small { display: block; margin-top: 3px; color: #9b9188; font-size: 8.5px; }
+.phone-alog-entry-copy small a { color: #b96b54; font-weight: 650; text-decoration: none; border-bottom: 1px solid #b96b5455; }
 .phone-alog-empty { display: flex; flex: 1; flex-direction: column; align-items: center; justify-content: center; gap: 7px; padding: 38px 22px; text-align: center; color: #8f877f; }
 .phone-alog-empty svg { width: 27px; height: 27px; color: #b96b54; }
 .phone-alog-empty strong { color: #403935; font-family: var(--sans); font-size: 13px; font-weight: 650; }

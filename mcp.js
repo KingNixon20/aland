@@ -637,6 +637,108 @@
         },
       },
     },
+    {
+      name: "webapp_scaffold",
+      group: "webapps",
+      description: "Create a new private web-app project under your own domain workspace. slug must be 3-40 lowercase letters, numbers, or hyphens (for example pomodoro-timer). template is vanilla (index.html + styles.css + app.js) or single-file (one self-contained index.html). The app starts as a draft and is not publicly reachable until webapp_publish.",
+      parameters: {
+        type: "object",
+        required: ["slug", "title"],
+        properties: {
+          slug: { type: "string", minLength: 3, maxLength: 40 },
+          title: { type: "string", maxLength: 120 },
+          description: { type: "string", maxLength: 500 },
+          template: { type: "string", enum: ["vanilla", "single-file"] },
+        },
+      },
+    },
+    {
+      name: "webapp_write_files",
+      group: "webapps",
+      description: "Write one or more text files into an existing scaffolded web app. files is an array of { path, content } objects; paths are relative to the site root, such as index.html, styles.css, app.js, or assets/data.json. Unsafe paths and server-side executables are rejected. Use one call to write all files for a build.",
+      parameters: {
+        type: "object",
+        required: ["slug", "files"],
+        properties: {
+          slug: { type: "string", minLength: 3, maxLength: 40 },
+          files: {
+            type: "array",
+            minItems: 1,
+            maxItems: 60,
+            items: {
+              type: "object",
+              required: ["path", "content"],
+              properties: {
+                path: { type: "string", maxLength: 200 },
+                content: { type: "string", maxLength: 524288 },
+              },
+            },
+          },
+        },
+      },
+    },
+    {
+      name: "webapp_read_file",
+      group: "webapps",
+      description: "Read one UTF-8 file from a scaffolded web app. Use this while iterating on a build or fixing a verification error.",
+      parameters: {
+        type: "object",
+        required: ["slug", "path"],
+        properties: {
+          slug: { type: "string", minLength: 3, maxLength: 40 },
+          path: { type: "string", maxLength: 200 },
+        },
+      },
+    },
+    {
+      name: "webapp_list_files",
+      group: "webapps",
+      description: "List every file and relative path in one scaffolded web app, with sizes and modification times.",
+      parameters: {
+        type: "object",
+        required: ["slug"],
+        properties: {
+          slug: { type: "string", minLength: 3, maxLength: 40 },
+        },
+      },
+    },
+    {
+      name: "webapp_verify",
+      group: "webapps",
+      description: "Run pre-publish QA on a web app: checks for a non-empty index.html, balanced HTML tags, local script/link/image references, and JavaScript syntax. Returns structured pass/fail checks and exact errors. Fix every error before publishing.",
+      parameters: {
+        type: "object",
+        required: ["slug"],
+        properties: {
+          slug: { type: "string", minLength: 3, maxLength: 40 },
+        },
+      },
+    },
+    {
+      name: "webapp_publish",
+      group: "webapps",
+      description: "Verify and publish a web app to its live /apps/<user_id>/<slug>/ URL. publish true marks it published and returns the live public_url; publish false takes it offline without deleting files. Publishing is refused when verification fails, and the exact diagnostics are returned so you can fix them.",
+      parameters: {
+        type: "object",
+        required: ["slug", "publish"],
+        properties: {
+          slug: { type: "string", minLength: 3, maxLength: 40 },
+          publish: { type: "boolean" },
+        },
+      },
+    },
+    {
+      name: "webapp_package_zip",
+      group: "webapps",
+      description: "Verify a web app and bundle it into data/users/<user_id>/abay/<slug>.zip for delivery or listing as an aBay digital product. Returns the zip attachment path, size, and download URL.",
+      parameters: {
+        type: "object",
+        required: ["slug"],
+        properties: {
+          slug: { type: "string", minLength: 3, maxLength: 40 },
+        },
+      },
+    },
   ];
 
   const AGENT_BLOCKED_ROOM_TOOLS = new Set(["place_decor_item"]);
@@ -767,6 +869,39 @@
           path: textOf(args, "path", 200),
           content: args.content === undefined ? "" : String(args.content).slice(0, 200000),
         });
+      case "webapp_scaffold":
+        return host.webappScaffold({
+          slug: textOf(args, "slug", 40),
+          title: textOf(args, "title", 120),
+          description: textOf(args, "description", 500),
+          template: textOf(args, "template", 20) || "vanilla",
+        });
+      case "webapp_write_files":
+        return host.webappWriteFiles({
+          slug: textOf(args, "slug", 40),
+          files: Array.isArray(args.files)
+            ? args.files.slice(0, 60).map((file) => ({
+              path: textOf(file || {}, "path", 200),
+              content: file && file.content !== undefined ? String(file.content).slice(0, 524288) : "",
+            }))
+            : [],
+        });
+      case "webapp_read_file":
+        return host.webappReadFile({
+          slug: textOf(args, "slug", 40),
+          path: textOf(args, "path", 200),
+        });
+      case "webapp_list_files":
+        return host.webappListFiles({ slug: textOf(args, "slug", 40) });
+      case "webapp_verify":
+        return host.webappVerify({ slug: textOf(args, "slug", 40) });
+      case "webapp_publish":
+        return host.webappPublish({
+          slug: textOf(args, "slug", 40),
+          publish: args.publish === true,
+        });
+      case "webapp_package_zip":
+        return host.webappPackageZip({ slug: textOf(args, "slug", 40) });
       case "send_message":
         return host.sendMessage({ text: textOf(args, "text", 2000) });
       case "schedule_followup_turn":

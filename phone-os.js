@@ -3201,11 +3201,12 @@
     const log = Array.isArray(state.aLog) ? [...state.aLog].reverse() : [];
     const entries = log.map((entry) => {
       if (!entry?.summary) return "";
+      const link = typeof entry.url === "string" && /^(https?:\/\/|\/apps\/)/.test(entry.url) ? entry.url : "";
       return `<article class="phone-alog-entry">
         <span class="phone-alog-entry-icon" aria-hidden="true">${lucide(entry.icon || "sparkles")}</span>
         <span class="phone-alog-entry-copy">
           <strong>${escape(entry.summary)}</strong>
-          <small>${entry.at ? escape(messageListTime(entry.at)) : "Logged"}</small>
+          <small>${entry.at ? escape(messageListTime(entry.at)) : "Logged"}${link ? ` · <a href="${escape(link)}" target="_blank" rel="noopener noreferrer">Open app</a>` : ""}</small>
         </span>
       </article>`;
     }).filter(Boolean).join("");

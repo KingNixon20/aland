@@ -50,6 +50,7 @@ import peer_agent
 import reddit_service
 import resident_service
 import web_tools_service
+import webapps_service
 
 ROOT = Path(__file__).resolve().parent
 PAGES = {"/": "index.html", "/index.html": "index.html", "/app.js": "app.js",
@@ -418,6 +419,19 @@ CREATE TABLE IF NOT EXISTS agent_reddit_configs (
     last_checked_at TEXT,
     updated_at TEXT NOT NULL DEFAULT ''
 );
+CREATE TABLE IF NOT EXISTS agent_webapps (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    slug TEXT NOT NULL,
+    title TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'draft',
+    public_url TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE (user_id, slug)
+);
+CREATE INDEX IF NOT EXISTS idx_agent_webapps_user ON agent_webapps (user_id, updated_at);
 """
 
 _login_attempts = {}
@@ -1528,11 +1542,19 @@ def list_user_code_files(user_id):
                 files.append(_code_meta(root, path))
             except OSError:
                 continue
+    try:
+        webapps_service.configure(DATA)
+        files.extend(webapps_service.list_site_files_for_code(user_id))
+    except (ValueError, OSError):
+        pass
     files.sort(key=lambda entry: entry["path"].lower())
     return files
 
 
 def read_user_code_file(user_id, relative):
+    if str(relative or "").replace("\\", "/").startswith("sites/"):
+        webapps_service.configure(DATA)
+        return webapps_service.read_code_site_file(user_id, relative)
     safe = _safe_code_relative(relative)
     root, path = _code_candidate(user_id, safe)
     if path.is_symlink() or not path.is_file():
@@ -1547,6 +1569,9 @@ def read_user_code_file(user_id, relative):
 
 
 def write_user_code_file(user_id, relative, content):
+    if str(relative or "").replace("\\", "/").startswith("sites/"):
+        webapps_service.configure(DATA)
+        return webapps_service.write_code_site_file(user_id, relative, content)
     if not isinstance(content, str):
         raise ValueError("content must be text")
     if len(content.encode("utf-8")) > CODE_MAX_FILE_BYTES:
@@ -1572,6 +1597,9 @@ def write_user_code_file(user_id, relative, content):
 
 
 def delete_user_code_file(user_id, relative):
+    if str(relative or "").replace("\\", "/").startswith("sites/"):
+        webapps_service.configure(DATA)
+        return webapps_service.delete_code_site_file(user_id, relative)
     safe = _safe_code_relative(relative)
     root, path = _code_candidate(user_id, safe)
     if path.is_symlink():
@@ -2796,6 +2824,11 @@ def reset_user_account(user_id):
         web_tools_service.reset_user_web_data(user_id)
     except (ValueError, OSError):
         pass
+    try:
+        webapps_service.configure(DATA)
+        webapps_service.reset_user_webapps(user_id)
+    except (ValueError, OSError, sqlite3.Error):
+        pass
     conn = _auth_connection()
     try:
         with conn:
@@ -2844,6 +2877,11 @@ def delete_user_account(user_id):
         web_tools_service.configure(DATA)
         web_tools_service.reset_user_web_data(user_id)
     except (ValueError, OSError):
+        pass
+    try:
+        webapps_service.configure(DATA)
+        webapps_service.reset_user_webapps(user_id)
+    except (ValueError, OSError, sqlite3.Error):
         pass
     conn = _auth_connection()
     try:
@@ -5306,7 +5344,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", cache)
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
-        if ctype.startswith("text/html"):
+        if ctype.startswith("text/html") and "Content-Security-Policy" not in (extra or {}):
             self.send_header("Content-Security-Policy", CSP)
         for k, v in (extra or {}).items():
             self.send_header(k, v)
@@ -5398,6 +5436,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._api(path)
             if self.command in ("GET", "HEAD") and path in PAGES:
                 return self._static(path)
+            if self.command in ("GET", "HEAD") and path.startswith("/apps/"):
+                return self._serve_webapp(path)
             if self.command in ("GET", "HEAD"):
                 fallback = self._static_asset(path)
                 if fallback:
@@ -5450,6 +5490,64 @@ class Handler(BaseHTTPRequestHandler):
             cache = "no-store"
         extra = {"Service-Worker-Allowed": "/"} if path == "/sw.js" else None
         self._send(200, file.read_bytes(), TYPES[file.suffix], extra=extra, cache=cache)
+
+    def _request_origin(self):
+        host = str(self.headers.get("Host") or "localhost").strip()
+        if not re.match(r"^[A-Za-z0-9.\-:\[\]]+$", host):
+            host = "localhost"
+        forwarded = str(self.headers.get("X-Forwarded-Proto", "")).lower()
+        proto = forwarded if forwarded in ("http", "https") else ("https" if self._secure_request() else "http")
+        return "%s://%s" % (proto, host)
+
+    def _decorate_webapp(self, record):
+        entry = dict(record or {})
+        url = entry.get("public_url")
+        if url and str(url).startswith("/"):
+            entry["public_url"] = self._request_origin() + str(url)
+        return entry
+
+    def _webapp_csp(self):
+        host = self._request_origin().split("://", 1)[-1]
+        sources = "'self' http://%s https://%s data: blob:" % (host, host)
+        return (
+            "default-src %s; script-src %s 'unsafe-inline' 'unsafe-eval'; "
+            "style-src %s 'unsafe-inline'; img-src %s; media-src %s; font-src %s; "
+            "connect-src %s; object-src 'none'; frame-src 'none'; base-uri 'none'; "
+            "form-action 'self'; frame-ancestors 'self'; "
+            "sandbox allow-scripts allow-forms allow-modals allow-popups allow-downloads"
+        ) % (sources, sources, sources, sources, sources, sources, sources)
+
+    def _serve_webapp(self, path):
+        relative = path[len("/apps/"):]
+        segments = relative.split("/", 2)
+        if len(segments) < 2:
+            return self._err(404, "not found")
+        user_id = urlparse.unquote(segments[0])
+        slug = urlparse.unquote(segments[1])
+        file_path = urlparse.unquote(segments[2]) if len(segments) > 2 else ""
+        if not file_path and not path.endswith("/"):
+            return self._send(301, b"", "text/plain; charset=utf-8",
+                              extra={"Location": path + "/"}, cache="no-store")
+        webapps_service.configure(DATA)
+        try:
+            found = webapps_service.published_file(user_id, slug, file_path)
+        except (webapps_service.WebAppError, OSError, sqlite3.Error):
+            found = None
+        if not found:
+            return self._err(404, "not found")
+        candidate, _served_path = found
+        try:
+            body = candidate.read_bytes()
+        except OSError:
+            return self._err(404, "not found")
+        ctype = webapps_service.content_type(candidate)
+        extra = {
+            "Content-Security-Policy": self._webapp_csp(),
+            "X-Frame-Options": "SAMEORIGIN",
+            "Access-Control-Allow-Origin": "*",
+            "Cross-Origin-Resource-Policy": "cross-origin",
+        }
+        self._send(200, body, ctype, extra=extra, cache="no-store")
 
     def _api(self, path):
         method = self.command
@@ -5691,6 +5789,68 @@ class Handler(BaseHTTPRequestHandler):
                 except ValueError as error:
                     return self._json(400, {"error": str(error)})
                 return self._json(200, result)
+            return self._err(405, "method not allowed")
+        elif path == "/api/webapps" or path.startswith("/api/webapps/"):
+            webapps_service.configure(DATA)
+            try:
+                if path == "/api/webapps" and method == "GET":
+                    sites = [self._decorate_webapp(row) for row in webapps_service.list_sites(user_id)]
+                    published = sum(1 for row in sites if row.get("status") == "published")
+                    return self._json(200, {"ok": True, "sites": sites, "count": len(sites),
+                                            "published": published})
+                if path == "/api/webapps/status" and method == "GET":
+                    return self._json(200, {"ok": True, "site": self._decorate_webapp(
+                        webapps_service.get_site(user_id, q("slug"))) })
+                if path == "/api/webapps/scaffold" and method == "POST":
+                    body = self._body_json()
+                    result = webapps_service.scaffold(
+                        user_id,
+                        body.get("slug"),
+                        body.get("title"),
+                        body.get("description", ""),
+                        body.get("template", "vanilla"),
+                    )
+                    return self._json(201, result)
+                if path == "/api/webapps/files":
+                    if method == "GET":
+                        return self._json(200, webapps_service.list_files(user_id, q("slug")))
+                    if method == "POST":
+                        body = self._body_json()
+                        return self._json(200, webapps_service.write_files(
+                            user_id, body.get("slug"), body.get("files")))
+                    return self._err(405, "method not allowed")
+                if path == "/api/webapps/file" and method == "GET":
+                    return self._json(200, webapps_service.read_file(user_id, q("slug"), q("path")))
+                if path == "/api/webapps/verify" and method == "POST":
+                    body = self._body_json()
+                    report = webapps_service.verify(user_id, body.get("slug"))
+                    return self._json(200 if report["ok"] else 422, report)
+                if path == "/api/webapps/publish" and method == "POST":
+                    body = self._body_json()
+                    result = webapps_service.set_published(
+                        user_id, body.get("slug"), body.get("publish") is True)
+                    result["site"] = self._decorate_webapp(result.get("site"))
+                    if result["site"].get("public_url"):
+                        result["public_url"] = result["site"]["public_url"]
+                    return self._json(200, result)
+                if path == "/api/webapps/package" and method == "POST":
+                    body = self._body_json()
+                    result = webapps_service.package_zip(user_id, body.get("slug"))
+                    result["download_url"] = self._request_origin() + result["download_url"]
+                    return self._json(200, result)
+                if path == "/api/webapps/zip" and method == "GET":
+                    target = webapps_service.zip_path(user_id, q("slug"))
+                    filename = target.name
+                    extra = {"Content-Disposition": 'attachment; filename="%s"' % quote(filename)}
+                    return self._send(200, target.read_bytes(), "application/zip", extra=extra,
+                                      cache="no-store")
+            except webapps_service.WebAppVerificationError as error:
+                return self._json(409, {"ok": False, "error": str(error),
+                                        "verification": error.report})
+            except ValueError as error:
+                return self._json(400, {"ok": False, "error": str(error)})
+            except sqlite3.Error:
+                return self._json(500, {"ok": False, "error": "web-app storage failed"})
             return self._err(405, "method not allowed")
         elif path == "/api/reddit" or path.startswith("/api/reddit/"):
             suffix = path[len("/api/reddit"):].strip("/")
@@ -6244,6 +6404,7 @@ def main():
     DATA = Path(args.data).resolve()
     DATA.mkdir(parents=True, exist_ok=True)
     web_tools_service.configure(DATA)
+    webapps_service.configure(DATA)
     init_db()
     start_peer_agent_loop()
     LOOPBACK_ONLY = args.host in LOOPBACK
