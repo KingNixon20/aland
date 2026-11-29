@@ -95,6 +95,29 @@ async function runScenario(actions, options = {}) {
           file: { path: body.path || "README.md", content: body.content || "# hi", size: 12 },
         });
       }
+      if (value.includes("/api/webapps")) {
+        let body = {};
+        try { body = JSON.parse(init.body || "{}"); } catch { body = {}; }
+        apiCalls.push({ path: value, body });
+        if (value.endsWith("/scaffold")) {
+          return jsonResponse({ ok: true, slug: body.slug, title: body.title, status: "draft" });
+        }
+        if (value.endsWith("/files")) {
+          const files = Array.isArray(body.files) ? body.files : [];
+          return jsonResponse({
+            ok: true,
+            slug: body.slug,
+            written: files.map((file) => ({ path: file.path, size: String(file.content || "").length })),
+            count: files.length,
+          });
+        }
+        if (value.endsWith("/verify")) return jsonResponse({ ok: true, slug: body.slug, checks: [], errors: [] });
+        if (value.endsWith("/publish")) {
+          return jsonResponse({ ok: true, slug: body.slug, published: body.publish !== false, public_url: `/apps/test/${body.slug}/` });
+        }
+        const sites = options.sites || [{ slug: "quiet-timer", status: "draft" }];
+        return jsonResponse({ ok: true, sites, count: sites.length });
+      }
       return jsonResponse({});
     },
     state, saveState() {}, render() {}, showToast() {},
@@ -234,6 +257,64 @@ test("the agent can set a wallpaper preset through the silent loop", async () =>
   assert.deepEqual(hostCalls, [{ preset: "meadow", imageUrl: "", searchQuery: "", title: "", caption: "" }]);
   assert.equal(state.phoneWorkspace.wallpaper.preset, "meadow");
   assert.equal(chatCalls, 2);
+test("web-app follow-ups reuse the scaffolded slug when the model omits it", async () => {
+  const { apiCalls, chatPrompts } = await runScenario([], {
+    firstResponse: JSON.stringify({
+      actions: [
+        { name: "webapp_scaffold", args: { slug: "Quiet Timer", title: "Quiet Timer" } },
+        { name: "webapp_write_files", args: { files: [{ path: "index.html", content: "<!doctype html><title>Quiet</title>" }] } },
+        { name: "webapp_verify", args: {} },
+      ],
+    }),
+    responses: [JSON.stringify({ reply: "The timer is built." })],
+    waitMs: 300,
+  });
+  const scaffold = apiCalls.find((call) => call.path.endsWith("/scaffold"));
+  const files = apiCalls.find((call) => call.path.endsWith("/files"));
+  const verify = apiCalls.find((call) => call.path.endsWith("/verify"));
+  assert.ok(scaffold, "webapp_scaffold should reach the server");
+  assert.equal(scaffold.body.slug, "quiet-timer");
+  assert.ok(files, "webapp_write_files should reach the server");
+  assert.equal(files.body.slug, "quiet-timer");
+  assert.equal(files.body.files[0].path, "index.html");
+  assert.ok(verify, "webapp_verify should reach the server");
+  assert.equal(verify.body.slug, "quiet-timer");
+  assert.match(chatPrompts[1].user, /TOOL webapp_write_files SUCCEEDED/);
+  assert.doesNotMatch(chatPrompts[1].user, /slug is required/);
+});
+
+test("a web-app call with no remembered slug recovers the only draft", async () => {
+  const { apiCalls, chatPrompts } = await runScenario([], {
+    firstResponse: JSON.stringify({
+      actions: [
+        { name: "webapp_write_files", args: { files: [{ path: "index.html", content: "<!doctype html><title>Draft</title>" }] } },
+      ],
+    }),
+    responses: [JSON.stringify({ reply: "Updated the draft." })],
+    waitMs: 300,
+  });
+  assert.ok(apiCalls.some((call) => call.path === "/api/webapps"), "the runtime should list existing sites");
+  const files = apiCalls.find((call) => call.path.endsWith("/files"));
+  assert.ok(files);
+  assert.equal(files.body.slug, "quiet-timer");
+  assert.match(chatPrompts[1].user, /TOOL webapp_write_files SUCCEEDED/);
+});
+
+test("a web-app call still fails helpfully when no app exists yet", async () => {
+  const { chatPrompts } = await runScenario([], {
+    firstResponse: JSON.stringify({
+      actions: [
+        { name: "webapp_write_files", args: { files: [{ path: "index.html", content: "<!doctype html><title>Draft</title>" }] } },
+      ],
+    }),
+    responses: [JSON.stringify({ reply: "I need to scaffold first." })],
+    sites: [],
+    waitMs: 300,
+  });
+  assert.match(chatPrompts[1].user, /TOOL webapp_write_files FAILED/);
+  assert.match(chatPrompts[1].user, /call webapp_scaffold first/);
+});
+
   assert.ok(traces.some((entry) => entry.title === "set_phone_wallpaper succeeded"));
 });
 
