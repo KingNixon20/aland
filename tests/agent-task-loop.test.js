@@ -76,6 +76,9 @@ async function runScenario(actions, options = {}) {
         return jsonResponse({
           text,
           ...(toolCalls ? { toolCalls } : {}),
+          ...(entry && typeof entry === "object" && entry.reasoningContent !== undefined
+            ? { reasoningContent: entry.reasoningContent }
+            : {}),
           ...(entry && typeof entry === "object" && entry.finishReason ? { finishReason: entry.finishReason } : {}),
           usage: entry && typeof entry === "object" && entry.usage ? entry.usage : { prompt: 10, completion: 5, total: 15 },
         });
@@ -895,5 +898,49 @@ test("cached prompt tokens reach the activity trace and billing call", async () 
   assert.equal(billingCalls[0][0], 1020);
   assert.equal(billingCalls[0][1].prompt, 1000);
   assert.equal(billingCalls[0][1].cached, 900);
+});
+
+test("thinking tool calls replay the captured reasoning_content verbatim", async () => {
+  const { chatPrompts } = await runScenario([], {
+    firstResponse: {
+      text: "",
+      reasoningContent: "I should store the user's preference before answering.",
+      toolCalls: [{
+        id: "call_reasoning_1",
+        type: "function",
+        function: { name: "remember", arguments: JSON.stringify({ text: "The user likes tea" }) },
+      }],
+    },
+    responses: [JSON.stringify({ reply: "Saved." })],
+    waitMs: 320,
+  });
+  assert.ok(chatPrompts.length >= 2);
+  const followUp = chatPrompts[1];
+  const assistant = (followUp.messages || []).find(
+    (message) => message.role === "assistant" && Array.isArray(message.tool_calls) && message.tool_calls.length,
+  );
+  assert.ok(assistant, "the follow-up request must include the prior assistant tool-call turn");
+  assert.equal(assistant.reasoning_content, "I should store the user's preference before answering.");
+});
+
+test("thinking tool calls include an empty reasoning_content key when the provider omits it", async () => {
+  const { chatPrompts } = await runScenario([], {
+    firstResponse: {
+      text: "",
+      toolCalls: [{
+        id: "call_reasoning_2",
+        type: "function",
+        function: { name: "remember", arguments: JSON.stringify({ text: "The user likes tea" }) },
+      }],
+    },
+    responses: [JSON.stringify({ reply: "Saved." })],
+    waitMs: 320,
+  });
+  const followUp = chatPrompts[1];
+  const assistant = (followUp.messages || []).find(
+    (message) => message.role === "assistant" && Array.isArray(message.tool_calls) && message.tool_calls.length,
+  );
+  assert.ok(assistant, "the follow-up request must include the prior assistant tool-call turn");
+  assert.equal(assistant.reasoning_content, "");
 });
 

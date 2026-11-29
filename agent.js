@@ -224,6 +224,17 @@
     const raw = payload.toolCalls || payload.tool_calls || payload.nativeToolCalls || payload.native_tool_calls;
     return Array.isArray(raw) ? raw : [];
   };
+  // Thinking-mode providers (DeepSeek in particular) require the assistant's
+  // hidden reasoning to be sent back verbatim with tool results. Keep the exact
+  // string, including an empty one, instead of letting it fall out of the turn.
+  const reasoningContentFromPayload = (payload) => {
+    if (!payload || typeof payload !== "object") return "";
+    const direct = payload.reasoningContent ?? payload.reasoning_content;
+    if (typeof direct === "string") return direct;
+    const message = payload?.choices?.[0]?.message;
+    const nested = message?.reasoning_content ?? message?.reasoning;
+    return typeof nested === "string" ? nested : "";
+  };
 
   // ---- System prompt session gate ---------------------------------------
   // The full system prompt is a conversation-level primer. Sending it on every
@@ -449,6 +460,7 @@
         const payload = await res.json();
         const text = payload.text || "";
         const toolCalls = nativeToolCallsFromPayload(payload);
+        const reasoningContent = reasoningContentFromPayload(payload);
         if (toolCalls.length && providerInfo.nativeTools !== true) providerInfo.nativeTools = true;
         const finishReason = String(payload.finishReason || payload.finish_reason || "");
         const usage = normalizeProviderUsage(payload.usage);
@@ -478,7 +490,7 @@
           ...(usage ? { usageSource: "provider" } : {}),
           meta: { response: text, toolCalls, systemPromptSent: includeSystem, finishReason, cachedTokens: usage?.cached || 0 },
         });
-        return { text, usage, toolCalls, systemPromptSent: includeSystem, finishReason };
+        return { text, usage, toolCalls, reasoningContent, systemPromptSent: includeSystem, finishReason };
       } catch (error) {
         if (isProviderRateLimitError(error) && rateLimitAttempt < RATE_LIMIT_MAX_RETRIES) {
           rateLimitAttempt += 1;
@@ -1947,6 +1959,7 @@ ${recent}
       // Normalize before anything can reach the chat store. Native tool calls
       // are executed silently and any accompanying text is discarded.
       const turn = parseTurn(result.text, result.toolCalls);
+      const reasoningContent = typeof result.reasoningContent === "string" ? result.reasoningContent : "";
       const out = turn.out || {};
       applyLogEntry(out, status);
 
@@ -2026,7 +2039,7 @@ ${recent}
       const nativeCalls = Array.isArray(result.toolCalls) ? result.toolCalls : [];
       if (nativeCalls.length && results.length) {
         const calls = structuredHistoryCalls(nativeCalls, toolActions, step).slice(0, results.length);
-        history.push({ role: "assistant", content: "", tool_calls: calls });
+        history.push({ role: "assistant", content: "", tool_calls: calls, reasoning_content: reasoningContent });
         results.forEach((entry, index) => {
           history.push({
             role: "tool",
@@ -2036,7 +2049,7 @@ ${recent}
           });
         });
       } else {
-        history.push({ role: "assistant", content: privateNote || "Working on it." });
+        history.push({ role: "assistant", content: privateNote || "Working on it.", reasoning_content: reasoningContent });
         history.push({
           role: "user",
           content: `TOOL RESULTS (private; not shown to the user):\n${toolResultBlock(results)}`,

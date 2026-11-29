@@ -4321,6 +4321,12 @@ def normalize_conversation_messages(messages, user):
             calls = message.get("tool_calls")
             if isinstance(calls, list):
                 entry["tool_calls"] = [call for call in calls if isinstance(call, dict)]
+            # Thinking-mode providers require the assistant's hidden reasoning
+            # to be replayed with the tool results. Preserve it verbatim (an
+            # empty string is meaningful) instead of dropping unknown keys.
+            reasoning = message.get("reasoning_content", message.get("reasoningContent"))
+            if isinstance(reasoning, str):
+                entry["reasoning_content"] = reasoning
         if role == "tool":
             call_id = str(message.get("tool_call_id") or "").strip()
             if not call_id:
@@ -4555,6 +4561,20 @@ def build_provider_request(cfg, system, user, max_tokens=None, model_override=No
         if stream:
             payload["stream"] = True
             payload["stream_options"] = {"include_usage": True}
+        # Pre-flight guard for tool loops. Thinking models (including DeepSeek
+        # models routed through OpenRouter) require every assistant turn that
+        # requested tools to carry reasoning_content verbatim, even when the
+        # provider omitted it. This is the exact payload that is posted.
+        assistant_tool_turns = [
+            message for message in payload["messages"]
+            if message.get("role") == "assistant" and message.get("tool_calls")
+        ]
+        for message in assistant_tool_turns:
+            if not isinstance(message.get("reasoning_content"), str):
+                message["reasoning_content"] = ""
+        assert all(
+            "reasoning_content" in message for message in assistant_tool_turns
+        ), "tool-call messages must include reasoning_content"
     return url, headers, payload
 
 
@@ -4707,6 +4727,39 @@ def extract_provider_text(cfg, data):
     return (data.get("choices") or [{}])[0].get("message", {}).get("content", "") or ""
 
 
+def extract_provider_reasoning(cfg, data):
+    """Returns the provider's hidden reasoning text for thinking-mode replay.
+
+    DeepSeek requires the previous assistant turn's `reasoning_content` to be
+    sent back with tool results. Other OpenAI-compatible thinking providers use
+    `reasoning`; Anthropic returns thinking blocks. Missing reasoning is an
+    empty string so callers can always include the key.
+    """
+    if not isinstance(data, dict):
+        return ""
+    protocol = str(cfg.get("protocol") or cfg.get("kind") or "openai").lower()
+    if protocol == "anthropic":
+        parts = []
+        for block in data.get("content") or []:
+            if isinstance(block, dict) and block.get("type") in ("thinking", "redacted_thinking"):
+                value = block.get("thinking")
+                if isinstance(value, str):
+                    parts.append(value)
+        return "".join(parts)
+    if protocol == "gemini":
+        candidates = data.get("candidates") or []
+        parts = ((candidates[0].get("content") or {}).get("parts") or []) if candidates else []
+        return "".join(
+            part.get("thought") for part in parts
+            if isinstance(part, dict) and isinstance(part.get("thought"), str)
+        )
+    message = ((data.get("choices") or [{}])[0] or {}).get("message") or {}
+    value = message.get("reasoning_content")
+    if value is None:
+        value = message.get("reasoning")
+    return value if isinstance(value, str) else ""
+
+
 def _normalize_tool_call(call, index=0):
     """Returns an OpenAI-shaped tool call: {id, type, function:{name, arguments}}."""
     if not isinstance(call, dict):
@@ -4801,9 +4854,10 @@ def accumulate_openai_stream(response):
 
     Providers split `function.arguments` across chunks, so each delta is merged
     by tool-call index until the stream completes. Returns (text, tool_calls,
-    usage, finish_reason).
+    usage, finish_reason, reasoning_content).
     """
     content_parts = []
+    reasoning_parts = []
     calls = {}
     usage = None
     finish_reason = ""
@@ -4832,6 +4886,11 @@ def accumulate_openai_stream(response):
             delta = choice.get("delta") if isinstance(choice.get("delta"), dict) else {}
             if isinstance(delta.get("content"), str):
                 content_parts.append(delta["content"])
+            reasoning_delta = delta.get("reasoning_content")
+            if reasoning_delta is None:
+                reasoning_delta = delta.get("reasoning")
+            if isinstance(reasoning_delta, str):
+                reasoning_parts.append(reasoning_delta)
             tool_delta = delta.get("tool_calls")
             if not isinstance(tool_delta, list) and isinstance(delta.get("function_call"), dict):
                 # Legacy OpenAI-compatible streaming shape.
@@ -4862,7 +4921,7 @@ def accumulate_openai_stream(response):
             call["id"] = "call_%d" % index
         if call["function"]["name"]:
             ordered.append(call)
-    return "".join(content_parts), ordered, usage, finish_reason
+    return "".join(content_parts), ordered, usage, finish_reason, "".join(reasoning_parts)
 
 
 def call_provider_text(cfg, system, user, max_tokens=None, model_override=None, timeout=90):
@@ -7465,7 +7524,7 @@ class Handler(BaseHTTPRequestHandler):
             )
             with urlrequest.urlopen(request, timeout=60) as response:
                 if stream and protocol == "openai":
-                    text, raw_calls, stream_usage, finish_reason = accumulate_openai_stream(response)
+                    text, raw_calls, stream_usage, finish_reason, reasoning_content = accumulate_openai_stream(response)
                     tool_calls = []
                     for index, call in enumerate(raw_calls):
                         normalized = _normalize_tool_call(call, index)
@@ -7474,6 +7533,7 @@ class Handler(BaseHTTPRequestHandler):
                     usage = extract_provider_usage(cfg, {"usage": stream_usage}) if stream_usage else None
                     return {
                         "streamed": True, "text": text or "", "toolCalls": tool_calls,
+                        "reasoningContent": reasoning_content,
                         "usage": usage, "finishReason": finish_reason,
                     }
                 return {"streamed": False, "data": json.load(response)}
@@ -7503,6 +7563,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, {
                 "text": outcome["text"],
                 "toolCalls": outcome["toolCalls"],
+                "reasoningContent": outcome.get("reasoningContent") or "",
                 "usage": outcome["usage"],
                 "finishReason": outcome.get("finishReason") or "",
             })
@@ -7514,11 +7575,13 @@ class Handler(BaseHTTPRequestHandler):
         try:
             text = extract_provider_text(cfg, data)
             tool_calls = extract_provider_tool_calls(cfg, data)
+            reasoning_content = extract_provider_reasoning(cfg, data)
         except (AttributeError, TypeError, KeyError):
             return self._err(502, "provider returned an unexpected response")
         self._json(200, {
             "text": text or "",
             "toolCalls": tool_calls,
+            "reasoningContent": reasoning_content or "",
             "usage": extract_provider_usage(cfg, data),
             "finishReason": extract_provider_finish_reason(cfg, data),
         })
