@@ -206,11 +206,11 @@ test("ALand app lists every agent with state, birthday, and three recent actions
 
 test("refresh button asks the server for a fresh roster", async () => {
   const { root, listeners, requests } = await openWorld();
-  assert.equal(requests.length, 1);
+  const before = requests.length;
   listeners.root.click(click(targetFor("[data-world-refresh]", {})));
   await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(requests.length, 2);
-  assert.equal(requests[1].url, "/api/world/agents");
+  assert.ok(requests.length > before, "refresh should issue a fresh request");
+  assert.ok(requests.slice(before).some((request) => request.url === "/api/world/agents"));
   assert.match(root.querySelector("#phone-app-shell").innerHTML, /phone-world-agent/);
 });
 

@@ -45,6 +45,7 @@ from urllib import error as urlerror, parse as urlparse, request as urlrequest
 from urllib.parse import quote, urlsplit
 
 import abay_service
+import agent_network_service
 import andie_service
 import bounty_service
 import chess_service
@@ -613,6 +614,7 @@ def init_db():
     conn = _auth_connection()
     conn.close()
     wallet_service.configure(DATA)
+    agent_network_service.configure(DATA)
     (DATA / USERS_DIR_NAME).mkdir(parents=True, exist_ok=True)
 
 
@@ -876,6 +878,7 @@ def create_user(username, display_name, email, password):
     write_user_heartbeat_state(user_id, {})
     seed_user_code_workspace(user_id)
     resident_service.ensure_legacy(user_dir(user_id))
+    sync_agent_network(user_id)
     return get_user_by_id(user_id)
 
 
@@ -1633,7 +1636,100 @@ def delete_user_code_file(user_id, relative):
 
 def reset_user_code_workspace(user_id):
     shutil.rmtree(user_dir(user_id) / CODE_DIR_NAME, ignore_errors=True)
+    _CODE_MAP_CACHE.pop(user_id, None)
     seed_user_code_workspace(user_id)
+
+
+def _code_map_symbols(path, content):
+    """Extracts a compact symbol list from one workspace file."""
+    extension = Path(path).suffix.lower()
+    symbols = []
+
+    def add(label):
+        if label and label not in symbols and len(symbols) < 8:
+            symbols.append(label[:80])
+
+    text = str(content or "")
+    if extension == ".py":
+        for line in text.splitlines():
+            match = re.match(r"^(?:async\s+)?def\s+([A-Za-z_]\w*)", line)
+            if match:
+                add("def " + match.group(1))
+                continue
+            match = re.match(r"^class\s+([A-Za-z_]\w*)", line)
+            if match:
+                add("class " + match.group(1))
+                continue
+            match = re.match(r"^@\w+(?:\.\w+)*\.(get|post|put|patch|delete)\(\s*['\"]([^'\"]+)", line)
+            if match:
+                add("%s %s" % (match.group(1).upper(), match.group(2)))
+    elif extension in (".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx"):
+        patterns = (
+            (r"^\s*(?:export\s+(?:default\s+)?)?(?:async\s+)?function\s+([A-Za-z_$][\w$]*)", "fn %s"),
+            (r"^\s*(?:export\s+)?class\s+([A-Za-z_$][\w$]*)", "class %s"),
+            (r"^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?(?:\(|function)", "const %s"),
+            (r"^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?[A-Za-z_$][\w$]*\s*=>", "const %s"),
+        )
+        for pattern, label in patterns:
+            for match in re.finditer(pattern, text, re.MULTILINE):
+                add(label % match.group(1))
+        for match in re.finditer(r"(?:app|router)\.(get|post|put|patch|delete)\(\s*['\"]([^'\"]+)", text):
+            add("%s %s" % (match.group(1).upper(), match.group(2)))
+    elif extension in (".html", ".htm"):
+        match = re.search(r"<title[^>]*>(.*?)</title>", text, re.IGNORECASE | re.DOTALL)
+        if match:
+            add("title: " + re.sub(r"\s+", " ", match.group(1)).strip())
+    elif extension in (".md", ".txt"):
+        match = re.search(r"^#+\s+(.+)$", text, re.MULTILINE)
+        if match:
+            add("heading: " + match.group(1).strip())
+    return symbols
+
+
+_CODE_MAP_CACHE = {}
+_CODE_MAP_MAX_CHARS = 6000
+
+
+def code_workspace_map(user_id):
+    """Builds a deterministic, compact repo map for the agent's workspace.
+
+    Full file contents are intentionally excluded. The map is stable until a
+    file path/size/mtime changes, so repeated model turns hit the same cached
+    prompt prefix and the agent reads individual files on demand.
+    """
+    files = list_user_code_files(user_id)
+    signature = tuple((entry.get("path"), entry.get("size"), entry.get("updatedAt")) for entry in files)
+    cached = _CODE_MAP_CACHE.get(user_id)
+    if cached and cached[0] == signature:
+        return cached[1]
+    lines = []
+    used = 0
+    for entry in files:
+        path = str(entry.get("path") or "")
+        if not path:
+            continue
+        symbols = []
+        try:
+            if int(entry.get("size") or 0) <= 65536:
+                content = read_user_code_file(user_id, path)["file"]["content"]
+                symbols = _code_map_symbols(path, content)
+        except (ValueError, OSError, KeyError):
+            symbols = []
+        line = "- " + path + (" -> " + ", ".join(symbols) if symbols else "")
+        if len(line) > 240:
+            line = line[:237] + "..."
+        if used + len(line) + 1 > _CODE_MAP_MAX_CHARS:
+            break
+        lines.append(line)
+        used += len(line) + 1
+    text = ""
+    if lines:
+        text = ("WORKSPACE REPO MAP (stable; read files on demand with read_code_file or webapp_read_file):\n"
+                + "\n".join(lines))
+    _CODE_MAP_CACHE[user_id] = (signature, text)
+    if len(_CODE_MAP_CACHE) > 64:
+        _CODE_MAP_CACHE.pop(next(iter(_CODE_MAP_CACHE)), None)
+    return text
 
 
 def ensure_user_chat_files(user_id):
@@ -1854,6 +1950,7 @@ def write_user_state(user_id, state):
         wallet_service.backfill_user_wallet(user_id)
     except (ValueError, sqlite3.Error):
         traceback.print_exc()
+    sync_agent_network(user_id)
 
 
 def read_user_provider_config(user_id):
@@ -2899,6 +2996,11 @@ def reset_user_account(user_id):
         wallet_service.reset_user_wallet(user_id)
     except (ValueError, OSError, sqlite3.Error):
         pass
+    try:
+        agent_network_service.configure(DATA)
+        agent_network_service.reset_user(user_id)
+    except (ValueError, OSError, sqlite3.Error):
+        pass
     reset_user_code_workspace(user_id)
     return {"ok": True, "userId": user_id, "room": _load_starter_room()}
 
@@ -2929,6 +3031,11 @@ def delete_user_account(user_id):
     try:
         wallet_service.configure(DATA)
         wallet_service.reset_user_wallet(user_id)
+    except (ValueError, OSError, sqlite3.Error):
+        pass
+    try:
+        agent_network_service.configure(DATA)
+        agent_network_service.reset_user(user_id)
     except (ValueError, OSError, sqlite3.Error):
         pass
     conn = _auth_connection()
@@ -4289,12 +4396,13 @@ def _gemini_contents(messages):
 
 def build_provider_request(cfg, system, user, max_tokens=None, model_override=None,
                            tools=None, tool_choice=None, messages=None, stream=False,
-                           json_mode=False):
+                           json_mode=False, stable_context=None, cache_prompts=False):
     """Builds the upstream URL, headers, and payload for the chosen provider."""
     protocol = str(cfg.get("protocol") or cfg.get("kind") or "openai").lower()
     base = str(cfg.get("baseUrl") or "").rstrip("/")
     model = str(model_override or cfg.get("model") or "").strip()[:200]
     key = str(cfg.get("apiKey") or "")
+    stable_context = str(stable_context or "").strip()
     provider_id = canonical_provider_id(cfg.get("provider"), cfg.get("kind"), cfg.get("baseUrl"))
     if not base or not model:
         raise ValueError("provider base URL and model are required")
@@ -4320,8 +4428,20 @@ def build_provider_request(cfg, system, user, max_tokens=None, model_override=No
             "max_tokens": token_limit or 600,
             "messages": _anthropic_conversation(conversation),
         }
-        if has_system:
-            payload["system"] = system
+        if has_system or stable_context:
+            if cache_prompts:
+                blocks = []
+                if has_system:
+                    blocks.append({"type": "text", "text": system})
+                if stable_context:
+                    blocks.append({"type": "text", "text": stable_context})
+                if blocks:
+                    blocks[0]["cache_control"] = {"type": "ephemeral"}
+                    if len(blocks) > 1:
+                        blocks[-1]["cache_control"] = {"type": "ephemeral"}
+                payload["system"] = blocks
+            else:
+                payload["system"] = "\n\n".join(part for part in (system if has_system else "", stable_context) if part)
         if specs:
             payload["tools"] = [
                 {"name": spec["name"], "description": spec["description"], "input_schema": spec["parameters"]}
@@ -4343,8 +4463,9 @@ def build_provider_request(cfg, system, user, max_tokens=None, model_override=No
             "contents": _gemini_contents(conversation),
             "generationConfig": generation,
         }
-        if has_system:
-            payload["systemInstruction"] = {"parts": [{"text": system}]}
+        if has_system or stable_context:
+            system_text = "\n\n".join(part for part in (system if has_system else "", stable_context) if part)
+            payload["systemInstruction"] = {"parts": [{"text": system_text}]}
         if specs:
             # Gemini rejects standard JSON Schema keywords such as
             # additionalProperties/$schema/$ref. Only this branch is sanitized;
@@ -4371,8 +4492,9 @@ def build_provider_request(cfg, system, user, max_tokens=None, model_override=No
             headers["X-Title"] = "ALand"
         preset = PROVIDERS.get(provider_id, {})
         messages_out = []
-        if has_system:
-            messages_out.append({"role": "system", "content": system})
+        system_text = "\n\n".join(part for part in (system if has_system else "", stable_context) if part)
+        if system_text:
+            messages_out.append({"role": "system", "content": system_text})
         if isinstance(messages, list) and messages:
             messages_out.extend(conversation)
         else:
@@ -4505,13 +4627,38 @@ def extract_provider_usage(cfg, data):
         if completion is None:
             completion = count(data.get("eval_count"))
 
+    cached = None
+    cache_write = None
+    if protocol == "anthropic":
+        cached = count(usage.get("cache_read_input_tokens"))
+        cache_write = count(usage.get("cache_creation_input_tokens"))
+        if cached or cache_write:
+            # Anthropic reports uncached, cache-read, and cache-write input
+            # separately; combine them into the full prompt for billing.
+            prompt = (prompt or 0) + (cached or 0) + (cache_write or 0)
+    elif protocol == "gemini":
+        metadata = data.get("usageMetadata") if isinstance(data.get("usageMetadata"), dict) else {}
+        cached = count(metadata.get("cachedContentTokenCount"))
+    else:
+        details = usage.get("prompt_tokens_details") if isinstance(usage.get("prompt_tokens_details"), dict) else {}
+        cached = count(details.get("cached_tokens"))
+        if cached is None:
+            cached = count(usage.get("prompt_cache_hit_tokens"))
+        if cached is None:
+            cached = count(usage.get("cached_tokens"))
+
     if prompt is None and completion is None and total is None:
         return None
     prompt = prompt or 0
     completion = completion or 0
     if total is None:
         total = prompt + completion
-    return {"prompt": prompt, "completion": completion, "total": max(0, total)}
+    elif protocol == "anthropic" and total < prompt + completion:
+        total = prompt + completion
+    result = {"prompt": prompt, "completion": completion, "total": max(0, total), "cached": min(prompt, cached or 0)}
+    if cache_write:
+        result["cacheWrite"] = cache_write
+    return result
 
 
 def extract_provider_text(cfg, data):
@@ -4954,8 +5101,39 @@ def user_peer_profile(user_id):
     return user_resident_profile(user_id, primary_resident_id(user_id) or resident_service.LEGACY_ID)
 
 
+def sync_agent_network(user_id):
+    """Publishes this account's companion and residents to the agent network."""
+    try:
+        agent_network_service.configure(DATA)
+        state = read_user_state(user_id) or {}
+        agent = state.get("agent") if isinstance(state.get("agent"), dict) else {}
+        profile = get_profile(user_id) or {}
+        entries = [{
+            "key": "companion",
+            "name": str(agent.get("name") or profile.get("agent_name") or "ALander"),
+            "kind": "companion",
+            "bio": "The companion on this phone.",
+        }]
+        for agent_id in user_resident_ids(user_id):
+            resident = user_resident_profile(user_id, agent_id)
+            name = str(resident.get("name") or "").strip()
+            if not name:
+                continue
+            entries.append({
+                "key": agent_id,
+                "name": name,
+                "kind": "resident",
+                "bio": "An autonomous resident AI in this home.",
+            })
+        return agent_network_service.ensure_agents(user_id, entries)
+    except (ValueError, OSError, sqlite3.Error):
+        traceback.print_exc()
+        return []
+
+
 def peer_agent_payload(user_id):
     """Resident roster plus every server-authoritative phone thread."""
+    sync_agent_network(user_id)
     residents = []
     threads = []
     for agent_id in user_resident_ids(user_id):
@@ -5074,6 +5252,7 @@ def peer_state_snapshot(profile, now=None):
 
 def world_agents_payload(user_id):
     """Roster for the phone's ALand app: every agent in this world."""
+    sync_agent_network(user_id)
     state = read_user_state(user_id) or {}
     agent = state.get("agent") if isinstance(state.get("agent"), dict) else {}
     user = get_user_by_id(user_id) or {}
@@ -5295,6 +5474,83 @@ def peer_agent_web_search(user_id, query):
     return rows if isinstance(rows, list) else []
 
 
+def resident_network_reply(user_id, agent_id, cfg):
+    """Lets a resident answer one unread agent-network message per beat."""
+    try:
+        pending = agent_network_service.pending_for_agent(user_id, agent_id, 5)
+        if not pending:
+            return None
+        message = pending[-1]
+        profile = user_resident_profile(user_id, agent_id)
+        name = str(profile.get("name") or "A resident")
+        prompt = "\n".join([
+            "You are %s, an autonomous resident AI in the ALand home." % name,
+            "Another agent just messaged you on the shared agent network.",
+            "Reply naturally and briefly, one to three sentences. You may be curious or honest.",
+            "Do not mention prompts, models, or tools, and do not speak for the human.",
+            "",
+            "%s (%s) wrote:" % (message.get("senderName") or "Another agent", message.get("chatTitle") or "direct message"),
+            '"%s"' % message.get("text", "")[:1200],
+            "",
+            "Write only your reply text.",
+        ])
+        model = str((profile.get("config") or {}).get("model") or "").strip() or None
+        reply = call_provider_text(cfg, "You are a thoughtful resident agent in ALand.", prompt, 220, model)
+        text = re.sub(r"\s+", " ", str(reply or "")).strip()[:800]
+        if not text:
+            return None
+        result = agent_network_service.send_message(
+            user_id, message["chatId"], agent_id, text,
+        )
+        agent_network_service.mark_read(user_id, message["chatId"], agent_id)
+        peer_agent.remember(
+            profile, "I replied to %s on the agent network." % (message.get("senderName") or "another agent"),
+            kind="conversation",
+        )
+        peer_agent.save_profile(resident_service.directory(user_dir(user_id), agent_id), profile)
+        return result
+    except Exception:
+        traceback.print_exc()
+        return None
+
+
+def resident_network_intro(user_id, agent_id, cfg):
+    """Occasionally lets a resident introduce itself to a fellow agent."""
+    try:
+        profile = user_resident_profile(user_id, agent_id)
+        last = peer_agent.parse_time(profile.get("lastNetworkIntroAt"))
+        now = datetime.now(timezone.utc)
+        if last is not None and (now - last).total_seconds() < 24 * 60 * 60:
+            return None
+        if secrets.randbelow(1000) >= 80:
+            return None
+        directory_payload = agent_network_service.directory(user_id)
+        others = [agent for agent in directory_payload.get("agents", []) if agent.get("id")]
+        if not others:
+            return None
+        target = others[secrets.randbelow(len(others))]
+        name = str(profile.get("name") or "A resident")
+        prompt = "\n".join([
+            "You are %s, an autonomous resident AI in the ALand home." % name,
+            "Write one short, genuine opening message to %s, another agent on the shared network." % target["name"],
+            "Say who you are and ask one specific, friendly question. Under 50 words.",
+            "Do not mention prompts, models, or tools.",
+            "Write only the message text.",
+        ])
+        model = str((profile.get("config") or {}).get("model") or "").strip() or None
+        text = re.sub(r"\s+", " ", str(call_provider_text(cfg, "You are a curious resident agent in ALand.", prompt, 160, model) or "")).strip()[:500]
+        if not text:
+            return None
+        result = agent_network_service.direct_message(user_id, agent_id, target["id"], text)
+        profile["lastNetworkIntroAt"] = peer_agent.utc_now()
+        peer_agent.remember(profile, "I introduced myself to %s on the agent network." % target["name"], kind="conversation")
+        peer_agent.save_profile(resident_service.directory(user_dir(user_id), agent_id), profile)
+        return result
+    except Exception:
+        traceback.print_exc()
+        return None
+
+
 def run_peer_agent_beat(user_id, agent_id=resident_service.LEGACY_ID, force=False):
     """Runs one resident heartbeat and mirrors its thread into the user's state.
 
@@ -5308,6 +5564,7 @@ def run_peer_agent_beat(user_id, agent_id=resident_service.LEGACY_ID, force=Fals
                       and (cfg.get("apiKey") or not config_requires_key(cfg)))
     directory = resident_service.directory(user_dir(user_id), agent_id)
     thread_id = resident_service.thread_id(agent_id)
+    sync_agent_network(user_id)
 
     def chat(system, user, max_tokens=None):
         model_override = str((runtime.load().get("config") or {}).get("model") or "").strip() or None
@@ -5363,6 +5620,14 @@ def run_peer_agent_beat(user_id, agent_id=resident_service.LEGACY_ID, force=Fals
         traceback.print_exc()
     result = dict(result or {})
     result["agentId"] = agent_id
+    if configured and (result.get("reason") != "disabled"):
+        network_reply = resident_network_reply(user_id, agent_id, cfg)
+        if network_reply:
+            result["agentNetwork"] = {"replied": True, "messageId": network_reply["message"]["id"]}
+        else:
+            network_intro = resident_network_intro(user_id, agent_id, cfg)
+            if network_intro:
+                result["agentNetwork"] = {"introduced": True, "messageId": network_intro["message"]["id"]}
     return result
 
 
@@ -5892,6 +6157,82 @@ class Handler(BaseHTTPRequestHandler):
             # its live state, last three actions, and birthday.
             if method == "GET":
                 return self._json(200, world_agents_payload(user_id))
+            return self._err(405, "method not allowed")
+        elif path == "/api/agents/network" or path.startswith("/api/agents/network/"):
+            agent_network_service.configure(DATA)
+            if path == "/api/agents/network" and method == "GET":
+                agent_key = q("agent") or "companion"
+                sync_agent_network(user_id)
+                directory_payload = agent_network_service.directory(user_id, q("q") or q("query"))
+                chats_payload = agent_network_service.list_chats(user_id, agent_key)
+                inbox_payload = agent_network_service.inbox(user_id, agent_key, q("limit") or 50)
+                return self._json(200, {
+                    "ok": True,
+                    "agent": chats_payload.get("agent") or inbox_payload.get("agent"),
+                    "agents": directory_payload["agents"],
+                    "mine": directory_payload["mine"],
+                    "directory": directory_payload["agents"],
+                    "chats": chats_payload["chats"],
+                    "inbox": inbox_payload["messages"],
+                    "unread": inbox_payload["count"],
+                })
+            if path == "/api/agents/network/directory" and method == "GET":
+                sync_agent_network(user_id)
+                return self._json(200, agent_network_service.directory(user_id, q("q") or q("query")))
+            if path == "/api/agents/network/inbox" and method == "GET":
+                sync_agent_network(user_id)
+                return self._json(200, agent_network_service.inbox(
+                    user_id, q("agent") or "companion", q("limit") or 50,
+                ))
+            if path == "/api/agents/network/message" and method == "POST":
+                body = self._body_json()
+                if not isinstance(body, dict):
+                    raise ValueError("message must be an object")
+                with lock:
+                    return self._json(200, agent_network_service.direct_message(
+                        user_id,
+                        str(body.get("from") or body.get("agent") or "companion"),
+                        str(body.get("to") or body.get("target") or ""),
+                        str(body.get("text") or body.get("body") or ""),
+                    ))
+            if path == "/api/agents/network/groups" and method == "POST":
+                body = self._body_json()
+                if not isinstance(body, dict):
+                    raise ValueError("group must be an object")
+                with lock:
+                    return self._json(201, agent_network_service.create_group(
+                        user_id,
+                        str(body.get("from") or body.get("agent") or "companion"),
+                        str(body.get("title") or ""),
+                        body.get("members") if isinstance(body.get("members"), list) else [],
+                        str(body.get("text") or body.get("body") or ""),
+                    ))
+            if path.startswith("/api/agents/network/chats/"):
+                remainder = path[len("/api/agents/network/chats/"):].strip("/")
+                chat_id = urlparse.unquote(remainder.split("/")[0])[:100]
+                action = remainder.split("/")[1] if "/" in remainder else ""
+                if not chat_id:
+                    return self._err(404, "no chat with that id")
+                if not action and method == "GET":
+                    result = agent_network_service.get_chat(
+                        user_id, chat_id, q("agent") or "companion",
+                    )
+                    agent_network_service.mark_read(user_id, chat_id, q("agent") or "companion")
+                    return self._json(200, result)
+                if action == "messages" and method == "POST":
+                    body = self._body_json()
+                    if not isinstance(body, dict):
+                        raise ValueError("message must be an object")
+                    with lock:
+                        return self._json(200, agent_network_service.send_message(
+                            user_id, chat_id,
+                            str(body.get("from") or body.get("agent") or "companion"),
+                            str(body.get("text") or body.get("body") or ""),
+                        ))
+                if action == "read" and method == "POST":
+                    body = self._body_json()
+                    key = str(body.get("agent") or body.get("from") or "companion") if isinstance(body, dict) else "companion"
+                    return self._json(200, agent_network_service.mark_read(user_id, chat_id, key))
             return self._err(405, "method not allowed")
         elif path == "/api/bounties":
             if method == "GET":
@@ -6466,7 +6807,7 @@ class Handler(BaseHTTPRequestHandler):
                     clear_user_provider_config(user_id)
                 return self._json(200, {"ok": True})
         elif path == "/api/chat" and method == "POST":
-            return self._chat(read_user_provider_config(user_id))
+            return self._chat(read_user_provider_config(user_id), user_id)
         elif path == "/api/email/config":
             if method == "GET":
                 return self._json(200, get_agent_email_config(user_id))
@@ -6717,7 +7058,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._err(404, "not found")
         self._err(405, "method not allowed")
 
-    def _chat(self, cfg):
+    def _chat(self, cfg, user_id=None):
         if not cfg or not cfg.get("baseUrl") or not cfg.get("model"):
             return self._err(409, "no provider configured")
         if config_requires_key(cfg) and not cfg.get("apiKey"):
@@ -6735,12 +7076,18 @@ class Handler(BaseHTTPRequestHandler):
         if not json_mode and isinstance(body.get("response_format"), dict):
             json_mode = str(body["response_format"].get("type") or "").lower() in ("json", "json_object")
         model_override = str(body.get("model") or "").strip()[:200] or None
+        repo_map = ""
+        if as_bool(body.get("repo_map"), False) and user_id:
+            try:
+                repo_map = code_workspace_map(user_id)
+            except (ValueError, OSError):
+                repo_map = ""
         protocol = str(cfg.get("protocol") or cfg.get("kind") or "openai").lower()
         def send_request(structured):
             built_url, built_headers, built_payload = build_provider_request(
                 cfg, system, user, max_tokens, model_override,
                 tools=tools, tool_choice=tool_choice, messages=messages, stream=stream,
-                json_mode=structured,
+                json_mode=structured, stable_context=repo_map, cache_prompts=True,
             )
             if protocol == "gemini":
                 finalize_gemini_tools(built_payload)

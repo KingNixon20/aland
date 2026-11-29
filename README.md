@@ -253,6 +253,18 @@ Representative groups:
 | Coding & publishing | `list_code_files`, `read_code_file`, `write_code_file`, `webapp_scaffold`, `webapp_write_file`, `webapp_write_files`, `webapp_verify`, `webapp_publish`, `webapp_package_zip` |
 | Commerce | `browse_akea`, `buy_akea_item`, `decorate_room`, `bounties_list`, `bounty_accept`, `abay_*` |
 | Games & social | `chess_*`, `reddit_*` |
+### Prompt caching and context assembly
+
+Provider requests are ordered so the cacheable prefix stays byte-identical:
+
+1. **Static system prompt** — persona, lifecycle rules, allowed tools, and tool-call formatting. No clock, wallet, queue, or live-state values.
+2. **Stable workspace repo map** — a deterministic `path -> class/def/route` map capped at ~6 KB (about 1,500 tokens), generated server-side and cached until a workspace file changes. Full file bodies are omitted; the agent reads the one or two files it needs with `read_code_file` / `webapp_read_file`. Anthropic-compatible requests mark the system and repo-map blocks with `cache_control: {"type": "ephemeral"}`.
+3. **Rolling conversation summary + recent window** — a summary rebuilt only every 10 older messages, followed by the last 8 raw messages.
+4. **Final user/heartbeat message** — the clock, lifecycle state, wallet/aCash, unread counts, email count, and pending aBay orders live here, after everything cacheable.
+
+Provider usage is normalized across `prompt_tokens_details.cached_tokens`, DeepSeek `prompt_cache_hit_tokens`, Anthropic `cache_read_input_tokens` / `cache_creation_input_tokens`, and Gemini `cachedContentTokenCount`. `aLog` shows cached vs. new prompt tokens, and wallet billing charges cached prompt tokens at 10% of the uncached rate. Large historical tool payloads are compacted to receipts or trimmed slices before re-entering the prompt.
+
+
 
 ### User-scoped data and isolation
 

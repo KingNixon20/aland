@@ -584,16 +584,33 @@ test("pseudo-tool text is executed through the real tool instead of reaching cha
   assert.ok(!texts.some((text) => /tool calls|<b>|decorate_room|set_phone_wallpaper/.test(text)));
 });
 
-test("the system prompt is sent once per conversation and tool schemas continue", async () => {
+test("the stable system prompt is resent every turn for prefix caching", async () => {
   const { chatPrompts, chatCalls } = await runScenario(
     [{ name: "browse_akea", args: {} }],
     { responses: [JSON.stringify({ reply: "All done." })] },
   );
   assert.equal(chatCalls, 2);
   assert.ok(chatPrompts[0].system.includes("ALander"));
-  assert.equal(chatPrompts[1].system, "");
-  assert.match(chatPrompts[1].user, /Tool schemas:/);
+  assert.equal(chatPrompts[1].system, chatPrompts[0].system, "the cached prefix must be byte-identical");
+  assert.match(chatPrompts[1].system, /Tool schemas:/);
   assert.match(chatPrompts[1].user, /TOOL browse_akea SUCCEEDED/);
+  assert.equal(chatPrompts[0].repo_map, true);
+});
+
+test("dynamic time and wallet state stay out of the cached system prefix", async () => {
+  const { chatPrompts } = await runScenario([], {
+    firstResponse: JSON.stringify({ reply: "Hello." }),
+  });
+  const system = chatPrompts[0].system;
+  assert.doesNotMatch(system, /TIME:/);
+  assert.doesNotMatch(system, /LIVE STATE/);
+  assert.doesNotMatch(system, /WALLET:/);
+  assert.match(chatPrompts[0].user, /\[LIVE STATE\] TIME:/);
+  assert.match(chatPrompts[0].user, /WALLET:/);
+  const messages = chatPrompts[0].messages;
+  assert.ok(Array.isArray(messages));
+  assert.match(messages[0].content, /Recent messages:/);
+  assert.match(messages[messages.length - 1].content, /\[LIVE STATE\]/);
 });
 
 test("email MCP tools stay visible in every turn", async () => {
@@ -603,11 +620,11 @@ test("email MCP tools stay visible in every turn", async () => {
   );
   assert.match(chatPrompts[0].system, /aemail_list_messages/);
   assert.match(chatPrompts[0].system, /aemail_send_email/);
-  assert.match(chatPrompts[1].user, /Email tools are available this turn/);
-  assert.match(chatPrompts[1].user, /aemail_list_messages, aemail_read_message, aemail_send_email/);
+  assert.match(chatPrompts[1].system, /Email tools are available this turn/);
+  assert.match(chatPrompts[1].system, /aemail_list_messages, aemail_read_message, aemail_send_email/);
 });
 
-test("later messages in the same conversation skip the full system prompt", async () => {
+test("later messages in the same conversation keep the identical system prefix", async () => {
   const { state, context, chatPrompts, getChatCalls } = await runScenario([], {
     firstResponse: JSON.stringify({ reply: "First reply." }),
   });
@@ -619,8 +636,40 @@ test("later messages in the same conversation skip the full system prompt", asyn
   await wait(200);
   assert.equal(getChatCalls(), 2);
   assert.ok(chatPrompts[0].system.includes("ALander"));
-  assert.equal(chatPrompts[1].system, "");
+  assert.equal(chatPrompts[1].system, chatPrompts[0].system, "system prompt prefix should not change between turns");
   assert.match(chatPrompts[1].user, /Second message/);
+});
+
+test("a rolling summary is reused until enough older messages accumulate", async () => {
+  const history = [];
+  for (let index = 0; index < 14; index += 1) {
+    history.push({
+      id: `history-${index}`,
+      role: index % 2 === 0 ? "user" : "agent",
+      text: `Historical message ${index}`,
+      createdAt: new Date(Date.now() - (20 - index) * 60000).toISOString(),
+      status: "SENT", attempts: 0, retryAt: 0,
+    });
+  }
+  history.push({
+    id: "current", role: "user", text: "Current question",
+    createdAt: new Date().toISOString(), status: "SENT", attempts: 0, retryAt: 0,
+  });
+  const { state, context, chatPrompts } = await runScenario([], {
+    messages: history,
+    firstResponse: JSON.stringify({ reply: "Answer." }),
+  });
+  const firstMessages = chatPrompts[0].messages;
+  assert.match(firstMessages[0].content, /Earlier conversation summary:/);
+  const summary = state.agent.conversationSummary;
+  assert.ok(summary && summary.count > 0);
+  state.messages.push({
+    id: "next", role: "user", text: "Follow-up",
+    createdAt: new Date().toISOString(), status: "SENT", attempts: 0, retryAt: 0,
+  });
+  context.ALandHeartbeat.tick();
+  await wait(200);
+  assert.equal(state.agent.conversationSummary.text, summary.text, "summary should stay stable for the next turn");
 });
 
 test("clearing the conversation or tidying the live file requests a fresh primer", async () => {

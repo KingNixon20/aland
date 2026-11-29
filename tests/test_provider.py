@@ -475,25 +475,88 @@ class ProviderRequestTests(unittest.TestCase):
             {"protocol": "openai"},
             {"usage": {"prompt_tokens": 120, "completion_tokens": 30, "total_tokens": 150}},
         )
-        self.assertEqual(openai, {"prompt": 120, "completion": 30, "total": 150})
+        self.assertEqual(openai, {"prompt": 120, "completion": 30, "total": 150, "cached": 0})
 
         anthropic = server.extract_provider_usage(
             {"protocol": "anthropic"},
             {"usage": {"input_tokens": 80, "output_tokens": 20}},
         )
-        self.assertEqual(anthropic, {"prompt": 80, "completion": 20, "total": 100})
+        self.assertEqual(anthropic, {"prompt": 80, "completion": 20, "total": 100, "cached": 0})
 
         gemini = server.extract_provider_usage(
             {"protocol": "gemini"},
             {"usageMetadata": {"promptTokenCount": 50, "candidatesTokenCount": 10, "totalTokenCount": 60}},
         )
-        self.assertEqual(gemini, {"prompt": 50, "completion": 10, "total": 60})
+        self.assertEqual(gemini, {"prompt": 50, "completion": 10, "total": 60, "cached": 0})
 
         ollama = server.extract_provider_usage(
             {"protocol": "openai"},
             {"prompt_eval_count": 9, "eval_count": 3},
         )
-        self.assertEqual(ollama, {"prompt": 9, "completion": 3, "total": 12})
+        self.assertEqual(ollama, {"prompt": 9, "completion": 3, "total": 12, "cached": 0})
+
+    def test_cached_prompt_tokens_are_normalized_for_every_provider(self):
+        openai = server.extract_provider_usage(
+            {"protocol": "openai"},
+            {"usage": {
+                "prompt_tokens": 1000, "completion_tokens": 50, "total_tokens": 1050,
+                "prompt_tokens_details": {"cached_tokens": 768},
+            }},
+        )
+        self.assertEqual(openai["cached"], 768)
+
+        deepseek = server.extract_provider_usage(
+            {"protocol": "openai"},
+            {"usage": {
+                "prompt_tokens": 900, "completion_tokens": 40, "total_tokens": 940,
+                "prompt_cache_hit_tokens": 640, "prompt_cache_miss_tokens": 260,
+            }},
+        )
+        self.assertEqual(deepseek["cached"], 640)
+
+        anthropic = server.extract_provider_usage(
+            {"protocol": "anthropic"},
+            {"usage": {
+                "input_tokens": 1200, "output_tokens": 60, "total_tokens": 1260,
+                "cache_read_input_tokens": 1024, "cache_creation_input_tokens": 128,
+            }},
+        )
+        self.assertEqual(anthropic["cached"], 1024)
+        self.assertEqual(anthropic["cacheWrite"], 128)
+        self.assertEqual(anthropic["prompt"], 2352)
+
+        gemini = server.extract_provider_usage(
+            {"protocol": "gemini"},
+            {"usageMetadata": {
+                "promptTokenCount": 1500, "candidatesTokenCount": 80,
+                "totalTokenCount": 1580, "cachedContentTokenCount": 1100,
+            }},
+        )
+        self.assertEqual(gemini["cached"], 1100)
+
+    def test_anthropic_cache_control_marks_the_stable_prefix(self):
+        cfg = server.resolve_provider_config({"provider": "anthropic", "apiKey": "k"})
+        _url, _headers, payload = server.build_provider_request(
+            cfg, "STATIC SYSTEM", "hello",
+            stable_context="WORKSPACE REPO MAP\n- app.py -> def main",
+            cache_prompts=True,
+        )
+        self.assertIsInstance(payload["system"], list)
+        self.assertEqual(payload["system"][0]["text"], "STATIC SYSTEM")
+        self.assertEqual(payload["system"][1]["text"], "WORKSPACE REPO MAP\n- app.py -> def main")
+        self.assertEqual(payload["system"][0]["cache_control"], {"type": "ephemeral"})
+        self.assertEqual(payload["system"][1]["cache_control"], {"type": "ephemeral"})
+
+    def test_openai_compatible_stable_context_follows_the_system_prompt(self):
+        cfg = server.resolve_provider_config({"provider": "deepseek", "apiKey": "k"})
+        _url, _headers, payload = server.build_provider_request(
+            cfg, "STATIC SYSTEM", "hello",
+            stable_context="WORKSPACE REPO MAP\n- app.py -> def main",
+        )
+        self.assertEqual(payload["messages"][0]["role"], "system")
+        self.assertTrue(payload["messages"][0]["content"].startswith("STATIC SYSTEM"))
+        self.assertIn("WORKSPACE REPO MAP", payload["messages"][0]["content"])
+        self.assertEqual(payload["messages"][1]["role"], "user")
 
     def test_missing_provider_usage_is_not_estimated(self):
         self.assertIsNone(server.extract_provider_usage(
