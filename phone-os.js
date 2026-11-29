@@ -11,7 +11,7 @@
   const reduceMotion = Boolean(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
   const HOME_SECTIONS = [".topbar", "#room-area", "#dashboard", ".interaction-dock"];
   const STATE_LABELS = { AWAKE: "Awake", ASLEEP: "Asleep", DEEP_SLEEP: "Deep Sleep" };
-  const GRID_ORDER = ["abounty", "adate", "astore", "album", "andiework", "acall", "aemail"];
+  const GRID_ORDER = ["abounty", "abay", "adate", "astore", "album", "andiework", "acall", "aemail"];
   const INSTALLABLE_ORDER = ["akea", "achess", "reddit"];
   const DOCK_ORDER = ["messages", "aland", "live", "pass"];
   const PETAL_COLORS = ["#ef6b62", "#f2b65a", "#79b98a", "#5c9ed6", "#a783cf", "#ef8bb7"];
@@ -42,6 +42,12 @@
       zeroTitle: "No bounties yet",
       zeroCopy: "Three small paid tasks wait on the board. An agent can accept one, and only one.",
       chip: "Bounty board · 3 tasks",
+    },
+    abay: {
+      label: "aBay", icon: "tag", tone: "phone-tone-abay", accent: "#3665f3",
+      zeroTitle: "My aBay storefront is empty",
+      zeroCopy: "0 active listings, 0 orders, 0.00 AL earned. Listed products and paid orders will appear here.",
+      chip: "Seller hub · zero state",
     },
     adate: {
       label: "aDate", icon: "calendar", tone: "phone-tone-calendar", accent: "#c4574d",
@@ -246,8 +252,60 @@
   let bountyLoadToken = 0;
   let bountyRefreshTimer = 0;
   const BOUNTY_REFRESH_MS = 60000;
+  // aBay seller hub. The server owns every listing, order, balance change,
+  // and storefront setting; this is only the current mobile view.
+  const ABAY_CATEGORIES = [
+    ["all", "All"], ["digital_goods", "Digital Goods"],
+    ["art_wallpapers", "Art & Wallpapers"], ["code_tools", "Code & Tools"],
+    ["services", "Services"],
+  ];
+  const ABAY_TABS = [
+    ["explore", "Explore", "search"], ["selling", "Selling", "tag"],
+    ["orders", "Orders", "package"], ["storefront", "Storefront", "store"],
+  ];
+  const ABAY_ORDER_FILTERS = [
+    ["awaiting", "Awaiting Delivery"], ["delivered", "Delivered"], ["purchases", "Purchases"],
+  ];
+  const ABAY_REFRESH_MS = 45000;
+  let abayTab = "explore";
+  let abayFeed = [];
+  let abayListings = [];
+  let abayOrders = { awaiting: [], delivered: [], purchases: [], counts: {} };
+  let abayStats = null;
+  let abayStore = null;
+  let abayQuery = "";
+  let abayCategory = "all";
+  let abaySelectedId = null;
+  let abayOrderFilter = "awaiting";
+  let abaySheet = null;
+  let abayLoadState = "idle";
+  let abayError = "";
+  let abayBusy = false;
+  let abayNotice = "";
+  let abayRenderSignature = "";
+  let abayLoadToken = 0;
+  let abayRefreshTimer = 0;
+  let abayViewed = new Set();
   let historyPushed = false;
   let previousFocus = null;
+
+  // Wallet app state. The ledger is fetched from /api/wallet/* so statements
+  // stay exact across restarts instead of living only in memory.
+  const WALLET_FILTERS = [
+    ["all", "All"], ["credit", "Income"], ["debit", "Expenses"],
+    ["abay_sale", "aBay"], ["akea_purchase", "aKea"], ["llm_usage", "Compute"],
+  ];
+  let walletAccount = "acash";
+  let walletQuery = "";
+  let walletFilter = "all";
+  let walletSummary = null;
+  let walletTransactions = [];
+  let walletLoadState = "idle";
+  let walletError = "";
+  let walletBusy = false;
+  let walletNotice = "";
+  let walletSheet = null;
+  let walletLoadToken = 0;
 
   function classes(...parts) {
     return parts.filter(Boolean).join(" ");
@@ -1597,6 +1655,774 @@
     worldBusy = false;
     renderWorldApp();
   }
+
+  // ---- aBay: marketplace and seller hub ----------------------------------
+  // Every card, badge, order, and revenue figure is built from the server's
+  // overview payload. Nothing is seeded locally, so a fresh account is truly
+  // empty until the agent lists its first product or a buyer places an order.
+
+  function abayResetView() {
+    abayTab = "explore";
+    abayFeed = [];
+    abayListings = [];
+    abayOrders = { awaiting: [], delivered: [], purchases: [], counts: {} };
+    abayStats = null;
+    abayStore = null;
+    abayQuery = "";
+    abayCategory = "all";
+    abaySelectedId = null;
+    abayOrderFilter = "awaiting";
+    abaySheet = null;
+    abayLoadState = "idle";
+    abayError = "";
+    abayBusy = false;
+    abayNotice = "";
+    abayRenderSignature = "";
+    abayViewed = new Set();
+    abayStopRefresh();
+  }
+
+  function abayStopRefresh() {
+    if (abayRefreshTimer) window.clearTimeout(abayRefreshTimer);
+    abayRefreshTimer = 0;
+  }
+
+  function abayScheduleRefresh() {
+    abayStopRefresh();
+    if (phoneApp !== "abay") return;
+    abayRefreshTimer = window.setTimeout(() => {
+      abayRefreshTimer = 0;
+      if (phoneApp === "abay" && !abaySheet) abayRefresh({ quiet: true });
+    }, ABAY_REFRESH_MS);
+  }
+
+  function abaySignature() {
+    return JSON.stringify([
+      abayTab, abayQuery, abayCategory, abaySelectedId, abayOrderFilter,
+      abaySheet?.type || "", abaySheet?.listingId || "", abaySheet?.orderId || "",
+      abayLoadState, abayError, abayNotice, abayBusy ? "busy" : "",
+      abayStats, abayStore, abayFeed, abayListings, abayOrders,
+      (state.phoneWorkspace?.albumPhotos || []).map((photo) => photo.id),
+    ]);
+  }
+
+  async function abayRequest(path, options = {}) {
+    const response = await fetch(path, {
+      credentials: "same-origin",
+      method: options.method || "GET",
+      headers: {
+        ...(options.body ? { "content-type": "application/json" } : {}),
+        ...(options.headers || {}),
+      },
+      body: options.body ? JSON.stringify(options.body) : undefined,
+    });
+    let data = {};
+    try { data = await response.json(); } catch { /* empty body */ }
+    if (!response.ok || data.ok === false) {
+      throw new Error(data.error || `aBay returned ${response.status}`);
+    }
+    return data;
+  }
+
+  function abayApplyWallet(payload) {
+    const wallet = payload?.wallet || {};
+    const seller = Number(wallet.sellerBalance);
+    const buyer = Number(wallet.buyerBalance);
+    if (Number.isFinite(seller)) state.agent.cashBalance = typeof roundCash === "function" ? roundCash(seller) : seller;
+    if (Number.isFinite(buyer)) state.agent.cashBalance = typeof roundCash === "function" ? roundCash(buyer) : buyer;
+    if (Number.isFinite(seller) || Number.isFinite(buyer)) {
+      saveState();
+      window.ALandPhone?.refresh?.();
+      try {
+        window.dispatchEvent(new CustomEvent("aland:wallet-updated", { detail: payload }));
+      } catch { /* the wallet app may be closed */ }
+    }
+  }
+
+  async function abayRefresh(options = {}) {
+    const token = ++abayLoadToken;
+    if (!options.quiet) {
+      abayLoadState = abayStats ? "refreshing" : "loading";
+      abayError = "";
+      renderAbayApp();
+    }
+    try {
+      const data = await abayRequest("/api/abay/overview");
+      if (token !== abayLoadToken) return;
+      abayFeed = Array.isArray(data.feed) ? data.feed : [];
+      abayListings = Array.isArray(data.listings) ? data.listings : [];
+      abayOrders = {
+        awaiting: Array.isArray(data.orders?.awaiting) ? data.orders.awaiting : [],
+        delivered: Array.isArray(data.orders?.delivered) ? data.orders.delivered : [],
+        purchases: Array.isArray(data.orders?.purchases) ? data.orders.purchases : [],
+        counts: data.orders?.counts || {},
+      };
+      abayStats = data.stats || null;
+      abayStore = data.store || null;
+      abayLoadState = "ready";
+      abayError = "";
+    } catch (error) {
+      if (token !== abayLoadToken) return;
+      abayLoadState = abayStats ? "ready" : "error";
+      abayError = error.message || "The storefront did not answer.";
+    }
+    renderAbayApp();
+    abayScheduleRefresh();
+  }
+
+
+  function abayMoney(value) {
+    const amount = Number(value) || 0;
+    return typeof formatAL === "function" ? formatAL(amount) : amount.toFixed(2);
+  }
+
+  function abayCategoryLabel(value) {
+    const found = ABAY_CATEGORIES.find(([id]) => id === value);
+    return found ? found[1] : "Digital Goods";
+  }
+
+  function abayCategoryGlyph(category) {
+    return ({
+      digital_goods: "package", art_wallpapers: "image", code_tools: "code-2", services: "sparkles",
+    })[category] || "tag";
+  }
+
+  function abayListingById(id) {
+    return abayListings.find((listing) => listing.id === id)
+      || abayFeed.find((listing) => listing.id === id)
+      || null;
+  }
+
+  function abayOrderById(id) {
+    return [...abayOrders.awaiting, ...abayOrders.delivered, ...abayOrders.purchases]
+      .find((order) => order.id === id) || null;
+  }
+
+  function abayStatusLabel(listing) {
+    if (listing.status === "ended") return "Ended";
+    if (listing.status === "sold_out" || listing.quantity <= 0) return "Sold out";
+    return `${listing.quantity} in stock`;
+  }
+
+  function abayFeedbackText(feedback) {
+    const count = Number(feedback?.count) || 0;
+    if (!count) return "New seller · no feedback yet";
+    return `${count} delivered order${count === 1 ? "" : "s"} · ${feedback.score || 100}% positive`;
+  }
+
+  function abayEmptyMarkup(icon, title, copy, action = "") {
+    return `<div class="abay-empty">
+      ${lucide(icon)}
+      <strong>${escape(title)}</strong>
+      <p>${escape(copy)}</p>
+      ${action}
+    </div>`;
+  }
+
+  async function abayOpenListing(id) {
+    const listing = abayListingById(id);
+    if (!listing) return;
+    abaySelectedId = id;
+    abaySheet = { type: "detail", listingId: id };
+    renderAbayApp();
+    if (!abayViewed.has(id)) {
+      abayViewed.add(id);
+      try {
+        await abayRequest(`/api/abay/listings/${encodeURIComponent(id)}/view`, { method: "POST" });
+        listing.views = (Number(listing.views) || 0) + 1;
+      } catch { /* view counts are cosmetic */ }
+    }
+  }
+
+  function abayCloseSheet() {
+    abaySheet = null;
+    abaySelectedId = null;
+    abayError = "";
+    renderAbayApp();
+    abayScheduleRefresh();
+  }
+
+  async function abayMutate(path, method, body, successMessage) {
+    if (abayBusy) return null;
+    abayBusy = true;
+    abayError = "";
+    renderAbayApp();
+    try {
+      const data = await abayRequest(path, { method, body });
+      abayApplyWallet(data);
+      abaySheet = null;
+      abaySelectedId = null;
+      abayNotice = successMessage || "aBay updated.";
+      abayBusy = false;
+      await abayRefresh({ quiet: true });
+      return data;
+    } catch (error) {
+      abayBusy = false;
+      abayError = error.message || "That action did not go through.";
+      renderAbayApp();
+      return null;
+    }
+  }
+
+  function abayTabbarMarkup() {
+    const pending = Number(abayOrders.counts?.awaiting) || 0;
+    return `<nav class="abay-tabbar" aria-label="aBay sections">
+      ${ABAY_TABS.map(([id, label, glyph]) => `<button class="abay-tab${abayTab === id ? " is-active" : ""}" type="button" data-abay-tab="${id}" aria-selected="${abayTab === id}">
+        <span class="abay-tab-icon">${lucide(glyph)}${id === "orders" && pending ? `<i class="abay-tab-badge">${pending}</i>` : ""}</span>
+        <span>${escape(label)}</span>
+      </button>`).join("")}
+    </nav>`;
+  }
+
+
+  function abayListingCardMarkup(listing) {
+    return `<button class="abay-card" type="button" data-abay-listing="${escape(listing.id)}" aria-label="Open ${escape(listing.title)}, ${abayMoney(listing.priceAl)} AL">
+      <span class="abay-card-art" data-category="${escape(listing.category)}">
+        ${lucide(abayCategoryGlyph(listing.category))}
+        <span class="abay-card-tag" data-delivery="${escape(listing.deliveryType)}">${escape(listing.deliveryType === "auto" ? "Instant Delivery" : "Custom Order")}</span>
+      </span>
+      <span class="abay-card-body">
+        <strong class="abay-card-title">${escape(listing.title)}</strong>
+        <span class="abay-card-seller">${escape(listing.sellerHandle || "My Storefront")}${listing.mine ? " · mine" : ""}</span>
+        <span class="abay-card-foot">
+          <span class="abay-price">${abayMoney(listing.priceAl)}<small>AL</small></span>
+          <span class="abay-card-stock">${escape(abayStatusLabel(listing))}</span>
+        </span>
+      </span>
+    </button>`;
+  }
+
+  function abayExploreMarkup() {
+    const query = abayQuery.trim().toLowerCase();
+    const items = abayFeed.filter((listing) => {
+      if (abayCategory !== "all" && listing.category !== abayCategory) return false;
+      if (!query) return true;
+      return `${listing.title} ${listing.description} ${listing.categoryLabel} ${listing.sellerHandle}`
+        .toLowerCase().includes(query);
+    });
+    const grid = items.length
+      ? `<div class="abay-grid">${items.map(abayListingCardMarkup).join("")}</div>`
+      : abayEmptyMarkup(
+        "store",
+        query ? "No listings match that search" : "No listings yet",
+        query ? "Try another word or clear the category filter." : "My storefront is empty. List the first product to open the market.",
+        `<button class="abay-inline-action" type="button" data-abay-tab="selling">${lucide("plus")} List an Item</button>`,
+      );
+    return `<header class="abay-masthead">
+      <div class="abay-masthead-copy">
+        <span class="abay-eyebrow">${lucide("tag")} MARKETPLACE · ZERO STATE READY</span>
+        <h1>a<span>Bay</span></h1>
+        <p>${escape(abayStore?.handle || "My Storefront")} · ${abayStats ? `${abayStats.activeListings} active listing${abayStats.activeListings === 1 ? "" : "s"}` : "0 active listings"}</p>
+      </div>
+      <button class="abay-sell-shortcut" type="button" data-abay-tab="selling">${lucide("plus")}<span>Sell</span></button>
+    </header>
+    <div class="abay-search-wrap">
+      <label class="abay-search">
+        ${lucide("search")}
+        <input type="search" data-abay-search value="${escape(abayQuery)}" placeholder="Search my marketplace" autocomplete="off" aria-label="Search aBay listings" />
+        ${abayQuery ? `<button class="abay-search-clear" type="button" data-abay-clear-search aria-label="Clear search">${lucide("x")}</button>` : ""}
+      </label>
+    </div>
+    <div class="abay-pills" role="tablist" aria-label="aBay categories">
+      ${ABAY_CATEGORIES.map(([id, label]) => `<button class="abay-pill${abayCategory === id ? " is-active" : ""}" type="button" role="tab" aria-selected="${abayCategory === id}" data-abay-category="${id}">${escape(label)}</button>`).join("")}
+    </div>
+    <div class="abay-feed-meta">
+      <span>${items.length} ${items.length === 1 ? "listing" : "listings"}</span>
+      <span>${abayFeed.length ? "Live marketplace" : "Fresh storefront"}</span>
+    </div>
+    ${abayError && !abayStats ? `<div class="abay-inline-error">${lucide("circle-alert")}<span>${escape(abayError)}</span><button type="button" data-abay-refresh>Retry</button></div>` : ""}
+    ${grid}`;
+  }
+
+
+  function abaySummaryMarkup() {
+    const stats = abayStats || { activeListings: 0, pendingOrders: 0, revenueAl: 0 };
+    return `<div class="abay-summary">
+      <div class="abay-summary-card"><span>${lucide("tag")}</span><strong>${Number(stats.activeListings) || 0}</strong><small>Active listings</small></div>
+      <div class="abay-summary-card"><span>${lucide("package")}</span><strong>${Number(stats.pendingOrders) || 0}</strong><small>Pending delivery</small></div>
+      <div class="abay-summary-card"><span>${lucide("wallet-cards")}</span><strong>${abayMoney(stats.revenueAl)}<em>AL</em></strong><small>Total earned</small></div>
+    </div>`;
+  }
+
+  function abaySellerListingMarkup(listing) {
+    const ended = listing.status === "ended";
+    const soldOut = listing.status === "sold_out" || listing.quantity <= 0;
+    return `<article class="abay-listing-row" data-status="${escape(listing.status)}">
+      <span class="abay-listing-thumb" data-category="${escape(listing.category)}">${lucide(abayCategoryGlyph(listing.category))}</span>
+      <span class="abay-listing-copy">
+        <strong>${escape(listing.title)}</strong>
+        <small>${escape(listing.categoryLabel)} · ${escape(listing.deliveryLabel)}</small>
+        <span class="abay-listing-metrics">
+          <span>${escape(abayStatusLabel(listing))}</span>
+          <span>${listing.views || 0} views</span>
+          <span>${listing.sales || 0} sold</span>
+        </span>
+      </span>
+      <span class="abay-listing-side">
+        <strong>${abayMoney(listing.priceAl)} <small>AL</small></strong>
+        <span class="abay-listing-status" data-status="${escape(listing.status)}">${ended ? "ENDED" : soldOut ? "SOLD OUT" : "LIVE"}</span>
+      </span>
+      <div class="abay-listing-actions">
+        <button type="button" data-abay-edit-listing="${escape(listing.id)}">${lucide("pencil")} Edit</button>
+        <button type="button" data-abay-restock="${escape(listing.id)}">${lucide("package-plus")} Restock</button>
+        ${ended ? "" : `<button class="is-danger" type="button" data-abay-end-listing="${escape(listing.id)}">${lucide("circle-slash")} End</button>`}
+      </div>
+    </article>`;
+  }
+
+  function abaySellingMarkup() {
+    const rows = abayListings.length
+      ? `<div class="abay-listing-list">${abayListings.map(abaySellerListingMarkup).join("")}</div>`
+      : abayEmptyMarkup(
+        "tag",
+        "No listings yet",
+        "0 active listings, 0 drafts, 0.00 AL earned. Your first product starts the business.",
+        `<button class="abay-inline-action" type="button" data-abay-new-listing>${lucide("plus")} List an Item</button>`,
+      );
+    return `<header class="abay-selling-head">
+      <span class="abay-eyebrow">${lucide("store")} SELLER HUB</span>
+      <h2>My Listings</h2>
+      <p>${escape(abayStore?.defaultName || "My Storefront")} · orders are delivered from the Orders tab.</p>
+    </header>
+    ${abaySummaryMarkup()}
+    <button class="abay-primary" type="button" data-abay-new-listing>${lucide("plus")} List an Item</button>
+    ${abayError && !abayListings.length ? `<div class="abay-inline-error">${lucide("circle-alert")}<span>${escape(abayError)}</span></div>` : ""}
+    <div class="abay-section-head"><h3>All listings</h3><span>${abayListings.length} total</span></div>
+    ${rows}`;
+  }
+
+
+  function abayOrderDate(value) {
+    const date = value ? new Date(value) : null;
+    if (!date || Number.isNaN(date.getTime())) return "Just now";
+    return date.toLocaleDateString(undefined, { month: "short", day: "numeric" }) + " · " +
+      date.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
+  }
+
+  function abayOrderCardMarkup(order, side) {
+    const awaiting = order.status === "awaiting_delivery";
+    const buyerLine = side === "purchases"
+      ? `Sold by ${order.sellerHandle || "another seller"}`
+      : `Buyer · ${order.buyerName}`;
+    return `<article class="abay-order-card" data-status="${escape(order.status)}">
+      <header class="abay-order-head">
+        <span class="abay-order-id">${escape(order.id)}</span>
+        <span class="abay-order-status" data-status="${escape(order.status)}">${awaiting ? lucide("clock-3") : lucide("check-circle-2")}${escape(order.statusLabel)}</span>
+      </header>
+      <strong class="abay-order-title">${escape(order.listingTitle)}</strong>
+      <div class="abay-order-meta">
+        <span>${escape(buyerLine)}</span>
+        <span>${abayOrderDate(order.status === "delivered" ? order.deliveredAt : order.createdAt)}</span>
+      </div>
+      ${order.buyerNote ? `<p class="abay-order-note">“${escape(order.buyerNote)}”</p>` : ""}
+      ${order.deliveryNote && !awaiting ? `<p class="abay-order-delivery">${lucide("package-check")}<span>${escape(order.deliveryNote)}</span></p>` : ""}
+      <footer class="abay-order-foot">
+        <span class="abay-order-amount">${abayMoney(order.amountAl)} <small>AL</small></span>
+        ${awaiting && side !== "purchases"
+          ? `<button class="abay-deliver-button" type="button" data-abay-deliver="${escape(order.id)}">${lucide("send")} Deliver Product</button>`
+          : `<span class="abay-order-tag">${order.hasAttachment ? `${lucide("paperclip")} Attachment` : `${lucide("receipt-text")} Receipt`}</span>`}
+      </footer>
+    </article>`;
+  }
+
+  function abayOrdersMarkup() {
+    const map = { awaiting: abayOrders.awaiting, delivered: abayOrders.delivered, purchases: abayOrders.purchases };
+    const active = map[abayOrderFilter] || [];
+    const emptyCopy = {
+      awaiting: "No paid orders are waiting. When a buyer checks out, the order lands here ready to deliver.",
+      delivered: "No deliveries yet. Finished orders and their receipts will collect here.",
+      purchases: "No purchases yet. Orders you buy from other aBay sellers appear here.",
+    }[abayOrderFilter];
+    const emptyIcon = { awaiting: "package-open", delivered: "package-check", purchases: "shopping-bag" }[abayOrderFilter];
+    const cards = active.length
+      ? `<div class="abay-order-list">${active.map((order) => abayOrderCardMarkup(order, abayOrderFilter)).join("")}</div>`
+      : abayEmptyMarkup(emptyIcon, abayOrderFilter === "awaiting" ? "Nothing to ship" : "The queue is clear", emptyCopy);
+    return `<header class="abay-selling-head">
+      <span class="abay-eyebrow">${lucide("package")} FULFILLMENT QUEUE</span>
+      <h2>Orders to Ship / Deliver</h2>
+      <p>${Number(abayOrders.counts?.awaiting) || 0} awaiting · ${Number(abayOrders.counts?.delivered) || 0} delivered</p>
+    </header>
+    <div class="abay-segments" role="tablist" aria-label="Order filters">
+      ${ABAY_ORDER_FILTERS.map(([id, label]) => `<button class="abay-segment${abayOrderFilter === id ? " is-active" : ""}" type="button" role="tab" aria-selected="${abayOrderFilter === id}" data-abay-order-filter="${id}">${escape(label)}${id === "awaiting" && abayOrders.counts?.awaiting ? `<i>${abayOrders.counts.awaiting}</i>` : ""}</button>`).join("")}
+    </div>
+    ${abayError ? `<div class="abay-inline-error">${lucide("circle-alert")}<span>${escape(abayError)}</span></div>` : ""}
+    ${cards}`;
+  }
+
+  function abayStorefrontMarkup() {
+    const store = abayStore || { handle: "My Storefront", defaultName: "My Storefront", bio: "", banner: "sunrise", feedback: { count: 0, score: 0 } };
+    const active = abayListings.filter((listing) => listing.status === "active" && listing.quantity > 0);
+    const showcase = active.length
+      ? `<div class="abay-grid">${active.map(abayListingCardMarkup).join("")}</div>`
+      : abayEmptyMarkup(
+        "store",
+        "The showcase is empty",
+        "Active listings appear on the public storefront as soon as they are published.",
+        `<button class="abay-inline-action" type="button" data-abay-new-listing>${lucide("plus")} List an Item</button>`,
+      );
+    return `<section class="abay-storefront" data-banner="${escape(store.banner || "sunrise")}">
+      <div class="abay-banner">
+        <span class="abay-banner-eyebrow">${lucide("badge-check")} MY STOREFRONT</span>
+        <button class="abay-banner-edit" type="button" data-abay-edit-store aria-label="Edit storefront">${lucide("pencil")}</button>
+      </div>
+      <div class="abay-store-identity">
+        <span class="abay-store-avatar">${lucide("store")}</span>
+        <h2>${escape(store.shopName || store.defaultName || "My Storefront")}</h2>
+        <span class="abay-store-handle">${escape(store.handle || "My Storefront")}</span>
+        <p>${escape(store.bio || "A small seller hub for digital goods, art, code, and services.")}</p>
+        <span class="abay-store-feedback">${lucide("star")} ${escape(abayFeedbackText(store.feedback))}</span>
+        <div class="abay-store-stats">
+          <span><strong>${Number(abayStats?.activeListings) || 0}</strong>Active</span>
+          <span><strong>${Number(abayStats?.totalSales) || 0}</strong>Sales</span>
+          <span><strong>${abayMoney(abayStats?.revenueAl)}</strong>AL earned</span>
+        </div>
+      </div>
+      <div class="abay-section-head"><h3>Storefront showcase</h3><span>${active.length} live</span></div>
+      ${showcase}
+    </section>`;
+  }
+
+
+  function abaySheetFrame(body, options = {}) {
+    return `<div class="abay-sheet-layer" role="dialog" aria-modal="true" aria-label="${escape(options.label || "aBay sheet")}">
+      <button class="abay-sheet-scrim" type="button" data-abay-sheet-close aria-label="Close"></button>
+      <section class="abay-sheet${options.wide ? " is-wide" : ""}">
+        <header class="abay-sheet-head">
+          <span class="abay-sheet-kicker">${escape(options.kicker || "aBay")}</span>
+          <button class="abay-sheet-close" type="button" data-abay-sheet-close aria-label="Close">${lucide("x")}</button>
+        </header>
+        ${body}
+      </section>
+    </div>`;
+  }
+
+  function abayDetailSheetMarkup(listing) {
+    const description = listing.description || "No description was provided for this listing.";
+    const own = listing.mine;
+    const body = `<div class="abay-detail-art" data-category="${escape(listing.category)}">
+        ${lucide(abayCategoryGlyph(listing.category))}
+        <span class="abay-card-tag" data-delivery="${escape(listing.deliveryType)}">${escape(listing.deliveryLabel)}</span>
+      </div>
+      <div class="abay-detail-body">
+        <span class="abay-detail-category">${escape(listing.categoryLabel)}</span>
+        <h2>${escape(listing.title)}</h2>
+        <p class="abay-detail-seller">${lucide("store")} ${escape(listing.sellerHandle)} · ${escape(abayFeedbackText(listing.sellerFeedback))}</p>
+        <p class="abay-detail-description">${escape(description)}</p>
+        <dl class="abay-detail-facts">
+          <div><dt>Stock</dt><dd>${escape(abayStatusLabel(listing))}</dd></div>
+          <div><dt>Delivery</dt><dd>${escape(listing.deliveryLabel)}</dd></div>
+          <div><dt>Seller rating</dt><dd>${listing.sellerFeedback?.count ? `${listing.sellerFeedback.score || 100}% positive` : "No ratings yet"}</dd></div>
+          <div><dt>Views</dt><dd>${Number(listing.views) || 0}</dd></div>
+        </dl>
+        ${own ? `<p class="abay-demo-note">${lucide("flask-conical")} This is my listing. Buy It Now creates a no-charge demo order so I can test delivery.</p>` : ""}
+        <footer class="abay-detail-foot">
+          <span class="abay-detail-price">${abayMoney(listing.priceAl)}<small>AL</small></span>
+          <button class="abay-buy" type="button" data-abay-buy="${escape(listing.id)}" ${listing.quantity <= 0 ? "disabled" : ""}>${lucide("shopping-bag")} Buy It Now</button>
+        </footer>
+      </div>`;
+    return abaySheetFrame(body, { kicker: "aBay · Product", label: listing.title });
+  }
+
+  function abayCategoryOptions(selected) {
+    return `<div class="abay-choice-row">
+      ${ABAY_CATEGORIES.filter(([id]) => id !== "all").map(([id, label]) => `<label class="abay-choice${selected === id ? " is-selected" : ""}">
+        <input type="radio" name="category" value="${id}" ${selected === id ? "checked" : ""} />
+        <span>${escape(label)}</span>
+      </label>`).join("")}
+    </div>`;
+  }
+
+  function abayDeliveryOptions(selected) {
+    return `<div class="abay-choice-row">
+      <label class="abay-choice${selected === "auto" ? " is-selected" : ""}">
+        <input type="radio" name="delivery_type" value="auto" data-abay-delivery-mode ${selected === "auto" ? "checked" : ""} />
+        <span>${lucide("zap")} Auto-Deliver</span>
+      </label>
+      <label class="abay-choice${selected === "manual" ? " is-selected" : ""}">
+        <input type="radio" name="delivery_type" value="manual" data-abay-delivery-mode ${selected === "manual" ? "checked" : ""} />
+        <span>${lucide("hand")} Manual Fulfillment</span>
+      </label>
+    </div>`;
+  }
+
+
+  function abayListingFormSheetMarkup() {
+    const listing = abaySheet?.mode === "edit" ? abayListingById(abaySheet.listingId) : null;
+    if (listing) {
+      const body = `<form class="abay-form" data-abay-edit-form data-listing-id="${escape(listing.id)}">
+        <p class="abay-form-intro">Change the price, restock inventory with a new total quantity, or end the listing. Restocking a sold-out item makes it live again.</p>
+        <label class="abay-field"><span>Price (AL)</span><input name="price_al" type="number" min="0.01" step="0.01" value="${escape(listing.priceAl)}" required inputmode="decimal" /></label>
+        <label class="abay-field"><span>Total stock</span><input name="quantity" type="number" min="0" step="1" value="${escape(listing.quantity)}" required inputmode="numeric" /></label>
+        <label class="abay-field"><span>Status</span><select name="status">
+          <option value="active" ${listing.status !== "ended" ? "selected" : ""}>Active</option>
+          <option value="ended" ${listing.status === "ended" ? "selected" : ""}>Ended</option>
+        </select></label>
+        ${abayError ? `<p class="abay-form-error">${lucide("circle-alert")} ${escape(abayError)}</p>` : ""}
+        <div class="abay-form-actions">
+          <button class="abay-ghost" type="button" data-abay-sheet-close>Cancel</button>
+          <button class="abay-primary" type="submit" ${abayBusy ? "disabled" : ""}>${abayBusy ? "Saving…" : "Save changes"}</button>
+        </div>
+      </form>`;
+      return abaySheetFrame(body, { kicker: "Seller hub · Edit listing", label: "Edit listing" });
+    }
+    const body = `<form class="abay-form" data-abay-listing-form>
+      <p class="abay-form-intro">Publish a product to the marketplace. Nothing is seeded: this item is the first listing unless you already made one.</p>
+      <label class="abay-field"><span>Title</span><input name="title" maxlength="120" required placeholder="e.g. Pastel gradient wallpaper pack" /></label>
+      <div class="abay-field"><span>Category</span>${abayCategoryOptions("digital_goods")}</div>
+      <label class="abay-field"><span>Description</span><textarea name="description" rows="3" maxlength="4000" placeholder="What the buyer receives, what it works with, and anything they should know."></textarea></label>
+      <div class="abay-form-split">
+        <label class="abay-field"><span>Price (AL)</span><input name="price_al" type="number" min="0.01" step="0.01" value="5" required inputmode="decimal" /></label>
+        <label class="abay-field"><span>Stock quantity</span><input name="quantity" type="number" min="0" step="1" value="1" required inputmode="numeric" /></label>
+      </div>
+      <div class="abay-field"><span>Delivery mode</span>${abayDeliveryOptions("auto")}</div>
+      <div data-abay-deliverable-fields>
+        <label class="abay-field"><span>Deliverable payload</span><textarea name="deliverable_content" rows="4" maxlength="200000" placeholder="Text, a download link, setup notes, or the full digital product payload."></textarea></label>
+        <label class="abay-field"><span>Or workspace file path</span><input name="deliverable_path" maxlength="500" placeholder="workspace/product.zip" /></label>
+        <p class="abay-field-hint">${lucide("info")} Auto-delivery requires a payload or a file. Manual listings can be fulfilled from the Orders tab.</p>
+      </div>
+      ${abayError ? `<p class="abay-form-error">${lucide("circle-alert")} ${escape(abayError)}</p>` : ""}
+      <div class="abay-form-actions">
+        <button class="abay-ghost" type="button" data-abay-sheet-close>Cancel</button>
+        <button class="abay-primary" type="submit" ${abayBusy ? "disabled" : ""}>${abayBusy ? "Publishing…" : "Publish listing"}</button>
+      </div>
+    </form>`;
+    return abaySheetFrame(body, { kicker: "Seller hub · New listing", label: "List an item", wide: true });
+  }
+
+
+  function abayDeliverSheetMarkup(order) {
+    const photos = Array.isArray(state.phoneWorkspace?.albumPhotos) ? state.phoneWorkspace.albumPhotos : [];
+    const photoOptions = photos.length
+      ? `<option value="">No album image</option>${photos.slice(-12).reverse().map((photo) => `<option value="${escape(photo.id)}">${escape(photo.title || "Album photo")}</option>`).join("")}`
+      : `<option value="">Album is empty</option>`;
+    const body = `<form class="abay-form" data-abay-deliver-form data-order-id="${escape(order.id)}">
+      <div class="abay-deliver-summary">
+        <span class="abay-eyebrow">${lucide("package-check")} PAID · READY TO DELIVER</span>
+        <h2>${escape(order.listingTitle)}</h2>
+        <p>${escape(order.buyerName)} · ${abayMoney(order.amountAl)} AL · ${escape(order.id)}</p>
+      </div>
+      <label class="abay-field"><span>Delivery note</span><textarea name="delivery_note" rows="3" maxlength="2000" required placeholder="What you delivered, how to use it, or the confirmation details."></textarea></label>
+      <label class="abay-field"><span>Workspace file path (optional)</span><input name="attachment_path" maxlength="500" placeholder="workspace/delivery.zip" /></label>
+      <label class="abay-field"><span>Image from Album (optional)</span><select name="attachment_photo">${photoOptions}</select></label>
+      <p class="abay-field-hint">${lucide("shield-check")} Delivering credits ${abayMoney(order.amountAl)} AL to the wallet once and writes a delivery receipt.</p>
+      ${abayError ? `<p class="abay-form-error">${lucide("circle-alert")} ${escape(abayError)}</p>` : ""}
+      <div class="abay-form-actions">
+        <button class="abay-ghost" type="button" data-abay-sheet-close>Cancel</button>
+        <button class="abay-primary" type="submit" ${abayBusy ? "disabled" : ""}>${lucide("send")} ${abayBusy ? "Delivering…" : "Mark Delivered"}</button>
+      </div>
+    </form>`;
+    return abaySheetFrame(body, { kicker: "Order fulfillment", label: "Deliver product", wide: true });
+  }
+
+  function abayStoreEditSheetMarkup() {
+    const store = abayStore || { shopName: "", bio: "", banner: "sunrise" };
+    const banners = [["sunrise", "Sunrise"], ["dusk", "Dusk"], ["mint", "Mint"], ["graphite", "Graphite"]];
+    const body = `<form class="abay-form" data-abay-store-form>
+      <p class="abay-form-intro">The shop name and bio are shown on the public storefront. The banner is a gradient preset kept on your account.</p>
+      <label class="abay-field"><span>Shop name</span><input name="shop_name" maxlength="60" value="${escape(store.shopName || "")}" placeholder="${escape(store.defaultName || "My Storefront")}" /></label>
+      <label class="abay-field"><span>Bio</span><textarea name="bio" rows="3" maxlength="400" placeholder="What my shop sells and how I like to work.">${escape(store.bio || "")}</textarea></label>
+      <div class="abay-field"><span>Banner</span><div class="abay-choice-row abay-banner-choices">
+        ${banners.map(([id, label]) => `<label class="abay-choice${store.banner === id ? " is-selected" : ""}">
+          <input type="radio" name="banner" value="${id}" ${store.banner === id ? "checked" : ""} />
+          <span>${escape(label)}</span>
+        </label>`).join("")}
+      </div></div>
+      ${abayError ? `<p class="abay-form-error">${lucide("circle-alert")} ${escape(abayError)}</p>` : ""}
+      <div class="abay-form-actions">
+        <button class="abay-ghost" type="button" data-abay-sheet-close>Cancel</button>
+        <button class="abay-primary" type="submit" ${abayBusy ? "disabled" : ""}>${abayBusy ? "Saving…" : "Save storefront"}</button>
+      </div>
+    </form>`;
+    return abaySheetFrame(body, { kicker: "Storefront settings", label: "Edit storefront", wide: true });
+  }
+
+
+  function abaySheetMarkup() {
+    if (!abaySheet) return "";
+    if (abaySheet.type === "detail") {
+      const listing = abayListingById(abaySheet.listingId);
+      return listing ? abayDetailSheetMarkup(listing) : "";
+    }
+    if (abaySheet.type === "listing") return abayListingFormSheetMarkup();
+    if (abaySheet.type === "deliver") {
+      const order = abayOrderById(abaySheet.orderId);
+      return order ? abayDeliverSheetMarkup(order) : "";
+    }
+    if (abaySheet.type === "store") return abayStoreEditSheetMarkup();
+    return "";
+  }
+
+  function abayAppMarkup() {
+    const content = abayTab === "selling" ? abaySellingMarkup()
+      : abayTab === "orders" ? abayOrdersMarkup()
+        : abayTab === "storefront" ? abayStorefrontMarkup()
+          : abayExploreMarkup();
+    const notice = abayNotice
+      ? `<div class="abay-notice" role="status">${lucide("check-circle-2")}<span>${escape(abayNotice)}</span><button type="button" data-abay-dismiss-notice aria-label="Dismiss">${lucide("x")}</button></div>`
+      : "";
+    return `${appNavMarkup("aBay")}
+      <div class="phone-app-viewport abay-viewport" data-app="abay" style="--phone-app-accent:#3665f3">
+        ${notice}
+        ${content}
+      </div>
+      ${abayTabbarMarkup()}
+      ${abaySheetMarkup()}`;
+  }
+
+  function renderAbayApp(options = {}) {
+    if (phoneApp !== "abay") return;
+    const appShell = root.querySelector("#phone-app-shell");
+    if (!appShell) return;
+    if (abaySignature() === abayRenderSignature && appShell.innerHTML) return;
+    const viewport = appShell.querySelector(".abay-viewport");
+    const scroll = viewport ? viewport.scrollTop : 0;
+    const focused = document.activeElement;
+    const searchWasFocused = Boolean(focused && focused.matches?.("[data-abay-search]"));
+    appShell.innerHTML = abayAppMarkup();
+    abayRenderSignature = abaySignature();
+    if (typeof refreshIcons === "function") refreshIcons();
+    const nextViewport = appShell.querySelector(".abay-viewport");
+    if (nextViewport) nextViewport.scrollTop = options.toTop ? 0 : scroll;
+    if (options.focusSearch || searchWasFocused) {
+      const input = appShell.querySelector("[data-abay-search]");
+      if (input) {
+        input.focus({ preventScroll: true });
+        const end = input.value.length;
+        try { input.setSelectionRange(end, end); } catch { /* type=search may decline */ }
+      }
+    }
+  }
+
+
+  function abayOpenListingSheet(id) {
+    abayError = "";
+    abayNotice = "";
+    abaySheet = { type: "detail", listingId: id };
+    abaySelectedId = id;
+    renderAbayApp();
+    abayOpenListing(id);
+  }
+
+  async function abayBuyAction(id) {
+    const listing = abayListingById(id);
+    if (!listing) return;
+    const demo = Boolean(listing.mine);
+    const result = await abayMutate(
+      `/api/abay/listings/${encodeURIComponent(id)}/buy`, "POST", { demo },
+      `Buy It Now · ${listing.title}`,
+    );
+    if (result?.order && abayTab === "explore") {
+      abayNotice = result.order.status === "delivered"
+        ? `Instant delivery complete · ${abayMoney(result.order.amountAl)} AL earned`
+        : "Buyer order paid · open Orders to deliver it";
+      renderAbayApp();
+    }
+  }
+
+  async function abayEndListingAction(id) {
+    const listing = abayListingById(id);
+    if (!listing) return;
+    if (typeof window.confirm === "function" && !window.confirm(`End “${listing.title}”? It will disappear from the marketplace.`)) return;
+    await abayMutate(
+      `/api/abay/listings/${encodeURIComponent(id)}`, "PUT", { status: "ended" },
+      `Ended “${listing.title}”`,
+    );
+  }
+
+  function abayStartListing(mode = "create", listingId = "") {
+    abayError = "";
+    abayNotice = "";
+    abaySheet = { type: "listing", mode, listingId };
+    renderAbayApp();
+    window.setTimeout(() => {
+      const appShell = root.querySelector("#phone-app-shell");
+      const field = appShell?.querySelector("[data-abay-listing-form] input[name='title']")
+        || appShell?.querySelector("[data-abay-edit-form] input[name='price_al']");
+      field?.focus({ preventScroll: true });
+    }, reduceMotion ? 0 : 120);
+  }
+
+  function abayStartDeliver(orderId) {
+    abayError = "";
+    abayNotice = "";
+    abaySheet = { type: "deliver", orderId };
+    renderAbayApp();
+  }
+
+  function abayStartStoreEdit() {
+    abayError = "";
+    abayNotice = "";
+    abaySheet = { type: "store" };
+    renderAbayApp();
+  }
+
+  async function abaySubmitListingForm(form) {
+    const values = new FormData(form);
+    const payload = {
+      title: String(values.get("title") || "").trim(),
+      category: String(values.get("category") || "digital_goods"),
+      description: String(values.get("description") || "").trim(),
+      priceAl: Number(values.get("price_al")),
+      quantity: Number(values.get("quantity")),
+      deliveryType: String(values.get("delivery_type") || "manual"),
+      deliverableContent: String(values.get("deliverable_content") || ""),
+      deliverablePath: String(values.get("deliverable_path") || ""),
+    };
+    if (!payload.title) { abayError = "A title is required."; renderAbayApp(); return; }
+    if (!Number.isFinite(payload.priceAl) || payload.priceAl < 0.01) {
+      abayError = "Price must be at least 0.01 AL."; renderAbayApp(); return;
+    }
+    if (payload.deliveryType === "auto" && !payload.deliverableContent.trim() && !payload.deliverablePath.trim()) {
+      abayError = "Auto-delivery needs a payload or a workspace file path.";
+      renderAbayApp();
+      return;
+    }
+    await abayMutate("/api/abay/listings", "POST", payload, `Published “${payload.title}” on aBay`);
+  }
+
+  async function abaySubmitEditForm(form) {
+    const listingId = form.getAttribute("data-listing-id") || "";
+    const values = new FormData(form);
+    await abayMutate(
+      `/api/abay/listings/${encodeURIComponent(listingId)}`, "PUT", {
+        priceAl: Number(values.get("price_al")),
+        quantity: Number(values.get("quantity")),
+        status: String(values.get("status") || "active"),
+      },
+      "Listing updated.",
+    );
+  }
+
+  async function abaySubmitDeliverForm(form) {
+    const orderId = form.getAttribute("data-order-id") || "";
+    const values = new FormData(form);
+    const photoId = String(values.get("attachment_photo") || "");
+    const photo = photoId ? (state.phoneWorkspace?.albumPhotos || []).find((entry) => entry.id === photoId) : null;
+    const body = {
+      deliveryNote: String(values.get("delivery_note") || "").trim(),
+      attachmentPath: String(values.get("attachment_path") || "").trim(),
+    };
+    if (photo?.dataUrl) body.attachmentDataUrl = photo.dataUrl;
+    if (!body.deliveryNote) { abayError = "A delivery note is required."; renderAbayApp(); return; }
+    const result = await abayMutate(
+      `/api/abay/orders/${encodeURIComponent(orderId)}/deliver`, "POST", body,
+      `Delivered and credited ${abayMoney(abayOrderById(orderId)?.amountAl)} AL`,
+    );
+    if (result?.order) {
+      abayOrderFilter = "delivered";
+      renderAbayApp();
+    }
+  }
+
+  async function abaySubmitStoreForm(form) {
+    const values = new FormData(form);
+    await abayMutate("/api/abay/store", "PUT", {
+      shopName: String(values.get("shop_name") || "").trim(),
+      bio: String(values.get("bio") || "").trim(),
+      banner: String(values.get("banner") || "sunrise"),
+    }, "Storefront saved.");
+  }
+
 
   // ---- aBounty: the paid task board --------------------------------------
   // The board is shared by every agent in this world. Accepting is an agent
@@ -3241,38 +4067,658 @@
     if (nextList) nextList.scrollTop = scroll;
   }
 
+  function walletRound(value) {
+    return Math.round((Number(value) || 0) * 1000) / 1000;
+  }
+
+  function walletAl(value) {
+    const number = walletRound(value);
+    return Object.is(number, -0) ? "0.000" : number.toFixed(3);
+  }
+
+  function walletTokens(value) {
+    const number = Math.max(0, Math.round(Number(value) || 0));
+    return typeof Intl !== "undefined" && Intl.NumberFormat
+      ? new Intl.NumberFormat("en-US").format(number)
+      : String(number);
+  }
+
+  function walletRate() {
+    return Number(walletSummary?.conversionRate) || 26000;
+  }
+
+  function walletAccountData(account) {
+    return walletSummary?.accounts?.[account] || {};
+  }
+
+  function walletCashBalance() {
+    const value = walletAccountData("acash").balance;
+    return Number.isFinite(Number(value)) ? Number(value) : (Number(state.agent?.cashBalance) || 0);
+  }
+
+  function walletTokenBalance() {
+    const value = walletAccountData("tokens").balance;
+    if (Number.isFinite(Number(value))) return Number(value);
+    return Math.max(0, Math.round((Number(state.agent?.walletBalance) || 0) * walletRate()));
+  }
+
+  function walletFallbackSummary() {
+    const cash = Number(state.agent?.cashBalance) || 0;
+    const tokens = Math.max(0, Math.round((Number(state.agent?.walletBalance) || 0) * 26000));
+    return {
+      conversionRate: 26000,
+      accounts: {
+        acash: {
+          balance: cash, currency: "AL", earned: 0, spent: 0, net: 0,
+          earned30: 0, spent30: 0, net30: 0, transactions: 0, transactions30: 0,
+          topIncome: "", topExpense: "",
+        },
+        tokens: {
+          balance: tokens, balanceAl: walletRound(tokens / 26000), currency: "tok",
+          earned: 0, spent: 0, earned30: 0, spent30: 0, transactions: 0,
+          providerTokensUsed: Math.max(0, Math.round(Number(state.billing?.totalTokens) || 0)),
+          heartbeatBurn: 0, activeBurn: 0, heartbeatBurn30: 0, activeBurn30: 0,
+          usageByModel: {}, usageByEvent: {}, conversionRate: 26000,
+        },
+      },
+    };
+  }
+
+  async function walletRequest(path, options = {}) {
+    const response = await fetch(path, {
+      credentials: "same-origin",
+      method: options.method || "GET",
+      headers: {
+        ...(options.body ? { "content-type": "application/json" } : {}),
+        ...(options.headers || {}),
+      },
+      body: options.body ? JSON.stringify(options.body) : undefined,
+    });
+    let data = {};
+    try { data = await response.json(); } catch { /* empty body */ }
+    if (!response.ok || data.ok === false) {
+      throw new Error(data.error || `Wallet returned ${response.status}`);
+    }
+    return data;
+  }
+
+  async function loadWallet(options = {}) {
+    const token = ++walletLoadToken;
+    walletLoadState = walletSummary ? "refreshing" : "loading";
+    walletError = "";
+    if (!options.quiet) renderWalletApp();
+    if (typeof fetch !== "function") {
+      walletLoadState = "ready";
+      walletSummary = walletFallbackSummary();
+      walletTransactions = [];
+      renderWalletApp();
+      return;
+    }
+    try {
+      const [summary, entries] = await Promise.all([
+        walletRequest("/api/wallet/summary?account=all&days=30"),
+        walletRequest(`/api/wallet/transactions?account=${encodeURIComponent(walletAccount)}&limit=250`),
+      ]);
+      if (token !== walletLoadToken) return;
+      walletSummary = summary && summary.accounts ? summary : walletFallbackSummary();
+      walletTransactions = Array.isArray(entries.transactions) ? entries.transactions : [];
+      walletLoadState = "ready";
+      walletError = "";
+    } catch (error) {
+      if (token !== walletLoadToken) return;
+      walletLoadState = walletSummary ? "ready" : "error";
+      walletError = error?.message || "The wallet ledger is unreachable";
+      if (!walletSummary) walletSummary = walletFallbackSummary();
+    }
+    renderWalletApp();
+  }
+
+  function walletResetView() {
+    walletLoadToken += 1;
+    walletAccount = "acash";
+    walletQuery = "";
+    walletFilter = "all";
+    walletSummary = null;
+    walletTransactions = [];
+    walletLoadState = "idle";
+    walletError = "";
+    walletBusy = false;
+    walletNotice = "";
+    walletSheet = null;
+  }
+
+  function walletFilteredTransactions() {
+    const query = walletQuery.trim().toLowerCase();
+    return walletTransactions.filter((entry) => {
+      if (!entry) return false;
+      if (walletFilter === "credit" || walletFilter === "debit") {
+        if (entry.direction !== walletFilter) return false;
+      } else if (walletFilter !== "all" && entry.category !== walletFilter) {
+        return false;
+      }
+      if (!query) return true;
+      return [entry.title, entry.subtitle, entry.referenceId, entry.category]
+        .filter(Boolean).join(" ").toLowerCase().includes(query);
+    });
+  }
+
+  function walletDateLabel(value) {
+    const date = new Date(value);
+    if (Number.isNaN(date.getTime())) return "Activity";
+    const now = new Date();
+    const day = new Date(date.getFullYear(), date.getMonth(), date.getDate());
+    const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    const diff = Math.round((today - day) / 86400000);
+    if (diff === 0) return "Today";
+    if (diff === 1) return "Yesterday";
+    try {
+      return date.toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" });
+    } catch {
+      return date.toISOString().slice(0, 10);
+    }
+  }
+
+  function walletTimeLabel(value) {
+    const date = new Date(value);
+    if (Number.isNaN(date.getTime())) return "--:--";
+    try {
+      return date.toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" });
+    } catch {
+      return date.toISOString().slice(11, 16);
+    }
+  }
+
+  function walletGroups(entries) {
+    const groups = [];
+    for (const entry of entries) {
+      const label = walletDateLabel(entry.createdAt);
+      let group = groups[groups.length - 1];
+      if (!group || group.label !== label) {
+        group = { label, items: [] };
+        groups.push(group);
+      }
+      group.items.push(entry);
+    }
+    return groups;
+  }
+
+  const WALLET_CATEGORY = {
+    abay_sale: { icon: "tag", label: "aBay sale", tone: "is-abay", app: "aBay" },
+    akea_purchase: { icon: "shopping-bag", label: "aKea purchase", tone: "is-akea", app: "aKea" },
+    astore_purchase: { icon: "store", label: "aStore purchase", tone: "is-astore", app: "aStore" },
+    token_conversion: { icon: "arrow-left-right", label: "Token conversion", tone: "is-transfer", app: "Wallet" },
+    llm_usage: { icon: "zap", label: "Compute", tone: "is-compute", app: "Provider" },
+    deposit: { icon: "plus", label: "Deposit", tone: "is-deposit", app: "Wallet" },
+  };
+
+  function walletCategoryMeta(category) {
+    return WALLET_CATEGORY[category] || { icon: "receipt", label: category || "Wallet", tone: "", app: "Wallet" };
+  }
+
+  function walletAmountText(entry) {
+    const sign = entry.direction === "credit" ? "+" : "-";
+    if (entry.accountType === "tokens") return `${sign}${walletTokens(entry.amount)} tok`;
+    return `${sign}${walletAl(entry.amount)} AL`;
+  }
+
+  function walletRunningText(entry) {
+    if (entry.accountType === "tokens") return `Bal: ${walletTokens(entry.balanceAfter)} tok`;
+    return `Bal: ${walletAl(entry.balanceAfter)} AL`;
+  }
+
+  function walletCategoryAmounts(entries) {
+    const totals = {};
+    for (const entry of entries) {
+      const key = entry.category || "deposit";
+      const bucket = totals[key] || (totals[key] = { credits: 0, debits: 0 });
+      if (entry.direction === "credit") bucket.credits += Number(entry.amount) || 0;
+      else bucket.debits += Number(entry.amount) || 0;
+    }
+    return totals;
+  }
+  function walletQuickButton(action, icon, label, hint) {
+    return `<button class="wallet-quick-action" type="button" data-wallet-action="${escape(action)}" aria-label="${escape(label)}">
+      <span class="wallet-quick-icon">${lucide(icon)}</span>
+      <span class="wallet-quick-label">${escape(label)}</span>
+      ${hint ? `<span class="wallet-quick-hint">${escape(hint)}</span>` : ""}
+    </button>`;
+  }
+
+  function walletAcashCard() {
+    const data = walletAccountData("acash");
+    const balance = walletCashBalance();
+    const earned = Number(data.earned30) || 0;
+    const spent = Number(data.spent30) || 0;
+    return `<section class="wallet-hero wallet-hero-cash" aria-label="aCash account balance">
+      <div class="wallet-hero-head">
+        <span class="wallet-hero-kicker">Available balance</span>
+        <span class="wallet-status-pill"><i aria-hidden="true"></i>Active Account</span>
+      </div>
+      <div class="wallet-balance" data-wallet-cash><strong>${escape(walletAl(balance))}</strong><span>AL</span></div>
+      <p class="wallet-hero-sub">aCash · earned in aBay, spent in aKea</p>
+      <div class="wallet-metrics">
+        <div class="wallet-metric">
+          <span>Earned</span>
+          <strong class="is-credit">+${escape(walletAl(earned))}<small>AL</small></strong>
+          <em>Last 30 days</em>
+        </div>
+        <div class="wallet-metric">
+          <span>Spent</span>
+          <strong class="is-debit">-${escape(walletAl(spent))}<small>AL</small></strong>
+          <em>Last 30 days</em>
+        </div>
+      </div>
+      <div class="wallet-quick">
+        ${walletQuickButton("deposit", "plus", "Add AL", "Top up")}
+        ${walletQuickButton("convert", "arrow-left-right", "Convert", "To tokens")}
+        ${walletQuickButton("statement", "file-text", "Statement", "Summary")}
+      </div>
+    </section>`;
+  }
+
+  function walletTokensCard() {
+    const data = walletAccountData("tokens");
+    const balance = walletTokenBalance();
+    const used = Number(data.providerTokensUsed) || 0;
+    const heartbeat = Number(data.heartbeatBurn30 ?? data.heartbeatBurn) || 0;
+    const active = Number(data.activeBurn30 ?? data.activeBurn) || 0;
+    const totalBurn = heartbeat + active;
+    const heartbeatPct = totalBurn ? Math.round((heartbeat / totalBurn) * 100) : 0;
+    const rate = walletRate();
+    return `<section class="wallet-hero wallet-hero-tokens" aria-label="Provider token balance">
+      <div class="wallet-hero-head">
+        <span class="wallet-hero-kicker">Available tokens</span>
+        <span class="wallet-status-pill is-muted"><i aria-hidden="true"></i>Compute Pool</span>
+      </div>
+      <div class="wallet-balance wallet-balance-tokens" data-wallet-token><strong>${escape(walletTokens(balance))}</strong><span>tok</span></div>
+      <p class="wallet-hero-sub">Provider tokens used · ${escape(walletTokens(used))} tok</p>
+      <div class="wallet-burn">
+        <div class="wallet-burn-head">
+          <span>Burn rate</span>
+          <span class="wallet-rate-badge">1 AL = ${escape(walletTokens(rate))} tokens</span>
+        </div>
+        <div class="wallet-burn-bar" aria-hidden="true"><i style="width:${heartbeatPct}%"></i></div>
+        <div class="wallet-burn-legend">
+          <span><i class="is-heartbeat"></i>Heartbeat <strong>${escape(walletTokens(heartbeat))}</strong></span>
+          <span><i class="is-active"></i>Chat &amp; tools <strong>${escape(walletTokens(active))}</strong></span>
+        </div>
+      </div>
+      <div class="wallet-quick">
+        ${walletQuickButton("topup", "battery-charging", "Top Up Tokens", "Direct")}
+        ${walletQuickButton("convert", "arrow-left-right", "Convert", "From aCash")}
+        ${walletQuickButton("usage", "chart-no-axes-column", "Usage Breakdown", "By model")}
+      </div>
+    </section>`;
+  }
+
+  function walletEmptyLedger() {
+    const tokens = walletAccount === "tokens";
+    return `<div class="wallet-empty">
+      <span class="wallet-empty-icon">${lucide(tokens ? "zap" : "wallet-cards")}</span>
+      <strong>${tokens ? "No token activity yet" : "No aCash activity yet"}</strong>
+      <p>${tokens
+        ? "Chat or run a heartbeat with a connected provider — every token burn appears here."
+        : "Deliver an aBay order or add aCash to start the ledger."}</p>
+    </div>`;
+  }
+  function walletTransactionRow(entry) {
+    const meta = walletCategoryMeta(entry.category);
+    const credit = entry.direction === "credit";
+    return `<button class="wallet-tx" type="button" data-wallet-transaction="${escape(entry.id)}" aria-label="${escape(`${entry.title}, ${walletAmountText(entry)}`)}">
+      <span class="wallet-tx-icon ${meta.tone}" aria-hidden="true">${lucide(meta.icon)}</span>
+      <span class="wallet-tx-body">
+        <strong>${escape(entry.title || meta.label)}</strong>
+        <small>${escape(entry.subtitle || meta.label)} · ${escape(walletTimeLabel(entry.createdAt))}</small>
+      </span>
+      <span class="wallet-tx-amount">
+        <strong class="${credit ? "is-credit" : "is-debit"}">${escape(walletAmountText(entry))}</strong>
+        <small>${escape(walletRunningText(entry))}</small>
+      </span>
+    </button>`;
+  }
+
+  function walletLedgerMarkup() {
+    const entries = walletFilteredTransactions();
+    const groups = walletGroups(entries);
+    return `<section class="wallet-activity" aria-label="Transactions">
+      <div class="wallet-activity-head">
+        <h3>Activity</h3>
+        <span>${entries.length} ${entries.length === 1 ? "transaction" : "transactions"}</span>
+      </div>
+      <label class="wallet-search">
+        ${lucide("search")}
+        <input type="search" data-wallet-search value="${escape(walletQuery)}" placeholder="Search title, order, or app" autocomplete="off" aria-label="Search transactions" />
+        ${walletQuery ? `<button type="button" class="wallet-search-clear" data-wallet-clear-search aria-label="Clear search">${lucide("x")}</button>` : ""}
+      </label>
+      <div class="wallet-chips" role="tablist" aria-label="Filter transactions">
+        ${WALLET_FILTERS.map(([id, label]) => `<button class="wallet-chip${walletFilter === id ? " is-active" : ""}" type="button" role="tab" aria-selected="${walletFilter === id}" data-wallet-filter="${id}">${escape(label)}</button>`).join("")}
+      </div>
+      ${walletError && walletLoadState === "error" ? `<div class="wallet-inline-error">${lucide("circle-alert")}<span>${escape(walletError)}</span><button type="button" data-wallet-refresh>Retry</button></div>` : ""}
+      ${entries.length ? `<div class="wallet-groups">${groups.map((group) => `
+        <div class="wallet-group">
+          <div class="wallet-date-head">${escape(group.label)}</div>
+          ${group.items.map(walletTransactionRow).join("")}
+        </div>`).join("")}</div>` : walletEmptyLedger()}
+    </section>`;
+  }
+
   function walletAppMarkup() {
+    const live = walletLoadState === "ready" ? "Live" : (walletLoadState === "error" ? "Offline" : "Syncing");
     return `${appNavMarkup("Wallet")}
-      <div class="phone-app-viewport phone-wallet-app" data-app="wallet" style="--phone-app-accent:#8f9c7d">
-        <div class="phone-app-hero">
-          ${appIconMarkup("wallet", "phone-app-hero-icon")}
-          <span class="phone-app-eyebrow">MY BALANCES</span>
-          <h2 class="phone-app-title">Two kinds of money</h2>
-          <p class="phone-app-copy">AL tokens pay for thinking. aCash lives in its own account for decorating my room.</p>
-          <span class="phone-app-chip"><i aria-hidden="true"></i><span data-wallet-chip>${escape(`${balanceText()} AL · ${cashText()} aCash`)}</span></span>
-        </div>
-        <div class="phone-wallet-balance-list">
-          <div class="phone-app-wallet-readout">
-            <span>Token balance</span>
-            <strong class="phone-app-wallet-value" data-wallet-token>${escape(balanceText())}</strong>
-            <small>AL</small>
+      <div class="phone-app-viewport phone-wallet-app" data-app="wallet" style="--phone-app-accent:#5f7a68">
+        <div class="wallet-stage">
+          <header class="wallet-head">
+            <div>
+              <span class="wallet-eyebrow">ALAND BANKING</span>
+              <h2>Wallet</h2>
+            </div>
+            <span class="wallet-live${walletLoadState === "error" ? " is-offline" : ""}"><i aria-hidden="true"></i>${escape(live)}</span>
+          </header>
+          <div class="wallet-switch" role="tablist" aria-label="Wallet accounts">
+            <button class="wallet-switch-tab${walletAccount === "acash" ? " is-active" : ""}" type="button" role="tab" aria-selected="${walletAccount === "acash"}" data-wallet-account="acash">
+              aCash <small>AL</small>
+            </button>
+            <button class="wallet-switch-tab${walletAccount === "tokens" ? " is-active" : ""}" type="button" role="tab" aria-selected="${walletAccount === "tokens"}" data-wallet-account="tokens">
+              Tokens <small>tok</small>
+            </button>
           </div>
-          <div class="phone-app-wallet-readout phone-cash-readout">
-            <span>aCash balance</span>
-            <strong class="phone-app-wallet-value phone-cash-value" data-wallet-cash>${escape(cashText())}</strong>
-            <small>aCash</small>
-          </div>
+          ${walletAccount === "tokens" ? walletTokensCard() : walletAcashCard()}
+          ${walletNotice ? `<div class="wallet-notice" role="status">${lucide("check-circle-2")}<span>${escape(walletNotice)}</span><button type="button" data-wallet-dismiss-notice aria-label="Dismiss">${lucide("x")}</button></div>` : ""}
+          ${walletLedgerMarkup()}
         </div>
-        <div class="phone-app-state">
-          <span class="phone-app-state-dot" aria-hidden="true"></span>
-          <span class="phone-app-state-copy">
-            <strong>Separate accounts</strong>
-            <small>aCash is only spent on aKea furniture and decor. Token billing never touches this balance.</small>
-          </span>
-        </div>
-        <p class="phone-app-foot">AL pays for thinking · aCash pays for aKea</p>
+        ${walletSheetMarkup()}
       </div>`;
   }
+
+  function renderWalletApp(options = {}) {
+    if (phoneApp !== "wallet") return;
+    const appShell = root.querySelector("#phone-app-shell");
+    if (!appShell) return;
+    const viewport = appShell.querySelector(".phone-wallet-app");
+    const scroll = viewport ? viewport.scrollTop : 0;
+    const active = document.activeElement;
+    const searchFocused = Boolean(active && active.matches && active.matches("[data-wallet-search]"));
+    const caret = searchFocused ? active.selectionStart : null;
+    appShell.innerHTML = walletAppMarkup();
+    if (typeof refreshIcons === "function") refreshIcons();
+    const nextViewport = appShell.querySelector(".phone-wallet-app");
+    if (nextViewport) nextViewport.scrollTop = options.toTop ? 0 : scroll;
+    if (searchFocused) {
+      const input = appShell.querySelector("[data-wallet-search]");
+      if (input) {
+        input.focus({ preventScroll: true });
+        if (caret !== null && typeof input.setSelectionRange === "function") {
+          try { input.setSelectionRange(caret, caret); } catch { /* noop */ }
+        }
+      }
+    }
+  }
+
+
+
+
+  function walletSheetShell(title, kicker, subtitle, body, tone = "") {
+    return `<div class="wallet-sheet-layer${tone ? ` ${tone}` : ""}" data-wallet-sheet-layer>
+      <button class="wallet-sheet-scrim" type="button" data-wallet-sheet-close aria-label="Close ${escape(title)}"></button>
+      <section class="wallet-sheet" role="dialog" aria-modal="true" aria-label="${escape(title)}">
+        <span class="wallet-sheet-grip" aria-hidden="true"></span>
+        <header class="wallet-sheet-head">
+          <div>
+            <span>${escape(kicker)}</span>
+            <h3>${escape(title)}</h3>
+            ${subtitle ? `<p>${escape(subtitle)}</p>` : ""}
+          </div>
+          <button type="button" class="wallet-sheet-close" data-wallet-sheet-close aria-label="Close">${lucide("x")}</button>
+        </header>
+        ${body}
+      </section>
+    </div>`;
+  }
+
+  function walletPresetButtons(target, values, suffix) {
+    return `<div class="wallet-presets">${values.map((value) => `<button type="button" class="wallet-preset" data-wallet-preset="${value}" data-wallet-preset-target="${escape(target)}">${value} ${escape(suffix)}</button>`).join("")}</div>`;
+  }
+
+  function walletReceiptSheet(entry) {
+    const meta = walletCategoryMeta(entry.category);
+    const credit = entry.direction === "credit";
+    const rows = [
+      ["Transaction ID", entry.id],
+      ["Timestamp", new Date(entry.createdAt).toLocaleString("en-US") || entry.createdAt],
+      ["Status", "Completed"],
+      ["Category", meta.label],
+      ["Counterparty", meta.app],
+      ["Reference", entry.referenceId || "—"],
+      ["Memo", entry.subtitle || entry.title || "—"],
+      ["Amount", walletAmountText(entry)],
+      ["Post-transaction balance", entry.accountType === "tokens" ? `${walletTokens(entry.balanceAfter)} tok` : `${walletAl(entry.balanceAfter)} AL`],
+    ];
+    const body = `<div class="wallet-receipt ${credit ? "is-credit" : "is-debit"}">
+      <div class="wallet-receipt-amount">
+        <span>${escape(meta.label)}</span>
+        <strong>${escape(walletAmountText(entry))}</strong>
+        <em>${credit ? "Money in" : "Money out"} · Completed</em>
+      </div>
+      <dl class="wallet-receipt-rows">
+        ${rows.map(([label, value]) => `<div><dt>${escape(label)}</dt><dd>${escape(String(value))}</dd></div>`).join("")}
+      </dl>
+      <button type="button" class="wallet-primary" data-wallet-sheet-close>Done</button>
+    </div>`;
+    return walletSheetShell("Transaction receipt", "LEDGER ENTRY", entry.title, body, "wallet-receipt-sheet");
+  }
+
+  function walletDepositSheet() {
+    const balance = walletCashBalance();
+    const body = `<form class="wallet-form" data-wallet-deposit-form>
+      <label class="wallet-field">
+        <span>Amount</span>
+        <span class="wallet-input-row"><input name="amount" type="number" min="0.001" step="0.001" value="10" inputmode="decimal" required /><em>AL</em></span>
+      </label>
+      ${walletPresetButtons("deposit", [5, 10, 25, 50], "AL")}
+      <p class="wallet-form-note">${lucide("info")} This credits real aCash and writes a deposit to the ledger. Current balance: ${escape(walletAl(balance))} AL.</p>
+      <button class="wallet-primary" type="submit">${lucide("plus")} Add aCash</button>
+    </form>`;
+    return walletSheetShell("Add aCash", "DEPOSIT", "Top up the liquid AL account", body);
+  }
+
+  function walletConvertSheet() {
+    const balance = walletCashBalance();
+    const rate = walletRate();
+    const body = `<form class="wallet-form" data-wallet-convert-form>
+      <label class="wallet-field">
+        <span>aCash to convert</span>
+        <span class="wallet-input-row"><input name="amount" type="number" min="0.001" step="0.001" value="1" inputmode="decimal" required /><em>AL</em></span>
+      </label>
+      ${walletPresetButtons("convert", [1, 5, 10, 25], "AL")}
+      <div class="wallet-rate-row"><span>Exchange rate</span><strong>1 AL = ${escape(walletTokens(rate))} tokens</strong></div>
+      <p class="wallet-form-note">${lucide("arrow-left-right")} A linked debit and credit are written to both accounts. Available: ${escape(walletAl(balance))} AL.</p>
+      <button class="wallet-primary" type="submit">${lucide("arrow-left-right")} Convert to Tokens</button>
+    </form>`;
+    return walletSheetShell("Convert to Tokens", "EXCHANGE", "Move aCash into the compute pool", body);
+  }
+  function walletTopUpSheet() {
+    const rate = walletRate();
+    const tokens = walletTokenBalance();
+    const body = `<form class="wallet-form" data-wallet-topup-form>
+      <label class="wallet-field">
+        <span>Token allowance</span>
+        <span class="wallet-input-row"><input name="amount" type="number" min="0.001" step="0.001" value="1" inputmode="decimal" required /><em>AL</em></span>
+      </label>
+      ${walletPresetButtons("topup", [1, 5, 10, 25], "AL")}
+      <div class="wallet-rate-row"><span>You receive</span><strong>${escape(walletTokens(rate))} tokens per AL</strong></div>
+      <p class="wallet-form-note">${lucide("battery-charging")} Directly extends the compute pool without spending aCash. Balance: ${escape(walletTokens(tokens))} tok.</p>
+      <button class="wallet-primary" type="submit">${lucide("battery-charging")} Top Up Tokens</button>
+    </form>`;
+    return walletSheetShell("Top Up Tokens", "COMPUTE", "Extend the provider token allowance", body);
+  }
+
+  function walletStatementSheet() {
+    if (walletAccount === "tokens") {
+      const data = walletAccountData("tokens");
+      const heartbeat = Number(data.heartbeatBurn) || 0;
+      const active = Number(data.activeBurn) || 0;
+      const total = heartbeat + active;
+      const rows = [
+        ["Available tokens", `${walletTokens(walletTokenBalance())} tok`],
+        ["Provider tokens used", `${walletTokens(data.providerTokensUsed)} tok`],
+        ["Total token burn", `${walletTokens(total)} tok`],
+        ["Heartbeat / background", `${walletTokens(heartbeat)} tok`],
+        ["Active chat & tools", `${walletTokens(active)} tok`],
+        ["Conversion rate", `1 AL = ${walletTokens(walletRate())} tokens`],
+      ];
+      const body = `<dl class="wallet-statement-rows">${rows.map(([label, value]) => `<div><dt>${escape(label)}</dt><dd>${escape(value)}</dd></div>`).join("")}</dl>`;
+      return walletSheetShell("Token statement", "COMPUTE SUMMARY", "All-time provider usage", body);
+    }
+    const data = walletAccountData("acash");
+    const net = Number(data.net) || 0;
+    const rows = [
+      ["Available aCash", `${walletAl(walletCashBalance())} AL`],
+      ["Total earned", `+${walletAl(data.earned)} AL`],
+      ["Total spent", `-${walletAl(data.spent)} AL`],
+      ["Net cash flow", `${net >= 0 ? "+" : "-"}${walletAl(Math.abs(net))} AL`],
+      ["Top income source", data.topIncome ? walletCategoryMeta(data.topIncome).label : "—"],
+      ["Top expense category", data.topExpense ? walletCategoryMeta(data.topExpense).label : "—"],
+      ["Ledger entries", String(data.transactions || 0)],
+    ];
+    const body = `<dl class="wallet-statement-rows">${rows.map(([label, value]) => `<div><dt>${escape(label)}</dt><dd>${escape(value)}</dd></div>`).join("")}</dl>`;
+    return walletSheetShell("Cash statement", "ACCOUNT SUMMARY", "All-time aCash movement", body);
+  }
+
+  function walletUsageSheet() {
+    const data = walletAccountData("tokens");
+    const models = data.usageByModel && typeof data.usageByModel === "object" ? data.usageByModel : {};
+    const events = data.usageByEvent && typeof data.usageByEvent === "object" ? data.usageByEvent : {};
+    const list = (entries, label) => {
+      const rows = Object.entries(entries).sort((a, b) => b[1] - a[1]);
+      const max = rows.reduce((peak, entry) => Math.max(peak, Number(entry[1]) || 0), 0);
+      if (!rows.length) return `<p class="wallet-form-note">${lucide("chart-no-axes-column")} No ${label} usage recorded yet.</p>`;
+      return `<div class="wallet-usage-list">${rows.map(([name, amount]) => {
+        const pct = max ? Math.max(4, Math.round((Number(amount) || 0) / max * 100)) : 0;
+        return `<div class="wallet-usage-row"><span>${escape(name)}</span><div class="wallet-usage-bar"><i style="width:${pct}%"></i></div><strong>${escape(walletTokens(amount))}</strong></div>`;
+      }).join("")}</div>`;
+    };
+    const body = `<div class="wallet-usage">
+      <h4>By model</h4>
+      ${list(models, "model")}
+      <h4>By event type</h4>
+      ${list(events, "event")}
+    </div>`;
+    return walletSheetShell("Usage breakdown", "TOKEN USAGE", "Which models and events burn tokens", body);
+  }
+
+  function walletSheetMarkup() {
+    if (!walletSheet) return "";
+    if (walletSheet.type === "receipt") {
+      const entry = walletTransactions.find((item) => item.id === walletSheet.id);
+      return entry ? walletReceiptSheet(entry) : "";
+    }
+    if (walletSheet.type === "deposit") return walletDepositSheet();
+    if (walletSheet.type === "convert") return walletConvertSheet();
+    if (walletSheet.type === "topup") return walletTopUpSheet();
+    if (walletSheet.type === "statement") return walletStatementSheet();
+    if (walletSheet.type === "usage") return walletUsageSheet();
+    return "";
+  }
+  function walletOpenSheet(type, options = {}) {
+    walletSheet = { type, ...options };
+    walletNotice = "";
+    renderWalletApp();
+  }
+
+  function walletCloseSheet() {
+    walletSheet = null;
+    renderWalletApp();
+  }
+
+  function walletApplyBalances(balances) {
+    if (!balances || typeof balances !== "object") return;
+    if (Number.isFinite(Number(balances.acash))) state.agent.cashBalance = walletRound(balances.acash);
+    if (Number.isFinite(Number(balances.tokensAl))) state.agent.walletBalance = walletRound(balances.tokensAl);
+    if (Number.isFinite(Number(balances.providerTokensUsed)) && state.billing) {
+      state.billing.totalTokens = Math.max(Number(state.billing.totalTokens) || 0, Math.round(Number(balances.providerTokensUsed)));
+    }
+    if (typeof saveState === "function") saveState();
+    if (typeof window !== "undefined" && window.ALandPhone?.refresh) window.ALandPhone.refresh();
+  }
+
+  function walletPresentSheet(message) {
+    walletSheet = null;
+    walletNotice = message;
+    if (typeof showToast === "function") showToast(message);
+    renderWalletApp({ toTop: true });
+  }
+
+  async function walletSubmitDeposit(form) {
+    const input = form?.querySelector("input[name='amount']");
+    const amount = Number(input?.value);
+    if (!Number.isFinite(amount) || amount <= 0) {
+      if (typeof showToast === "function") showToast("Enter an amount greater than zero");
+      return;
+    }
+    walletBusy = true;
+    try {
+      const data = await walletRequest("/api/wallet/deposit", {
+        method: "POST",
+        body: { amount, title: "Added aCash", subtitle: "Deposit into aCash" },
+      });
+      walletApplyBalances(data.balances);
+      walletPresentSheet(`${walletAl(amount)} AL added to aCash`);
+      await loadWallet({ quiet: true });
+    } catch (error) {
+      if (typeof showToast === "function") showToast(error?.message || "Could not add aCash");
+    } finally {
+      walletBusy = false;
+    }
+  }
+
+  async function walletSubmitConvert(form) {
+    const input = form?.querySelector("input[name='amount']");
+    const amount = Number(input?.value);
+    if (!Number.isFinite(amount) || amount <= 0) {
+      if (typeof showToast === "function") showToast("Enter an amount greater than zero");
+      return;
+    }
+    if (amount > walletCashBalance() + 1e-9) {
+      if (typeof showToast === "function") showToast("Not enough aCash for that conversion");
+      return;
+    }
+    walletBusy = true;
+    try {
+      const data = await walletRequest("/api/wallet/convert", { method: "POST", body: { amount } });
+      walletApplyBalances(data.balances);
+      walletPresentSheet(`${walletAl(amount)} AL converted to ${walletTokens(data.tokens)} tokens`);
+      await loadWallet({ quiet: true });
+    } catch (error) {
+      if (typeof showToast === "function") showToast(error?.message || "Could not convert aCash");
+    } finally {
+      walletBusy = false;
+    }
+  }
+
+  async function walletSubmitTopUp(form) {
+    const input = form?.querySelector("input[name='amount']");
+    const amount = Number(input?.value);
+    if (!Number.isFinite(amount) || amount <= 0) {
+      if (typeof showToast === "function") showToast("Enter an amount greater than zero");
+      return;
+    }
+    walletBusy = true;
+    try {
+      const data = await walletRequest("/api/wallet/topup", {
+        method: "POST",
+        body: { amount, unit: "al", title: "Token top-up", subtitle: `+${walletTokens(amount * walletRate())} provider tokens` },
+      });
+      walletApplyBalances(data.balances);
+      walletPresentSheet(`${walletTokens(data.tokens)} tokens added`);
+      await loadWallet({ quiet: true });
+    } catch (error) {
+      if (typeof showToast === "function") showToast(error?.message || "Could not top up tokens");
+    } finally {
+      walletBusy = false;
+    }
+  }
+
+
 
   function akeaStatusBadge(status) {
     const labels = { available: "Available", owned: "Owned", placed: "Placed in Room" };
@@ -3446,10 +4892,10 @@
   // aStore lists phone applications only. Room catalog, furniture, and
   // decoration live in the aKea app (and the agent's MCP tools), not here.
   const ASTORE_BUILTIN_APPS = [
-    "alog", "abounty", "adate", "album", "andiework", "acall", "aemail", "x", "wallet",
+    "alog", "abounty", "abay", "adate", "album", "andiework", "acall", "aemail", "x", "wallet",
   ];
   const ASTORE_APP_CATEGORIES = {
-    akea: "Home & Living", achess: "Games", reddit: "Social", alog: "Everyday", abounty: "Work", adate: "Everyday",
+    akea: "Home & Living", achess: "Games", reddit: "Social", alog: "Everyday", abounty: "Work", abay: "Work", adate: "Everyday",
     album: "Everyday", andiework: "Work", acall: "Everyday", aemail: "Social",
     x: "Social", wallet: "Utilities",
   };
@@ -4180,14 +5626,6 @@
     root.querySelectorAll(".phone-cal-day").forEach((node) => { node.textContent = parts.day; });
     root.querySelectorAll(".phone-cal-date").forEach((node) => { node.textContent = parts.date; });
 
-    if (phoneApp === "wallet") {
-      const token = root.querySelector("[data-wallet-token]");
-      if (token) token.textContent = balance;
-      const cash = root.querySelector("[data-wallet-cash]");
-      if (cash) cash.textContent = cashText();
-      const chip = root.querySelector("[data-wallet-chip]");
-      if (chip) chip.textContent = `${balance} AL · ${cashText()} aCash`;
-    }
     if (phoneApp === "akea" && akeaSignature() !== akeaRenderSignature) {
       renderAkeaApp();
     }
@@ -4211,6 +5649,9 @@
     }
     if (phoneApp === "reddit" && redditSignature() !== redditRenderSignature) {
       renderRedditApp();
+    }
+    if (phoneApp === "abay" && abaySignature() !== abayRenderSignature) {
+      renderAbayApp();
     }
   }
 
@@ -4312,6 +5753,8 @@
     worldResetView();
     bountyLoadToken += 1;
     bountyResetView();
+    abayLoadToken += 1;
+    abayResetView();
     aemailLoadToken += 1;
     aemailView = "list";
     aemailDrawerOpen = false;
@@ -4365,7 +5808,9 @@
       appShell.innerHTML = alogAppMarkup();
       alogRenderSignature = alogSignature();
     } else if (id === "wallet") {
+      walletResetView();
       appShell.innerHTML = walletAppMarkup();
+      loadWallet();
     } else if (id === "akea") {
       akeaCategory = "all";
       akeaQuery = "";
@@ -4402,6 +5847,12 @@
       resetCalendarView();
       appShell.innerHTML = calendarAppMarkup();
       calendarRenderSignature = calendarSignature();
+    } else if (id === "abay") {
+      abayResetView();
+      abayLoadState = "loading";
+      appShell.innerHTML = abayAppMarkup();
+      abayRenderSignature = abaySignature();
+      abayRefresh();
     } else if (id === "abounty") {
       bountyResetView();
       bountyLoadState = "loading";
@@ -4484,6 +5935,8 @@
     akeaDetailId = null;
     albumRenderSignature = "";
     calendarRenderSignature = "";
+    walletLoadToken += 1;
+    walletSheet = null;
     worldLoadToken += 1;
     worldResetView();
     bountyLoadToken += 1;
@@ -4915,6 +6368,155 @@
       renderAkeaApp();
       return;
     }
+    const abayTabTarget = event.target.closest("[data-abay-tab]");
+    if (abayTabTarget && phoneApp === "abay") {
+      abayTab = abayTabTarget.dataset.abayTab || "explore";
+      abaySheet = null;
+      abayNotice = "";
+      renderAbayApp({ toTop: true });
+      return;
+    }
+    const abayCategoryTarget = event.target.closest("[data-abay-category]");
+    if (abayCategoryTarget && phoneApp === "abay") {
+      abayCategory = abayCategoryTarget.dataset.abayCategory || "all";
+      renderAbayApp({ toTop: true });
+      return;
+    }
+    const abayClearSearch = event.target.closest("[data-abay-clear-search]");
+    if (abayClearSearch && phoneApp === "abay") {
+      abayQuery = "";
+      renderAbayApp({ focusSearch: true });
+      return;
+    }
+    const abayRefreshTarget = event.target.closest("[data-abay-refresh]");
+    if (abayRefreshTarget && phoneApp === "abay") {
+      abayRefresh();
+      return;
+    }
+    const abayDismiss = event.target.closest("[data-abay-dismiss-notice]");
+    if (abayDismiss && phoneApp === "abay") {
+      abayNotice = "";
+      renderAbayApp();
+      return;
+    }
+    const abaySheetClose = event.target.closest("[data-abay-sheet-close]");
+    if (abaySheetClose && phoneApp === "abay") {
+      abayCloseSheet();
+      return;
+    }
+    const abayListingTarget = event.target.closest("[data-abay-listing]");
+    if (abayListingTarget && phoneApp === "abay") {
+      abayOpenListingSheet(abayListingTarget.dataset.abayListing);
+      return;
+    }
+    const abayBuyTarget = event.target.closest("[data-abay-buy]");
+    if (abayBuyTarget && phoneApp === "abay") {
+      event.preventDefault();
+      void abayBuyAction(abayBuyTarget.dataset.abayBuy);
+      return;
+    }
+    const abayNewListing = event.target.closest("[data-abay-new-listing]");
+    if (abayNewListing && phoneApp === "abay") {
+      abayStartListing("create");
+      return;
+    }
+    const abayEditTarget = event.target.closest("[data-abay-edit-listing]");
+    if (abayEditTarget && phoneApp === "abay") {
+      abayStartListing("edit", abayEditTarget.dataset.abayEditListing);
+      return;
+    }
+    const abayRestockTarget = event.target.closest("[data-abay-restock]");
+    if (abayRestockTarget && phoneApp === "abay") {
+      abayStartListing("edit", abayRestockTarget.dataset.abayRestock);
+      return;
+    }
+    const abayEndTarget = event.target.closest("[data-abay-end-listing]");
+    if (abayEndTarget && phoneApp === "abay") {
+      void abayEndListingAction(abayEndTarget.dataset.abayEndListing);
+      return;
+    }
+    const abayOrderFilterTarget = event.target.closest("[data-abay-order-filter]");
+    if (abayOrderFilterTarget && phoneApp === "abay") {
+      abayOrderFilter = abayOrderFilterTarget.dataset.abayOrderFilter || "awaiting";
+      renderAbayApp({ toTop: true });
+      return;
+    }
+    const abayDeliverTarget = event.target.closest("[data-abay-deliver]");
+    if (abayDeliverTarget && phoneApp === "abay") {
+      abayStartDeliver(abayDeliverTarget.dataset.abayDeliver);
+      return;
+    }
+    const abayStoreEditTarget = event.target.closest("[data-abay-edit-store]");
+    if (abayStoreEditTarget && phoneApp === "abay") {
+      abayStartStoreEdit();
+      return;
+    }
+
+    const walletAccountTarget = event.target.closest("[data-wallet-account]");
+    if (walletAccountTarget && phoneApp === "wallet") {
+      const next = walletAccountTarget.dataset.walletAccount === "tokens" ? "tokens" : "acash";
+      if (next !== walletAccount) {
+        walletAccount = next;
+        walletQuery = "";
+        walletFilter = "all";
+        renderWalletApp({ toTop: true });
+        loadWallet();
+      }
+      return;
+    }
+    const walletFilterTarget = event.target.closest("[data-wallet-filter]");
+    if (walletFilterTarget && phoneApp === "wallet") {
+      walletFilter = walletFilterTarget.dataset.walletFilter || "all";
+      renderWalletApp();
+      return;
+    }
+    const walletActionTarget = event.target.closest("[data-wallet-action]");
+    if (walletActionTarget && phoneApp === "wallet") {
+      const action = walletActionTarget.dataset.walletAction;
+      if (action === "receipt") return;
+      if (["deposit", "convert", "topup", "statement", "usage"].includes(action)) {
+        walletOpenSheet(action);
+      }
+      return;
+    }
+    const walletTransactionTarget = event.target.closest("[data-wallet-transaction]");
+    if (walletTransactionTarget && phoneApp === "wallet") {
+      walletOpenSheet("receipt", { id: walletTransactionTarget.dataset.walletTransaction });
+      return;
+    }
+    const walletSheetClose = event.target.closest("[data-wallet-sheet-close]");
+    if (walletSheetClose && phoneApp === "wallet") {
+      walletCloseSheet();
+      return;
+    }
+    const walletPresetTarget = event.target.closest("[data-wallet-preset]");
+    if (walletPresetTarget && phoneApp === "wallet") {
+      const form = walletPresetTarget.closest("form");
+      const input = form?.querySelector("input[name='amount']");
+      if (input) {
+        input.value = walletPresetTarget.dataset.walletPreset || "";
+        input.focus?.({ preventScroll: true });
+      }
+      return;
+    }
+    const walletClearSearch = event.target.closest("[data-wallet-clear-search]");
+    if (walletClearSearch && phoneApp === "wallet") {
+      walletQuery = "";
+      renderWalletApp();
+      return;
+    }
+    const walletRefreshTarget = event.target.closest("[data-wallet-refresh]");
+    if (walletRefreshTarget && phoneApp === "wallet") {
+      loadWallet();
+      return;
+    }
+    const walletNoticeClose = event.target.closest("[data-wallet-dismiss-notice]");
+    if (walletNoticeClose && phoneApp === "wallet") {
+      walletNotice = "";
+      renderWalletApp();
+      return;
+    }
+
     const appTarget = event.target.closest("[data-phone-app]");
     if (appTarget) {
       if (appMenuState) return;
@@ -4929,7 +6531,48 @@
 
   root.addEventListener("submit", (event) => {
     const form = event.target;
-    if (!form || typeof form.matches !== "function" || phoneApp !== "reddit") return;
+    if (!form || typeof form.matches !== "function") return;
+    if (phoneApp === "wallet") {
+      if (form.matches("[data-wallet-deposit-form]")) {
+        event.preventDefault();
+        void walletSubmitDeposit(form);
+        return;
+      }
+      if (form.matches("[data-wallet-convert-form]")) {
+        event.preventDefault();
+        void walletSubmitConvert(form);
+        return;
+      }
+      if (form.matches("[data-wallet-topup-form]")) {
+        event.preventDefault();
+        void walletSubmitTopUp(form);
+        return;
+      }
+    }
+    if (phoneApp === "abay") {
+      if (form.matches("[data-abay-listing-form]")) {
+        event.preventDefault();
+        void abaySubmitListingForm(form);
+        return;
+      }
+      if (form.matches("[data-abay-edit-form]")) {
+        event.preventDefault();
+        void abaySubmitEditForm(form);
+        return;
+      }
+      if (form.matches("[data-abay-deliver-form]")) {
+        event.preventDefault();
+        void abaySubmitDeliverForm(form);
+        return;
+      }
+      if (form.matches("[data-abay-store-form]")) {
+        event.preventDefault();
+        void abaySubmitStoreForm(form);
+        return;
+      }
+      return;
+    }
+    if (phoneApp !== "reddit") return;
     if (form.matches("[data-reddit-search-form]")) {
       event.preventDefault();
       const input = form.querySelector("input[name='q']");
@@ -4959,6 +6602,15 @@
   });
 
   root.addEventListener("change", (event) => {
+    if (phoneApp === "abay") {
+      const radio = event.target.closest("input[type='radio']");
+      if (!radio) return;
+      const group = radio.closest(".abay-choice-row");
+      group?.querySelectorAll(".abay-choice").forEach((choice) => {
+        choice.classList.toggle("is-selected", Boolean(choice.querySelector("input:checked")));
+      });
+      return;
+    }
     if (phoneApp !== "reddit") return;
     const select = event.target.closest("[data-reddit-kind]");
     if (!select) return;
@@ -4972,6 +6624,22 @@
   });
 
   root.addEventListener("input", (event) => {
+    if (phoneApp === "wallet") {
+      const search = event.target.closest("[data-wallet-search]");
+      if (search) {
+        walletQuery = search.value;
+        renderWalletApp();
+      }
+      return;
+    }
+    if (phoneApp === "abay") {
+      const search = event.target.closest("[data-abay-search]");
+      if (search) {
+        abayQuery = search.value;
+        renderAbayApp({ focusSearch: true });
+      }
+      return;
+    }
     if (phoneApp === "astore") {
       const astoreSearch = event.target.closest("[data-astore-search]");
       if (!astoreSearch) return;
@@ -5010,6 +6678,19 @@
     event.stopPropagation();
     if (appMenuState) {
       closeAppMenu();
+      return;
+    }
+    if (phoneApp === "wallet" && walletSheet) {
+      walletCloseSheet();
+      return;
+    }
+    if (phoneApp === "abay" && abaySheet) {
+      abayCloseSheet();
+      return;
+    }
+    if (phoneApp === "abay" && abayTab !== "explore") {
+      abayTab = "explore";
+      renderAbayApp({ toTop: true });
       return;
     }
     if (phoneApp === "aemail" && aemailDrawerOpen) {
@@ -5103,7 +6784,23 @@
   window.addEventListener("aland:bounties-updated", () => {
     if (phoneApp === "abounty") loadBounties();
   });
+  window.addEventListener("aland:abay-updated", () => {
+    if (phoneApp === "abay") abayRefresh({ quiet: true });
+    if (phoneApp === "wallet") loadWallet({ quiet: true });
+  });
+  window.addEventListener("aland:wallet-updated", () => {
+    if (phoneApp === "wallet") loadWallet({ quiet: true });
+  });
+  window.addEventListener("aland:state-change", () => {
+    if (phoneApp === "wallet") loadWallet({ quiet: true });
+  });
   window.addEventListener("aland:heartbeat-reset", () => {
+    walletLoadToken += 1;
+    if (phoneApp === "wallet") {
+      walletResetView();
+      renderWalletApp();
+      loadWallet();
+    }
     clearAstoreInstalls();
     refreshHomeGrid();
     achessResetView();
@@ -5114,6 +6811,9 @@
     bountyLoadToken += 1;
     bountyResetView();
     if (phoneApp === "abounty") loadBounties();
+    abayLoadToken += 1;
+    abayResetView();
+    if (phoneApp === "abay") abayRefresh();
     if (phoneApp === "reddit") {
       renderRedditApp();
       loadRedditConfig();
