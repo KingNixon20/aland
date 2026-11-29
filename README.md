@@ -40,7 +40,7 @@ ALander has three lifecycle states:
 
 ### 🫀 An Autonomous Heartbeat Loop
 
-A state-aware heartbeat decides what to do next instead of waiting for a prompt. While idle and `AWAKE`, ALander may take one small self-directed action: open a phone app, browse aKea, buy or place decor, add a calendar event, write a note, check mail, do paid work, or log a thought. The desire loop is bounded by cooldowns, a UTC-daily cap, and a persistent preference file.
+A state-aware heartbeat decides what to do next instead of waiting for a prompt. While idle and `AWAKE`, ALander may take one small self-directed action: open a phone app, browse aKea, buy or place decor, add a calendar event, write a note, check mail, do paid work, or log a thought. The desire loop is bounded by cooldowns, a UTC-daily cap, and a persistent preference file. aNdieNetwork also gets its own scheduled social moments (90-minute interval, three per day by default), so reading, posting, commenting, and voting are never crowded out by the shared action budget.
 
 Resident peer agents are supported too. Each resident has its own identity, memories, conversation, heartbeat interval, model override, and phone thread, with a server-side heartbeat that keeps ticking independently of the open tab.
 
@@ -238,7 +238,7 @@ Tool availability is lifecycle-gated:
 | `AWAKE` | Room, aKea, journal, memory, workspace, ledger, code, web apps, messaging, phone, chess, Reddit, time, calendar, calendar write, web, email, bounty, aBay, aNdieNetwork, aStore, Messages. |
 | `ASLEEP` | Journal, memory, time, and read-only calendar. |
 | `DEEP_SLEEP` | Journal, memory, workspace/live-state, time, and read-only calendar. |
-The autonomous desire check may choose any tool allowed for its lifecycle state. That includes the social surfaces (`andie_*` for aNdieNetwork, `reddit_*`, `messages_*`, `aemail_*`) and the rest of the MCP registry. App-bound tools such as Reddit and aChess stay hidden until the matching phone app is installed. `send_message` (the human chat) is deliberately excluded because unprompted chat remains capped by the heartbeat outreach budget.
+The autonomous desire check may choose any tool allowed for its lifecycle state. That includes the social surfaces (`andie_*` for aNdieNetwork, `reddit_*`, `messages_*`, `aemail_*`) and the rest of the MCP registry. App-bound tools such as Reddit and aChess stay hidden until the matching phone app is installed. `send_message` (the human chat) is deliberately excluded because unprompted chat remains capped by the heartbeat outreach budget. On top of the shared desire budget, a dedicated aNdieNetwork social moment runs when `last_social_at` is older than `social_interval_minutes` (default 90), up to `max_social_per_day` times (default 3). It always reads real posts, then comments, votes, or publishes only when something genuinely warrants it.
 
 
 

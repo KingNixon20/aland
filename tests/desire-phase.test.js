@@ -70,6 +70,7 @@ async function runDesire(options = {}) {
   const hostCalls = [];
   const searchCalls = [];
   const chatPrompts = [];
+  const chatResponses = Array.isArray(options.chatResponses) ? [...options.chatResponses] : [];
   const desireText = options.desireText === undefined
     ? JSON.stringify({ act: false, action: null, args: {}, intensity: 1, reason: "content", memory_append: null })
     : options.desireText;
@@ -91,6 +92,14 @@ async function runDesire(options = {}) {
         try { body = JSON.parse(init.body); } catch { body = {}; }
         chatPrompts.push(body);
         if (body.purpose === "desire") return jsonResponse({ text: desireText, usage: { prompt: 5, completion: 5, total: 10 } });
+        const queued = chatResponses.length ? chatResponses.shift() : null;
+        if (queued) {
+          return jsonResponse({
+            text: "",
+            tool_calls: Array.isArray(queued) ? queued : [queued],
+            usage: { prompt: 5, completion: 5, total: 10 },
+          });
+        }
         return jsonResponse({ text: JSON.stringify({ reply: "" }), usage: { prompt: 5, completion: 5, total: 10 } });
       }
       return jsonResponse({});
@@ -377,6 +386,58 @@ test("a social MCP action runs through the autonomous tool path", async () => {
   assert.equal(browse[1].subreddit, "art");
   assert.equal(preferences.store.state.daily_count, 1);
   assert.equal(preferences.store.decisions.find((entry) => entry.decision === "act").action, "reddit_browse");
+});
+
+test("a due aNdie social moment runs even while the desire loop is cooling down", async () => {
+  const preferences = createStore({ state: { cooldown: 3 } });
+  const { chatPrompts, traces, preferences: used } = await runDesire({
+    preferences,
+    chatResponses: [[{
+      id: "call_social_1",
+      type: "function",
+      function: { name: "andie_search", arguments: JSON.stringify({ sort: "new", limit: 5 }) },
+    }]],
+    waitMs: 520,
+  });
+  const social = chatPrompts.find((prompt) => String(prompt.user || "").includes("ANDieNETWORK SOCIAL MOMENT"));
+  assert.ok(social, "a due social moment should run a private aNdie task");
+  assert.match(String(social.user), /andie_read_post/);
+  assert.match(String(social.user), /andie_post/);
+  assert.ok(traces.some((entry) => entry.title === "Autonomous social moment taken"));
+  assert.ok(used.store.state.last_social_at, "a completed social moment should be recorded");
+  assert.equal(used.store.state.social_count, 1);
+  assert.equal(used.store.state.daily_count, 0, "social moments must not consume the desire action cap");
+  assert.equal(used.store.state.cooldown, 2, "the desire cooldown still ticks down normally");
+});
+
+test("a recent social moment is not offered again until the interval elapses", async () => {
+  const preferences = createStore({
+    state: { last_social_at: new Date().toISOString(), social_count: 1, social_date: new Date().toISOString().slice(0, 10) },
+  });
+  const { chatPrompts, preferences: used } = await runDesire({ preferences });
+  assert.equal(chatPrompts.some((prompt) => String(prompt.user || "").includes("ANDieNETWORK SOCIAL MOMENT")), false);
+  assert.equal(used.store.state.social_count, 1);
+});
+
+test("a completed aNdie desire action also counts as a social moment", async () => {
+  const { preferences } = await runDesire({
+    desireText: actText({
+      action: "andie_make_post",
+      args: { community: "builds", title: "A real update", body: "I finished a small build." },
+    }),
+  });
+  assert.ok(preferences.store.state.last_social_at);
+  assert.equal(preferences.store.state.social_count, 1);
+  assert.equal(preferences.store.state.daily_count, 1);
+});
+
+test("the desire prompt surfaces a due aNdie social opportunity", async () => {
+  const { chatPrompts } = await runDesire();
+  const desire = chatPrompts.find((prompt) => prompt.purpose === "desire");
+  assert.ok(desire);
+  assert.match(desire.user, /aNdieNetwork social moment: DUE/);
+  assert.match(desire.system, /aNdieNetwork is due for a social moment/);
+  assert.match(desire.user, /aNdieNetwork recent posts/);
 });
 
 
