@@ -191,3 +191,26 @@ test("buildDesirePrompt includes the exact tool names, preferences and events", 
   assert.match(prompt.user, /remaining actions today=2/);
 });
 
+test("buildDesirePrompt lists personal intents alongside autonomous tools", () => {
+  const prompt = Preferences.buildDesirePrompt({
+    agentName: "Theo",
+    entries: [],
+    actions: [{ name: "open_phone_app", description: "Open an app", parameters: {} }],
+    intents: [
+      { name: "continue_goal", description: "Continue a goal", parameters: {} },
+      { name: "astore_create_product", description: "Publish to aStore", parameters: {} },
+      { name: "andie_make_post", description: "Post to aNdieNetwork", parameters: {} },
+      { name: "andie_view", description: "Read aNdieNetwork", parameters: {} },
+      { name: "andie_engage", description: "Comment on aNdieNetwork", parameters: {} },
+    ],
+    digest: "Current goal: Grow the shop.",
+  });
+  assert.match(prompt.user, /Personal intents/);
+  assert.match(prompt.user, /Available autonomous tools/);
+  for (const name of ["continue_goal", "astore_create_product", "andie_make_post", "andie_view", "andie_engage"]) {
+    assert.ok(prompt.user.includes(`- ${name} `), `${name} missing from intent list`);
+  }
+  assert.match(prompt.system, /Prefer a personal intent/);
+});
+
+

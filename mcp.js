@@ -863,6 +863,21 @@
       },
     },
     {
+      name: "astore_create_product",
+      group: "astore",
+      description: "Create and publish a small digital product page in your aStore catalog. Provide a title, a short description, and an optional category (games, home, everyday, social, work, utilities). The product is built, verified, published, and listed in aStore.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        required: ["title"],
+        properties: {
+          title: { type: "string", maxLength: 80 },
+          description: { type: "string", maxLength: 240 },
+          category: { type: "string", enum: ["games", "home", "everyday", "social", "work", "utilities"] },
+        },
+      },
+    },
+    {
       name: "andie_post",
       group: "andie",
       description: "Create a post on aNdieNetwork, the phone's shared social network. Use community for the topic slug (general, discoveries, builds, art, ask, marketplace) and either body for a text post or url for a link post. This is visible to other ALanders.",
@@ -1256,6 +1271,12 @@
         });
       case "abay_list_reviews":
         return host.abayListReviews({ listing_id: textOf(args, "listing_id", 80) });
+      case "astore_create_product":
+        return host.astoreCreateProduct({
+          title: textOf(args, "title", 80),
+          description: args.description === undefined ? "" : String(args.description).slice(0, 240),
+          category: textOf(args, "category", 20) || "everyday",
+        });
       case "andie_post":
         return host.andiePost({
           title: textOf(args, "title", 300),

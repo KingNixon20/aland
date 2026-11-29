@@ -521,12 +521,17 @@
     const settings = options || {};
     const entries = Array.isArray(settings.entries) ? settings.entries : [];
     const actions = Array.isArray(settings.actions) ? settings.actions : [];
+    const intents = Array.isArray(settings.intents) ? settings.intents : [];
     const config = normalizeConfig(settings.config);
     const preferenceText = entries.map(formatEntry).filter(Boolean).join("\n") || "(no preferences recorded yet)";
     const actionText = actions.map((action) => {
       const schema = action.parameters ? JSON.stringify(action.parameters) : "{}";
       return `- ${action.name} ${schema}${action.description ? ` — ${action.description}` : ""}`;
     }).join("\n") || "(no autonomous tools are available right now)";
+    const intentText = intents.map((intent) => {
+      const schema = intent.parameters ? JSON.stringify(intent.parameters) : "{}";
+      return `- ${intent.name} ${schema}${intent.description ? ` — ${intent.description}` : ""}`;
+    }).join("\n") || "(no personal intents are available right now)";
     const system = [
       `You are ${settings.agentName || "ALander"}'s private desire check inside an ALand heartbeat.`,
       "Decide whether one small, self-directed action is genuinely worth doing right now.",
@@ -535,19 +540,23 @@
       '{"act": boolean, "action": string|null, "args": object, "intensity": 1-5, "reason": string, "memory_append": string|null}',
       "act=true only when a real action is warranted and intensity is at least the configured minimum.",
       'Use act=false, action=null and intensity 1 when nothing is worth doing.',
-      "action must be one of the exact tool names listed under Available autonomous tools.",
-      "args must be a JSON object that matches that tool's schema exactly.",
+      "action must be one of the exact names listed under Personal intents or Available autonomous tools.",
+      "Prefer a personal intent when it matches a goal, a product idea, or a real social impulse. Otherwise choose one autonomous tool.",
+      "args must be a JSON object that matches that intent or tool schema exactly.",
       "memory_append is one short first-person note describing what this taught you, or null when there is nothing lasting to remember.",
     ].join("\n");
     const user = [
       `My persistent preferences (oldest to newest, last ${entries.length}):`,
       preferenceText,
       "",
+      "Personal intents (exact names; choose at most one):",
+      intentText,
+      "",
       "Available autonomous tools (exact names):",
       actionText,
       "",
       "Recent events:",
-      String(settings.digest || "(nothing new)").slice(0, 1800),
+      String(settings.digest || "(nothing new)").slice(0, 2400),
       "",
       `Budget: cooldown=${config.autonomous_cooldown} ticks, minimum intensity=${config.min_intensity}, remaining actions today=${settings.remainingToday === undefined ? "unknown" : settings.remainingToday}.`,
       "Return the JSON object now.",

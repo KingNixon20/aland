@@ -78,6 +78,7 @@ test("the MCP registry exposes all lifecycle tool groups", () => {
     "web_search", "web_image_search", "browser_open", "browser_interact", "download_image",
     "bounties_list", "bounty_accept",
     "abay_create_listing", "abay_update_listing", "abay_list_orders", "abay_deliver_order", "abay_get_store_stats",
+    "abay_browse_feed", "abay_buy_listing", "abay_leave_review", "abay_list_reviews", "astore_create_product",
     "andie_post", "andie_comment", "andie_vote", "andie_search", "andie_read_post",
     "messages_list_threads", "messages_read_thread", "messages_send", "messages_mark_read",
   ]) {
@@ -626,6 +627,26 @@ test("aNdieNetwork social tools are awake-only and dispatch to the host", async 
     assert.equal(asleep.ok, false, name);
     assert.match(asleep.error, /not available while ASLEEP/, name);
   }
+});
+
+test("aStore product creation is awake-only and dispatches to the host", async () => {
+  const host = fakeHost();
+  host.astoreCreateProduct = (args) => {
+    host.calls.push(["astore_create_product", args]);
+    return { ok: true, product: { id: "product-1", title: args.title, category: args.category } };
+  };
+  const created = await mcp.invoke(host, "astore_create_product", {
+    title: "Quiet Timer", description: "A tiny focus timer.", category: "utilities",
+  }, { state: "AWAKE" });
+  assert.equal(created.ok, true);
+  assert.equal(created.result.product.title, "Quiet Timer");
+  assert.deepEqual(host.calls.at(-1), [
+    "astore_create_product",
+    { title: "Quiet Timer", description: "A tiny focus timer.", category: "utilities" },
+  ]);
+  const asleep = await mcp.invoke(host, "astore_create_product", { title: "Nope" }, { state: "ASLEEP" });
+  assert.equal(asleep.ok, false);
+  assert.match(asleep.error, /not available while ASLEEP/);
 });
 
 test("messages tools are awake-only and dispatch to the host", async () => {

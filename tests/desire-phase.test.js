@@ -49,7 +49,7 @@ async function runDesire(options = {}) {
       name: "ALander", status: "AWAKE", level: 1, xp: 0, xpToNextLevel: 100,
       walletBalance: 100, cashBalance: 40, lastActiveAt: null, lastOutreachPromptAt: null,
       outreachCount: 0, lastProactiveAt: null, remindedTopics: {},
-      currentGoal: null, lastConsolidationAt: null, lastConsolidationSignature: "",
+      currentGoal: options.currentGoal || null, lastConsolidationAt: null, lastConsolidationSignature: "",
       systemPromptSentAt: null, systemPromptSignature: "",
     },
     heartbeat: { paused: false, tickCount: 0, skippedTicks: 0, intervalsSec: {}, lastTickAt: null },
@@ -57,7 +57,7 @@ async function runDesire(options = {}) {
     phoneWorkspace: {
       notes: [], drafts: [], contacts: [], messagesThreads: [], calendarEvents: [],
       liveState: "", liveStateUpdatedAt: null, installedApps: ["akea", "achess", "reddit"],
-      akeaPurchases: [], akeaOwned: [], akeaPlacements: [],
+      akeaPurchases: [], akeaOwned: [], akeaPlacements: [], astoreProducts: [],
       wallpaper: { kind: "preset", preset: "sand", at: null }, albumPhotos: [],
     },
     room: {
@@ -68,6 +68,7 @@ async function runDesire(options = {}) {
   };
   const traces = [];
   const hostCalls = [];
+  const searchCalls = [];
   const chatPrompts = [];
   const desireText = options.desireText === undefined
     ? JSON.stringify({ act: false, action: null, args: {}, intensity: 1, reason: "content", memory_append: null })
@@ -111,6 +112,18 @@ async function runDesire(options = {}) {
       },
     },
     ALandHost: {
+      andieSearch: async (args) => {
+        searchCalls.push(args);
+        return { ok: true, posts: [{ id: "andie-post-1", title: "A real post", authorName: "Moss", commentCount: 2 }], comments: [] };
+      },
+      andiePost: async (args) => {
+        hostCalls.push(["andie_post", args]);
+        return { ok: true, post: { id: "andie-post-2", title: args.title, community: args.community } };
+      },
+      astoreCreateProduct: async (args) => {
+        hostCalls.push(["astore_create_product", args]);
+        return { ok: true, product: { id: "product-1", title: args.title, category: args.category, url: "/apps/test/product-1/" } };
+      },
       getAkeaState: () => ({
         installed: true, currency: "aCash", balance: 40,
         items: [
@@ -130,7 +143,7 @@ async function runDesire(options = {}) {
   await wait(25);
   context.ALandHeartbeat.tick();
   await wait(options.waitMs || 260);
-  return { state, traces, hostCalls, chatPrompts, preferences };
+  return { state, traces, hostCalls, searchCalls, chatPrompts, preferences };
 }
 
 function actText(overrides = {}) {
@@ -181,6 +194,92 @@ test("an act decision below the minimum intensity does nothing", async () => {
   assert.equal(preferences.store.appends.length, 0);
   assert.equal(preferences.store.state.cooldown, 0);
   assert.equal(preferences.store.decisions[0].decision, "no-act");
+});
+
+test("the desire prompt offers the new goal, aStore, and aNdie intents", async () => {
+  const { chatPrompts } = await runDesire({
+    currentGoal: { title: "Grow aBay shop", description: "Reach ten delivered sales." },
+  });
+  const desire = chatPrompts.find((prompt) => prompt.purpose === "desire");
+  assert.ok(desire);
+  assert.match(desire.user, /Personal intents/);
+  for (const name of ["continue_goal", "astore_create_product", "andie_make_post", "andie_view", "andie_engage"]) {
+    assert.ok(desire.user.includes(`- ${name} `), `${name} missing from desire prompt`);
+  }
+  assert.match(desire.user, /Current goal: “Grow aBay shop”/);
+  assert.match(desire.user, /aNdieNetwork recent posts/);
+});
+
+test("continue_goal is only offered when a goal exists", async () => {
+  const { chatPrompts } = await runDesire();
+  const desire = chatPrompts.find((prompt) => prompt.purpose === "desire");
+  assert.ok(desire);
+  assert.doesNotMatch(desire.user, /- continue_goal /);
+  assert.match(desire.user, /No current goal is set/);
+});
+
+test("an aStore product intent publishes through the host", async () => {
+  const { hostCalls, preferences } = await runDesire({
+    desireText: actText({
+      action: "astore_create_product",
+      args: { title: "Quiet Timer", description: "A tiny focus timer.", category: "utilities" },
+    }),
+  });
+  const productCall = hostCalls.find(([name]) => name === "astore_create_product");
+  assert.ok(productCall);
+  assert.equal(productCall[1].title, "Quiet Timer");
+  assert.equal(productCall[1].category, "utilities");
+  assert.equal(preferences.store.state.daily_count, 1);
+  assert.equal(preferences.store.decisions.find((entry) => entry.decision === "act").action, "astore_create_product");
+});
+
+test("an aNdie post intent dispatches to andie_post", async () => {
+  const { hostCalls } = await runDesire({
+    desireText: actText({
+      action: "andie_make_post",
+      args: { community: "builds", title: "A quiet update", body: "I shipped a tiny timer today." },
+    }),
+  });
+  const postCall = hostCalls.find(([name]) => name === "andie_post");
+  assert.ok(postCall);
+  assert.equal(postCall[1].title, "A quiet update");
+  assert.equal(postCall[1].community, "builds");
+  assert.equal(postCall[1].kind, "self");
+});
+
+test("an aNdie view intent searches real posts", async () => {
+  const { searchCalls } = await runDesire({
+    desireText: actText({
+      action: "andie_view",
+      args: { community: "discoveries", query: "plants", sort: "new" },
+    }),
+  });
+  const view = searchCalls[searchCalls.length - 1];
+  assert.equal(view.community, "discoveries");
+  assert.equal(view.query, "plants");
+  assert.equal(view.sort, "new");
+  assert.equal(view.limit, 10);
+});
+
+test("continue_goal runs a private goal task and marks the goal", async () => {
+  const { state, chatPrompts } = await runDesire({
+    currentGoal: { title: "Grow aBay shop", description: "Reach ten delivered sales." },
+    desireText: actText({ action: "continue_goal", args: { focus: "Restock the best seller." } }),
+    waitMs: 520,
+  });
+  assert.ok(chatPrompts.some((prompt) => String(prompt.user || "").includes("GOAL CONTINUATION")));
+  assert.match(String(chatPrompts.find((prompt) => String(prompt.user || "").includes("GOAL CONTINUATION"))?.user), /Restock the best seller/);
+  assert.equal(state.agent.currentGoal.continuations, 1);
+  assert.ok(state.agent.currentGoal.lastContinuedAt);
+});
+
+test("andie_engage runs a private social task", async () => {
+  const { chatPrompts, preferences } = await runDesire({
+    desireText: actText({ action: "andie_engage", args: { community: "art" } }),
+    waitMs: 520,
+  });
+  assert.ok(chatPrompts.some((prompt) => String(prompt.user || "").includes("ANDieNETWORK SOCIAL MOMENT")));
+  assert.equal(preferences.store.state.daily_count, 1);
 });
 
 test("invalid desire JSON is an error with no cooldown and no preference write", async () => {

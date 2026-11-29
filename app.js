@@ -95,7 +95,7 @@ const DEFAULT_STATE = {
   visitMessages: [],
   messages: [],
   room: null,
-  phoneWorkspace: { notes: [], drafts: [], contacts: [], messagesThreads: [], messagesReadAt: {}, calendarEvents: [], liveState: "", liveStateUpdatedAt: null, installedApps: [], akeaPurchases: [], akeaOwned: [], akeaPlacements: [], wallpaper: { kind: "preset", preset: "sand", at: null }, albumPhotos: [] },
+  phoneWorkspace: { notes: [], drafts: [], contacts: [], messagesThreads: [], messagesReadAt: {}, calendarEvents: [], liveState: "", liveStateUpdatedAt: null, installedApps: [], akeaPurchases: [], akeaOwned: [], akeaPlacements: [], astoreProducts: [], wallpaper: { kind: "preset", preset: "sand", at: null }, albumPhotos: [] },
   preferences: { widgetVisible: true, ambientSound: false, theme: "dark" },
 };
 
@@ -549,6 +549,22 @@ function loadState() {
           at: typeof entry.at === "string" && !Number.isNaN(Date.parse(entry.at)) ? entry.at : new Date().toISOString(),
         }))
         .slice(-50)
+      : [];
+    next.phoneWorkspace.astoreProducts = Array.isArray(next.phoneWorkspace.astoreProducts)
+      ? next.phoneWorkspace.astoreProducts
+        .filter((entry) => entry && typeof entry === "object" && typeof entry.title === "string")
+        .map((entry) => ({
+          id: typeof entry.id === "string" ? entry.id.slice(0, 100) : `product-${Math.random().toString(16).slice(2, 10)}`,
+          slug: typeof entry.slug === "string" ? entry.slug.slice(0, 40) : "",
+          title: entry.title.slice(0, 80),
+          description: typeof entry.description === "string" ? entry.description.slice(0, 240) : "",
+          category: typeof entry.category === "string" ? entry.category.slice(0, 30) : "Everyday",
+          categoryKey: typeof entry.categoryKey === "string" ? entry.categoryKey.slice(0, 20) : "everyday",
+          url: typeof entry.url === "string" ? entry.url.slice(0, 500) : "",
+          priceAl: Math.max(0, roundAL(entry.priceAl)),
+          createdAt: typeof entry.createdAt === "string" && !Number.isNaN(Date.parse(entry.createdAt)) ? entry.createdAt : new Date().toISOString(),
+        }))
+        .slice(-24)
       : [];
     next.phoneWorkspace.messagesThreads = Array.isArray(next.phoneWorkspace.messagesThreads)
       ? next.phoneWorkspace.messagesThreads.map(normalizePhoneThread).filter(Boolean)
@@ -1087,6 +1103,127 @@ async function andieHostRequest(path, method = "GET", body = null) {
   }
 }
 
+function astoreProductSlug(title) {
+  const base = String(title || "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 28) || "product";
+  return `${base}-${Math.random().toString(16).slice(2, 6)}`;
+}
+
+function astoreProductFiles(product) {
+  const esc = (value) => escapeHTML(String(value ?? ""));
+  const palette = product.palette;
+  const title = esc(product.title);
+  const description = esc(product.description || "A small digital product made by your ALander.");
+  const maker = esc(product.maker || "ALander");
+  const category = esc(product.category);
+  const index = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>${title}</title>
+  <meta name="description" content="${description}">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <main class="product" style="--primary:${palette.primary};--accent:${palette.accent}">
+    <header class="product-head">
+      <span class="badge">${category}</span>
+      <span class="maker">by ${maker}</span>
+    </header>
+    <section class="hero">
+      <div class="orb" aria-hidden="true"></div>
+      <h1>${title}</h1>
+      <p>${description}</p>
+      <div class="actions">
+        <button id="save" type="button">Save to shelf</button>
+        <button id="demo" class="ghost" type="button">Try it</button>
+      </div>
+      <p id="status" class="status" role="status">Ready when you are.</p>
+    </section>
+    <section class="details">
+      <article><span>Made for</span><strong>aStore</strong></article>
+      <article><span>Format</span><strong>Digital</strong></article>
+      <article><span>Price</span><strong>Free</strong></article>
+    </section>
+    <footer class="foot">Built by ${maker} inside ALand.</footer>
+  </main>
+  <script src="app.js"></script>
+</body>
+</html>
+`;
+  const styles = `:root { color-scheme: dark; font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; }
+* { box-sizing: border-box; }
+body { margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 20px;
+  color: #f8f4ea; background: radial-gradient(circle at 18% 8%, var(--primary), #10151a 68%); }
+.product { width: min(560px, 100%); padding: 22px; border: 1px solid #ffffff22; border-radius: 26px;
+  background: linear-gradient(160deg, #ffffff10, #ffffff04); box-shadow: 0 30px 90px #0009; }
+.product-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.badge { padding: 6px 10px; border-radius: 999px; background: var(--accent); color: #161c22;
+  font-size: 11px; font-weight: 800; letter-spacing: .6px; text-transform: uppercase; }
+.maker { color: #cdd6dd; font-size: 12px; font-weight: 600; }
+.hero { position: relative; padding: 26px 0 8px; }
+.orb { position: absolute; right: -30px; top: -20px; width: 150px; height: 150px; border-radius: 50%;
+  background: radial-gradient(circle at 35% 30%, var(--accent), transparent 68%); opacity: .5; filter: blur(2px); }
+.hero h1 { position: relative; margin: 0 0 10px; font-size: clamp(30px, 7vw, 46px); line-height: 1.02; letter-spacing: -1.6px; }
+.hero p { position: relative; margin: 0; max-width: 44ch; color: #c8d1d8; line-height: 1.6; }
+.actions { display: flex; gap: 8px; margin-top: 20px; }
+button { border: 0; border-radius: 999px; padding: 12px 20px; font: inherit; font-weight: 800;
+  color: #141a20; background: var(--accent); cursor: pointer; }
+button.ghost { color: #eef3f6; background: #ffffff16; border: 1px solid #ffffff24; }
+.status { margin-top: 14px !important; min-height: 20px; font-size: 13px; color: var(--accent) !important; }
+.details { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 18px; }
+.details article { padding: 11px; border-radius: 14px; background: #ffffff0d; border: 1px solid #ffffff14; }
+.details span { display: block; color: #9daab3; font-size: 10px; letter-spacing: .7px; text-transform: uppercase; }
+.details strong { display: block; margin-top: 3px; font-size: 14px; }
+.foot { margin-top: 18px; padding-top: 12px; border-top: 1px solid #ffffff14; color: #93a0a8; font-size: 11px; }
+`;
+  const script = `const save = document.getElementById("save");
+const demo = document.getElementById("demo");
+const status = document.getElementById("status");
+let saved = false;
+let tries = 0;
+if (save) {
+  save.addEventListener("click", () => {
+    saved = !saved;
+    save.textContent = saved ? "Saved to shelf" : "Save to shelf";
+    status.textContent = saved ? "Added to your shelf." : "Removed from your shelf.";
+  });
+}
+if (demo) {
+  demo.addEventListener("click", () => {
+    tries += 1;
+    status.textContent = tries === 1 ? "That is the whole toy. Simple on purpose." : \`You tried it \${tries} times.\`;
+  });
+}
+`;
+  return {
+    "index.html": index,
+    "styles.css": styles,
+    "app.js": script,
+  };
+}
+
+async function astoreProductRequest(path, body) {
+  const response = await fetch(path, {
+    method: "POST",
+    credentials: "same-origin",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  const payload = await response.json().catch(() => ({}));
+  if (!response.ok || payload.ok === false) {
+    const error = new Error(payload.error || `aStore product publish failed (${response.status})`);
+    error.payload = payload;
+    throw error;
+  }
+  return payload;
+}
+
+
 window.ALandHost = {
   getState: () => state,
   setAgentStatus(next) {
@@ -1534,6 +1671,75 @@ window.ALandHost = {
       ? `/api/abay/reviews?listingId=${encodeURIComponent(listingId)}`
       : "/api/abay/reviews";
     return abayHostRequest(path);
+  },
+  async astoreCreateProduct(args = {}) {
+    const title = String(args.title || "").trim().slice(0, 80);
+    if (!title) return { ok: false, error: "a product title is required" };
+    const description = String(args.description || "").trim().slice(0, 240)
+      || `A small digital product made by ${state.agent.name || "ALander"}.`;
+    const categories = {
+      games: { label: "Games", palette: { primary: "#3b2450", accent: "#f0c14b" } },
+      home: { label: "Home & Living", palette: { primary: "#23443a", accent: "#9fe0b4" } },
+      everyday: { label: "Everyday", palette: { primary: "#243447", accent: "#9cc8ff" } },
+      social: { label: "Social", palette: { primary: "#3a2a52", accent: "#c7b0ff" } },
+      work: { label: "Work", palette: { primary: "#3d2f22", accent: "#f2c48b" } },
+      utilities: { label: "Utilities", palette: { primary: "#26323a", accent: "#9fe1e8" } },
+    };
+    const key = categories[String(args.category || "").toLowerCase()] ? String(args.category).toLowerCase() : "everyday";
+    const meta = categories[key];
+    const slug = astoreProductSlug(title);
+    const files = astoreProductFiles({
+      title, description, category: meta.label, maker: state.agent.name || "ALander", palette: meta.palette,
+    });
+    try {
+      await astoreProductRequest("/api/webapps/scaffold", {
+        slug, title, description, template: "vanilla",
+      });
+      await astoreProductRequest("/api/webapps/files", {
+        slug,
+        files: Object.entries(files).map(([path, content]) => ({ path, content })),
+      });
+      const verification = await astoreProductRequest("/api/webapps/verify", { slug });
+      if (verification.ok === false || verification.verification?.ok === false) {
+        return {
+          ok: false,
+          error: "the product page did not pass verification",
+          verification: verification.verification || verification,
+        };
+      }
+      const published = await astoreProductRequest("/api/webapps/publish", { slug, publish: true });
+      const url = published.site?.public_url || `/apps/${state.userId}/${slug}/`;
+      const product = {
+        id: `product-${slug}`,
+        slug,
+        title,
+        description,
+        category: meta.label,
+        categoryKey: key,
+        url,
+        priceAl: 0,
+        palette: meta.palette,
+        createdAt: new Date().toISOString(),
+      };
+      const products = Array.isArray(state.phoneWorkspace.astoreProducts)
+        ? state.phoneWorkspace.astoreProducts.filter((entry) => entry && entry.slug !== slug)
+        : [];
+      state.phoneWorkspace.astoreProducts = [...products, product].slice(-24);
+      saveState();
+      render();
+      window.ALandPhone?.refresh?.();
+      try {
+        window.dispatchEvent(new CustomEvent("aland:astore-updated", { detail: { product } }));
+      } catch { /* the phone may be closed */ }
+      pushTrace({
+        kind: "phone",
+        title: `aStore · Published “${title}”`,
+        detail: `Built and published a product page at ${url}. It is now listed in aStore.`,
+      });
+      return { ok: true, product, site: published.site || null, verification: verification.verification || null };
+    } catch (error) {
+      return { ok: false, error: error?.message || "could not publish the aStore product" };
+    }
   },
   abaySimulateBuyer() {
     return abayHostRequest("/api/abay/simulate-buyer", "POST", {});

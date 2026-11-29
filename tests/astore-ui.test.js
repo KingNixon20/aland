@@ -102,7 +102,7 @@ function buildPhone() {
     phoneWorkspace: {
       notes: [], drafts: [], contacts: [], messagesThreads: [], calendarEvents: [],
       liveState: "", liveStateUpdatedAt: null, installedApps: [],
-      akeaPurchases: [], akeaOwned: [], akeaPlacements: [],
+      akeaPurchases: [], akeaOwned: [], akeaPlacements: [], astoreProducts: [],
       wallpaper: { kind: "preset", preset: "sand", at: null }, albumPhotos: [],
     },
     preferences: { widgetVisible: true, ambientSound: false, theme: "dark" },
@@ -308,5 +308,32 @@ test("built-in app OPEN buttons open the phone app", () => {
   const openTarget = targetFor("[data-astore-item] [data-phone-app]", { phoneApp: "wallet" });
   listeners.root.click(click(openTarget));
   assert.equal(phone.currentApp(), "wallet");
+});
+
+test("published aStore products appear in Today, Apps, Owned, and the product sheet", () => {
+  const { phone, root, state, listeners } = buildPhone();
+  state.phoneWorkspace.astoreProducts = [{
+    id: "product-quiet-timer", slug: "quiet-timer", title: "Quiet Timer",
+    description: "A tiny focus timer.", category: "Utilities", categoryKey: "utilities",
+    url: "/apps/test/quiet-timer/", priceAl: 0, createdAt: "2026-11-28T10:00:00.000Z",
+  }];
+  phone.open();
+  phone.openApp("astore");
+  let markup = root.querySelector("#phone-app-shell").innerHTML;
+  assert.match(markup, /Made by me/);
+  assert.match(markup, /Quiet Timer/);
+  assert.match(markup, /href="\/apps\/test\/quiet-timer\/"/);
+  assert.match(markup, /Published product/);
+
+  listeners.root.click(click(targetFor("[data-astore-tab]", { astoreTab: "owned" })));
+  markup = root.querySelector("#phone-app-shell").innerHTML;
+  assert.match(markup, /Published products/);
+  assert.match(markup, /Quiet Timer/);
+
+  listeners.root.click(click(targetFor("[data-astore-item]", { astoreItem: "product-quiet-timer" })));
+  markup = root.querySelector("#phone-app-shell").innerHTML;
+  assert.match(markup, /Published product/);
+  assert.match(markup, /Open product page/);
+  assert.match(markup, /href="\/apps\/test\/quiet-timer\/"/);
 });
 
