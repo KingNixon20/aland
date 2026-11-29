@@ -2753,3 +2753,46 @@ html[data-theme="light"] .code-dialog-card input { border-color: #6c625930; back
 .wallet-usage-bar { height: 5px; overflow: hidden; border-radius: 999px; background: #ece8de; }
 .wallet-usage-bar i { display: block; height: 100%; border-radius: inherit; background: linear-gradient(90deg, #8fb6ff, #b8a9ff); }
 
+
+/* ---- aBay reviews & fake buyers ---------------------------------------- */
+.abay-stars { color: #e6a817; font-size: 9px; letter-spacing: .8px; line-height: 1; white-space: nowrap; }
+.abay-store-rating { display: inline-flex; align-items: center; gap: 3px; margin-top: 5px; color: #5f6b82; font-size: 8px; font-weight: 600; }
+.abay-store-rating strong { color: #101828; font-size: 9.5px; }
+.abay-store-rating small { color: #8b95a8; font-weight: 600; }
+.abay-reviews-block { margin-top: 12px; padding: 11px 12px; border: 1px solid #e6eaf2; border-radius: 13px; background: #fbfcff; }
+.abay-reviews-block > header { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.abay-reviews-block h3 { margin: 0; color: #172033; font-size: 10px; font-weight: 800; letter-spacing: -.1px; }
+.abay-reviews-block > header > span { display: inline-flex; align-items: center; gap: 3px; color: #7c879e; font-size: 7.5px; }
+.abay-reviews-block > header > span strong { color: #101828; font-size: 9px; }
+.abay-review-list { display: flex; flex-direction: column; gap: 7px; margin-top: 8px; }
+.abay-review { padding: 9px 10px; border: 1px solid #edf0f6; border-radius: 10px; background: #fff; }
+.abay-review header { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.abay-review header strong { color: #253049; font-size: 8.5px; font-weight: 750; }
+.abay-review p { margin: 4px 0 2px; color: #4d5970; font-size: 8.5px; line-height: 1.5; }
+.abay-review small { color: #9aa3b5; font-size: 6.8px; font-weight: 600; }
+.abay-review-empty { display: flex; align-items: center; gap: 5px; margin: 9px 0 0; padding: 9px 10px; border: 1px dashed #dfe5f0; border-radius: 10px; color: #8b95a8; font-size: 8px; line-height: 1.4; }
+.abay-review-empty svg { width: 12px; height: 12px; flex: 0 0 auto; }
+.abay-store-reviews { padding: 0 16px; margin-top: 2px; }
+.abay-fake-buyers { display: flex; align-items: center; gap: 5px; margin: 10px 16px 0; padding: 7px 9px; border-radius: 9px; background: #f4f6fb; color: #7c879e; font-size: 7.5px; font-weight: 550; line-height: 1.4; }
+.abay-fake-buyers svg { width: 11px; height: 11px; flex: 0 0 auto; }
+.abay-order-review { display: flex; flex-direction: column; gap: 2px; margin: 7px 0 0; padding: 8px 9px; border-left: 2px solid #f0c14b; border-radius: 0 8px 8px 0; background: #fffaf0; }
+.abay-order-review > span { color: #5f5433; font-size: 8px; line-height: 1.45; }
+.abay-order-review > small { color: #9b8d64; font-size: 6.8px; font-weight: 650; }
+.abay-review-button { display: inline-flex; align-items: center; gap: 4px; margin-top: 8px; padding: 6px 10px; border: 1px solid #f0d79b; border-radius: 999px; background: #fff8e8; color: #8a6209; font: inherit; font-size: 8px; font-weight: 750; cursor: pointer; }
+.abay-review-button svg { width: 11px; height: 11px; }
+.abay-review-button:active { background: #fdf1d4; }
+.abay-review-product { display: flex; align-items: center; gap: 9px; padding: 9px 10px; border: 1px solid #e6eaf2; border-radius: 12px; background: #fbfcff; }
+.abay-review-thumb { display: grid; width: 38px; height: 38px; flex: 0 0 auto; place-items: center; border-radius: 10px; background: linear-gradient(145deg, #4a78ff, #2242b8); color: #fff; }
+.abay-review-thumb svg { width: 17px; height: 17px; }
+.abay-review-product > span:last-child { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.abay-review-product strong { overflow: hidden; color: #172033; font-size: 10px; font-weight: 750; text-overflow: ellipsis; white-space: nowrap; }
+.abay-review-product small { color: #7c879e; font-size: 7.5px; }
+.abay-star-picker { display: flex; flex-direction: column; gap: 5px; margin: 0; padding: 0; border: 0; }
+.abay-star-picker legend { padding: 0; color: #7c879e; font-size: 8px; font-weight: 750; letter-spacing: .5px; text-transform: uppercase; }
+.abay-star-choice { display: flex; align-items: center; gap: 8px; padding: 7px 10px; border: 1px solid #e6eaf2; border-radius: 10px; background: #fff; cursor: pointer; }
+.abay-star-choice input { position: absolute; opacity: 0; pointer-events: none; }
+.abay-star-choice > span { color: #e6a817; font-size: 13px; letter-spacing: 1.5px; line-height: 1; }
+.abay-star-choice small { margin-left: auto; color: #8b95a8; font-size: 8px; font-weight: 750; }
+.abay-star-choice:has(input:checked) { border-color: #f0c14b; background: #fffaf0; box-shadow: 0 0 0 1px #f0c14b55 inset; }
+.abay-star-choice:has(input:checked) small { color: #8a6209; }
+

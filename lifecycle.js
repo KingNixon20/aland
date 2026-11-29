@@ -91,7 +91,8 @@
     web: ["fetch_web_page", "search_web", "web_search", "web_image_search", "browser_open", "browser_interact", "download_image"],
     email: ["aemail_list_messages", "aemail_read_message", "aemail_send_email"],
     bounty: ["bounties_list", "bounty_accept"],
-    abay: ["abay_create_listing", "abay_update_listing", "abay_list_orders", "abay_deliver_order", "abay_get_store_stats"],
+    abay: ["abay_create_listing", "abay_update_listing", "abay_list_orders", "abay_deliver_order", "abay_get_store_stats",
+      "abay_browse_feed", "abay_buy_listing", "abay_leave_review", "abay_list_reviews"],
     messages: ["messages_list_threads", "messages_read_thread", "messages_send", "messages_mark_read"],
   });
 

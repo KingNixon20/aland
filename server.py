@@ -45,6 +45,7 @@ from urllib import error as urlerror, parse as urlparse, request as urlrequest
 from urllib.parse import quote, urlsplit
 
 import abay_service
+import andie_service
 import bounty_service
 import chess_service
 import peer_agent
@@ -2880,6 +2881,11 @@ def reset_user_account(user_id):
     except (ValueError, OSError, sqlite3.Error):
         pass
     try:
+        andie_service.configure(DATA)
+        andie_service.reset_user_andie(user_id)
+    except (ValueError, OSError, sqlite3.Error):
+        pass
+    try:
         wallet_service.configure(DATA)
         wallet_service.reset_user_wallet(user_id)
     except (ValueError, OSError, sqlite3.Error):
@@ -2904,6 +2910,11 @@ def delete_user_account(user_id):
     try:
         abay_service.configure(DATA)
         abay_service.reset_user_abay(user_id)
+    except (ValueError, OSError, sqlite3.Error):
+        pass
+    try:
+        andie_service.configure(DATA)
+        andie_service.reset_user_andie(user_id)
     except (ValueError, OSError, sqlite3.Error):
         pass
     try:
@@ -5363,6 +5374,46 @@ def start_peer_agent_loop():
     return _peer_agent_thread
 
 
+# ---- aBay fake buyer ------------------------------------------------------
+# A hard-coded marketplace persona occasionally checks out at every storefront
+# that has stock. The ledger, wallet and seller dashboard treat the sale exactly
+# like any other order; only the delivery review is generated locally.
+ABAY_BUYER_POLL_SEC = 120
+_abay_buyer_thread = None
+
+
+def _abay_fake_buyer_loop():
+    while True:
+        try:
+            abay_service.configure(DATA)
+            for user_id in list_user_ids():
+                try:
+                    result = abay_service.maybe_simulate_buyer(user_id)
+                    if result.get("order"):
+                        print("aBay fake buyer %s bought %s from %s" % (
+                            (result.get("fakeBuyer") or {}).get("name", "a buyer"),
+                            result["order"].get("listingTitle") or result["order"].get("id"),
+                            user_id,
+                        ))
+                except Exception:
+                    traceback.print_exc()
+        except Exception:
+            traceback.print_exc()
+        time.sleep(ABAY_BUYER_POLL_SEC)
+
+
+def start_abay_buyer_loop():
+    """Starts the occasional fake-buyer thread (idempotent)."""
+    global _abay_buyer_thread
+    if _abay_buyer_thread is not None and _abay_buyer_thread.is_alive():
+        return _abay_buyer_thread
+    _abay_buyer_thread = threading.Thread(
+        target=_abay_fake_buyer_loop, name="abay-fake-buyer", daemon=True,
+    )
+    _abay_buyer_thread.start()
+    return _abay_buyer_thread
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "ALand"
 
@@ -5849,8 +5900,13 @@ class Handler(BaseHTTPRequestHandler):
             if action == "buy" and method == "POST":
                 body = self._body_json()
                 demo = bool(body.get("demo")) if isinstance(body, dict) else False
+                note = ""
+                if isinstance(body, dict):
+                    note = str(body.get("note") or body.get("buyer_note") or body.get("buyerNote") or "")
                 with lock:
-                    return self._json(200, abay_service.buy_listing(user_id, listing_id, demo=demo))
+                    return self._json(200, abay_service.buy_listing(
+                        user_id, listing_id, demo=demo, note=note,
+                    ))
             if not action and method == "PUT":
                 body = self._body_json()
                 with lock:
@@ -5886,6 +5942,32 @@ class Handler(BaseHTTPRequestHandler):
                     body.get("attachment_path") or body.get("attachmentPath"),
                     body.get("attachment_data_url") or body.get("attachmentDataUrl"),
                 ))
+        elif path.startswith("/api/abay/orders/") and path.endswith("/review"):
+            if method != "POST":
+                return self._err(405, "method not allowed")
+            abay_service.configure(DATA)
+            order_id = urlparse.unquote(path[len("/api/abay/orders/"):-len("/review")]).strip("/")[:80]
+            if not order_id:
+                return self._err(404, "no order with that id")
+            body = self._body_json()
+            if not isinstance(body, dict):
+                raise ValueError("review must be an object")
+            with lock:
+                return self._json(200, abay_service.leave_review(
+                    user_id,
+                    order_id,
+                    body.get("rating"),
+                    str(body.get("comment") or ""),
+                ))
+        elif path == "/api/abay/reviews":
+            if method != "GET":
+                return self._err(405, "method not allowed")
+            abay_service.configure(DATA)
+            return self._json(200, abay_service.list_reviews(
+                user_id,
+                q("listingId") or q("listing_id") or q("listing"),
+                q("limit") or 50,
+            ))
         elif path == "/api/abay/stats":
             if method != "GET":
                 return self._err(405, "method not allowed")
@@ -5911,6 +5993,76 @@ class Handler(BaseHTTPRequestHandler):
             with lock:
                 return self._json(200, abay_service.simulate_buyer(user_id))
 
+        elif path == "/api/andie/overview":
+            if method != "GET":
+                return self._err(405, "method not allowed")
+            andie_service.configure(DATA)
+            return self._json(200, andie_service.overview(
+                user_id, q("sort") or "hot", q("community") or "all", q("q") or q("query")
+            ))
+        elif path == "/api/andie/feed":
+            if method != "GET":
+                return self._err(405, "method not allowed")
+            andie_service.configure(DATA)
+            return self._json(200, andie_service.feed(
+                user_id, q("sort") or "hot", q("community") or "all",
+                q("q") or q("query"), q("limit") or 30, q("offset") or 0,
+                q("author"),
+            ))
+        elif path == "/api/andie/posts":
+            if method != "POST":
+                return self._err(405, "method not allowed")
+            andie_service.configure(DATA)
+            body = self._body_json()
+            with lock:
+                return self._json(201, andie_service.create_post(user_id, body))
+        elif path.startswith("/api/andie/posts/"):
+            andie_service.configure(DATA)
+            remainder = path[len("/api/andie/posts/"):].strip("/")
+            post_id = urlparse.unquote(remainder.split("/")[0])[:90]
+            action = remainder.split("/")[1] if "/" in remainder else ""
+            if not post_id:
+                return self._err(404, "no post with that id")
+            if action == "comments":
+                if method != "POST":
+                    return self._err(405, "method not allowed")
+                body = self._body_json()
+                with lock:
+                    return self._json(201, andie_service.create_comment(user_id, post_id, body))
+            if not action and method == "GET":
+                return self._json(200, andie_service.post_detail(
+                    user_id, post_id, q("comment_sort") or q("sort") or "top"
+                ))
+            return self._err(405, "method not allowed")
+        elif path == "/api/andie/vote":
+            if method != "POST":
+                return self._err(405, "method not allowed")
+            andie_service.configure(DATA)
+            body = self._body_json()
+            with lock:
+                return self._json(200, andie_service.vote(
+                    user_id, body.get("target_type") or body.get("targetType"),
+                    body.get("target_id") or body.get("targetId"),
+                    body.get("value"),
+                ))
+        elif path == "/api/andie/search":
+            if method != "GET":
+                return self._err(405, "method not allowed")
+            andie_service.configure(DATA)
+            return self._json(200, andie_service.search(
+                user_id, q("q") or q("query") or "", q("community") or "all",
+                q("sort") or "top", q("limit") or 20,
+            ))
+        elif path == "/api/andie/profile":
+            if method != "GET":
+                return self._err(405, "method not allowed")
+            andie_service.configure(DATA)
+            return self._json(200, andie_service.profile(user_id))
+        elif path == "/api/andie/communities":
+            if method != "GET":
+                return self._err(405, "method not allowed")
+            andie_service.configure(DATA)
+            return self._json(200, andie_service.communities(user_id))
         elif path == "/api/chats":
             channel = (q("channel") or "HOME_CHAT").upper()
             thread_id = q("threadId", "thread_id") or None
@@ -6613,6 +6765,7 @@ def main():
     webapps_service.configure(DATA)
     init_db()
     start_peer_agent_loop()
+    start_abay_buyer_loop()
     LOOPBACK_ONLY = args.host in LOOPBACK
     if not LOOPBACK_ONLY and not PASSWORD and not args.insecure:
         sys.exit("Refusing to listen on %s without ALAND_PASSWORD set. Set it, or pass --insecure." % args.host)
