@@ -18,6 +18,13 @@ function fakeHost(overrides = {}) {
     listCodeFiles() { this.calls.push(["list_code_files", {}]); return { ok: true, files: [{ path: "README.md", size: 10 }] }; },
     readCodeFile(args) { this.calls.push(["read_code_file", args]); return { ok: true, file: { path: args.path, content: "# hi" } }; },
     writeCodeFile(args) { this.calls.push(["write_code_file", args]); return { ok: true, file: { path: args.path, size: args.content.length } }; },
+    webappScaffold(args) { this.calls.push(["webapp_scaffold", args]); return { ok: true, slug: args.slug, title: args.title, status: "draft", files: ["index.html", "styles.css", "app.js"] }; },
+    webappWriteFiles(args) { this.calls.push(["webapp_write_files", args]); return { ok: true, slug: args.slug, count: args.files.length, written: args.files.map((file) => ({ path: file.path, size: file.content.length })) }; },
+    webappReadFile(args) { this.calls.push(["webapp_read_file", args]); return { ok: true, slug: args.slug, file: { path: args.path, content: "<!doctype html>" } }; },
+    webappListFiles(args) { this.calls.push(["webapp_list_files", args]); return { ok: true, slug: args.slug, count: 1, files: [{ path: "index.html", size: 10 }] }; },
+    webappVerify(args) { this.calls.push(["webapp_verify", args]); return { ok: true, slug: args.slug, checks: [], errors: [], warnings: [] }; },
+    webappPublish(args) { this.calls.push(["webapp_publish", args]); return { ok: true, slug: args.slug, published: args.publish, status: args.publish ? "published" : "unpublished", public_url: args.publish ? "https://example.test/apps/u1/" + args.slug + "/" : null, site: { title: "A site" } }; },
+    webappPackageZip(args) { this.calls.push(["webapp_package_zip", args]); return { ok: true, slug: args.slug, path: "/tmp/a.zip", files: 2, size: 100 }; },
     sendMessage(args) { this.calls.push(["send_message", args]); return { ok: true, message: { text: args.text } }; },
     scheduleFollowupTurn(args) { this.calls.push(["schedule_followup_turn", args]); return { ok: true, reason: args.reason, delaySeconds: args.delaySeconds ?? 5 }; },
     setPhoneWallpaper(args) { this.calls.push(["set_phone_wallpaper", args]); return { ok: true, preset: args.preset || "", photo: args.imageUrl || args.searchQuery ? { id: "photo-1", title: "A photo" } : null }; },
@@ -60,6 +67,8 @@ test("the MCP registry exposes all lifecycle tool groups", () => {
     "log_activity", "remember", "recall_memories",
     "update_memory", "forget_memory", "read_live_state", "write_live_state", "send_message",
     "list_code_files", "read_code_file", "write_code_file",
+    "webapp_scaffold", "webapp_write_files", "webapp_read_file", "webapp_list_files",
+    "webapp_verify", "webapp_publish", "webapp_package_zip",
     "schedule_followup_turn",
     "set_phone_wallpaper",
     "open_phone_app",
@@ -488,5 +497,71 @@ test("messages tools are awake-only and dispatch to the host", async () => {
   const missing = await mcp.invoke(host, "messages_send", { thread: "My human" }, { state: "AWAKE" });
   assert.equal(missing.ok, false);
   assert.match(missing.error, /text is required/);
+});
+
+test("web-app tools are awake-only, Gemini-safe, and dispatch to the host", async () => {
+  const host = fakeHost();
+  const names = [
+    "webapp_scaffold", "webapp_write_files", "webapp_read_file",
+    "webapp_list_files", "webapp_verify", "webapp_publish", "webapp_package_zip",
+  ];
+  for (const name of names) {
+    const definition = mcp.TOOL_DEFINITIONS.find((tool) => tool.name === name);
+    assert.ok(definition, name);
+    assert.equal(definition.group, "webapps", name);
+    assert.equal(Object.prototype.hasOwnProperty.call(definition.parameters, "additionalProperties"), false, name);
+    assert.equal(Object.prototype.hasOwnProperty.call(definition.parameters, "$schema"), false, name);
+    assert.equal(JSON.stringify(definition.parameters).includes("additionalProperties"), false, name);
+    assert.equal(JSON.stringify(definition.parameters).includes("$schema"), false, name);
+    assert.ok(mcp.toolsForState("AWAKE").some((tool) => tool.name === name), name);
+    const asleep = await mcp.invoke(host, name, name === "webapp_publish"
+      ? { slug: "pomodoro", publish: true }
+      : name === "webapp_write_files"
+        ? { slug: "pomodoro", files: [{ path: "index.html", content: "<!doctype html>" }] }
+        : name === "webapp_read_file"
+          ? { slug: "pomodoro", path: "index.html" }
+          : { slug: "pomodoro" }, { state: "ASLEEP" });
+    assert.equal(asleep.ok, false, name);
+    assert.match(asleep.error, /not available while ASLEEP/, name);
+  }
+
+  const scaffold = await mcp.invoke(host, "webapp_scaffold", {
+    slug: "pomodoro-timer", title: "Pomodoro Timer", description: "Focus timer", template: "single-file",
+  }, { state: "AWAKE" });
+  assert.equal(scaffold.ok, true);
+  assert.deepEqual(host.calls.at(-1), ["webapp_scaffold", {
+    slug: "pomodoro-timer", title: "Pomodoro Timer", description: "Focus timer", template: "single-file",
+  }]);
+
+  const html = "<!doctype html><html><body><h1>Focus</h1><script src=\"app.js\"></script></body></html>";
+  const written = await mcp.invoke(host, "webapp_write_files", {
+    slug: "pomodoro-timer",
+    files: [{ path: "index.html", content: html }, { path: "app.js", content: "console.log('ready');" }],
+  }, { state: "AWAKE" });
+  assert.equal(written.ok, true);
+  assert.equal(written.result.count, 2);
+  assert.equal(host.calls.at(-1)[1].files[0].content, html);
+
+  const published = await mcp.invoke(host, "webapp_publish", {
+    slug: "pomodoro-timer", publish: true,
+  }, { state: "AWAKE" });
+  assert.equal(published.ok, true);
+  assert.equal(published.result.published, true);
+  assert.match(published.result.public_url, /\/apps\/u1\/pomodoro-timer\/$/);
+
+  const offline = await mcp.invoke(host, "webapp_publish", {
+    slug: "pomodoro-timer", publish: false,
+  }, { state: "AWAKE" });
+  assert.equal(offline.ok, true);
+  assert.equal(offline.result.published, false);
+  assert.deepEqual(host.calls.at(-1), ["webapp_publish", { slug: "pomodoro-timer", publish: false }]);
+
+  const packaged = await mcp.invoke(host, "webapp_package_zip", { slug: "pomodoro-timer" }, { state: "AWAKE" });
+  assert.equal(packaged.ok, true);
+  assert.equal(packaged.result.files, 2);
+
+  const missing = await mcp.invoke(host, "webapp_publish", { slug: "pomodoro-timer" }, { state: "AWAKE" });
+  assert.equal(missing.ok, false);
+  assert.match(missing.error, /publish is required/);
 });
 

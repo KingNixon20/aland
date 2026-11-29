@@ -79,6 +79,7 @@
     workspace: ["read_live_state", "write_live_state"],
     ledger: ["read_agent_notes", "write_agent_note"],
     code: ["list_code_files", "read_code_file", "write_code_file"],
+    webapps: ["webapp_scaffold", "webapp_write_files", "webapp_read_file", "webapp_list_files", "webapp_verify", "webapp_publish", "webapp_package_zip"],
     messaging: ["send_message"],
     followup: ["schedule_followup_turn"],
     phone: ["set_phone_wallpaper", "astore_install_app", "open_phone_app"],
@@ -102,7 +103,7 @@
       canUseWeb: true,
       canWriteLiveState: true,
       maxToolCalls: 3,
-      groups: Object.freeze(["room", "akea", "journal", "memory", "workspace", "ledger", "code", "messaging", "followup", "phone", "chess", "reddit", "time", "calendar", "calendarWrite", "web", "email", "bounty", "messages"]),
+      groups: Object.freeze(["room", "akea", "journal", "memory", "workspace", "ledger", "code", "webapps", "messaging", "followup", "phone", "chess", "reddit", "time", "calendar", "calendarWrite", "web", "email", "bounty", "messages"]),
     }),
     ASLEEP: Object.freeze({
       allowLlm: true,

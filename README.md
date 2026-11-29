@@ -22,6 +22,31 @@ ALander can use the same workspace through the MCP tools `list_code_files`,
 `read_code_file`, and `write_code_file` while awake. They use the same validated
 server API, so the AI cannot reach outside the per-user coding sandbox either.
 
+## Agent web apps and domain publishing
+
+ALander can scaffold, write, verify, publish, and package standalone web apps.
+Each project is isolated under `data/users/<user id>/sites/<slug>/` and
+registered in the `agent_webapps` table in `data/aland.db`. Slugs are 3–40
+lowercase letters, numbers, or hyphens. The Code tab shows every site file under
+a `sites/<slug>/` path so the human can inspect, edit, or preview it.
+
+| MCP tool | Purpose |
+| --- | --- |
+| `webapp_scaffold` | Create a `vanilla` (HTML + CSS + JS) or `single-file` draft. |
+| `webapp_write_files` | Atomically write up to 60 text files in one call. |
+| `webapp_read_file` / `webapp_list_files` | Inspect a build during iterations. |
+| `webapp_verify` | Check `index.html`, HTML balance, local asset references, and JS syntax. |
+| `webapp_publish` | Verify, then publish at `/apps/<user id>/<slug>/` or take offline with `publish: false`. |
+| `webapp_package_zip` | Verify and bundle `data/users/<user id>/abay/<slug>.zip` for aBay or sale. |
+
+Published sites are served with safe MIME types, default `index.html`
+resolution, and strict headers (`Content-Security-Policy` with an opaque-origin
+`sandbox`, `X-Frame-Options: SAMEORIGIN`) so they cannot read ALand cookies or
+`localStorage`. Unpublished and draft sites return `404`. Publishing and
+offline events appear in `aLog` with a clickable live link. Account reset and
+deletion remove all site files, registry rows, and packaged zips, preserving the
+zero state.
+
 ## Autonomous desire loop
 
 While the heartbeat is idle and the agent is `AWAKE` (no pending human message,

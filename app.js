@@ -659,7 +659,7 @@ function formatAL(value) {
 function normalizeTraceMeta(raw) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const meta = {};
-  for (const key of ["model", "system", "user", "response", "tool", "args", "result", "reason", "nextTickAt", "intervalSec"]) {
+  for (const key of ["model", "system", "user", "response", "tool", "args", "result", "reason", "nextTickAt", "intervalSec", "url"]) {
     if (raw[key] === undefined || raw[key] === null) continue;
     let value;
     try {
@@ -710,6 +710,9 @@ function mergedLogEntries() {
         kind: "activity",
         icon: entry.icon || "notebook-pen",
         title: shortText(entry.summary, 240),
+        ...(typeof entry.url === "string" && /^(https?:\/\/|\/apps\/)/.test(entry.url)
+          ? { url: shortText(entry.url, 1000) }
+          : {}),
       };
     })
     .filter(Boolean);
@@ -2616,6 +2619,11 @@ function traceEntryMarkup(entry) {
   if (entry.cost !== undefined) badges.push(`${formatAL(entry.cost)} AL`);
   if (entry.balance !== undefined) badges.push(`bal ${formatAL(entry.balance)} AL`);
   const meta = entry.meta || {};
+  const link = typeof entry.url === "string" && /^(https?:\/\/|\/apps\/)/.test(entry.url)
+    ? entry.url
+    : typeof meta.url === "string" && /^(https?:\/\/|\/apps\/)/.test(meta.url)
+      ? meta.url
+      : "";
   const details = [
     meta.system || meta.user
       ? `<details class="log-payload"><summary>Sent to provider${meta.model ? ` · ${escapeHTML(meta.model)}` : ""}</summary>${meta.system ? `<pre>${escapeHTML(meta.system)}</pre>` : ""}${meta.user ? `<pre>${escapeHTML(meta.user)}</pre>` : ""}</details>`
@@ -2630,6 +2638,7 @@ function traceEntryMarkup(entry) {
     <div class="log-entry-copy">
       <div class="log-entry-head"><strong>${escapeHTML(entry.title)}</strong><time datetime="${escapeHTML(entry.at)}">${escapeHTML(new Date(entry.at).toLocaleTimeString())}</time></div>
       ${entry.detail ? `<p>${escapeHTML(entry.detail)}</p>` : ""}
+      ${link ? `<a class="log-entry-link" href="${escapeHTML(link)}" target="_blank" rel="noopener noreferrer">Open live app</a>` : ""}
       ${badges.length ? `<span class="log-badges">${badges.map((badge) => `<span>${escapeHTML(badge)}</span>`).join("")}</span>` : ""}
       ${details}
     </div>
