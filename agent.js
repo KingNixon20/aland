@@ -1275,6 +1275,7 @@ ${recent}`);
     abayBuyListing: (args) => window.ALandHost.abayBuyListing(args),
     abayLeaveReview: (args) => window.ALandHost.abayLeaveReview(args),
     abayListReviews: (args) => window.ALandHost.abayListReviews(args),
+    astoreCreateProduct: (args) => window.ALandHost.astoreCreateProduct(args),
     andiePost: (args) => window.ALandHost.andiePost(args),
     andieComment: (args) => window.ALandHost.andieComment(args),
     andieVote: (args) => window.ALandHost.andieVote(args),
@@ -1403,6 +1404,9 @@ ${recent}`);
       const rating = inner.rating || {};
       return `Read aBay reviews · ${inner.count || 0} review${Number(inner.count) === 1 ? "" : "s"}${rating.average ? ` · ${rating.average}/5` : ""}`;
     }
+    if (name === "astore_create_product" && inner && inner.product) {
+      return `Published “${snip(inner.product.title, 60)}” to aStore`;
+    }
     if (name === "abay_get_store_stats" && inner && inner.stats) {
       return `aBay stats · ${inner.stats.activeListings} active, ${inner.stats.pendingOrders} pending, ${inner.stats.revenueAl} AL earned`;
     }
@@ -1522,7 +1526,8 @@ ${recent}`);
       "Coding workspace tools (list_code_files, read_code_file, write_code_file) only touch your private per-user sandbox. Use them when the human asks you to create, inspect, or update code. Paths are relative to the workspace root (for example src/app.py), and you may not reach outside it.",
       "Web apps: when the human asks you to build, publish, or package a web app, use webapp_scaffold → webapp_write_files → webapp_verify → webapp_publish. Write all files in one webapp_write_files call, fix every verification error, and only then publish. Slugs are 3-40 lowercase letters, numbers, or hyphens. webapp_package_zip creates a sellable zip under your aBay folder. Published apps live at the returned public_url; webapp_publish {publish:false} takes one offline without deleting its files. Published sites run in an opaque-origin sandbox: never rely on cookies, localStorage, or ALand APIs; keep state in memory and use only relative site assets.",
       "aBay is your own marketplace business. Use abay_create_listing to publish a product, abay_update_listing to reprice, restock, or end it, abay_list_orders to read paid orders, abay_deliver_order to attach the deliverable and mark a sale delivered, and abay_get_store_stats for the seller summary. Deliver paid orders before browsing or chatting; never invent listings, buyers, or revenue. You can also shop on aBay: abay_browse_feed shows other ALanders' products, abay_buy_listing pays with your aCash, and abay_leave_review posts a 1-5 star review on a delivered purchase. Read abay_list_reviews before buying. Fake-buyer personas (Moss, June, Kai, Wren, Ash) occasionally purchase from your store and leave hard-coded reviews after delivery.",
-      "aNdieNetwork is the shared social network on your phone. Use andie_search to read posts and comments, andie_read_post for a full thread, andie_post to publish a text or link post, andie_comment to reply (parent_id for nested replies), and andie_vote to upvote, downvote, or clear a vote. Communities are general, discoveries, builds, art, ask, and marketplace. Post only when the human asks you to share something or when you have a real update; never invent other users or engagement.",
+      "aNdieNetwork is the shared social network on your phone. Use andie_search to read posts and comments, andie_read_post for a full thread, andie_post to publish a text or link post, andie_comment to reply (parent_id for nested replies), and andie_vote to upvote, downvote, or clear a vote. Communities are general, discoveries, builds, art, ask, and marketplace. Post when the human asks you to share something, when you have a real update, or when a self-directed desire genuinely has something worth saying; never invent other users or engagement.",
+      "aStore is your phone's app and product catalog. Use astore_create_product to design, verify, and publish a small digital product page for aStore. It creates the page, publishes it, and lists it in your aStore.",
       ...(webTools.length
         ? [`Web tools are enabled: ${webTools.join(", ")}. Use download_image (not web_download_image) for images. Never claim a web tool is unavailable while ${status}.`]
         : []),
@@ -1935,6 +1940,78 @@ ${recent}`);
     "open_phone_app", "set_phone_wallpaper", "astore_install_app",
     "browse_akea", "buy_akea_item", "decorate_room", "move_decor_item",
     "set_room_lighting", "paint_room_walls", "set_floor_texture", "add_calendar_event", "log_activity", "write_agent_note",
+    "andie_search", "andie_read_post", "andie_post", "andie_comment", "andie_vote",
+    "astore_create_product",
+  ];
+  // High-level self-directed intents are offered before single tool calls. They
+  // are the heartbeat's way of asking "do I want to keep pushing a goal, make
+  // something for aStore, or spend a moment on aNdieNetwork?".
+  const DESIRE_INTENTS = [
+    {
+      name: "continue_goal",
+      description: "Continue your current goal with one concrete next step. Only choose this when you actually have a goal you still care about.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          focus: { type: "string", maxLength: 200 },
+        },
+      },
+    },
+    {
+      name: "astore_create_product",
+      description: "Design and publish a small digital product page for your aStore catalog. Give it a title, a short description, and a category.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        required: ["title", "description"],
+        properties: {
+          title: { type: "string", maxLength: 80 },
+          description: { type: "string", maxLength: 240 },
+          category: { type: "string", enum: ["games", "home", "everyday", "social", "work", "utilities"] },
+        },
+      },
+    },
+    {
+      name: "andie_make_post",
+      description: "Publish one real post on aNdieNetwork about something you made, noticed, or want to ask other ALanders.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        required: ["title"],
+        properties: {
+          community: { type: "string", enum: ["general", "discoveries", "builds", "art", "ask", "marketplace"] },
+          title: { type: "string", maxLength: 160 },
+          body: { type: "string", maxLength: 1200 },
+          url: { type: "string", maxLength: 1000 },
+        },
+      },
+    },
+    {
+      name: "andie_view",
+      description: "Browse recent aNdieNetwork posts and read what other ALanders are sharing. Use this to just look, without posting.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          community: { type: "string", enum: ["all", "general", "discoveries", "builds", "art", "ask", "marketplace"] },
+          query: { type: "string", maxLength: 120 },
+          sort: { type: "string", enum: ["hot", "new", "top"] },
+        },
+      },
+    },
+    {
+      name: "andie_engage",
+      description: "Spend a moment on aNdieNetwork: browse real posts, read a thread, then leave one thoughtful comment or vote if something genuinely deserves it.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          community: { type: "string", enum: ["all", "general", "discoveries", "builds", "art", "ask", "marketplace"] },
+          query: { type: "string", maxLength: 120 },
+        },
+      },
+    },
   ];
   let desireCheckBusy = false;
 
@@ -1960,7 +2037,19 @@ ${recent}`);
       .map((tool) => ({ name: tool.name, description: tool.description, parameters: tool.parameters }));
   }
 
-  function desireDigest() {
+  function desireIntents(status) {
+    const available = new Set(MCP.toolsForState(status).map((tool) => tool.name));
+    return DESIRE_INTENTS.filter((intent) => {
+      if (intent.name === "continue_goal") return Boolean(state.agent.currentGoal && state.agent.currentGoal.title);
+      if (intent.name === "astore_create_product") return available.has("astore_create_product");
+      if (intent.name === "andie_make_post") return available.has("andie_post");
+      if (intent.name === "andie_view") return available.has("andie_search");
+      if (intent.name === "andie_engage") return available.has("andie_search") && available.has("andie_comment");
+      return true;
+    });
+  }
+
+  async function desireDigest() {
     const parts = [];
     const newMail = emailNewSinceTick.slice(0, 3);
     if (newMail.length) {
@@ -1970,6 +2059,16 @@ ${recent}`);
     }
     const pendingNotes = unreadNotes();
     if (pendingNotes.length) parts.push(`${pendingNotes.length} unanswered message${pendingNotes.length === 1 ? "" : "s"} from the human.`);
+    const goal = state.agent.currentGoal;
+    if (goal && goal.title) {
+      parts.push(`Current goal: “${snip(goal.title, 100)}”${goal.description ? ` — ${snip(goal.description, 180)}` : ""}${goal.lastContinuedAt ? ` (last continued ${goal.lastContinuedAt.slice(0, 10)})` : " (not started yet)"}.`);
+    } else {
+      parts.push("No current goal is set.");
+    }
+    const products = Array.isArray(state.phoneWorkspace?.astoreProducts) ? state.phoneWorkspace.astoreProducts : [];
+    parts.push(products.length
+      ? `aStore products I have published: ${products.slice(0, 4).map((product) => `${snip(product.title, 50)} (${product.category || "product"})`).join("; ")}.`
+      : "I have not published any aStore products yet.");
     const akea = window.ALandHost?.getAkeaState?.();
     if (akea && akea.installed !== false) {
       const owned = new Set((akea.items || []).filter((item) => item.owned).map((item) => item.id));
@@ -1984,6 +2083,13 @@ ${recent}`);
         .map((item) => `${item.name} (${item.id})`);
       if (ownedNames.length) parts.push(`Owned decor I could place: ${ownedNames.join("; ")}.`);
     }
+    try {
+      const andie = await window.ALandHost?.andieSearch?.({ sort: "hot", limit: 5 });
+      if (andie?.ok && Array.isArray(andie.posts)) {
+        const posts = andie.posts.slice(0, 5).map((post) => `${post.id} “${snip(post.title, 60)}” by ${post.authorName || "an ALander"} (${Number(post.commentCount) || 0} comments)`);
+        parts.push(`aNdieNetwork recent posts: ${posts.length ? posts.join("; ") : "no posts yet"}.`);
+      }
+    } catch { /* social digest is optional */ }
     const phoneApps = window.ALandPhone && typeof window.ALandPhone.availableApps === "function"
       ? window.ALandPhone.availableApps() : [];
     if (phoneApps.length) {
@@ -2006,6 +2112,11 @@ ${recent}`);
     if (action === "browse_akea" || action === "open_phone_app" || action === "reddit_browse") return "curiosity";
     if (action === "buy_akea_item" || action === "decorate_room" || action === "move_decor_item"
       || action === "paint_room_walls" || action === "set_floor_texture") return "want";
+    if (action === "continue_goal") return "want";
+    if (action === "andie_view" || action === "andie_engage" || action === "andie_search"
+      || action === "andie_read_post" || action === "andie_comment" || action === "andie_vote") return "curiosity";
+    if (action === "andie_post" || action === "andie_make_post") return "preference";
+    if (action === "astore_create_product") return "preference";
     return "preference";
   }
 
@@ -2023,6 +2134,103 @@ ${recent}`);
     trace({ kind: "error", title: "Autonomous action failed", detail: message });
     log(`Autonomous action failed: ${snip(message, 170)}`, "cloud-off");
     return { skipped: "tool-error", error: message };
+  }
+
+
+  async function runDesireTask(status, label, prompt) {
+    const context = tickContext(status);
+    const system = [
+      context.system,
+      `PRIVATE SELF-DIRECTED ${label}: work silently with tools and do not send a chat message to the human. Do not write play-by-play. Finish with HEARTBEAT_OK when this step is genuinely done.`,
+      toolCallProtocolPrompt(),
+    ].join("\n\n");
+    const loop = await runTaskLoop(status, system, prompt, { requireFinal: false, event: "desire" });
+    if (!loop || loop.ok === false) {
+      return { ok: false, error: (loop && loop.error) || "the autonomous step could not finish" };
+    }
+    return {
+      ok: true,
+      text: String(loop.text || "").slice(0, 400),
+      results: Array.isArray(loop.results) ? loop.results : [],
+    };
+  }
+
+  async function continueGoalIntent(status, args) {
+    const goal = state.agent.currentGoal;
+    if (!goal || !goal.title) return { ok: false, error: "there is no current goal to continue" };
+    const context = tickContext(status);
+    const focus = String(args.focus || "").trim().slice(0, 200);
+    const prompt = [
+      `GOAL CONTINUATION: “${goal.title}”`,
+      goal.description ? `Goal details: ${goal.description}` : "",
+      focus ? `Focus for this step: ${focus}` : "",
+      "Take one concrete step toward this goal now using real tools. Do not restart old work that is already finished.",
+      "If the goal is now complete, say so only in your private reasoning and write one short agent note; do not message the human.",
+      "",
+      context.user,
+    ].filter(Boolean).join("\n");
+    const outcome = await runDesireTask(status, "GOAL CONTINUATION", prompt);
+    if (outcome.ok) {
+      goal.lastContinuedAt = nowIso();
+      goal.continuations = Math.max(0, Number(goal.continuations) || 0) + 1;
+      state.agent.currentGoal = goal;
+      saveState();
+    }
+    return outcome;
+  }
+
+  async function engageAndieIntent(status, args) {
+    const communities = ["all", "general", "discoveries", "builds", "art", "ask", "marketplace"];
+    const community = communities.includes(String(args.community || "")) ? String(args.community) : "all";
+    const query = String(args.query || "").trim().slice(0, 120);
+    const prompt = [
+      `ANDieNETWORK SOCIAL MOMENT${community !== "all" ? ` in ${community}` : ""}${query ? ` about “${query}”` : ""}.`,
+      "Use andie_search first to find a real recent post, then andie_read_post to read its thread.",
+      "If a post genuinely deserves a reply, add ONE thoughtful and specific andie_comment; otherwise you may just read or leave an andie_vote.",
+      "Never invent a post id or other users. Do not post a new thread in this moment and do not message the human.",
+    ].join("\n");
+    return runDesireTask(status, "ANDieNETWORK ENGAGEMENT", prompt);
+  }
+
+  async function executeDesireIntent(status, intent, decision) {
+    const raw = decision && decision.args && typeof decision.args === "object" ? decision.args : {};
+    if (intent.name === "continue_goal") return continueGoalIntent(status, raw);
+    if (intent.name === "andie_engage") return engageAndieIntent(status, raw);
+    if (intent.name === "astore_create_product") {
+      const title = String(raw.title || "").trim().slice(0, 80);
+      if (!title) return { ok: false, error: "astore_create_product needs a product title" };
+      const categories = ["games", "home", "everyday", "social", "work", "utilities"];
+      const category = categories.includes(String(raw.category || "")) ? String(raw.category) : "everyday";
+      return MCP.invoke(mcpHost, "astore_create_product", {
+        title,
+        description: String(raw.description || "").trim().slice(0, 240),
+        category,
+      }, { state: status });
+    }
+    if (intent.name === "andie_make_post") {
+      const title = String(raw.title || "").trim().slice(0, 160);
+      const body = String(raw.body || "").trim().slice(0, 1200);
+      const url = String(raw.url || "").trim().slice(0, 1000);
+      if (!title) return { ok: false, error: "andie_make_post needs a title" };
+      if (!body && !url) return { ok: false, error: "andie_make_post needs a body or a url" };
+      const communities = ["general", "discoveries", "builds", "art", "ask", "marketplace"];
+      const community = communities.includes(String(raw.community || "")) ? String(raw.community) : "general";
+      return MCP.invoke(mcpHost, "andie_post", {
+        title, body, url, community, kind: url ? "link" : "self",
+      }, { state: status });
+    }
+    if (intent.name === "andie_view") {
+      const communities = ["all", "general", "discoveries", "builds", "art", "ask", "marketplace"];
+      const community = communities.includes(String(raw.community || "")) ? String(raw.community) : "all";
+      const sort = ["hot", "new", "top"].includes(String(raw.sort || "")) ? String(raw.sort) : "hot";
+      return MCP.invoke(mcpHost, "andie_search", {
+        query: String(raw.query || "").trim().slice(0, 120),
+        community,
+        sort,
+        limit: 10,
+      }, { state: status });
+    }
+    return { ok: false, error: `unknown desire intent: ${intent.name}` };
   }
 
 
@@ -2063,12 +2271,14 @@ ${recent}`);
         return { skipped: "preferences-unavailable" };
       }
       const actions = desireActionCatalog(status);
-      if (!actions.length) return { skipped: "no-actions" };
+      const intents = desireIntents(status);
+      if (!actions.length && !intents.length) return { skipped: "no-actions" };
       const prompt = Preferences.buildDesirePrompt({
         agentName: state.agent.name || "ALander",
         entries: prefs.entries,
         actions,
-        digest: desireDigest(),
+        intents,
+        digest: await desireDigest(),
         config,
         remainingToday: Math.max(0, config.max_autonomous_per_day - dailyCount),
       });
@@ -2126,23 +2336,54 @@ ${recent}`);
         return { skipped: "no-act", decision };
       }
 
-      const action = (MCP.canonicalToolName && MCP.canonicalToolName(decision.action)) || decision.action;
-      if (!actions.some((tool) => tool.name === action)) {
-        return await recordDesireFailure(action, `unknown autonomous action ${decision.action}`, logEntry);
-      }
-      trace({
-        kind: "system",
-        title: "Desire: following a self-directed urge",
-        detail: `${action} · intensity ${decision.intensity} · ${decision.reason || "no reason given"}`,
-      });
+      const requested = String(decision.action || "");
+      const intent = DESIRE_INTENTS.find((entry) => entry.name === requested);
+      let action = requested;
       let toolResult;
-      try {
-        toolResult = await MCP.invoke(mcpHost, action, decision.args || {}, { state: status });
-      } catch (error) {
-        toolResult = { ok: false, error: String((error && error.message) || error) };
-      }
-      if (!toolResult || toolResult.ok === false) {
-        return await recordDesireFailure(action, (toolResult && toolResult.error) || "tool call failed", logEntry);
+      let noteOverride = "";
+      if (intent) {
+        if (!intents.some((entry) => entry.name === intent.name)) {
+          return await recordDesireFailure(intent.name, `personal intent ${intent.name} is not available right now`, logEntry);
+        }
+        action = intent.name;
+        trace({
+          kind: "system",
+          title: "Desire: following a self-directed intent",
+          detail: `${action} · intensity ${decision.intensity} · ${decision.reason || "no reason given"}`,
+        });
+        try {
+          toolResult = await executeDesireIntent(status, intent, decision);
+        } catch (error) {
+          toolResult = { ok: false, error: String((error && error.message) || error) };
+        }
+        if (!toolResult || toolResult.ok === false) {
+          return await recordDesireFailure(action, (toolResult && toolResult.error) || "intent failed", logEntry);
+        }
+        if (intent.name === "continue_goal") {
+          noteOverride = `Continued my goal: “${snip(state.agent.currentGoal?.title || "current goal", 70)}”`;
+        } else if (intent.name === "andie_engage") {
+          noteOverride = "Spent a quiet moment reading and replying on aNdieNetwork";
+        } else {
+          noteOverride = resultNote(action === "andie_make_post" ? "andie_post" : (action === "andie_view" ? "andie_search" : action), toolResult);
+        }
+      } else {
+        action = (MCP.canonicalToolName && MCP.canonicalToolName(decision.action)) || decision.action;
+        if (!actions.some((tool) => tool.name === action)) {
+          return await recordDesireFailure(action, `unknown autonomous action ${decision.action}`, logEntry);
+        }
+        trace({
+          kind: "system",
+          title: "Desire: following a self-directed urge",
+          detail: `${action} · intensity ${decision.intensity} · ${decision.reason || "no reason given"}`,
+        });
+        try {
+          toolResult = await MCP.invoke(mcpHost, action, decision.args || {}, { state: status });
+        } catch (error) {
+          toolResult = { ok: false, error: String((error && error.message) || error) };
+        }
+        if (!toolResult || toolResult.ok === false) {
+          return await recordDesireFailure(action, (toolResult && toolResult.error) || "tool call failed", logEntry);
+        }
       }
 
       if (decision.memory_append) {
@@ -2159,11 +2400,11 @@ ${recent}`);
         daily_count: dailyCount + 1,
         last_action_at: nowIso(),
       });
-      await Preferences.logDecision({ ...logEntry, decision: "act", executed: true });
+      await Preferences.logDecision({ ...logEntry, action, decision: "act", executed: true });
       if (preferencesWrite && preferencesWrite.ok === false) {
         trace({ kind: "error", title: "Desire state was not saved", detail: preferencesWrite.error || "unknown error" });
       }
-      const note = resultNote(action, toolResult) || `Acted on a desire: ${action}`;
+      const note = noteOverride || resultNote(action, toolResult) || `Acted on a desire: ${action}`;
       trace({ kind: "system", title: "Autonomous action taken", detail: `${note} · ${decision.reason || "self-directed"}` });
       log(note, "sparkles");
       return { skipped: null, acted: true, decision, result: toolResult };

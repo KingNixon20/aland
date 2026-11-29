@@ -5651,8 +5651,63 @@
     ["social", "Social"], ["work", "Work"], ["utilities", "Utilities"],
   ];
 
+  function astoreProducts() {
+    const list = state.phoneWorkspace && Array.isArray(state.phoneWorkspace.astoreProducts)
+      ? state.phoneWorkspace.astoreProducts : [];
+    return list.filter(Boolean).map((product) => ({
+      id: product.id || `product-${product.slug || product.title}`,
+      name: product.title || "Untitled product",
+      kind: "product",
+      app: "",
+      category: product.category || "Everyday",
+      categoryKey: product.categoryKey || "everyday",
+      desc: product.description || "A small digital product.",
+      url: product.url || "",
+      slug: product.slug || "",
+      priceAl: Number(product.priceAl) || 0,
+      createdAt: product.createdAt,
+      palette: product.palette || { primary: "#243447", accent: "#9cc8ff" },
+    }));
+  }
+
   function astoreApps() {
-    return ASTORE_APP_CATALOG;
+    return [...ASTORE_APP_CATALOG, ...astoreProducts()];
+  }
+
+  async function loadAstoreProducts() {
+    if (typeof fetch !== "function") return;
+    try {
+      const response = await fetch("/api/webapps", { credentials: "same-origin" });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok || !data.ok || !Array.isArray(data.sites)) return;
+      const current = Array.isArray(state.phoneWorkspace.astoreProducts)
+        ? state.phoneWorkspace.astoreProducts.filter(Boolean) : [];
+      const bySlug = new Map(current.map((product) => [product.slug, product]));
+      let changed = false;
+      for (const site of data.sites) {
+        if (!site || site.status !== "published" || !site.slug) continue;
+        const existing = bySlug.get(site.slug);
+        const entry = {
+          id: existing?.id || `product-${site.slug}`,
+          slug: site.slug,
+          title: site.title || existing?.title || site.slug,
+          description: site.description || existing?.description || "A small digital product.",
+          category: existing?.category || "Everyday",
+          categoryKey: existing?.categoryKey || "everyday",
+          url: site.public_url || existing?.url || "",
+          priceAl: Number(existing?.priceAl) || 0,
+          palette: existing?.palette || { primary: "#243447", accent: "#9cc8ff" },
+          createdAt: existing?.createdAt || site.created_at || new Date().toISOString(),
+        };
+        if (!existing || existing.url !== entry.url || existing.title !== entry.title) changed = true;
+        bySlug.set(site.slug, entry);
+      }
+      if (changed) {
+        state.phoneWorkspace.astoreProducts = [...bySlug.values()].slice(-24);
+        saveState();
+        if (phoneApp === "astore") renderAstoreApp();
+      }
+    } catch { /* the product shelf simply keeps its cached copy */ }
   }
 
   function astoreFind(id) {
@@ -5661,6 +5716,7 @@
 
   function astoreAppStatus(item) {
     if (!item) return "available";
+    if (item.kind === "product") return "product";
     if (item.kind === "builtin") return "builtin";
     if (isInstalled(item.app)) return "installed";
     return astoreIsInstalling(item.app) ? "installing" : "available";
@@ -5708,6 +5764,10 @@
   }
 
   function astoreAppPill(item) {
+    if (item.kind === "product") {
+      const url = item.url || "#";
+      return `<a class="astore-pill is-open" href="${escape(url)}" target="_blank" rel="noopener" aria-label="Open ${escape(item.name)} product page">OPEN</a>`;
+    }
     if (astoreIsInstalling(item.app) && !isInstalled(item.app)) {
       const name = item.name;
       return `<button class="astore-pill is-installing" type="button" data-astore-cancel="${escape(item.app)}" aria-label="Cancel installing ${escape(name)}">${astoreInstallRingMarkup(item.app, astoreInstallProgress(item.app), "astore-install-ring-pill")}</button>`;
@@ -5723,6 +5783,9 @@
   }
 
   function astoreIconMarkup(item, extra) {
+    if (item?.kind === "product") {
+      return `<span class="${classes("astore-icon", extra)}" aria-hidden="true">${lucide("package")}</span>`;
+    }
     if (item?.app && APPS[item.app]) {
       return appIconMarkup(item.app, classes("astore-icon", extra));
     }
@@ -5780,7 +5843,7 @@
     if (!item) return "";
     const palette = item.palette || { primary: "#1f5fbf", accent: "#78a9ff" };
     return `<article class="astore-hero" data-astore-item="${escape(item.id)}" role="button" tabindex="0" aria-label="Featured app: ${escape(item.name)}" style="--astore-primary:${escape(palette.primary)};--astore-accent:${escape(palette.accent || palette.primary)}">
-      <div class="astore-hero-art" aria-hidden="true"><span></span>${lucide(APPS[item.app]?.icon || "app-window")}</div>
+      <div class="astore-hero-art" aria-hidden="true"><span></span>${lucide(item.kind === "product" ? "package" : (APPS[item.app]?.icon || "app-window"))}</div>
       <span class="astore-hero-tag">${lucide("sparkles")}APP OF THE DAY · ${escape(item.category.toUpperCase())}</span>
       <div class="astore-hero-copy">
         <h2>${escape(item.name)}</h2>
@@ -5812,7 +5875,7 @@
   function astoreRowMarkup(item) {
     const palette = item.palette || { primary: "#1f5fbf", accent: "#78a9ff" };
     const status = astoreAppStatus(item);
-    const statusText = status === "builtin" ? "Built in" : status === "installed" ? "Installed" : status === "installing" ? "Installing" : "Free";
+    const statusText = status === "product" ? "Published product" : status === "builtin" ? "Built in" : status === "installed" ? "Installed" : status === "installing" ? "Installing" : "Free";
     return `<article class="astore-row" data-astore-item="${escape(item.id)}" role="button" tabindex="0" style="--astore-primary:${escape(palette.primary)};--astore-accent:${escape(palette.accent || palette.primary)}">
       ${astoreIconMarkup(item)}
       <span class="astore-row-copy">
@@ -5854,7 +5917,9 @@
     const hero = apps.find((item) => item.id === "achess-app")
       || apps.find((item) => item.id === "akea-app") || apps[0];
     const picks = apps.filter((item) => item.id !== hero?.id).slice(0, 6);
+    const products = astoreProducts();
     return `${hero ? astoreHeroMarkup(hero) : astoreEmptyMarkup("store", "No apps yet", "The catalog is empty right now.")}
+      ${products.length ? `<section class="astore-section">${astoreSectionHeadMarkup("Made by me", `${products.length} ${products.length === 1 ? "product" : "products"} in aStore`)}<div class="astore-list">${products.map(astoreRowMarkup).join("")}</div></section>` : ""}
       ${picks.length ? `<section class="astore-section">${astoreSectionHeadMarkup(`Essentials for ${agentName()}`, "TOP PICKS")}<div class="astore-carousel">${picks.map(astorePickMarkup).join("")}</div></section>` : ""}
       <section class="astore-section">${astoreSectionHeadMarkup("All apps", `${apps.length} apps`)}<div class="astore-list">${apps.map(astoreRowMarkup).join("")}</div></section>`;
   }
@@ -5886,8 +5951,13 @@
 
   function astoreOwnedMarkup() {
     const installed = astoreInstalledApps();
+    const products = astoreProducts();
+    const publishedSection = products.length
+      ? `<section class="astore-section">${astoreSectionHeadMarkup("Published products", `${products.length} in aStore`)}<div class="astore-list">${products.map(astoreRowMarkup).join("")}</div></section>`
+      : "";
     if (!installed.length) {
       return `<div class="astore-owned-summary"><strong>0</strong><span>apps owned</span><small>My app store starts empty. Apps I install will be listed here.</small></div>
+        ${publishedSection}
         ${astoreEmptyMarkup("package", "Nothing owned yet", "Browse Today or Apps and install something for my phone.")}
         <button class="astore-browse-button" type="button" data-astore-tab="apps">Browse Apps</button>`;
     }
@@ -5896,7 +5966,8 @@
         ${astoreIconMarkup(item)}
         <span class="astore-row-copy"><strong>${escape(item.name)}</strong><small>${escape(item.desc)}</small><em>${escape(item.category)} · Installed</em></span>
         <span class="astore-pill is-owned">${lucide("check")}INSTALLED</span>
-      </article>`).join("")}</div></section>`;
+      </article>`).join("")}</div></section>
+      ${publishedSection}`;
   }
 
   function astoreSearchMarkup() {
@@ -5910,7 +5981,9 @@
     if (!item) return "";
     const palette = item.palette || { primary: "#1f5fbf", accent: "#78a9ff" };
     const status = astoreAppStatus(item);
-    const statusText = status === "builtin" ? "Built in" : status === "installed" ? "Installed" : status === "installing" ? "Installing" : "Available";
+    const statusText = status === "product" ? "Published" : status === "builtin" ? "Built in" : status === "installed" ? "Installed" : status === "installing" ? "Installing" : "Available";
+    const isProduct = item.kind === "product";
+    const productHref = escape(item.url || "#");
     return `<div class="astore-detail" data-astore-detail>
       <button class="astore-detail-scrim" type="button" data-astore-detail-close aria-label="Close app details"></button>
       <article class="astore-sheet" role="dialog" aria-modal="true" aria-label="${escape(item.name)}">
@@ -5921,7 +5994,7 @@
         </header>
         <div class="astore-sheet-scroll">
           <div class="astore-sheet-hero" style="--astore-primary:${escape(palette.primary)};--astore-accent:${escape(palette.accent || palette.primary)}">
-            <span class="astore-sheet-art" aria-hidden="true">${lucide(APPS[item.app]?.icon || "app-window")}</span>
+            <span class="astore-sheet-art" aria-hidden="true">${lucide(isProduct ? "package" : (APPS[item.app]?.icon || "app-window"))}</span>
             <span class="astore-sheet-tag">${escape(item.category.toUpperCase())}</span>
           </div>
           <div class="astore-sheet-body">
@@ -5935,11 +6008,12 @@
             </div>
             <p class="astore-sheet-description">${escape(item.desc)}</p>
             <div class="astore-sheet-facts">
-              <div><small>Type</small><strong>${item.kind === "builtin" ? "Built-in app" : "Store app"}</strong></div>
+              <div><small>Type</small><strong>${isProduct ? "Published product" : item.kind === "builtin" ? "Built-in app" : "Store app"}</strong></div>
               <div><small>Category</small><strong>${escape(item.category)}</strong></div>
               <div><small>Status</small><strong>${escape(statusText)}</strong></div>
             </div>
-            <div class="astore-sheet-note">${lucide("smartphone")}<span><strong>On ${escape(agentName())}'s phone</strong><small>${item.kind === "builtin" ? "This app is part of the phone and cannot be removed." : status === "installed" ? "Installed on my phone and ready to open." : status === "installing" ? `Installing now, ${Math.round(astoreInstallProgress(item.app) * 100)} percent. It will appear on my home screen when ready.` : "Free to install. It will appear on my home screen."}</small></span></div>
+            <div class="astore-sheet-note">${lucide(isProduct ? "package" : "smartphone")}<span><strong>${isProduct ? "Live product page" : `On ${escape(agentName())}'s phone`}</strong><small>${isProduct ? "This product was built and published by your ALander. Open the live page to try it." : item.kind === "builtin" ? "This app is part of the phone and cannot be removed." : status === "installed" ? "Installed on my phone and ready to open." : status === "installing" ? `Installing now, ${Math.round(astoreInstallProgress(item.app) * 100)} percent. It will appear on my home screen when ready.` : "Free to install. It will appear on my home screen."}</small></span></div>
+            ${isProduct ? `<a class="astore-product-open" href="${productHref}" target="_blank" rel="noopener">${lucide("external-link")} Open product page</a>` : ""}
           </div>
         </div>
       </article>
@@ -6550,6 +6624,7 @@
       if (!akeaCatalogReady()) ensureAkeaLoaded();
       appShell.innerHTML = astoreAppMarkup();
       astoreRenderSignature = astoreSignature();
+      loadAstoreProducts();
     } else if (id === "achess") {
       achessResetView();
       achessLoadState = "loading";
@@ -6887,6 +6962,8 @@
       openApp(astorePhoneOpen.dataset.phoneApp);
       return;
     }
+    const astoreProductLink = event.target.closest("a.astore-pill[href]");
+    if (astoreProductLink) return;
     const astoreItem = event.target.closest("[data-astore-item]");
     if (astoreItem) {
       astoreOpenItem(astoreItem.dataset.astoreItem);
@@ -7695,6 +7772,9 @@
   window.addEventListener("aland:abay-updated", () => {
     if (phoneApp === "abay") abayRefresh({ quiet: true });
     if (phoneApp === "wallet") loadWallet({ quiet: true });
+  });
+  window.addEventListener("aland:astore-updated", () => {
+    if (phoneApp === "astore") renderAstoreApp();
   });
   window.addEventListener("aland:andie-updated", () => {
     if (phoneApp !== "andiework") return;
