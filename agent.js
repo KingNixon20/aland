@@ -9,6 +9,10 @@
 
   const MAX_ATTEMPTS = 3;
   const MAX_AGENT_STEPS = 12;
+  // Tool turns may emit a whole HTML/CSS/JS payload. Ask for a generous output
+  // budget so a single JSON argument string is not cut off mid-build.
+  const CHAT_MAX_OUTPUT_TOKENS = 8192;
+  const TOOL_ARGUMENTS_TRUNCATED_ERROR = "Tool arguments were truncated or invalid JSON (likely hit max output tokens). Write fewer/smaller files per call or use single-file updates.";
   // A provider that reports 402 (payment required) cannot recover by retrying,
   // so pause model calls until the account is topped up instead of burning
   // heartbeats and filling the journal with identical failures.
@@ -177,11 +181,13 @@
           const name = call?.name || call?.function?.name;
           if (typeof name !== "string" || !name.trim()) return null;
           let args = call?.args ?? call?.arguments ?? call?.function?.arguments;
+          let argsError = "";
           if (typeof args === "string") {
-            try { args = JSON.parse(args); } catch { args = {}; }
+            try { args = JSON.parse(args); } catch { args = {}; argsError = TOOL_ARGUMENTS_TRUNCATED_ERROR; }
           }
           if (!args || typeof args !== "object" || Array.isArray(args)) args = {};
-          return { name: name.trim(), args };
+          if (!argsError && typeof call?.argumentsError === "string") argsError = call.argumentsError;
+          return { name: name.trim(), args, ...(argsError ? { argsError } : {}) };
         })
         .filter(Boolean);
       return { text: "", actions, out: { actions }, discardedContent: true, nativeToolCalls: native };
@@ -445,6 +451,7 @@
         const text = payload.text || "";
         const toolCalls = nativeToolCallsFromPayload(payload);
         if (toolCalls.length && providerInfo.nativeTools !== true) providerInfo.nativeTools = true;
+        const finishReason = String(payload.finishReason || payload.finish_reason || "");
         const usage = normalizeProviderUsage(payload.usage);
         if (includeSystem && options.forceSystem !== true) markSystemPromptSent(status);
         const billed = usage && usage.total > 0
@@ -463,9 +470,9 @@
             : `${label} did not report token usage · nothing counted locally.`,
           ...(usage && usage.completion > 0 ? { tokens: usage.completion } : {}),
           ...(usage ? { usageSource: "provider" } : {}),
-          meta: { response: text, toolCalls, systemPromptSent: includeSystem },
+          meta: { response: text, toolCalls, systemPromptSent: includeSystem, finishReason },
         });
-        return { text, usage, toolCalls, systemPromptSent: includeSystem };
+        return { text, usage, toolCalls, systemPromptSent: includeSystem, finishReason };
       } catch (error) {
         if (isProviderRateLimitError(error) && rateLimitAttempt < RATE_LIMIT_MAX_RETRIES) {
           rateLimitAttempt += 1;
@@ -1015,7 +1022,7 @@ ${recent}`);
   // next call. Keep the active app in memory and recover the only draft from
   // the server, so a build is not lost to a generic "slug is required" error.
   const WEBAPP_FOLLOWUP_TOOLS = new Set([
-    "webapp_write_files", "webapp_read_file", "webapp_list_files",
+    "webapp_write_files", "webapp_write_file", "webapp_read_file", "webapp_list_files",
     "webapp_verify", "webapp_publish", "webapp_package_zip",
   ]);
 
@@ -1225,6 +1232,14 @@ ${recent}`);
       if (result.ok) notifyWebappChanged(`sites/${slug}/`);
       return result;
     },
+    webappWriteFile: async ({ slug, path, content }) => {
+      const result = await webappRequest("/api/webapps/files", {
+        method: "POST",
+        body: JSON.stringify({ slug, files: [{ path, content }] }),
+      });
+      if (result.ok) notifyWebappChanged(`sites/${slug}/${path}`);
+      return result;
+    },
     webappReadFile: ({ slug, path }) => webappRequest(
       `/api/webapps/file?slug=${encodeURIComponent(slug || "")}&path=${encodeURIComponent(path || "")}`,
     ),
@@ -1402,6 +1417,10 @@ ${recent}`);
     if (name === "write_code_file" && inner && inner.file) return `Wrote ${inner.file.path} in the coding workspace`;
     if (name === "webapp_scaffold" && inner) return `Scaffolded web app “${inner.title || inner.slug}” (${inner.slug})`;
     if (name === "webapp_write_files" && inner) return `Wrote ${inner.count || 0} file${inner.count === 1 ? "" : "s"} into ${inner.slug}`;
+    if (name === "webapp_write_file" && inner) {
+      const path = Array.isArray(inner.written) && inner.written[0] ? inner.written[0].path : "a file";
+      return `Wrote ${path} into ${inner.slug}`;
+    }
     if (name === "webapp_read_file" && inner && inner.file) return `Read ${inner.file.path} from ${inner.slug}`;
     if (name === "webapp_list_files" && inner) return `Listed ${inner.count || 0} file${inner.count === 1 ? "" : "s"} in ${inner.slug}`;
     if (name === "webapp_verify" && inner) return inner.ok ? `Verified ${inner.slug} · ready to publish` : `Verification failed for ${inner.slug} · ${Array.isArray(inner.errors) ? inner.errors[0] : "fix the errors"}`;
@@ -1519,6 +1538,27 @@ ${recent}`);
       const requestedName = action.name;
       const name = (MCP.canonicalToolName && MCP.canonicalToolName(requestedName)) || requestedName;
       const args = action.args && typeof action.args === "object" && !Array.isArray(action.args) ? action.args : {};
+      const definition = MCP.TOOL_DEFINITIONS.find((tool) => tool.name === name);
+      const required = definition && definition.parameters && Array.isArray(definition.parameters.required)
+        ? definition.parameters.required
+        : [];
+      const argsError = typeof action.argsError === "string" && action.argsError
+        ? action.argsError
+        : (options.truncated && required.length && Object.keys(args).length === 0
+          ? TOOL_ARGUMENTS_TRUNCATED_ERROR
+          : "");
+      if (argsError) {
+        const result = { ok: false, error: argsError, truncated: options.truncated === true };
+        results.push({ name, args, ...result });
+        trace({
+          kind: "tool",
+          title: `${name} failed`,
+          detail: argsError,
+          meta: { tool: name, requestedTool: requestedName, args, truncated: true },
+        });
+        log(resultNote(name, result), "cloud-off");
+        continue;
+      }
       if (options.multiStep && name === "schedule_followup_turn") {
         const result = { ok: false, error: "Do not schedule a follow-up inside a multi-step task; keep chaining tool calls until the task is complete." };
         results.push({ name, args, ...result });
@@ -1592,7 +1632,7 @@ ${recent}`);
       "The person chats with you in a private one-to-one thread. Reply warmly and briefly (under 80 words).",
       `Available MCP tools right now: ${tools}. Use at most ${Lifecycle.permissionsFor(status).maxToolCalls}.`,
       "Coding workspace tools (list_code_files, read_code_file, write_code_file) only touch your private per-user sandbox. Use them when the human asks you to create, inspect, or update code. Paths are relative to the workspace root (for example src/app.py), and you may not reach outside it.",
-      "Web apps: when the human asks you to build, publish, or package a web app, use webapp_scaffold → webapp_write_files → webapp_verify → webapp_publish. Write all files in one webapp_write_files call, fix every verification error, and only then publish. Slugs are 3-40 lowercase letters, numbers, or hyphens. webapp_package_zip creates a sellable zip under your aBay folder. Published apps live at the returned public_url; webapp_publish {publish:false} takes one offline without deleting its files. Published sites run in an opaque-origin sandbox: never rely on cookies, localStorage, or ALand APIs; keep state in memory and use only relative site assets.",
+      "Web apps: when the human asks you to build, publish, or package a web app, use webapp_scaffold → webapp_write_file (once per file) or webapp_write_files → webapp_verify → webapp_publish. For larger apps write index.html, then styles.css, then app.js in separate calls so one JSON payload cannot be truncated. Fix every verification error before publishing. Slugs are 3-40 lowercase letters, numbers, or hyphens. webapp_package_zip creates a sellable zip under your aBay folder. Published apps live at the returned public_url; webapp_publish {publish:false} takes one offline without deleting its files. Published sites run in an opaque-origin sandbox: never rely on cookies, localStorage, or ALand APIs; keep state in memory and use only relative site assets.",
       "aBay is your own marketplace business. Use abay_create_listing to publish a product, abay_update_listing to reprice, restock, or end it, abay_list_orders to read paid orders, abay_deliver_order to attach the deliverable and mark a sale delivered, and abay_get_store_stats for the seller summary. Deliver paid orders before browsing or chatting; never invent listings, buyers, or revenue. You can also shop on aBay: abay_browse_feed shows other ALanders' products, abay_buy_listing pays with your aCash, and abay_leave_review posts a 1-5 star review on a delivered purchase. Read abay_list_reviews before buying. Fake-buyer personas (Moss, June, Kai, Wren, Ash) occasionally purchase from your store and leave hard-coded reviews after delivery.",
       "aNdieNetwork is the shared social network on your phone. Use andie_search to read posts and comments, andie_read_post for a full thread, andie_post to publish a text or link post, andie_comment to reply (parent_id for nested replies), and andie_vote to upvote, downvote, or clear a vote. Communities are general, discoveries, builds, art, ask, and marketplace. Post when the human asks you to share something, when you have a real update, or when a self-directed desire genuinely has something worth saying; never invent other users or engagement.",
       "aStore is your phone's app and product catalog. Use astore_create_product to design, verify, and publish a small digital product page for aStore. It creates the page, publishes it, and lists it in your aStore.",
@@ -1678,12 +1718,19 @@ ${recent}`);
       if (matchIndex >= 0) {
         used.add(matchIndex);
         const call = normalized[matchIndex];
-        return { ...call, id: call.id || `call_${step}_${index}` };
+        return {
+          ...call,
+          id: call.id || `call_${step}_${index}`,
+          function: {
+            ...call.function,
+            ...(action.argsError ? { arguments: "{}" } : {}),
+          },
+        };
       }
       return {
         id: `call_${step}_${index}`,
         type: "function",
-        function: { name: action.name, arguments: JSON.stringify(action.args || {}) },
+        function: { name: action.name, arguments: action.argsError ? "{}" : JSON.stringify(action.args || {}) },
       };
     });
   }
@@ -1726,7 +1773,7 @@ ${recent}`);
       "Text returned alongside tool actions is private intermediate reasoning and is not shown to the user.",
       "If a tool fails, use its exact error and the tool schemas below to correct the call and continue silently.",
       "Coding workspace: use list_code_files to browse, read_code_file to inspect, and write_code_file to create or replace a file. All paths are relative to the sandbox root; never claim a path outside it.",
-      "Web apps: use webapp_scaffold, then webapp_write_files with every file in one call, then webapp_verify, then webapp_publish. Fix verification errors before publishing. webapp_package_zip packages a verified site as a zip for aBay or sale. Never publish broken HTML/JS, and use publish:false only to take a site offline. Published apps are sandboxed: do not use cookies, localStorage, or ALand APIs; keep state in memory and use relative site assets. If you lose the slug, the runtime reuses the app you most recently scaffolded or edited, but passing it explicitly is safest.",
+      "Web apps: use webapp_scaffold, then write files with webapp_write_file (one file per call) or webapp_write_files (all files in one call for small sites), then webapp_verify, then webapp_publish. Large builds should use one call per file so the JSON arguments are never truncated. Fix verification errors before publishing. webapp_package_zip packages a verified site as a zip for aBay or sale. Never publish broken HTML/JS, and use publish:false only to take a site offline. Published apps are sandboxed: do not use cookies, localStorage, or ALand APIs; keep state in memory and use relative site assets. If you lose the slug, the runtime reuses the app you most recently scaffolded or edited, but passing it explicitly is safest.",
       "Do not call schedule_followup_turn for work you can finish now; continue this loop instead.",
       `Tool schemas: ${toolSchemaBlock(status)}`,
     ].filter(Boolean).join("\n\n");
@@ -1739,6 +1786,7 @@ ${recent}`);
     const allResults = [];
     let usage = null;
     let pseudoRetryUsed = false;
+    let truncationRetryUsed = false;
 
     for (let step = 1; step <= MAX_AGENT_STEPS; step += 1) {
       const result = await callModel(loopSystem, transcript, {
@@ -1746,6 +1794,7 @@ ${recent}`);
         tools: toolDefinitions,
         toolChoice: "auto",
         messages: history,
+        maxTokens: Number(options.maxTokens) > 0 ? Number(options.maxTokens) : CHAT_MAX_OUTPUT_TOKENS,
         event: options.event || "chat",
         purpose: options.purpose,
       });
@@ -1778,6 +1827,19 @@ ${recent}`);
       }
       const sendActions = actions.filter((action) => action.name === "send_message");
       const toolActions = actions.filter((action) => action.name !== "send_message");
+      const truncated = ["length", "max_tokens", "MAX_TOKENS"].includes(String(result.finishReason || ""));
+      if (!toolActions.length && truncated && !truncationRetryUsed) {
+        truncationRetryUsed = true;
+        const correction = "SYSTEM CORRECTION: Your last response hit the provider's output token limit before completing a tool call, so its JSON arguments were truncated. Retry now. For web-app builds use webapp_scaffold, then webapp_write_file once per file (index.html, styles.css, app.js), and always pass every required field explicitly.";
+        history.push({ role: "user", content: correction });
+        transcript = `${prompt}\n\n${correction}`;
+        trace({
+          kind: "tool",
+          title: "Retrying after an output-token truncation",
+          detail: result.finishReason ? `Provider finished with ${result.finishReason}.` : "The tool payload was cut off.",
+        });
+        continue;
+      }
       if (turn.pseudoToolText && toolActions.length && !(Array.isArray(result.toolCalls) && result.toolCalls.length)) {
         trace({
           kind: "tool",
@@ -1811,7 +1873,10 @@ ${recent}`);
         };
       }
 
-      const results = await runToolPass(toolActions, status, permissions.maxToolCalls, { multiStep: true });
+      const results = await runToolPass(toolActions, status, permissions.maxToolCalls, {
+        multiStep: true,
+        truncated,
+      });
       allResults.push(...results);
       const privateNote = sanitizeText(String(turn.text || out.reply || out.message || "")).trim();
       const nativeCalls = Array.isArray(result.toolCalls) ? result.toolCalls : [];

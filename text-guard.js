@@ -120,14 +120,32 @@
     return { entries, covered };
   }
 
-  function normalizeArgs(rawArgs) {
+  const TOOL_ARGUMENTS_TRUNCATED_ERROR = "Tool arguments were truncated or invalid JSON (likely hit max output tokens). Write fewer/smaller files per call or use single-file updates.";
+
+  function normalizeArgsWithError(rawArgs) {
     let args = rawArgs;
+    let error = "";
     if (typeof args === "string") {
-      args = parseLoose(args);
-      if (args === undefined) args = {};
+      const text = args.trim();
+      if (!text) {
+        args = {};
+      } else {
+        args = parseLoose(text);
+        if (args === undefined) {
+          args = {};
+          error = TOOL_ARGUMENTS_TRUNCATED_ERROR;
+        }
+      }
     }
-    if (!args || typeof args !== "object" || Array.isArray(args)) args = {};
-    return args;
+    if (!args || typeof args !== "object" || Array.isArray(args)) {
+      if (!error && args !== undefined && args !== null) error = TOOL_ARGUMENTS_TRUNCATED_ERROR;
+      args = {};
+    }
+    return { args, error };
+  }
+
+  function normalizeArgs(rawArgs) {
+    return normalizeArgsWithError(rawArgs).args;
   }
 
   function normalizeAction(raw) {
@@ -147,7 +165,12 @@
       || Object.prototype.hasOwnProperty.call(raw, "quote")
       || Object.prototype.hasOwnProperty.call(raw, "attachment");
     if (isEnvelope) return null;
-    return { name: name.trim(), args: normalizeArgs(args) };
+    const normalized = normalizeArgsWithError(args);
+    const action = { name: name.trim(), args: normalized.args };
+    const reported = normalized.error
+      || (typeof raw.argumentsError === "string" && raw.argumentsError ? raw.argumentsError : "");
+    if (reported) action.argsError = reported;
+    return action;
   }
 
   function collectActions(value, sink, depth = 0) {

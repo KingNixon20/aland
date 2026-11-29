@@ -139,6 +139,15 @@ EMAIL_FOLDER_ALIASES = {
 }
 EMAIL_SYNC_LIMIT = 30
 EMAIL_BODY_LIMIT = 200000
+# Tool/coding turns can legitimately emit a full HTML/CSS/JS build. Keep a
+# generous ceiling so a single JSON payload is not truncated mid-argument; the
+# client asks for 8192 on tool loops and providers that cannot honor it fail
+# cleanly upstream.
+MAX_PROVIDER_OUTPUT_TOKENS = 8192
+TOOL_ARGUMENTS_ERROR = (
+    "Tool arguments were truncated or invalid JSON (likely hit max output tokens). "
+    "Write fewer/smaller files per call or use single-file updates."
+)
 EMAIL_HOST_RE = re.compile(r"^[A-Za-z0-9.-]{1,253}$")
 PERSONALITY_TRAITS = {
     "curious": "Stay curious: ask thoughtful questions and follow small sparks of interest.",
@@ -4293,7 +4302,7 @@ def build_provider_request(cfg, system, user, max_tokens=None, model_override=No
         token_limit = int(max_tokens) if max_tokens is not None else 0
     except (TypeError, ValueError):
         token_limit = 0
-    token_limit = max(50, min(2000, token_limit)) if token_limit else 0
+    token_limit = max(50, min(MAX_PROVIDER_OUTPUT_TOKENS, token_limit)) if token_limit else 0
     headers = {"content-type": JSON_TYPE}
     has_system = bool(str(system or "").strip())
     specs = normalize_tool_specs(tools)
@@ -4531,11 +4540,23 @@ def _normalize_tool_call(call, index=0):
         arguments = call.get("arguments", call.get("input", {}))
     if not isinstance(arguments, str):
         arguments = json.dumps(arguments if arguments is not None else {}, ensure_ascii=False)
-    return {
+    arguments_error = ""
+    if arguments.strip():
+        try:
+            parsed_arguments = json.loads(arguments)
+        except ValueError:
+            arguments_error = TOOL_ARGUMENTS_ERROR
+        else:
+            if not isinstance(parsed_arguments, dict):
+                arguments_error = TOOL_ARGUMENTS_ERROR
+    call = {
         "id": str(call.get("id") or "call_%d" % index),
         "type": "function",
         "function": {"name": name, "arguments": arguments},
     }
+    if arguments_error:
+        call["argumentsError"] = arguments_error
+    return call
 
 
 def extract_provider_tool_calls(cfg, data):
@@ -4579,16 +4600,33 @@ def extract_provider_tool_calls(cfg, data):
     return [call for call in calls if call]
 
 
+def extract_provider_finish_reason(cfg, data):
+    """Returns the provider's stop reason so truncation can be surfaced."""
+    if not isinstance(data, dict):
+        return ""
+    protocol = str(cfg.get("protocol") or cfg.get("kind") or "openai").lower()
+    if protocol == "anthropic":
+        return str(data.get("stop_reason") or "")
+    if protocol == "gemini":
+        candidates = data.get("candidates") or []
+        first = candidates[0] if candidates and isinstance(candidates[0], dict) else {}
+        return str(first.get("finishReason") or "")
+    choices = data.get("choices") or []
+    first = choices[0] if choices and isinstance(choices[0], dict) else {}
+    return str(first.get("finish_reason") or "")
+
+
 def accumulate_openai_stream(response):
     """Consumes an OpenAI-compatible SSE stream and accumulates tool-call deltas.
 
     Providers split `function.arguments` across chunks, so each delta is merged
     by tool-call index until the stream completes. Returns (text, tool_calls,
-    usage).
+    usage, finish_reason).
     """
     content_parts = []
     calls = {}
     usage = None
+    finish_reason = ""
     for raw in response:
         line = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else str(raw)
         line = line.strip()
@@ -4608,13 +4646,23 @@ def accumulate_openai_stream(response):
         for choice in chunk.get("choices") or []:
             if not isinstance(choice, dict):
                 continue
+            reason = choice.get("finish_reason")
+            if reason:
+                finish_reason = str(reason)
             delta = choice.get("delta") if isinstance(choice.get("delta"), dict) else {}
             if isinstance(delta.get("content"), str):
                 content_parts.append(delta["content"])
-            for item in delta.get("tool_calls") or []:
+            tool_delta = delta.get("tool_calls")
+            if not isinstance(tool_delta, list) and isinstance(delta.get("function_call"), dict):
+                # Legacy OpenAI-compatible streaming shape.
+                tool_delta = [{"index": 0, "function": delta["function_call"]}]
+            for item in tool_delta or []:
                 if not isinstance(item, dict):
                     continue
-                index = item.get("index", 0)
+                try:
+                    index = int(item.get("index", 0))
+                except (TypeError, ValueError):
+                    index = 0
                 entry = calls.setdefault(index, {
                     "id": "",
                     "type": "function",
@@ -4634,7 +4682,7 @@ def accumulate_openai_stream(response):
             call["id"] = "call_%d" % index
         if call["function"]["name"]:
             ordered.append(call)
-    return "".join(content_parts), ordered, usage
+    return "".join(content_parts), ordered, usage, finish_reason
 
 
 def call_provider_text(cfg, system, user, max_tokens=None, model_override=None, timeout=90):
@@ -6701,9 +6749,17 @@ class Handler(BaseHTTPRequestHandler):
             )
             with urlrequest.urlopen(request, timeout=60) as response:
                 if stream and protocol == "openai":
-                    text, tool_calls, stream_usage = accumulate_openai_stream(response)
+                    text, raw_calls, stream_usage, finish_reason = accumulate_openai_stream(response)
+                    tool_calls = []
+                    for index, call in enumerate(raw_calls):
+                        normalized = _normalize_tool_call(call, index)
+                        if normalized:
+                            tool_calls.append(normalized)
                     usage = extract_provider_usage(cfg, {"usage": stream_usage}) if stream_usage else None
-                    return {"streamed": True, "text": text or "", "toolCalls": tool_calls, "usage": usage}
+                    return {
+                        "streamed": True, "text": text or "", "toolCalls": tool_calls,
+                        "usage": usage, "finishReason": finish_reason,
+                    }
                 return {"streamed": False, "data": json.load(response)}
 
         try:
@@ -6732,6 +6788,7 @@ class Handler(BaseHTTPRequestHandler):
                 "text": outcome["text"],
                 "toolCalls": outcome["toolCalls"],
                 "usage": outcome["usage"],
+                "finishReason": outcome.get("finishReason") or "",
             })
         data = outcome["data"]
         if protocol == "gemini" and not data.get("candidates"):
@@ -6747,6 +6804,7 @@ class Handler(BaseHTTPRequestHandler):
             "text": text or "",
             "toolCalls": tool_calls,
             "usage": extract_provider_usage(cfg, data),
+            "finishReason": extract_provider_finish_reason(cfg, data),
         })
 
 

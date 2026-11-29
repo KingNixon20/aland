@@ -200,7 +200,7 @@ Browser PWA
   ├── index.html / styles.css / app.js
   ├── agent.js ── heartbeat, provider calls, tool loop
   ├── lifecycle.js ── AWAKE / ASLEEP / DEEP_SLEEP + permissions
-  ├── mcp.js ── 69 exposed tool schemas + dispatch
+  ├── mcp.js ── 80 exposed tool schemas + dispatch
   └── phone-os.js ── virtual phone and app surfaces
           │
           ▼
@@ -227,7 +227,9 @@ Provider presets include sensible base URLs and starter model IDs. Free tiers an
 
 ### State-aware MCP runtime
 
-`mcp.js` is an in-process MCP registry, not a separate daemon. It exposes **69 tool schemas** (7 room tools + 62 local tools), adapts them for OpenAI, Anthropic, or Gemini function declarations, validates arguments, and dispatches calls through host adapters in `agent.js`. The model never receives direct filesystem or shell access: each adapter calls a validated server API or bounded browser-side host function.
+`mcp.js` is an in-process MCP registry, not a separate daemon. It exposes **80 tool schemas** (7 room tools + 73 local tools), adapts them for OpenAI, Anthropic, or Gemini function declarations, validates arguments, and dispatches calls through host adapters in `agent.js`. The model never receives direct filesystem or shell access: each adapter calls a validated server API or bounded browser-side host function.
+
+Tool loops request up to **8192 output tokens**, and the provider router forwards each streamed `tool_calls` delta by index while reporting the provider's finish reason. If arguments are truncated or are not valid JSON, the loop feeds a structured truncation error back to the model and retries with `webapp_write_file` one file at a time instead of executing empty `args {}`.
 
 Tool availability is lifecycle-gated:
 
@@ -248,7 +250,7 @@ Representative groups:
 | Memory & identity | `remember`, `recall_memories`, `update_memory`, `forget_memory`, `write_agent_note` |
 | Phone & messaging | `open_phone_app`, `messages_*`, `aemail_*`, `set_phone_wallpaper` |
 | Web research | `web_search`, `web_image_search`, `browser_open`, `browser_interact`, `download_image` |
-| Coding & publishing | `list_code_files`, `read_code_file`, `write_code_file`, `webapp_scaffold`, `webapp_verify`, `webapp_publish`, `webapp_package_zip` |
+| Coding & publishing | `list_code_files`, `read_code_file`, `write_code_file`, `webapp_scaffold`, `webapp_write_file`, `webapp_write_files`, `webapp_verify`, `webapp_publish`, `webapp_package_zip` |
 | Commerce | `browse_akea`, `buy_akea_item`, `decorate_room`, `bounties_list`, `bounty_accept`, `abay_*` |
 | Games & social | `chess_*`, `reddit_*` |
 

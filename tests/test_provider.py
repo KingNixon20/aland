@@ -122,6 +122,45 @@ class ProviderRequestTests(unittest.TestCase):
         self.assertGreaterEqual(payload["max_tokens"], 2000)
         self.assertEqual(server.canonical_provider_id("deep-seek"), "deepseek")
 
+    def test_tool_turns_allow_an_8192_token_output_budget(self):
+        cfg = server.resolve_provider_config({"provider": "deepseek", "apiKey": "k"})
+        _url, _headers, payload = server.build_provider_request(
+            cfg, "s", "u", max_tokens=8192,
+        )
+        self.assertEqual(payload["max_tokens"], 8192)
+        _url, _headers, clamped = server.build_provider_request(
+            cfg, "s", "u", max_tokens=50000,
+        )
+        self.assertEqual(clamped["max_tokens"], server.MAX_PROVIDER_OUTPUT_TOKENS)
+
+    def test_openai_compatible_tool_payload_keeps_webapp_schemas(self):
+        cfg = server.resolve_provider_config({"provider": "deepseek", "apiKey": "k"})
+        schema = {
+            "type": "object",
+            "required": ["slug", "files"],
+            "properties": {
+                "slug": {"type": "string", "minLength": 3, "maxLength": 40},
+                "files": {"type": "array", "items": {"type": "object"}},
+            },
+        }
+        tools = [{
+            "type": "function",
+            "function": {
+                "name": "webapp_write_files",
+                "description": "Write files into a scaffolded web app.",
+                "parameters": schema,
+            },
+        }]
+        _url, _headers, payload = server.build_provider_request(
+            cfg, "s", "u", tools=tools,
+        )
+        sent = payload["tools"][0]["function"]
+        self.assertEqual(sent["name"], "webapp_write_files")
+        self.assertEqual(sent["parameters"]["type"], "object")
+        self.assertEqual(sent["parameters"]["required"], ["slug", "files"])
+        self.assertIn("files", sent["parameters"]["properties"])
+        self.assertIn("slug", sent["parameters"]["properties"])
+
     def test_anthropic_request(self):
         cfg = server.resolve_provider_config({"provider": "anthropic", "apiKey": "k"})
         url, headers, payload = server.build_provider_request(cfg, "s", "u")
@@ -384,20 +423,52 @@ class ProviderRequestTests(unittest.TestCase):
         )
         self.assertEqual(gemini[0]["function"]["name"], "decorate_room")
 
+    def test_invalid_tool_arguments_are_flagged_instead_of_silently_dropped(self):
+        calls = server.extract_provider_tool_calls(
+            {"protocol": "openai"},
+            {"choices": [{"message": {"content": "", "tool_calls": [{
+                "id": "call_1", "type": "function",
+                "function": {"name": "webapp_write_files", "arguments": '{"slug":"quiet-timer","files":['},
+            }]}}]},
+        )
+        self.assertEqual(calls[0]["function"]["name"], "webapp_write_files")
+        self.assertEqual(calls[0]["argumentsError"], server.TOOL_ARGUMENTS_ERROR)
+
     def test_streaming_tool_call_deltas_are_accumulated(self):
         lines = [
             b'data: {"choices":[{"delta":{"content":"Placing it. "}}]}\n',
             b'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"decorate_room","arguments":"{\\"itemId\\":\\"plan"}}]}}]}\n',
             b'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"t\\",\\"action\\":\\"place\\"}"}}]}}]}\n',
+            b'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n',
             b'data: {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}\n',
             b'data: [DONE]\n',
         ]
-        text, calls, usage = server.accumulate_openai_stream(io.BytesIO(b"".join(lines)))
+        text, calls, usage, finish_reason = server.accumulate_openai_stream(io.BytesIO(b"".join(lines)))
         self.assertEqual(text, "Placing it. ")
         self.assertEqual(calls[0]["id"], "call_1")
         self.assertEqual(calls[0]["function"]["name"], "decorate_room")
         self.assertEqual(json.loads(calls[0]["function"]["arguments"]), {"itemId": "plant", "action": "place"})
         self.assertEqual(usage["total_tokens"], 15)
+        self.assertEqual(finish_reason, "stop")
+
+    def test_streaming_truncation_records_the_length_finish_reason(self):
+        lines = [
+            b'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"webapp_write_files","arguments":"{\\"slug\\":\\"quiet-timer\\",\\"files\\":["}}]}}]}\n',
+            b'data: {"choices":[{"delta":{},"finish_reason":"length"}]}\n',
+            b'data: [DONE]\n',
+        ]
+        _text, calls, _usage, finish_reason = server.accumulate_openai_stream(io.BytesIO(b"".join(lines)))
+        self.assertEqual(finish_reason, "length")
+        normalized = server._normalize_tool_call(calls[0], 0)
+        self.assertEqual(normalized["argumentsError"], server.TOOL_ARGUMENTS_ERROR)
+
+    def test_finish_reason_is_extracted_for_every_protocol(self):
+        self.assertEqual(server.extract_provider_finish_reason(
+            {"protocol": "openai"}, {"choices": [{"finish_reason": "length"}]}), "length")
+        self.assertEqual(server.extract_provider_finish_reason(
+            {"protocol": "anthropic"}, {"stop_reason": "max_tokens"}), "max_tokens")
+        self.assertEqual(server.extract_provider_finish_reason(
+            {"protocol": "gemini"}, {"candidates": [{"finishReason": "MAX_TOKENS"}]}), "MAX_TOKENS")
 
     def test_provider_reported_usage_is_normalized(self):
         openai = server.extract_provider_usage(
