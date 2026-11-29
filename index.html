@@ -287,11 +287,27 @@
         <section class="dashboard-scroll" id="dashboard" aria-label="Home dashboard">
           <div class="dashboard-heading"><span>YOUR SPACE</span><span class="today-label" id="today-label"></span></div>
           <div class="bento-grid">
-            <button class="bento-card notes-card" data-open="notes">
-              <span class="card-head"><span class="card-kicker">Agent Notes</span><i data-lucide="notebook-pen"></i></span>
-              <strong class="notes-title" id="notes-latest">No notes yet</strong>
-              <span class="notes-preview" id="notes-preview">Self-directed moments will appear here.</span>
-              <span class="notes-foot"><span id="notes-count">0 notes</span><span class="notes-readonly">Read only</span></span>
+            <button class="bento-card notes-card" data-open="notes" aria-label="Open agent notes">
+              <span class="notes-card-head">
+                <span class="notes-card-label"><i data-lucide="notebook-pen"></i>Agent Notes</span>
+                <span class="notes-count-pill" id="notes-count">0 notes</span>
+              </span>
+              <span class="notes-paper-wrap">
+                <span class="notes-paper-back" aria-hidden="true"></span>
+                <span class="notes-paper">
+                  <span class="notes-paper-tape" aria-hidden="true"></span>
+                  <span class="notes-paper-meta">
+                    <span class="notes-paper-kicker">Latest entry</span>
+                    <span class="notes-preview" id="notes-preview">Self-directed moments will appear here.</span>
+                  </span>
+                  <strong class="notes-title" id="notes-latest">No notes yet</strong>
+                  <span class="notes-paper-lines" aria-hidden="true"></span>
+                  <span class="notes-paper-foot">
+                    <span class="notes-readonly">Read only</span>
+                    <span class="notes-signature">Ledger ✳</span>
+                  </span>
+                </span>
+              </span>
             </button>
 
             <button class="bento-card wallet-card" data-open="wallet" aria-label="Open wallet">
