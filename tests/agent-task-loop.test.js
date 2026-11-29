@@ -348,7 +348,37 @@ test("a reminder topic already sent is not repeated", async () => {
   assert.ok(traces.some((entry) => entry.title === "Heartbeat message suppressed"));
 });
 
-test("proactive chat respects the six-hour cooldown", async () => {
+test("HEARTBEAT_OK is silent and never reaches the chat stream", async () => {
+  const { state, traces, chatPrompts } = await runScenario([], {
+    messages: [],
+    firstResponse: "HEARTBEAT_OK",
+    waitMs: 300,
+  });
+  const texts = state.messages.filter((message) => message.role === "agent").map((message) => message.text);
+  assert.deepEqual(texts, []);
+  assert.ok(traces.some((entry) => entry.title === "Heartbeat OK"));
+  const prompt = `${chatPrompts[0].system || ""}\n${chatPrompts[0].user || ""}`;
+  assert.match(prompt, /\[HEARTBEAT TICK\]/);
+  assert.match(prompt, /\[INBOX & QUEUES\]/);
+  assert.match(prompt, /\[ACTIVE GOALS & RELATIONSHIPS\]/);
+  assert.match(prompt, /\[RECENT USER CONVERSATION \(LAST 3\)\]/);
+  assert.match(prompt, /\[INSTRUCTIONS\]/);
+  assert.match(prompt, /autonomous background heartbeat tick/i);
+  assert.match(prompt, /Do NOT send a chat message/);
+});
+
+test("a proactive check-in is allowed after the thirty-minute cooldown", async () => {
+  const { state } = await runScenario([], {
+    messages: [],
+    lastProactiveAt: new Date(Date.now() - 31 * 60 * 1000).toISOString(),
+    firstResponse: JSON.stringify({ reply: "A quick useful check-in." }),
+    waitMs: 300,
+  });
+  const texts = state.messages.filter((message) => message.role === "agent").map((message) => message.text);
+  assert.deepEqual(texts, ["A quick useful check-in."]);
+});
+
+test("proactive chat respects the thirty-minute cooldown", async () => {
   const { state, traces } = await runScenario([], {
     messages: [],
     lastProactiveAt: new Date().toISOString(),

@@ -153,6 +153,52 @@ test("tick context is lightweight and state aware", () => {
   assert.match(awake.system, /lightColor/);
 });
 
+test("heartbeat prompt is the compact status board", () => {
+  const prompt = lifecycle.buildHeartbeatPrompt({
+    state: "AWAKE",
+    now: "2026-11-29T01:16:00Z",
+    agent: {
+      walletBalance: 11.37,
+      lastProactiveAt: "2026-11-29T00:54:00Z",
+      currentGoal: "Grow aBay shop revenue to 100 AL",
+    },
+    unread: [{ text: "pending note" }],
+    messages: [
+      { role: "user", text: "Time to redecorate...", createdAt: "2026-11-29T00:51:00Z" },
+      { role: "agent", text: "Placed the pendant light and plant!", createdAt: "2026-11-29T00:58:00Z" },
+      { role: "user", text: "Looks great, focus on your shop for a bit.", createdAt: "2026-11-29T01:10:00Z" },
+      { role: "system", text: "not part of the conversation", createdAt: "2026-11-29T01:11:00Z" },
+    ],
+    emailUnread: [],
+    abayOrders: [{ id: 102, name: "Geom Gradient Pack", paid: true }],
+    relationships: [{ name: "User", role: "Partner/Creator", tone: "close, casual tone" }],
+  });
+  assert.match(prompt, /^\[HEARTBEAT TICK\]/);
+  assert.match(prompt, /Time: .+ · .+/);
+  assert.match(prompt, /State: AWAKE \| Wallet: 11\.37 AL \| Last proactive message: 22m ago/);
+  assert.match(prompt, /\[INBOX & QUEUES\]/);
+  assert.match(prompt, /- Unread chat messages: 1/);
+  assert.match(prompt, /- Pending aBay orders: 1 \(Order #102 - "Geom Gradient Pack", paid\)/);
+  assert.match(prompt, /- Unread emails: 0/);
+  assert.match(prompt, /\[ACTIVE GOALS & RELATIONSHIPS\]/);
+  assert.match(prompt, /- Goals: Grow aBay shop revenue to 100 AL/);
+  assert.match(prompt, /- Relationship tree: User \(Partner\/Creator — close, casual tone\)/);
+  assert.match(prompt, /\[RECENT USER CONVERSATION \(LAST 3\)\]/);
+  assert.match(prompt, /1\. User \(.+\): "Time to redecorate\.\.\."/);
+  assert.match(prompt, /2\. Agent \(.+\): "Placed the pendant light and plant!"/);
+  assert.match(prompt, /3\. User \(.+\): "Looks great, focus on your shop for a bit\."/);
+  assert.doesNotMatch(prompt, /not part of the conversation/);
+  assert.match(prompt, /\[INSTRUCTIONS\]/);
+  assert.match(prompt, /respond only with: HEARTBEAT_OK/);
+});
+
+test("heartbeat prompt reports no conversation and no orders cleanly", () => {
+  const prompt = lifecycle.buildHeartbeatPrompt({ state: "ASLEEP", now: "2026-11-29T01:16:00Z" });
+  assert.match(prompt, /State: ASLEEP \| Wallet: unknown \| Last proactive message: never/);
+  assert.match(prompt, /- Pending aBay orders: 0/);
+  assert.match(prompt, /\(no recent conversation\)/);
+});
+
 test("outreach budget caps unanswered agent messages at two", () => {
   assert.deepEqual(lifecycle.outreachBudget([{ role: "user" }]), { sent: 0, remaining: 2, limit: 2 });
   assert.deepEqual(lifecycle.outreachBudget([
