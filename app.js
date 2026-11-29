@@ -2187,9 +2187,16 @@ function render() {
   document.querySelector("#level-label").textContent = `Lv.${agent.level}`;
   document.querySelector("#xp-label").textContent = `${percent}%`;
   document.querySelector("#xp-fill").style.width = `${percent}%`;
-  document.querySelector("#wallet-balance").innerHTML = `${escapeHTML(formatAL(agent.walletBalance))} <small>AL</small>`;
+  const walletBalanceValue = formatAL(agent.walletBalance);
+  const walletBalanceNode = document.querySelector("#wallet-balance");
+  if (walletBalanceNode) walletBalanceNode.textContent = walletBalanceValue;
+  const walletCashValue = formatCash(agent.cashBalance);
   const walletCashLabel = document.querySelector("#wallet-cash-label");
-  if (walletCashLabel) walletCashLabel.textContent = `${formatCash(agent.cashBalance)} aCash`;
+  if (walletCashLabel) walletCashLabel.textContent = `${walletCashValue} aCash`;
+  const walletCard = document.querySelector(".wallet-card");
+  if (walletCard) {
+    walletCard.setAttribute("aria-label", `Open wallet, ${walletBalanceValue} AL and ${walletCashValue} aCash available`);
+  }
   const latestActivity = sanitizeUserFacingText(state.aLog.at(-1)?.summary);
   document.querySelector("#activity-label").textContent = latestActivity || "No activity logs yet";
   document.querySelector("#talent-count").textContent = `${agent.talents.length} unlocked`;

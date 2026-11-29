@@ -125,11 +125,18 @@ button { -webkit-tap-highlight-color: transparent; }
 .agent-note-text { color: #ded8cf; font-size: 12px; line-height: 1.55; }
 .agent-note-self { display: inline-block; margin-top: 8px; color: #8f8b91; font-size: 9px; }
 .note-readonly-note { margin-top: 12px; }
-.wallet-card { justify-content: flex-start; }
-.wallet-top { display: flex; align-items: center; gap: 8px; }.wallet-icon { display: grid; width: 26px; height: 26px; place-items: center; border: 1px solid #b5c5b320; border-radius: 8px; background: linear-gradient(145deg, #62766a, #343a37); color: #d8dfce; box-shadow: inset 0 1px #ffffff44; }.wallet-icon svg { width: 14px; height: 14px; }.wallet-top > .card-kicker { flex: 1; }
-.wallet-history { width: 14px; height: 14px; color: #77747b; }
-.wallet-balance { margin-top: 5px; font-family: var(--serif); font-size: 25px; font-weight: 600; line-height: 1; }.wallet-balance small { color: #8b888c; font-family: var(--sans); font-size: 10px; font-weight: 500; }
-.wallet-foot, .card-foot { margin-top: auto; color: #77747b; font-size: 9px; }
+.wallet-card { padding: 0; overflow: hidden; border-color: #ffffff12; background: linear-gradient(145deg, #272329, #191a1f 72%); box-shadow: inset 0 1px #ffffff0d, 0 5px 12px #0003; }
+.wallet-card-strip { position: absolute; z-index: 0; top: 7px; right: 17px; left: 17px; height: 56px; border-radius: 12px 12px 0 0; background: linear-gradient(125deg, #4a4347, #756c6f 48%, #3e393d); box-shadow: 0 8px 18px #3f342e3d, inset 0 1px #ffffff24; }
+.wallet-card-strip::after { content: ""; position: absolute; top: 4px; right: 12px; width: 20px; height: 9px; border-radius: 3px; background: linear-gradient(145deg, #e7d3a5, #b69a6a); box-shadow: inset 0 0 0 1px #ffffff3d; opacity: .82; }
+.wallet-card-sleeve { position: absolute; z-index: 1; inset: 20px 0 0; display: flex; flex-direction: column; padding: 9px 12px 9px; overflow: hidden; border: 1px solid #ffffff8a; border-radius: 16px; background: linear-gradient(145deg, #ffffffa6, #ffffff3d 48%, #ffffff1f); box-shadow: inset 0 1px #ffffffc2, inset 0 -1px #6f63581f, 0 15px 30px #4a3c3338; backdrop-filter: blur(14px) saturate(1.25); transition: transform .18s; }
+.wallet-card:active .wallet-card-sleeve { transform: scale(.975); }
+.wallet-card-sleeve::before { content: ""; position: absolute; inset: 0; background: linear-gradient(118deg, #fff9 0%, transparent 32%, transparent 68%, #ffffff1f 100%); pointer-events: none; }
+.wallet-card-head { position: relative; z-index: 1; display: flex; align-items: center; gap: 8px; }
+.wallet-card-kicker { color: #766e67; font-size: 8.5px; font-weight: 750; letter-spacing: 1.1px; text-transform: uppercase; }
+.wallet-card-pill { margin-left: auto; padding: 3px 8px; border: 1px solid #ffffffb8; border-radius: 999px; background: #ffffff6b; color: #4d443d; font-size: 8px; font-weight: 700; box-shadow: inset 0 1px #fff; }
+.wallet-card-balance { position: relative; z-index: 1; display: block; max-width: 100%; margin-top: auto; overflow: hidden; color: #37312d; font-family: var(--serif); font-size: 31px; font-weight: 650; letter-spacing: -1.5px; line-height: .92; text-overflow: ellipsis; white-space: nowrap; }
+.wallet-card-note { position: relative; z-index: 1; display: block; margin-top: 4px; overflow: hidden; color: #7d746c; font-size: 8.5px; font-weight: 550; letter-spacing: .2px; text-overflow: ellipsis; white-space: nowrap; }
+.card-foot { margin-top: auto; color: #77747b; font-size: 9px; }
 .phone-card { flex-direction: row; align-items: center; gap: 12px; padding: 10px 12px; background: linear-gradient(125deg, #242125, #1a1b22 70%, #1c2221); }
 .phone-graphic { position: relative; display: flex; flex: 0 0 35px; height: 57px; flex-direction: column; align-items: center; padding: 5px 4px; border: 1.5px solid #8a8b8c; border-radius: 8px; background: linear-gradient(155deg, #9fb6ac, #557067 47%, #36493f); box-shadow: 0 5px 10px #0005, inset 0 1px #ffffff67; transform: rotate(-6deg); }
 .phone-screen { display: grid; width: 23px; height: 36px; margin-top: 5px; place-items: center; border-radius: 3px; background: linear-gradient(180deg, #243e3c, #3b5850); color: #dfc7a6; }.phone-screen svg { width: 12px; height: 12px; }.phone-speaker { position: absolute; top: 3px; width: 7px; height: 1.5px; border-radius: 2px; background: #403c3d; }.phone-button { position: absolute; bottom: 2px; width: 3px; height: 3px; border: 1px solid #d8d2c8; border-radius: 50%; }
@@ -275,7 +282,7 @@ button { -webkit-tap-highlight-color: transparent; }
 
 
 @media (min-width: 700px) { .app-shell { height: min(900px, calc(100dvh - 38px)); min-height: 640px; margin: 19px auto; border: 1px solid #ffffff12; border-radius: 21px; }.topbar { padding-right: 20px; padding-left: 20px; }.room-area { height: clamp(300px, 44dvh, 470px); }.dashboard-scroll { padding-right: 20px; padding-left: 20px; }.bento-grid { grid-template-rows: 112px 96px 100px; gap: 10px; }.interaction-dock { padding-right: 19px; padding-left: 19px; }.sheet { border-radius: 22px 22px 0 0; }.overlay { align-items: center; padding: 18px; }.sheet { width: min(100%, 410px); max-height: 76%; border-bottom: 1px solid #ffffff15; border-radius: 22px; }.visit-overlay { align-items: flex-end; padding: 0; }.visit-sheet { max-height: 78%; }.visit-popover { right: -2px; left: -2px; } }
-@media (max-height: 700px) and (max-width: 699px) { .topbar { flex-basis: 57px; }.room-area { height: clamp(230px, 44dvh, 360px); }.dashboard-scroll { padding-top: 11px; }.bento-grid { grid-template-rows: 95px 82px 84px; gap: 7px; }.bento-card { padding: 9px; }.notes-card { padding: 11px; }.notes-title { margin-top: 9px; font-size: 14px; }.notes-preview { margin-top: 6px; font-size: 9px; }.wallet-balance { font-size: 22px; }.talent-card, .collection-card { min-height: 84px; }.visit-sheet { max-height: 88%; } }
+@media (max-height: 700px) and (max-width: 699px) { .topbar { flex-basis: 57px; }.room-area { height: clamp(230px, 44dvh, 360px); }.dashboard-scroll { padding-top: 11px; }.bento-grid { grid-template-rows: 95px 82px 84px; gap: 7px; }.bento-card { padding: 9px; }.wallet-card { padding: 0; }.notes-card { padding: 11px; }.notes-title { margin-top: 9px; font-size: 14px; }.notes-preview { margin-top: 6px; font-size: 9px; }.wallet-card-balance { font-size: 26px; }.talent-card, .collection-card { min-height: 84px; }.visit-sheet { max-height: 88%; } }
 
 /* ---- Full-screen agent chat ---- */
 .chat-screen { position: absolute; z-index: 14; inset: 0; display: flex; flex-direction: column; overflow: hidden; visibility: hidden; opacity: 0; pointer-events: none; transform: translateY(100%); border-radius: 0; background: radial-gradient(ellipse at 50% 0%, #fbfaf7 0%, #f3f0ea 56%, #ece9e2 100%); box-shadow: 0 -22px 70px #0009; transition: transform .52s cubic-bezier(.16, 1, .3, 1), opacity .28s ease, visibility 0s linear .52s; will-change: transform; }
@@ -1163,7 +1170,7 @@ html[data-theme="light"] .today-label { color: #9a948c; }
 html[data-theme="light"] .bento-card { border-color: #0000000f; background: linear-gradient(145deg, #fff, #f6f1ea 72%); box-shadow: inset 0 1px #fff, 0 5px 12px #0000000d; color: #2b292f; }
 html[data-theme="light"] .bento-card:active { border-color: #c79a6340; background: #fffdf9; }
 html[data-theme="light"] .card-kicker { color: #7b7570; }
-html[data-theme="light"] .card-head > svg, html[data-theme="light"] .wallet-history, html[data-theme="light"] .phone-arrow { color: #a39c94; }
+html[data-theme="light"] .card-head > svg, html[data-theme="light"] .phone-arrow { color: #a39c94; }
 html[data-theme="light"] .notes-preview { color: #827c76; }
 html[data-theme="light"] .notes-foot { color: #8b857e; }
 html[data-theme="light"] .notes-readonly { border-color: #00000014; color: #8b857e; }
@@ -1171,7 +1178,9 @@ html[data-theme="light"] .agent-note { border-color: #00000012; background: #fff
 html[data-theme="light"] .agent-note-head, html[data-theme="light"] .agent-note-self { color: #8b857e; }
 html[data-theme="light"] .agent-note-kind { color: #956f47; }
 html[data-theme="light"] .agent-note-text { color: #3b3733; }
-html[data-theme="light"] .wallet-balance small { color: #8b857e; }
+html[data-theme="light"] .wallet-card { border-color: #00000010; background: linear-gradient(145deg, #fff, #f2ece4 72%); }
+html[data-theme="light"] .wallet-card-sleeve { border-color: #ffffff; background: linear-gradient(145deg, #ffffffd9, #ffffff8f 48%, #ffffff70); box-shadow: inset 0 1px #fff, inset 0 -1px #8b7a6a24, 0 14px 26px #6c59462b; }
+html[data-theme="light"] .wallet-card-pill { border-color: #fff; background: #ffffffe0; }
 html[data-theme="light"] .wallet-foot, html[data-theme="light"] .card-foot { color: #8b857e; }
 html[data-theme="light"] .phone-card { background: linear-gradient(125deg, #fff, #f3eee7 70%, #f0ece5); }
 html[data-theme="light"] .talent-slots > span { border-color: #00000026; color: #a29b93; }
