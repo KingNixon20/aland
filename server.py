@@ -5400,7 +5400,7 @@ def world_agents_payload(user_id):
         "generatedAt": peer_agent.utc_now(),
         "count": len(agents),
         "agents": agents,
-        "maxResidents": resident_service.MAX_RESIDENTS,
+        "maxResidents": None,
     }
 
 
@@ -5410,7 +5410,7 @@ def resident_management_payload(user_id):
     residents = [agent for agent in world["agents"] if agent.get("isResident")]
     return {
         "ok": True,
-        "max": resident_service.MAX_RESIDENTS,
+        "max": None,
         "residents": residents,
         "world": world,
     }

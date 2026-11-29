@@ -24,7 +24,6 @@ import peer_agent
 
 RESIDENTS_DIR = "residents"
 LEGACY_ID = "peer"
-MAX_RESIDENTS = 4
 AGENT_ID_RE = re.compile(r"^resident-[a-z0-9]{6,32}$")
 NAME_CHARS = 24
 
@@ -102,10 +101,12 @@ def _next_new_id(user_root):
 
 
 def create(user_root, options=None):
-    """Creates one resident. Returns (agent_id, profile)."""
+    """Creates one resident. Returns (agent_id, profile).
+
+    There is no cap: a world can add as many autonomous agents as its machine
+    can keep up with. Each one has its own isolated profile directory.
+    """
     options = options if isinstance(options, dict) else {}
-    if len(list_ids(user_root)) >= MAX_RESIDENTS:
-        raise ValueError("this world already has %d autonomous agents" % MAX_RESIDENTS)
     agent_id = _next_new_id(user_root)
     now = peer_agent.utc_now()
     profile = peer_agent.new_profile(now)
