@@ -1748,11 +1748,11 @@ ${recent}
         result = String(entry.result || "");
       }
       const limit = entry.name === "chess_get_board" ? 9000
-        : entry.name === "read_code_file" ? 12000
-          : entry.name === "list_code_files" ? 6000
-            : entry.name === "reddit_read_post" ? 9000
-          : entry.name === "reddit_browse" ? 6000
-            : entry.name === "browse_akea" ? 5000 : 2000;
+        : entry.name === "read_code_file" ? 8000
+          : entry.name === "list_code_files" ? 2000
+            : entry.name === "reddit_read_post" ? 6000
+          : entry.name === "reddit_browse" ? 3000
+            : entry.name === "browse_akea" ? 3000 : 1400;
       return `TOOL ${entry.name} SUCCEEDED\nARGS: ${args}\nRESULT: ${snip(result || "ok", limit)}`;
     }).join("\n\n");
   }
