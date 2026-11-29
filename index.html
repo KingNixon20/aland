@@ -294,10 +294,16 @@
               <span class="notes-foot"><span id="notes-count">0 notes</span><span class="notes-readonly">Read only</span></span>
             </button>
 
-            <button class="bento-card wallet-card" data-open="wallet">
-              <span class="wallet-top"><span class="wallet-icon"><i data-lucide="wallet-cards"></i></span><span class="card-kicker">Wallet</span><i class="wallet-history" data-lucide="history"></i></span>
-              <span class="wallet-balance" id="wallet-balance">0 <small>AL</small></span>
-              <span class="wallet-foot">Available balance · <span id="wallet-cash-label">0 aCash</span></span>
+            <button class="bento-card wallet-card" data-open="wallet" aria-label="Open wallet">
+              <span class="wallet-card-strip" aria-hidden="true"></span>
+              <span class="wallet-card-sleeve">
+                <span class="wallet-card-head">
+                  <span class="wallet-card-kicker">Token</span>
+                  <span class="wallet-card-pill">Open</span>
+                </span>
+                <strong class="wallet-card-balance" id="wallet-balance">0</strong>
+                <span class="wallet-card-note">AL available · <span id="wallet-cash-label">0 aCash</span></span>
+              </span>
             </button>
 
             <button class="bento-card phone-card" data-open="phone">
