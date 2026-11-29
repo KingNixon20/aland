@@ -126,6 +126,48 @@ test("parseDecision accepts strict JSON and rejects malformed decisions", () => 
   assert.equal(extraBraces.decision.reason, "nothing to do");
 });
 
+test("parseDecision repairs provider-style almost-JSON", () => {
+  const loose = Preferences.parseDecision(
+    "{act: true, action: 'log_activity', args: {text: 'tea'}, intensity: '4', reason: \"it's nice\", memory_append: None}",
+  );
+  assert.equal(loose.ok, true);
+  assert.equal(loose.decision.act, true);
+  assert.equal(loose.decision.action, "log_activity");
+  assert.equal(loose.decision.args.text, "tea");
+  assert.equal(loose.decision.intensity, 4);
+  assert.equal(loose.decision.reason, "it's nice");
+  assert.equal(loose.decision.memory_append, null);
+
+  const smartQuotes = Preferences.parseDecision(
+    "{“act”: “false”, “action”: null, “args”: {}, “intensity”: 1, “reason”: “resting”, “memory_append”: null}",
+  );
+  assert.equal(smartQuotes.ok, true);
+  assert.equal(smartQuotes.decision.act, false);
+
+  const wrapped = Preferences.parseDecision(JSON.stringify({
+    decision: { act: false, action: null, args: {}, intensity: 1, reason: "wrapped", memory_append: null },
+  }));
+  assert.equal(wrapped.ok, true);
+  assert.equal(wrapped.decision.reason, "wrapped");
+});
+
+test("parseDecision survives raw newlines and truncated model output", () => {
+  const multiline = Preferences.parseDecision(
+    '{"act": false, "action": null, "args": {}, "intensity": 1, "reason": "line one\nline two", "memory_append": null}',
+  );
+  assert.equal(multiline.ok, true);
+  assert.equal(multiline.decision.reason, "line one line two");
+
+  const truncated = Preferences.parseDecision(
+    '```json\n{"act": false, "action": null, "args": {}, "intensity": 1, "reason": "resting',
+  );
+  assert.equal(truncated.ok, true);
+  assert.equal(truncated.decision.act, false);
+  assert.equal(truncated.decision.reason, "resting");
+
+  assert.equal(Preferences.parseDecision("").ok, false);
+});
+
 test("buildDesirePrompt includes the exact tool names, preferences and events", () => {
   const prompt = Preferences.buildDesirePrompt({
     agentName: "Theo",

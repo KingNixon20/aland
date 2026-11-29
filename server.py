@@ -166,7 +166,7 @@ DESIRE_DEFAULT_CONFIG = {
     "min_intensity": 3,
     "max_autonomous_per_day": 5,
     "decay_days": 7,
-    "max_tokens": 300,
+    "max_tokens": 800,
     "model": "",
 }
 # Baseline self for a brand-new agent. Seeded once into preferences.md.
@@ -4197,7 +4197,8 @@ def _gemini_contents(messages):
 
 
 def build_provider_request(cfg, system, user, max_tokens=None, model_override=None,
-                           tools=None, tool_choice=None, messages=None, stream=False):
+                           tools=None, tool_choice=None, messages=None, stream=False,
+                           json_mode=False):
     """Builds the upstream URL, headers, and payload for the chosen provider."""
     protocol = str(cfg.get("protocol") or cfg.get("kind") or "openai").lower()
     base = str(cfg.get("baseUrl") or "").rstrip("/")
@@ -4244,9 +4245,12 @@ def build_provider_request(cfg, system, user, max_tokens=None, model_override=No
             base += "/v1beta"
         url = base + "/models/" + quote(model_name, safe="") + ":generateContent"
         headers["x-goog-api-key"] = key
+        generation = {"maxOutputTokens": token_limit or 600}
+        if json_mode:
+            generation["responseMimeType"] = "application/json"
         payload = {
             "contents": _gemini_contents(conversation),
-            "generationConfig": {"maxOutputTokens": token_limit or 600},
+            "generationConfig": generation,
         }
         if has_system:
             payload["systemInstruction"] = {"parts": [{"text": system}]}
@@ -4283,6 +4287,8 @@ def build_provider_request(cfg, system, user, max_tokens=None, model_override=No
         else:
             messages_out.append({"role": "user", "content": user})
         payload = {"model": model, "max_tokens": token_limit or preset.get("maxTokens", 600), "messages": messages_out}
+        if json_mode:
+            payload["response_format"] = {"type": "json_object"}
         if preset.get("thinking"):
             payload["thinking"] = {"type": "enabled"}
         if preset.get("reasoningEffort"):
@@ -6159,29 +6165,41 @@ class Handler(BaseHTTPRequestHandler):
         tool_choice = body.get("tool_choice", body.get("toolChoice"))
         stream = as_bool(body.get("stream"), False)
         max_tokens = body.get("max_tokens", body.get("maxTokens"))
+        json_mode = as_bool(body.get("json_mode", body.get("jsonMode", body.get("json"))), False)
+        if not json_mode and isinstance(body.get("response_format"), dict):
+            json_mode = str(body["response_format"].get("type") or "").lower() in ("json", "json_object")
         model_override = str(body.get("model") or "").strip()[:200] or None
         protocol = str(cfg.get("protocol") or cfg.get("kind") or "openai").lower()
-        try:
-            url, headers, payload = build_provider_request(
+        def send_request(structured):
+            built_url, built_headers, built_payload = build_provider_request(
                 cfg, system, user, max_tokens, model_override,
                 tools=tools, tool_choice=tool_choice, messages=messages, stream=stream,
+                json_mode=structured,
             )
             if protocol == "gemini":
-                finalize_gemini_tools(payload)
-        except ValueError as error:
-            return self._err(400, str(error))
-        request = urlrequest.Request(url, data=json.dumps(payload).encode(), headers=headers, method="POST")
-        try:
+                finalize_gemini_tools(built_payload)
+            request = urlrequest.Request(
+                built_url, data=json.dumps(built_payload).encode(), headers=built_headers, method="POST",
+            )
             with urlrequest.urlopen(request, timeout=60) as response:
                 if stream and protocol == "openai":
                     text, tool_calls, stream_usage = accumulate_openai_stream(response)
                     usage = extract_provider_usage(cfg, {"usage": stream_usage}) if stream_usage else None
-                    return self._json(200, {
-                        "text": text or "",
-                        "toolCalls": tool_calls,
-                        "usage": usage,
-                    })
-                data = json.load(response)
+                    return {"streamed": True, "text": text or "", "toolCalls": tool_calls, "usage": usage}
+                return {"streamed": False, "data": json.load(response)}
+
+        try:
+            try:
+                outcome = send_request(json_mode)
+            except urlerror.HTTPError as error:
+                # Some OpenAI-compatible endpoints do not understand
+                # response_format. Retry once without the JSON-mode hint so a
+                # strict-output request can never break the desire check.
+                if not json_mode or error.code not in (400, 404, 422):
+                    raise
+                outcome = send_request(False)
+        except ValueError as error:
+            return self._err(400, str(error))
         except urlerror.HTTPError as error:
             failure = provider_error_details(error)
             return self._json(502, {
@@ -6191,6 +6209,13 @@ class Handler(BaseHTTPRequestHandler):
             })
         except (urlerror.URLError, OSError, json.JSONDecodeError):
             return self._err(502, "could not reach the provider")
+        if outcome["streamed"]:
+            return self._json(200, {
+                "text": outcome["text"],
+                "toolCalls": outcome["toolCalls"],
+                "usage": outcome["usage"],
+            })
+        data = outcome["data"]
         if protocol == "gemini" and not data.get("candidates"):
             blocked = (data.get("promptFeedback") or {}).get("blockReason")
             if blocked:
