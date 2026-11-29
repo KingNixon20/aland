@@ -655,7 +655,7 @@
     {
       name: "webapp_write_files",
       group: "webapps",
-      description: "Write one or more text files into an existing scaffolded web app. files is an array of { path, content } objects; paths are relative to the site root, such as index.html, styles.css, app.js, or assets/data.json. Unsafe paths and server-side executables are rejected. Use one call to write all files for a build.",
+      description: "Write one or more text files into an existing scaffolded web app. files is an array of { path, content } objects; paths are relative to the site root, such as index.html, styles.css, app.js, or assets/data.json. Unsafe paths and server-side executables are rejected. Use one call to write all files for a build. If slug is omitted, the runtime reuses the app you most recently scaffolded or edited.",
       parameters: {
         type: "object",
         required: ["slug", "files"],
@@ -680,7 +680,7 @@
     {
       name: "webapp_read_file",
       group: "webapps",
-      description: "Read one UTF-8 file from a scaffolded web app. Use this while iterating on a build or fixing a verification error.",
+      description: "Read one UTF-8 file from a scaffolded web app. Use this while iterating on a build or fixing a verification error. If slug is omitted, the runtime reuses the app you most recently scaffolded or edited.",
       parameters: {
         type: "object",
         required: ["slug", "path"],
@@ -693,7 +693,7 @@
     {
       name: "webapp_list_files",
       group: "webapps",
-      description: "List every file and relative path in one scaffolded web app, with sizes and modification times.",
+      description: "List every file and relative path in one scaffolded web app, with sizes and modification times. If slug is omitted, the runtime reuses the app you most recently scaffolded or edited.",
       parameters: {
         type: "object",
         required: ["slug"],
@@ -705,7 +705,7 @@
     {
       name: "webapp_verify",
       group: "webapps",
-      description: "Run pre-publish QA on a web app: checks for a non-empty index.html, balanced HTML tags, local script/link/image references, and JavaScript syntax. Returns structured pass/fail checks and exact errors. Fix every error before publishing.",
+      description: "Run pre-publish QA on a web app: checks for a non-empty index.html, balanced HTML tags, local script/link/image references, and JavaScript syntax. Returns structured pass/fail checks and exact errors. Fix every error before publishing. If slug is omitted, the runtime reuses the app you most recently scaffolded or edited.",
       parameters: {
         type: "object",
         required: ["slug"],
@@ -717,7 +717,7 @@
     {
       name: "webapp_publish",
       group: "webapps",
-      description: "Verify and publish a web app to its live /apps/<user_id>/<slug>/ URL. publish true marks it published and returns the live public_url; publish false takes it offline without deleting files. Publishing is refused when verification fails, and the exact diagnostics are returned so you can fix them.",
+      description: "Verify and publish a web app to its live /apps/<user_id>/<slug>/ URL. publish true marks it published and returns the live public_url; publish false takes it offline without deleting files. Publishing is refused when verification fails, and the exact diagnostics are returned so you can fix them. If slug is omitted, the runtime reuses the app you most recently scaffolded or edited.",
       parameters: {
         type: "object",
         required: ["slug", "publish"],
@@ -730,7 +730,7 @@
     {
       name: "webapp_package_zip",
       group: "webapps",
-      description: "Verify a web app and bundle it into data/users/<user_id>/abay/<slug>.zip for delivery or listing as an aBay digital product. Returns the zip attachment path, size, and download URL.",
+      description: "Verify a web app and bundle it into data/users/<user_id>/abay/<slug>.zip for delivery or listing as an aBay digital product. Returns the zip attachment path, size, and download URL. If slug is omitted, the runtime reuses the app you most recently scaffolded or edited.",
       parameters: {
         type: "object",
         required: ["slug"],

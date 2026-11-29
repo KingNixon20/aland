@@ -95,6 +95,7 @@
   // number of unprompted chat messages the model may still send this tick.
   let autonomousMessageBudget = null;
   let autonomousTickContext = null;
+  let activeWebappSlug = "";
 
   const nowIso = () => new Date().toISOString();
   const trace = (entry) => { try { window.ALandTrace?.push(entry); } catch { /* logging must never break a tick */ } };
@@ -1010,6 +1011,73 @@ ${recent}`);
     } catch { /* the workspace UI is optional */ }
   }
 
+  // Models sometimes forget the slug returned by webapp_scaffold on the very
+  // next call. Keep the active app in memory and recover the only draft from
+  // the server, so a build is not lost to a generic "slug is required" error.
+  const WEBAPP_FOLLOWUP_TOOLS = new Set([
+    "webapp_write_files", "webapp_read_file", "webapp_list_files",
+    "webapp_verify", "webapp_publish", "webapp_package_zip",
+  ]);
+
+  function cleanWebappSlug(value) {
+    return typeof value === "string" ? value.trim().toLowerCase() : "";
+  }
+
+  function normalizeWebappSlug(value) {
+    return cleanWebappSlug(value)
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 40)
+      .replace(/-+$/g, "");
+  }
+
+  async function resolveWebappSlug(name, args) {
+    const explicit = normalizeWebappSlug(args && args.slug);
+    if (explicit) return { ok: true, slug: explicit };
+    if (!WEBAPP_FOLLOWUP_TOOLS.has(name)) {
+      return { ok: false, error: "slug is required: choose 3-40 lowercase letters, numbers, or hyphens" };
+    }
+    if (activeWebappSlug) return { ok: true, slug: activeWebappSlug, recovered: true };
+    const listing = await webappRequest("/api/webapps");
+    const sites = listing && listing.ok && Array.isArray(listing.sites) ? listing.sites : [];
+    const drafts = sites.filter((site) => site && site.status !== "published");
+    const candidate = sites.length === 1 ? sites[0] : (drafts.length === 1 ? drafts[0] : null);
+    const candidateSlug = candidate ? normalizeWebappSlug(candidate.slug) : "";
+    if (candidateSlug) {
+      activeWebappSlug = candidateSlug;
+      return { ok: true, slug: candidateSlug, recovered: true };
+    }
+    if (sites.length > 1) {
+      const names = sites.slice(0, 6).map((site) => normalizeWebappSlug(site.slug)).filter(Boolean);
+      return { ok: false, error: `slug is required; pass the app slug you mean: ${names.join(", ")}` };
+    }
+    return { ok: false, error: "slug is required: call webapp_scaffold first (it returns the slug), then retry" };
+  }
+
+  async function invokeMcpTool(name, args, status) {
+    const input = args && typeof args === "object" && !Array.isArray(args) ? args : {};
+    const webappTool = name === "webapp_scaffold" || WEBAPP_FOLLOWUP_TOOLS.has(name);
+    let toolArgs = input;
+    if (webappTool) {
+      const resolved = await resolveWebappSlug(name, input);
+      if (!resolved.ok) return { ok: false, error: resolved.error };
+      if (resolved.slug !== input.slug) {
+        toolArgs = { ...input, slug: resolved.slug };
+        trace({
+          kind: "tool",
+          title: `Prepared web app slug for ${name}`,
+          detail: cleanWebappSlug(input.slug)
+            ? `Used the normalized slug “${resolved.slug}”.`
+            : `Used “${resolved.slug}” instead of failing on a missing slug.`,
+        });
+      }
+    }
+    const result = await MCP.invoke(mcpHost, name, toolArgs, { state: status });
+    const resultSlug = result && result.ok && result.result ? normalizeWebappSlug(result.result.slug) : "";
+    if (resultSlug) activeWebappSlug = resultSlug;
+    return result;
+  }
+
   async function agentEmailRequest(path, payload) {
     try {
       const res = await fetch(path, {
@@ -1332,7 +1400,7 @@ ${recent}`);
     if (name === "list_code_files" && inner) return `Listed ${Array.isArray(inner.files) ? inner.files.length : 0} coding workspace files`;
     if (name === "read_code_file" && inner && inner.file) return `Read ${inner.file.path} from the coding workspace`;
     if (name === "write_code_file" && inner && inner.file) return `Wrote ${inner.file.path} in the coding workspace`;
-    if (name === "webapp_scaffold" && inner) return `Scaffolded web app “${inner.title || inner.slug}”`;
+    if (name === "webapp_scaffold" && inner) return `Scaffolded web app “${inner.title || inner.slug}” (${inner.slug})`;
     if (name === "webapp_write_files" && inner) return `Wrote ${inner.count || 0} file${inner.count === 1 ? "" : "s"} into ${inner.slug}`;
     if (name === "webapp_read_file" && inner && inner.file) return `Read ${inner.file.path} from ${inner.slug}`;
     if (name === "webapp_list_files" && inner) return `Listed ${inner.count || 0} file${inner.count === 1 ? "" : "s"} in ${inner.slug}`;
@@ -1460,7 +1528,7 @@ ${recent}`);
       trace({ kind: "tool", title: `Calling ${name}`, detail: "MCP tool request", meta: { tool: name, requestedTool: requestedName, args } });
       let result;
       try {
-        result = await MCP.invoke(mcpHost, name, args, { state: status });
+        result = await invokeMcpTool(name, args, status);
       } catch (error) {
         result = { ok: false, error: String((error && error.message) || error || "tool call failed") };
       }
@@ -1658,7 +1726,7 @@ ${recent}`);
       "Text returned alongside tool actions is private intermediate reasoning and is not shown to the user.",
       "If a tool fails, use its exact error and the tool schemas below to correct the call and continue silently.",
       "Coding workspace: use list_code_files to browse, read_code_file to inspect, and write_code_file to create or replace a file. All paths are relative to the sandbox root; never claim a path outside it.",
-      "Web apps: use webapp_scaffold, then webapp_write_files with every file in one call, then webapp_verify, then webapp_publish. Fix verification errors before publishing. webapp_package_zip packages a verified site as a zip for aBay or sale. Never publish broken HTML/JS, and use publish:false only to take a site offline. Published apps are sandboxed: do not use cookies, localStorage, or ALand APIs; keep state in memory and use relative site assets.",
+      "Web apps: use webapp_scaffold, then webapp_write_files with every file in one call, then webapp_verify, then webapp_publish. Fix verification errors before publishing. webapp_package_zip packages a verified site as a zip for aBay or sale. Never publish broken HTML/JS, and use publish:false only to take a site offline. Published apps are sandboxed: do not use cookies, localStorage, or ALand APIs; keep state in memory and use relative site assets. If you lose the slug, the runtime reuses the app you most recently scaffolded or edited, but passing it explicitly is safest.",
       "Do not call schedule_followup_turn for work you can finish now; continue this loop instead.",
       `Tool schemas: ${toolSchemaBlock(status)}`,
     ].filter(Boolean).join("\n\n");
@@ -2380,7 +2448,7 @@ ${recent}`);
           detail: `${action} · intensity ${decision.intensity} · ${decision.reason || "no reason given"}`,
         });
         try {
-          toolResult = await MCP.invoke(mcpHost, action, decision.args || {}, { state: status });
+          toolResult = await invokeMcpTool(action, decision.args || {}, status);
         } catch (error) {
           toolResult = { ok: false, error: String((error && error.message) || error) };
         }
