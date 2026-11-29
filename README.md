@@ -250,7 +250,7 @@ Representative groups:
 
 ### User-scoped data and isolation
 
-ALand uses one shared SQLite database with every row scoped by `user_id`, plus a strict per-user filesystem boundary:
+ALand uses shared SQLite databases with every row scoped by `user_id`, plus a strict per-user filesystem boundary:
 
 - `data/aland.db` — accounts, profiles, memories, sessions, inventory, installed apps, chess, Reddit/email config, wallet ledger, aBay listings/orders, and the web-app registry.
 - `data/chats.db` — canonical chat records and message history.
