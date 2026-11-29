@@ -203,12 +203,17 @@ def _write_balances(conn, user_id, acash=None, tokens_al=None, provider_tokens_u
 
 
 def _view(row):
+    amount = float(row["amount"] or 0)
+    balance = float(row["balance_after"] or 0)
+    if row["account_type"] == "tokens":
+        amount = int(round(amount))
+        balance = int(round(balance))
     return {
         "id": row["id"],
         "accountType": row["account_type"],
         "direction": row["direction"],
-        "amount": float(row["amount"] or 0),
-        "balanceAfter": float(row["balance_after"] or 0),
+        "amount": amount,
+        "balanceAfter": balance,
         "category": row["category"],
         "title": row["title"],
         "subtitle": row["subtitle"],
