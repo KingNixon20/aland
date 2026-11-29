@@ -565,12 +565,18 @@ def profile(user_id):
             item = _comment_view(conn, row, user_id)
             item["postTitle"] = row["post_title"]
             comments.append(item)
-        post_karma = conn.execute(
-            "SELECT COALESCE(SUM(score), 0) AS total FROM andie_posts WHERE user_id = ?", (user_id,)
-        ).fetchone()["total"]
-        comment_karma = conn.execute(
-            "SELECT COALESCE(SUM(score), 0) AS total FROM andie_comments WHERE user_id = ?", (user_id,)
-        ).fetchone()["total"]
+        post_row = conn.execute(
+            "SELECT COUNT(*) AS count, COALESCE(SUM(score), 0) AS total "
+            "FROM andie_posts WHERE user_id = ?", (user_id,)
+        ).fetchone()
+        comment_row = conn.execute(
+            "SELECT COUNT(*) AS count, COALESCE(SUM(score), 0) AS total "
+            "FROM andie_comments WHERE user_id = ?", (user_id,)
+        ).fetchone()
+        post_karma = post_row["total"]
+        comment_karma = comment_row["total"]
+        post_count = int(post_row["count"] or 0)
+        comment_count = int(comment_row["count"] or 0)
     finally:
         conn.close()
     return {
@@ -584,8 +590,8 @@ def profile(user_id):
         },
         "posts": posts,
         "comments": comments,
-        "postCount": len(posts),
-        "commentCount": len(comments),
+        "postCount": post_count,
+        "commentCount": comment_count,
     }
 
 
