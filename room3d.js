@@ -61,6 +61,8 @@ let pmrem = null;
 let environmentTarget = null;
 
 const textures = {};
+const textureVariants = new Map();
+let textureAnisotropy = 4;
 const itemGroups = new Map();
 const lampEmitters = [];
 const fixtureGlowEmitters = [];
@@ -443,6 +445,58 @@ function makeArtTexture(primary, accent) {
   return texture;
 }
 
+function makeClockFaceTexture(accent) {
+  const size = 512;
+  const canvas2d = document.createElement("canvas");
+  canvas2d.width = canvas2d.height = size;
+  const context = canvas2d.getContext("2d");
+  const center = size / 2;
+  context.translate(center, center);
+  const face = context.createRadialGradient(0, -size * 0.1, size * 0.04, 0, 0, size * 0.5);
+  face.addColorStop(0, "#faf5ea");
+  face.addColorStop(0.66, "#f0e7d6");
+  face.addColorStop(1, "#d6c8b1");
+  context.fillStyle = face;
+  context.beginPath();
+  context.arc(0, 0, size * 0.5, 0, Math.PI * 2);
+  context.fill();
+
+  for (let minute = 0; minute < 60; minute += 1) {
+    const angle = (minute / 60) * Math.PI * 2;
+    const hourMark = minute % 5 === 0;
+    const inner = size * (hourMark ? 0.395 : 0.44);
+    const outer = size * 0.468;
+    context.strokeStyle = hourMark ? "rgba(59,52,45,.9)" : "rgba(104,95,82,.55)";
+    context.lineWidth = hourMark ? 5 : 2;
+    context.lineCap = "round";
+    context.beginPath();
+    context.moveTo(Math.sin(angle) * inner, -Math.cos(angle) * inner);
+    context.lineTo(Math.sin(angle) * outer, -Math.cos(angle) * outer);
+    context.stroke();
+  }
+
+  context.fillStyle = "rgba(56,49,42,.92)";
+  context.font = `600 ${size * 0.072}px 'Space Grotesk', 'DM Sans', system-ui, sans-serif`;
+  context.textAlign = "center";
+  context.textBaseline = "middle";
+  for (const [label, hour] of [["12", 0], ["3", 3], ["6", 6], ["9", 9]]) {
+    const angle = (hour / 12) * Math.PI * 2;
+    const radius = size * 0.292;
+    context.fillText(label, Math.sin(angle) * radius, -Math.cos(angle) * radius);
+  }
+
+  context.fillStyle = accent || "#c09a63";
+  context.beginPath();
+  context.arc(0, 0, size * 0.018, 0, Math.PI * 2);
+  context.fill();
+
+  const texture = new THREE.CanvasTexture(canvas2d);
+  texture.colorSpace = THREE.SRGBColorSpace;
+  texture.anisotropy = textureAnisotropy;
+  texture.needsUpdate = true;
+  return texture;
+}
+
 function makeFloorTexture(kind) {
   const size = 512;
   const canvas2d = document.createElement("canvas");
@@ -548,7 +602,177 @@ function makeFloorTexture(kind) {
   return texture;
 }
 
-function roundedBoxGeometry(width, height, depth, radius = 0.06, curveSegments = 4) {
+function makeDetailCanvas(size, paint) {
+  const canvas2d = document.createElement("canvas");
+  canvas2d.width = canvas2d.height = size;
+  const context = canvas2d.getContext("2d");
+  context.fillStyle = "#f2f2f2";
+  context.fillRect(0, 0, size, size);
+  paint(context, size);
+  return canvas2d;
+}
+
+function detailTexture(kind, repeatX, repeatY) {
+  const size = 512;
+  const painters = {
+    wood: paintWood, fabric: paintFabric, brushed: paintBrushed,
+    ceramic: paintCeramic, marble: paintMarble,
+  };
+  let seed = kind === "wood" ? 113 : kind === "fabric" ? 227 : kind === "brushed" ? 331 : kind === "ceramic" ? 449 : 557;
+  const random = () => {
+    seed = (seed * 1664525 + 1013904223) % 4294967296;
+    return seed / 4294967296;
+  };
+  const canvas2d = makeDetailCanvas(size, (context) => painters[kind](context, size, random));
+  const texture = new THREE.CanvasTexture(canvas2d);
+  texture.wrapS = texture.wrapT = THREE.RepeatWrapping;
+  texture.repeat.set(repeatX, repeatY);
+  texture.colorSpace = THREE.SRGBColorSpace;
+  texture.needsUpdate = true;
+  return texture;
+}
+
+function paintWood(context, size, random) {
+  // Long, softly varying vertical grain with occasional darker cathedral arcs.
+  for (let line = 0; line < 210; line += 1) {
+    const x = random() * size;
+    const shade = 176 + Math.floor(random() * 62);
+    context.strokeStyle = `rgba(${shade},${shade},${shade},${0.16 + random() * 0.36})`;
+    context.lineWidth = 0.6 + random() * 2.4;
+    context.beginPath();
+    context.moveTo(x, -10);
+    for (let y = 0; y <= size + 20; y += 24) {
+      context.quadraticCurveTo(x + (random() - 0.5) * 9, y - 12, x + (random() - 0.5) * 5, y);
+    }
+    context.stroke();
+  }
+  for (let knot = 0; knot < 5; knot += 1) {
+    const cx = random() * size;
+    const cy = random() * size;
+    const radius = 6 + random() * 16;
+    for (let ring = 0; ring < 4; ring += 1) {
+      context.strokeStyle = `rgba(150,150,150,${0.2 - ring * 0.035})`;
+      context.lineWidth = 1;
+      context.beginPath();
+      context.ellipse(cx, cy, radius + ring * 7, (radius + ring * 7) * 2.4, 0, 0, Math.PI * 2);
+      context.stroke();
+    }
+  }
+}
+
+function paintFabric(context, size, random) {
+  // Crossed warp/weft threads with slub noise; reads as woven upholstery.
+  for (let index = 0; index < size; index += 4) {
+    const alpha = 0.1 + random() * 0.2;
+    context.fillStyle = `rgba(120,120,120,${alpha})`;
+    context.fillRect(index, 0, 1.4, size);
+    context.fillStyle = `rgba(255,255,255,${alpha * 0.9})`;
+    context.fillRect(index + 2, 0, 1.4, size);
+    context.fillStyle = `rgba(120,120,120,${alpha})`;
+    context.fillRect(0, index, size, 1.4);
+    context.fillStyle = `rgba(255,255,255,${alpha * 0.9})`;
+    context.fillRect(0, index + 2, size, 1.4);
+  }
+  for (let slub = 0; slub < 2600; slub += 1) {
+    const shade = 205 + Math.floor(random() * 50);
+    context.fillStyle = `rgba(${shade},${shade},${shade},${0.1 + random() * 0.3})`;
+    context.fillRect(random() * size, random() * size, 1 + random() * 3, 1 + random() * 2);
+  }
+}
+
+function paintBrushed(context, size, random) {
+  // Fine horizontal polishing lines for brass and steel.
+  for (let line = 0; line < 900; line += 1) {
+    const y = random() * size;
+    const shade = 190 + Math.floor(random() * 65);
+    context.strokeStyle = `rgba(${shade},${shade},${shade},${0.05 + random() * 0.2})`;
+    context.lineWidth = 0.5 + random() * 1.4;
+    context.beginPath();
+    context.moveTo(0, y);
+    context.lineTo(size, y + (random() - 0.5) * 2);
+    context.stroke();
+  }
+}
+
+function paintCeramic(context, size, random) {
+  // Quiet glaze speckle and soft pooling so ceramics catch light believably.
+  for (let blot = 0; blot < 32; blot += 1) {
+    const x = random() * size;
+    const y = random() * size;
+    const radius = 18 + random() * 90;
+    const gradient = context.createRadialGradient(x, y, 0, x, y, radius);
+    gradient.addColorStop(0, `rgba(255,255,255,${0.05 + random() * 0.16})`);
+    gradient.addColorStop(1, "rgba(255,255,255,0)");
+    context.fillStyle = gradient;
+    context.fillRect(x - radius, y - radius, radius * 2, radius * 2);
+  }
+  for (let dot = 0; dot < 2200; dot += 1) {
+    const shade = 218 + Math.floor(random() * 37);
+    context.fillStyle = `rgba(${shade},${shade},${shade},${0.12 + random() * 0.35})`;
+    const radius = 0.4 + random() * 1.1;
+    context.beginPath();
+    context.arc(random() * size, random() * size, radius, 0, Math.PI * 2);
+    context.fill();
+  }
+}
+
+function paintMarble(context, size, random) {
+  // Broad tonal clouds and a few branching veins for stone bases and tops.
+  for (let cloud = 0; cloud < 26; cloud += 1) {
+    const x = random() * size;
+    const y = random() * size;
+    const radius = 40 + random() * 150;
+    const gradient = context.createRadialGradient(x, y, 0, x, y, radius);
+    gradient.addColorStop(0, `rgba(190,190,190,${0.05 + random() * 0.12})`);
+    gradient.addColorStop(1, "rgba(190,190,190,0)");
+    context.fillStyle = gradient;
+    context.fillRect(x - radius, y - radius, radius * 2, radius * 2);
+  }
+  for (let vein = 0; vein < 18; vein += 1) {
+    let x = random() * size;
+    let y = random() * size;
+    const shade = 120 + Math.floor(random() * 70);
+    context.strokeStyle = `rgba(${shade},${shade},${shade},${0.08 + random() * 0.18})`;
+    context.lineWidth = 0.6 + random() * 2.2;
+    context.beginPath();
+    context.moveTo(x, y);
+    for (let step = 0; step < 9; step += 1) {
+      const nx = x + (random() - 0.5) * 95;
+      const ny = y + (random() - 0.5) * 95;
+      context.quadraticCurveTo(x + (random() - 0.5) * 50, y + (random() - 0.5) * 50, nx, ny);
+      x = nx;
+      y = ny;
+    }
+    context.stroke();
+  }
+}
+
+function makeItemTextures() {
+  if (textures.wood) return;
+  textures.wood = detailTexture("wood", 1.5, 1.5);
+  textures.fabric = detailTexture("fabric", 4, 4);
+  textures.brushed = detailTexture("brushed", 2, 2);
+  textures.ceramic = detailTexture("ceramic", 1, 1);
+  textures.marble = detailTexture("marble", 1, 1);
+}
+
+function upgradeTextureQuality() {
+  const maxAnisotropy = renderer && renderer.capabilities && renderer.capabilities.getMaxAnisotropy
+    ? renderer.capabilities.getMaxAnisotropy()
+    : 4;
+  textureAnisotropy = Math.min(8, Math.max(1, maxAnisotropy));
+  for (const texture of Object.values(textures)) {
+    if (!texture || !texture.isTexture) continue;
+    texture.anisotropy = textureAnisotropy;
+    texture.needsUpdate = true;
+  }
+  for (const texture of textureVariants.values()) {
+    texture.anisotropy = textureAnisotropy;
+    texture.needsUpdate = true;
+  }
+}
+
+function roundedBoxGeometry(width, height, depth, radius = 0.06, curveSegments = 8) {
   const shape = new THREE.Shape();
   const halfWidth = width / 2;
   const halfDepth = depth / 2;
@@ -562,38 +786,106 @@ function roundedBoxGeometry(width, height, depth, radius = 0.06, curveSegments =
   shape.quadraticCurveTo(-halfWidth, halfDepth, -halfWidth, halfDepth - corner);
   shape.lineTo(-halfWidth, -halfDepth + corner);
   shape.quadraticCurveTo(-halfWidth, -halfDepth, -halfWidth + corner, -halfDepth);
+  // ExtrudeGeometry adds bevelThickness beyond both caps, so trim the core
+  // depth and re-center: the finished box is exactly `height` tall and sits
+  // flush on the surface it is placed on.
+  const bevel = Math.min(0.018, corner * 0.55, Math.max(0.0004, height * 0.32));
+  const core = Math.max(0.0006, height - bevel * 2);
   const geometry = new THREE.ExtrudeGeometry(shape, {
-    depth: height,
+    depth: core,
     bevelEnabled: true,
-    bevelThickness: Math.min(0.018, corner * 0.55),
-    bevelSize: Math.min(0.018, corner * 0.55),
+    bevelThickness: bevel,
+    bevelSize: bevel,
     bevelSegments: 2,
     curveSegments,
   });
   geometry.rotateX(-Math.PI / 2);
-  geometry.translate(0, -height / 2, 0);
+  geometry.translate(0, -core / 2, 0);
   geometry.computeVertexNormals();
   return geometry;
 }
 
 function standardMaterial(color, options = {}) {
-  return new THREE.MeshStandardMaterial({
+  const base = {
     color: new THREE.Color(color),
     roughness: options.roughness ?? 0.88,
     metalness: options.metalness ?? 0.02,
     emissive: new THREE.Color(options.emissive || 0x000000),
     emissiveIntensity: options.emissiveIntensity ?? 0,
-    bumpMap: options.bump ? textures.noise : null,
+    bumpMap: options.bumpMap || (options.bump ? textures.noise : null),
     bumpScale: options.bumpScale ?? 0.008,
-    roughnessMap: options.grain ? textures.noise : null,
+    roughnessMap: options.roughnessMap || (options.grain ? textures.noise : null),
     map: options.map || null,
+    emissiveMap: options.emissiveMap || null,
     envMapIntensity: options.envMapIntensity ?? 0.28,
     side: options.side ?? THREE.FrontSide,
     transparent: Boolean(options.transparent),
     opacity: options.opacity ?? 1,
+    depthWrite: options.depthWrite ?? true,
+    flatShading: Boolean(options.flatShading),
+  };
+  if (!options.physical) return new THREE.MeshStandardMaterial(base);
+  return new THREE.MeshPhysicalMaterial({
+    ...base,
+    clearcoat: options.clearcoat ?? 0.4,
+    clearcoatRoughness: options.clearcoatRoughness ?? 0.28,
+    sheen: options.sheen ?? 0,
+    sheenRoughness: options.sheenRoughness ?? 0.85,
+    sheenColor: new THREE.Color(options.sheenColor || color),
+    specularIntensity: options.specularIntensity ?? 1,
+    transmission: options.transmission ?? 0,
+    thickness: options.thickness ?? 0,
+    ior: options.ior ?? 1.5,
   });
 }
 
+function latheGeometry(profile, segments = 48) {
+  const points = profile.map(([x, y]) => new THREE.Vector2(Math.max(0.0005, x), y));
+  return new THREE.LatheGeometry(points, segments);
+}
+
+function tubeAlong(points, radius, tubularSegments = 32, radialSegments = 8, curveType = "catmullrom") {
+  const curve = new THREE.CatmullRomCurve3(points.map((point) => new THREE.Vector3(point[0], point[1], point[2])), false, curveType);
+  return new THREE.TubeGeometry(curve, tubularSegments, radius, radialSegments, false);
+}
+
+function leafGeometry(length = 0.22, width = 0.075, curl = 0.16) {
+  const shape = new THREE.Shape();
+  shape.moveTo(0, 0);
+  shape.bezierCurveTo(width, length * 0.22, width * 0.82, length * 0.72, 0, length);
+  shape.bezierCurveTo(-width * 0.82, length * 0.72, -width, length * 0.22, 0, 0);
+  const geometry = new THREE.ShapeGeometry(shape, 18);
+  const position = geometry.attributes.position;
+  for (let index = 0; index < position.count; index += 1) {
+    const x = position.getX(index);
+    const y = position.getY(index);
+    position.setZ(index, -curl * (x * x) / Math.max(0.0001, width) - curl * 0.4 * (y * y) / Math.max(0.0001, length));
+  }
+  position.needsUpdate = true;
+  geometry.computeVertexNormals();
+  return geometry;
+}
+
+function addRing(group, material, radius, tube, position, options = {}) {
+  const mesh = addMesh(group, new THREE.TorusGeometry(radius, tube, options.radialSegments ?? 12, options.tubularSegments ?? 48), material, position, {
+    rotation: options.rotation || [Math.PI / 2, 0, 0],
+    castShadow: options.castShadow,
+    receiveShadow: options.receiveShadow,
+  });
+  return mesh;
+}
+
+function addEmissiveOrb(group, color, position, opacity = 0.3, scale = 1) {
+  const glowMaterial = new THREE.SpriteMaterial({
+    map: textures.particle, color, transparent: true, opacity,
+    blending: THREE.AdditiveBlending, depthWrite: false, toneMapped: false,
+  });
+  const glow = new THREE.Sprite(glowMaterial);
+  glow.position.set(position[0], position[1], position[2]);
+  glow.scale.set(scale, scale, 1);
+  group.add(glow);
+  return glow;
+}
 
 function addMesh(group, geometry, material, position, options = {}) {
   const mesh = new THREE.Mesh(geometry, material);
@@ -614,7 +906,104 @@ function addContactShadow(group, radius, opacity = 0.45) {
   mesh.rotation.x = -Math.PI / 2;
   mesh.position.y = 0.006;
   mesh.renderOrder = 2;
+  mesh.userData.contactShadow = true;
   group.add(mesh);
+}
+
+/* ---- shared finish + geometry kit -------------------------------------- */
+/* Every piece is built from the same small vocabulary: satin metals, open
+ * grain woods, matte woven textiles and glazed ceramics. Keeping the finishes
+ * shared is what makes the collection read as one considered set rather than
+ * a pile of unrelated primitives. */
+
+function sharedTexture(kind, repeatX = 1, repeatY = 1) {
+  const source = textures[kind];
+  if (!source) return null;
+  const key = `${kind}:${repeatX}:${repeatY}`;
+  const cached = textureVariants.get(key);
+  if (cached) return cached;
+  const clone = source.clone();
+  clone.wrapS = clone.wrapT = THREE.RepeatWrapping;
+  clone.repeat.set(repeatX, repeatY);
+  clone.anisotropy = textureAnisotropy;
+  clone.needsUpdate = true;
+  textureVariants.set(key, clone);
+  return clone;
+}
+
+const FINISHES = {
+  wood: { roughness: 0.56, metalness: 0.02, envMapIntensity: 0.4, surface: "wood", relief: 0.0035, clearcoat: 0.12, clearcoatRoughness: 0.5 },
+  oak: { roughness: 0.66, metalness: 0.01, envMapIntensity: 0.32, surface: "wood", relief: 0.003 },
+  fabric: { roughness: 0.96, metalness: 0, envMapIntensity: 0.1, surface: "fabric", relief: 0.0022 },
+  velvet: { roughness: 0.84, metalness: 0, envMapIntensity: 0.1, surface: "fabric", relief: 0.0022, sheen: 0.45, sheenRoughness: 0.72 },
+  metal: { roughness: 0.34, metalness: 0.9, envMapIntensity: 1, surface: "brushed", relief: 0.0012 },
+  darkMetal: { roughness: 0.46, metalness: 0.74, envMapIntensity: 0.72, surface: "brushed", relief: 0.0012 },
+  ceramic: { roughness: 0.3, metalness: 0.02, envMapIntensity: 0.55, surface: "ceramic", relief: 0.0012, clearcoat: 0.6, clearcoatRoughness: 0.2 },
+  stone: { roughness: 0.3, metalness: 0.02, envMapIntensity: 0.5, surface: "marble", relief: 0.0012, clearcoat: 0.3, clearcoatRoughness: 0.34 },
+  matte: { roughness: 0.88, metalness: 0.02, envMapIntensity: 0.18 },
+};
+
+function itemMaterial(color, finishName = "matte", options = {}) {
+  const finish = FINISHES[finishName] || FINISHES.matte;
+  const repeat = options.repeat || [1, 1];
+  const surface = finish.surface ? sharedTexture(finish.surface, repeat[0], repeat[1]) : null;
+  return standardMaterial(color, {
+    roughness: finish.roughness,
+    metalness: finish.metalness,
+    envMapIntensity: finish.envMapIntensity,
+    map: surface,
+    bumpMap: surface,
+    bumpScale: finish.relief ?? 0.002,
+    roughnessMap: textures.noise || null,
+    physical: options.physical ?? Boolean(finish.clearcoat || finish.sheen),
+    clearcoat: finish.clearcoat ?? 0,
+    clearcoatRoughness: finish.clearcoatRoughness ?? 0.4,
+    sheen: finish.sheen ?? 0,
+    sheenRoughness: finish.sheenRoughness ?? 0.85,
+    ...options,
+  });
+}
+
+function tint(color, factor) {
+  return new THREE.Color(color).multiplyScalar(factor);
+}
+
+function addLathe(group, material, profile, position, options = {}) {
+  return addMesh(group, latheGeometry(profile, options.segments ?? 40), material, position, options);
+}
+
+function addRod(group, material, from, to, radiusStart, radiusEnd = radiusStart, options = {}) {
+  const start = new THREE.Vector3(from[0], from[1], from[2]);
+  const end = new THREE.Vector3(to[0], to[1], to[2]);
+  const delta = new THREE.Vector3().subVectors(end, start);
+  const length = delta.length();
+  if (length < 0.0001) return null;
+  const geometry = new THREE.CylinderGeometry(radiusEnd, radiusStart, length, options.segments ?? 14, 1, false);
+  const mesh = new THREE.Mesh(geometry, material);
+  mesh.position.copy(start).addScaledVector(delta, 0.5);
+  mesh.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), delta.normalize());
+  mesh.castShadow = options.castShadow !== false;
+  mesh.receiveShadow = options.receiveShadow !== false;
+  group.add(mesh);
+  return mesh;
+}
+
+function addTube(group, material, points, radius, options = {}) {
+  return addMesh(
+    group,
+    tubeAlong(points, radius, options.tubularSegments ?? 28, options.radialSegments ?? 8),
+    material,
+    [0, 0, 0],
+    options,
+  );
+}
+
+function addPull(group, material, width, y, z, options = {}) {
+  const radius = options.radius ?? 0.0075;
+  const reach = options.reach ?? 0.034;
+  addRod(group, material, [-width / 2, y, z], [-width / 2, y, z + reach], radius * 0.85, radius * 0.85, { segments: 8 });
+  addRod(group, material, [width / 2, y, z], [width / 2, y, z + reach], radius * 0.85, radius * 0.85, { segments: 8 });
+  addRod(group, material, [-width / 2, y, z + reach], [width / 2, y, z + reach], radius, radius, { segments: 10 });
 }
 
 function buildChair(item) {
@@ -622,40 +1011,88 @@ function buildChair(item) {
   const inner = new THREE.Group();
   group.add(inner);
   group.userData.idle = inner;
-  const fabric = standardMaterial(item.palette.primary, { roughness: 0.92, grain: true, bump: true, bumpScale: 0.014, envMapIntensity: 0.16 });
-  const accent = standardMaterial(item.palette.accent || "#8a7a68", { roughness: 0.9, grain: true, bump: true, bumpScale: 0.01 });
-  const wood = standardMaterial("#332b26", { roughness: 0.7, metalness: 0.05 });
 
-  const legGeometry = new THREE.CylinderGeometry(0.03, 0.045, 0.3, 10);
-  for (const [x, z] of [[-0.42, -0.3], [0.42, -0.3], [-0.42, 0.3], [0.42, 0.3]]) {
-    addMesh(inner, legGeometry, wood, [x, 0.15, z], { castShadow: true, receiveShadow: true });
+  const palette = item.palette || {};
+  const primary = palette.primary || "#6d5d50";
+  const upholstery = itemMaterial(primary, "velvet", { repeat: [3, 3] });
+  const welt = itemMaterial(tint(primary, 0.76), "fabric", { repeat: [3, 3] });
+  const pillow = itemMaterial(palette.accent || "#8a7a68", "fabric", { repeat: [3, 3] });
+  const walnut = itemMaterial("#33291f", "wood", { repeat: [2, 2] });
+  const brass = itemMaterial("#b08d57", "metal", { repeat: [2, 2] });
+
+  // Splayed tapered legs with brass ferrules. The rear pair runs full height
+  // and becomes the back frame, which keeps the silhouette light and honest.
+  addRod(inner, walnut, [-0.44, 0.03, 0.4], [-0.36, 0.36, 0.3], 0.014, 0.023, { segments: 14 });
+  addRod(inner, walnut, [0.44, 0.03, 0.4], [0.36, 0.36, 0.3], 0.014, 0.023, { segments: 14 });
+  addRod(inner, walnut, [-0.42, 0.03, -0.44], [-0.37, 0.88, -0.34], 0.015, 0.024, { segments: 14 });
+  addRod(inner, walnut, [0.42, 0.03, -0.44], [0.37, 0.88, -0.34], 0.015, 0.024, { segments: 14 });
+  for (const [x, z] of [[-0.44, 0.4], [0.44, 0.4], [-0.42, -0.44], [0.42, -0.44]]) {
+    addMesh(inner, new THREE.CylinderGeometry(0.016, 0.017, 0.032, 12), brass, [x, 0.018, z]);
   }
-  addMesh(inner, roundedBoxGeometry(1.06, 0.2, 0.94, 0.09), fabric, [0, 0.4, 0]);
-  addMesh(inner, roundedBoxGeometry(0.9, 0.17, 0.8, 0.095), fabric, [0, 0.575, 0.02]);
-  addMesh(inner, roundedBoxGeometry(0.94, 0.72, 0.17, 0.08), fabric, [0, 0.94, -0.345], { rotation: [-0.1, 0, 0] });
-  addMesh(inner, roundedBoxGeometry(0.17, 0.26, 0.8, 0.07), fabric, [-0.55, 0.675, 0.02]);
-  addMesh(inner, roundedBoxGeometry(0.17, 0.26, 0.8, 0.07), fabric, [0.55, 0.675, 0.02]);
-  addMesh(inner, roundedBoxGeometry(0.38, 0.33, 0.11, 0.06), accent, [0.02, 0.825, -0.22], { rotation: [-0.12, 0, 0.06] });
+
+  // Seat frame, cushion and a welt seam that reads as upholstery piping.
+  addMesh(inner, roundedBoxGeometry(0.94, 0.07, 0.86, 0.03), walnut, [0, 0.355, 0]);
+  addMesh(inner, roundedBoxGeometry(0.93, 0.13, 0.85, 0.065, 10), upholstery, [0, 0.465, 0]);
+  addMesh(inner, roundedBoxGeometry(0.945, 0.03, 0.865, 0.024, 10), welt, [0, 0.405, 0]);
+  addMesh(inner, roundedBoxGeometry(0.84, 0.035, 0.75, 0.02, 10), itemMaterial(tint(primary, 0.94), "fabric", { repeat: [3, 3] }), [0, 0.528, 0]);
+
+  // Back: walnut top rail with a deeply padded back cushion leaning into it.
+  addRod(inner, walnut, [-0.375, 0.88, -0.35], [0.375, 0.88, -0.35], 0.019, 0.019, { segments: 14 });
+  addMesh(inner, roundedBoxGeometry(0.9, 0.46, 0.13, 0.06, 10), upholstery, [0, 0.645, -0.285], { rotation: [-0.11, 0, 0] });
+  addMesh(inner, roundedBoxGeometry(0.42, 0.27, 0.1, 0.045, 10), pillow, [0.03, 0.555, -0.185], { rotation: [-0.18, 0, 0.07] });
+
+  // Sculpted arms in solid walnut with rounded end caps.
+  for (const side of [-1, 1]) {
+    addTube(inner, walnut, [
+      [side * 0.4, 0.68, -0.35],
+      [side * 0.455, 0.705, -0.06],
+      [side * 0.445, 0.69, 0.3],
+    ], 0.016, { tubularSegments: 24, radialSegments: 9 });
+    addMesh(inner, new THREE.SphereGeometry(0.02, 12, 9), walnut, [side * 0.445, 0.69, 0.3]);
+    addRod(inner, walnut, [side * 0.42, 0.5, 0.29], [side * 0.445, 0.675, 0.3], 0.013, 0.015, { segments: 12 });
+  }
+
   addContactShadow(group, 0.95, 0.5);
   return group;
 }
 
 function buildLamp(item) {
   const group = new THREE.Group();
-  const metal = standardMaterial(item.palette.primary || "#2c2b30", { roughness: 0.35, metalness: 0.78, envMapIntensity: 0.8 });
-  const shadeMaterial = standardMaterial(item.palette.accent || "#e8d3b0", {
-    roughness: 0.55, metalness: 0.05, emissive: item.palette.emissive || "#ffd29d", emissiveIntensity: 1,
-    side: THREE.DoubleSide, envMapIntensity: 0.3,
+  const palette = item.palette || {};
+  const metal = itemMaterial(palette.primary || "#2c2b30", "darkMetal", { repeat: [2, 2], roughness: 0.4 });
+  const shadeMap = sharedTexture("fabric", 4, 2);
+  const shadeMaterial = standardMaterial(palette.accent || "#e8d3b0", {
+    roughness: 0.86, metalness: 0.02, side: THREE.DoubleSide, envMapIntensity: 0.22,
+    map: shadeMap, bumpMap: shadeMap, bumpScale: 0.002, emissiveMap: shadeMap,
+    emissive: palette.emissive || "#ffd29d", emissiveIntensity: 1,
   });
   const bulbMaterial = new THREE.MeshBasicMaterial({ color: 0xffe9c9, toneMapped: false });
 
-  addMesh(group, new THREE.CylinderGeometry(0.22, 0.24, 0.05, 28), metal, [0, 0.025, 0]);
-  addMesh(group, new THREE.CylinderGeometry(0.022, 0.028, 1.62, 12), metal, [0, 0.86, 0]);
-  addMesh(group, new THREE.CylinderGeometry(0.14, 0.31, 0.34, 32, 1, true), shadeMaterial, [0, 1.75, 0]);
-  addMesh(group, new THREE.SphereGeometry(0.065, 18, 14), bulbMaterial, [0, 1.63, 0], { castShadow: false, receiveShadow: false });
+  // Weighted, softly chamfered base.
+  addLathe(group, metal, [
+    [0, 0], [0.2, 0], [0.208, 0.012], [0.196, 0.03], [0.13, 0.048],
+    [0.058, 0.062], [0.034, 0.078], [0, 0.082],
+  ], [0, 0.004, 0], { segments: 48 });
+  addRing(group, metal, 0.203, 0.005, [0, 0.012, 0], { radialSegments: 8, tubularSegments: 48 });
+
+  // Slim tapered stem with a collar and a small dimmer wheel.
+  addRod(group, metal, [0, 0.075, 0], [0, 1.52, 0], 0.03, 0.016, { segments: 20 });
+  addRing(group, metal, 0.033, 0.009, [0, 0.105, 0], { radialSegments: 10, tubularSegments: 32 });
+  addMesh(group, new THREE.SphereGeometry(0.019, 14, 10), metal, [0.045, 1.0, 0]);
+  addRod(group, metal, [0.012, 1.0, 0], [0.042, 1.0, 0], 0.008, 0.008, { segments: 8 });
+
+  // Drum shade: a lathe profile gives a clean taper and a rolled rim.
+  addLathe(group, shadeMaterial, [
+    [0.315, 0], [0.319, 0.014], [0.312, 0.052], [0.29, 0.16],
+    [0.258, 0.27], [0.238, 0.335], [0.244, 0.352],
+  ], [0, 1.5, 0], { segments: 48 });
+  addRing(group, shadeMaterial, 0.316, 0.006, [0, 1.505, 0], { radialSegments: 8, tubularSegments: 48 });
+  addRing(group, shadeMaterial, 0.242, 0.005, [0, 1.851, 0], { radialSegments: 8, tubularSegments: 42 });
+
+  addMesh(group, new THREE.SphereGeometry(0.06, 18, 14), bulbMaterial, [0, 1.56, 0], { castShadow: false, receiveShadow: false });
 
   const light = new THREE.PointLight(0xffd29d, 4.5, 7, 2);
-  light.position.set(0, 1.58, 0);
+  light.position.set(0, 1.55, 0);
   light.castShadow = false;
   group.add(light);
 
@@ -663,12 +1100,12 @@ function buildLamp(item) {
     map: textures.particle, color: 0xffd29d, transparent: true, opacity: 0.32,
     blending: THREE.AdditiveBlending, depthWrite: false, toneMapped: false,
   }));
-  glow.position.set(0, 1.62, 0);
-  glow.scale.set(0.95, 0.95, 1);
+  glow.position.set(0, 1.58, 0);
+  glow.scale.set(1.05, 1.05, 1);
   group.add(glow);
 
   const pool = new THREE.Mesh(
-    new THREE.CircleGeometry(1.05, 40),
+    new THREE.CircleGeometry(1.05, 48),
     new THREE.MeshBasicMaterial({
       map: textures.radial, color: 0xffd29d, transparent: true, opacity: 0.22,
       blending: THREE.AdditiveBlending, depthWrite: false, toneMapped: false,
@@ -677,92 +1114,159 @@ function buildLamp(item) {
   pool.rotation.x = -Math.PI / 2;
   pool.position.y = 0.012;
   pool.renderOrder = 1;
+  pool.userData.lightPool = true;
   group.add(pool);
-  addContactShadow(group, 0.45, 0.38);
+  addContactShadow(group, 0.46, 0.34);
 
   group.userData.lampEmitters = { shadeMaterial, bulbMaterial, glow, pool, light };
   return group;
 }
 
-
 function buildPlant(item) {
   const group = new THREE.Group();
-  const leafMaterial = standardMaterial(item.palette.primary, { roughness: 0.82, grain: true, bump: true, bumpScale: 0.01 });
-  const leafAccent = standardMaterial(item.palette.accent || "#7b8f66", { roughness: 0.85 });
-  const potMaterial = standardMaterial(item.palette.accent || "#6a4f3d", { roughness: 0.95, bump: true, bumpScale: 0.006 });
-  addMesh(group, new THREE.CylinderGeometry(0.21, 0.16, 0.3, 20), potMaterial, [0, 0.15, 0]);
-  addMesh(group, new THREE.CylinderGeometry(0.18, 0.18, 0.03, 20), standardMaterial("#2a211a", { roughness: 1 }), [0, 0.3, 0]);
+  const palette = item.palette || {};
+  const leaf = itemMaterial(palette.primary || "#4f6a4d", "matte", { side: THREE.DoubleSide, roughness: 0.72, envMapIntensity: 0.26 });
+  const leafAlt = itemMaterial(palette.accent || "#7b8f66", "matte", { side: THREE.DoubleSide, roughness: 0.76, envMapIntensity: 0.22 });
+  const pot = itemMaterial(palette.accent || "#6a4f3d", "ceramic", { repeat: [2, 1] });
+  const soil = itemMaterial("#2b221a", "matte", { roughness: 1 });
+  const pebble = itemMaterial("#8f877b", "stone", { repeat: [1, 1] });
+  const stem = itemMaterial(tint(palette.primary || "#4f6a4d", 0.66), "matte", { roughness: 0.82 });
+
+  // Thrown saucer and pot with a narrow foot, gentle swell and rolled lip.
+  addLathe(group, pot, [
+    [0, 0], [0.185, 0], [0.198, 0.009], [0.198, 0.023],
+    [0.183, 0.025], [0.176, 0.013], [0, 0.013],
+  ], [0, 0.002, 0], { segments: 40 });
+  addLathe(group, pot, [
+    [0, 0], [0.145, 0], [0.158, 0.012], [0.168, 0.12], [0.18, 0.195],
+    [0.192, 0.215], [0.192, 0.245], [0.172, 0.248], [0.166, 0.226], [0, 0.222],
+  ], [0, 0.012, 0], { segments: 44 });
+  addMesh(group, new THREE.CylinderGeometry(0.163, 0.163, 0.022, 32), soil, [0, 0.234, 0]);
+  for (const [x, z, size] of [[-0.09, 0.03, 0.013], [0.06, -0.06, 0.011], [0.1, 0.06, 0.009], [-0.03, -0.1, 0.01], [0.02, 0.1, 0.008]]) {
+    const stone = addMesh(group, new THREE.SphereGeometry(size, 9, 7), pebble, [x, 0.243, z], { castShadow: false });
+    stone.scale.y = 0.62;
+  }
 
   const compact = Array.isArray(item.scale) && Number(item.scale[0]) < 0.9;
   if (compact) {
-    const cacti = [
-      [-0.09, 0.42, 0.02, 0.26, -0.08],
-      [0.02, 0.49, -0.04, 0.32, 0.12],
-      [0.1, 0.4, 0.05, 0.22, 0.2],
-    ];
-    for (const [x, y, z, height, tilt] of cacti) {
-      addMesh(group, new THREE.CylinderGeometry(0.045, 0.05, height, 12), leafMaterial, [x, y, z], {
-        rotation: [0, tilt, tilt * 0.18],
-      });
-      addMesh(group, new THREE.SphereGeometry(0.045, 12, 9), leafAccent, [x - tilt * 0.01, y + height / 2, z], {
-        rotation: [0, tilt, 0],
-      });
+    // Barrel cacti with a single soft bloom: compact, graphic, calm.
+    const bloomMaterial = itemMaterial("#c98a7e", "matte", { roughness: 0.6 });
+    for (const [x, radius, z, height] of [[-0.085, 0.05, 0.02, 0.19], [0.015, 0.062, -0.03, 0.26], [0.095, 0.044, 0.055, 0.15]]) {
+      const body = addMesh(group, new THREE.SphereGeometry(1, 14, 12), leaf, [x, 0.22 + height, z]);
+      body.scale.set(radius, height, radius);
+      const bloom = addMesh(group, new THREE.SphereGeometry(radius * 0.34, 10, 8), bloomMaterial, [x, 0.24 + height * 2, z], { castShadow: false });
+      bloom.scale.y = 0.7;
     }
-    addContactShadow(group, 0.34, 0.32);
+    addContactShadow(group, 0.34, 0.3);
     return group;
   }
 
-  const leafGeometry = new THREE.SphereGeometry(0.15, 12, 9);
-  for (let index = 0; index < 6; index += 1) {
-    const angle = (index / 6) * Math.PI * 2;
-    const leaf = addMesh(group, leafGeometry, index % 2 ? leafAccent : leafMaterial, [Math.cos(angle) * 0.12, 0.5 + (index % 3) * 0.09, Math.sin(angle) * 0.12], {
-      rotation: [Math.sin(angle) * 0.5, angle, Math.cos(angle) * 0.5],
-    });
-    leaf.scale.set(0.55, 1.35, 0.45);
+  // Five slender, gently arcing stems fanned out from the soil.
+  const leafGeom = leafGeometry(0.2, 0.068, 0.12);
+  for (let index = 0; index < 5; index += 1) {
+    const angle = (index / 5) * Math.PI * 2 + 0.4;
+    const height = 0.3 + (index % 3) * 0.07;
+    const lean = 0.1 + (index % 2) * 0.025;
+    const cos = Math.cos(angle);
+    const sin = Math.sin(angle);
+    addTube(group, stem, [
+      [cos * 0.02, 0.23, sin * 0.02],
+      [cos * 0.05, 0.32, sin * 0.05],
+      [cos * lean, 0.23 + height * 0.78, sin * lean],
+      [cos * (lean + 0.03), 0.23 + height, sin * (lean + 0.03)],
+    ], 0.0055, { tubularSegments: 18, radialSegments: 6 });
+    for (let leafIndex = 0; leafIndex < 3; leafIndex += 1) {
+      const progress = 0.42 + leafIndex * 0.22;
+      const radius = 0.05 + (lean - 0.05) * progress;
+      const y = 0.23 + height * progress;
+      const spread = angle + (leafIndex % 2 === 0 ? 1 : -1) * (0.7 + leafIndex * 0.25);
+      const blade = addMesh(group, leafGeom, leafIndex % 2 ? leafAlt : leaf, [cos * radius, y, sin * radius], {
+        rotation: [0.16, -spread, -1.02 + leafIndex * 0.08],
+      });
+      blade.scale.setScalar(0.75 + ((index + leafIndex) % 3) * 0.14);
+    }
   }
-  addContactShadow(group, 0.42, 0.35);
+  for (const [angle, size] of [[0.25, 1.5], [3.45, 1.34]]) {
+    const crown = addMesh(group, leafGeom, leaf, [Math.cos(angle) * 0.05, 0.5, Math.sin(angle) * 0.05], {
+      rotation: [0.1, -angle, -0.52],
+    });
+    crown.scale.setScalar(size);
+  }
+  addContactShadow(group, 0.42, 0.34);
   return group;
 }
 
 function buildRug(item) {
   const group = new THREE.Group();
-  const base = standardMaterial(item.palette.primary, { roughness: 1, bump: true, bumpScale: 0.004, envMapIntensity: 0.05 });
-  addMesh(group, roundedBoxGeometry(1.9, 0.025, 1.3, 0.28), base, [0, 0.014, 0], { castShadow: false, receiveShadow: true });
-  const accent = standardMaterial(item.palette.accent || "#7a5c4b", { roughness: 1, envMapIntensity: 0.05 });
-  addMesh(group, roundedBoxGeometry(1.48, 0.018, 0.92, 0.18), accent, [0, 0.03, 0], { castShadow: false, receiveShadow: true });
+  const palette = item.palette || {};
+  const field = itemMaterial(palette.primary || "#4a3a35", "fabric", { repeat: [6, 4], roughness: 1, envMapIntensity: 0.04 });
+  const border = itemMaterial(palette.accent || "#7a5c4b", "fabric", { repeat: [6, 4], roughness: 1, envMapIntensity: 0.04 });
+  const panel = itemMaterial(tint(palette.primary || "#4a3a35", 1.07), "fabric", { repeat: [5, 3], roughness: 1, envMapIntensity: 0.04 });
+  const fringe = itemMaterial("#d9ccb6", "matte", { roughness: 1 });
+
+  // Three stacked, rounded layers make a quiet border without hard corners.
+  addMesh(group, roundedBoxGeometry(1.9, 0.03, 1.3, 0.2, 10), field, [0, 0.015, 0], { castShadow: false, receiveShadow: true });
+  addMesh(group, roundedBoxGeometry(1.66, 0.008, 1.06, 0.16, 10), border, [0, 0.032, 0], { castShadow: false, receiveShadow: true });
+  addMesh(group, roundedBoxGeometry(1.5, 0.006, 0.9, 0.12, 10), panel, [0, 0.038, 0], { castShadow: false, receiveShadow: true });
+
+  const strand = new THREE.CylinderGeometry(0.004, 0.0055, 0.075, 6);
+  for (const end of [-1, 1]) {
+    for (let index = 0; index < 15; index += 1) {
+      const x = -0.82 + index * (1.64 / 14);
+      addMesh(group, strand, fringe, [x, 0.014, end * 0.685], { rotation: [Math.PI / 2, 0, 0], castShadow: false });
+    }
+  }
   return group;
 }
 
 function buildTable(item) {
   const group = new THREE.Group();
-  const wood = standardMaterial(item.palette.primary, { roughness: 0.58, bump: true, bumpScale: 0.006, envMapIntensity: 0.35 });
-  const legMaterial = standardMaterial(item.palette.accent || "#8b6a4e", { roughness: 0.62 });
-  addMesh(group, new THREE.CylinderGeometry(0.42, 0.42, 0.06, 32), wood, [0, 0.55, 0]);
+  const palette = item.palette || {};
+  const top = itemMaterial(palette.primary || "#5a4434", "wood", { repeat: [2, 2] });
+  const legMaterial = itemMaterial(palette.accent || "#8b6a4e", "wood", { repeat: [2, 2], roughness: 0.6 });
+  const brass = itemMaterial("#b08d57", "metal", { repeat: [2, 2] });
+
+  // Rounded-edge top with a slim brass inlay ring.
+  addLathe(group, top, [
+    [0, 0], [0.4, 0], [0.42, 0.008], [0.432, 0.022],
+    [0.425, 0.04], [0.4, 0.046], [0, 0.046],
+  ], [0, 0.556, 0], { segments: 56 });
+  addRing(group, brass, 0.35, 0.003, [0, 0.604, 0], { radialSegments: 6, tubularSegments: 56 });
+  addMesh(group, new THREE.CylinderGeometry(0.345, 0.345, 0.075, 40), legMaterial, [0, 0.518, 0]);
+
   for (let index = 0; index < 3; index += 1) {
     const angle = (index / 3) * Math.PI * 2 + Math.PI / 6;
-    addMesh(group, new THREE.CylinderGeometry(0.025, 0.032, 0.54, 10), legMaterial, [Math.cos(angle) * 0.29, 0.27, Math.sin(angle) * 0.29]);
+    const footX = Math.cos(angle) * 0.335;
+    const footZ = Math.sin(angle) * 0.335;
+    addRod(group, legMaterial, [footX, 0.04, footZ], [Math.cos(angle) * 0.25, 0.49, Math.sin(angle) * 0.25], 0.013, 0.027, { segments: 16 });
+    addMesh(group, new THREE.CylinderGeometry(0.014, 0.017, 0.042, 12), brass, [footX, 0.021, footZ]);
   }
-  addContactShadow(group, 0.55, 0.35);
+  addContactShadow(group, 0.58, 0.36);
   return group;
 }
 
 function buildCabinet(item) {
   const group = new THREE.Group();
-  const wood = standardMaterial(item.palette.primary, { roughness: 0.72, bump: true, bumpScale: 0.005, envMapIntensity: 0.25 });
-  const drawerMaterial = standardMaterial(item.palette.accent || "#b9a98f", { roughness: 0.66, metalness: 0.05 });
-  const handleMaterial = standardMaterial("#4a4238", { roughness: 0.35, metalness: 0.7, envMapIntensity: 0.4 });
+  const palette = item.palette || {};
+  const carcass = itemMaterial(palette.primary || "#e3ddd2", "wood", { repeat: [2, 2], roughness: 0.6 });
+  const front = itemMaterial(palette.accent || "#b9a98f", "wood", { repeat: [2, 2], roughness: 0.58 });
+  const walnut = itemMaterial("#3a2f26", "wood", { repeat: [2, 2] });
+  const brass = itemMaterial("#b08d57", "metal", { repeat: [2, 2] });
 
-  addMesh(group, roundedBoxGeometry(1.0, 0.78, 0.48, 0.035), wood, [0, 0.46, 0]);
-  addMesh(group, roundedBoxGeometry(1.05, 0.05, 0.52, 0.02), wood, [0, 0.875, 0]);
-
-  for (const [x, z] of [[-0.4, -0.18], [0.4, -0.18], [-0.4, 0.18], [0.4, 0.18]]) {
-    addMesh(group, new THREE.CylinderGeometry(0.025, 0.032, 0.14, 10), drawerMaterial, [x, 0.07, z]);
+  // Recessed plinth, tapered feet, clean carcass and a slim overhanging top.
+  addMesh(group, roundedBoxGeometry(0.9, 0.08, 0.4, 0.02), walnut, [0, 0.1, 0]);
+  for (const [x, z] of [[-0.42, -0.16], [0.42, -0.16], [-0.42, 0.16], [0.42, 0.16]]) {
+    addRod(group, walnut, [x, 0.012, z], [x, 0.1, z], 0.012, 0.02, { segments: 12 });
+    addMesh(group, new THREE.CylinderGeometry(0.014, 0.016, 0.026, 12), brass, [x, 0.014, z]);
   }
+  addMesh(group, roundedBoxGeometry(1.0, 0.64, 0.46, 0.028), carcass, [0, 0.42, 0]);
+  addMesh(group, roundedBoxGeometry(1.06, 0.036, 0.52, 0.018), carcass, [0, 0.758, 0]);
 
   for (let index = 0; index < 3; index += 1) {
-    const y = 0.26 + index * 0.22;
-    addMesh(group, roundedBoxGeometry(0.86, 0.18, 0.035, 0.018), drawerMaterial, [0, y, 0.255]);
-    addMesh(group, new THREE.BoxGeometry(0.18, 0.025, 0.028), handleMaterial, [0, y, 0.285]);
+    const y = 0.235 + index * 0.2;
+    addMesh(group, roundedBoxGeometry(0.86, 0.19, 0.03, 0.014), front, [0, y, 0.244]);
+    addPull(group, brass, 0.34, y, 0.259);
+    if (index < 2) addMesh(group, new THREE.BoxGeometry(0.9, 0.011, 0.008), walnut, [0, y + 0.1, 0.236], { castShadow: false });
   }
 
   addContactShadow(group, 0.62, 0.4);
@@ -771,54 +1275,169 @@ function buildCabinet(item) {
 
 function buildShelf(item) {
   const group = new THREE.Group();
-  const wood = standardMaterial(item.palette.primary, { roughness: 0.7, bump: true, bumpScale: 0.005, envMapIntensity: 0.28 });
-  const metal = standardMaterial(item.palette.accent || "#a87b4f", { roughness: 0.4, metalness: 0.6 });
-  addMesh(group, roundedBoxGeometry(0.9, 0.07, 0.26, 0.02), wood, [0, 0, 0.13], { castShadow: true, receiveShadow: true });
-  addMesh(group, new THREE.BoxGeometry(0.03, 0.26, 0.2), metal, [-0.33, -0.16, 0.1], { castShadow: true, receiveShadow: true });
-  addMesh(group, new THREE.BoxGeometry(0.03, 0.26, 0.2), metal, [0.33, -0.16, 0.1], { castShadow: true, receiveShadow: true });
+  const palette = item.palette || {};
+  const board = itemMaterial(palette.primary || "#4b3b30", "wood", { repeat: [2, 1] });
+  const brass = itemMaterial(palette.accent || "#a87b4f", "metal", { repeat: [2, 2] });
+  const paper = itemMaterial("#e6dcc6", "matte", { roughness: 0.95 });
+  const coverA = itemMaterial("#5c6b62", "fabric", { repeat: [2, 2], roughness: 0.9 });
+  const coverB = itemMaterial("#8c5a45", "fabric", { repeat: [2, 2], roughness: 0.9 });
+  const bowlMaterial = itemMaterial("#c9b9a0", "ceramic", { repeat: [1, 1] });
+
+  addMesh(group, roundedBoxGeometry(0.92, 0.05, 0.26, 0.014), board, [0, 0, 0.13]);
+
+  // Slim brass L-brackets with a diagonal stay: light, architectural, tidy.
+  for (const side of [-1, 1]) {
+    const x = side * 0.33;
+    addMesh(group, new THREE.BoxGeometry(0.034, 0.2, 0.014), brass, [x, -0.125, 0.008]);
+    addMesh(group, new THREE.BoxGeometry(0.034, 0.014, 0.2), brass, [x, -0.032, 0.105]);
+    addRod(group, brass, [x, -0.222, 0.012], [x, -0.04, 0.198], 0.006, 0.006, { segments: 8 });
+  }
+
+  // A curated pair of books and a small bowl, sitting exactly on the board.
+  const books = [
+    { x: -0.25, y: 0.042, width: 0.2, thickness: 0.034, depth: 0.15, angle: 0.14, cover: coverA },
+    { x: -0.235, y: 0.074, width: 0.182, thickness: 0.03, depth: 0.136, angle: -0.12, cover: coverB },
+  ];
+  for (const spec of books) {
+    const book = new THREE.Group();
+    book.position.set(spec.x, spec.y, 0.13);
+    book.rotation.y = spec.angle;
+    group.add(book);
+    addMesh(book, roundedBoxGeometry(spec.width - 0.015, spec.thickness - 0.005, spec.depth - 0.012, 0.003), paper, [0.006, 0, 0.002]);
+    addMesh(book, roundedBoxGeometry(spec.width, 0.004, spec.depth, 0.002), spec.cover, [0, -spec.thickness / 2 + 0.002, 0]);
+    addMesh(book, roundedBoxGeometry(spec.width, 0.004, spec.depth, 0.002), spec.cover, [0, spec.thickness / 2 - 0.002, 0]);
+    addMesh(book, roundedBoxGeometry(0.012, spec.thickness, spec.depth, 0.002), spec.cover, [-spec.width / 2 + 0.006, 0, 0]);
+  }
+  addLathe(group, bowlMaterial, [
+    [0, 0], [0.055, 0], [0.07, 0.02], [0.072, 0.05],
+    [0.06, 0.055], [0.052, 0.03], [0, 0.03],
+  ], [0.24, 0.025, 0.13], { segments: 32 });
+
   return group;
 }
 
 function buildVase(item) {
   const group = new THREE.Group();
-  const ceramic = standardMaterial(item.palette.primary || "#8a9a90", { roughness: 0.78, metalness: 0.02, envMapIntensity: 0.2 });
-  const rim = standardMaterial(item.palette.accent || "#d9cbb7", { roughness: 0.55, metalness: 0.08 });
-  addMesh(group, new THREE.CylinderGeometry(0.16, 0.2, 0.06, 24), rim, [0, 0.03, 0]);
-  addMesh(group, new THREE.CylinderGeometry(0.09, 0.19, 0.28, 28), ceramic, [0, 0.2, 0]);
-  addMesh(group, new THREE.CylinderGeometry(0.055, 0.085, 0.12, 20), ceramic, [0, 0.4, 0]);
-  addMesh(group, new THREE.TorusGeometry(0.055, 0.012, 8, 20), rim, [0, 0.46, 0], { rotation: [Math.PI / 2, 0, 0] });
+  const palette = item.palette || {};
+  const ceramic = itemMaterial(palette.primary || "#8a9a90", "ceramic", { repeat: [1, 1] });
+  const rim = itemMaterial(palette.accent || "#d9cbb7", "matte", { roughness: 0.55, metalness: 0.18, envMapIntensity: 0.4 });
+  const stemMaterial = itemMaterial(palette.accent || "#d9cbb7", "matte", { roughness: 0.9 });
+
+  // Softly swelling body, pinched neck, rolled lip and a hollow interior.
+  addLathe(group, ceramic, [
+    [0, 0], [0.085, 0], [0.096, 0.008], [0.13, 0.035],
+    [0.16, 0.09], [0.171, 0.14], [0.158, 0.2], [0.125, 0.255],
+    [0.088, 0.3], [0.072, 0.35], [0.084, 0.39], [0.08, 0.415],
+    [0.062, 0.418], [0.056, 0.385], [0.05, 0.345], [0, 0.34],
+  ], [0, 0, 0], { segments: 48 });
+  addRing(group, rim, 0.073, 0.006, [0, 0.413, 0], { radialSegments: 8, tubularSegments: 40 });
+
+  // Three dried stems give the silhouette some life without stealing focus.
+  for (let index = 0; index < 3; index += 1) {
+    const angle = index * 2.1 + 0.4;
+    const lean = 0.05 + index * 0.018;
+    const top = 0.58 + index * 0.048;
+    const cos = Math.cos(angle);
+    const sin = Math.sin(angle);
+    addTube(group, stemMaterial, [
+      [0, 0.32, 0],
+      [cos * 0.02, 0.44, sin * 0.02],
+      [cos * lean, top * 0.8, sin * lean],
+      [cos * lean * 1.2, top, sin * lean * 1.2],
+    ], 0.0038, { tubularSegments: 12, radialSegments: 5 });
+    const head = addMesh(group, new THREE.SphereGeometry(0.011, 8, 6), stemMaterial, [cos * lean * 1.2, top + 0.018, sin * lean * 1.2], { castShadow: false });
+    head.scale.set(1, 2.4, 1);
+  }
+
   addContactShadow(group, 0.34, 0.2);
   return group;
 }
 
 function buildClock(item) {
   const group = new THREE.Group();
-  const body = standardMaterial(item.palette.primary || "#343337", { roughness: 0.5, metalness: 0.3 });
-  const brass = standardMaterial(item.palette.accent || "#c39a5e", { roughness: 0.35, metalness: 0.72, envMapIntensity: 0.5 });
-  const face = standardMaterial("#f1e7d2", { roughness: 0.9, metalness: 0 });
-  addMesh(group, new THREE.CylinderGeometry(0.23, 0.23, 0.05, 36), body, [0, 0, 0.025], { rotation: [Math.PI / 2, 0, 0] });
-  addMesh(group, new THREE.TorusGeometry(0.205, 0.022, 10, 36), brass, [0, 0, 0.055]);
-  addMesh(group, new THREE.CylinderGeometry(0.19, 0.19, 0.015, 32), face, [0, 0, 0.055], { rotation: [Math.PI / 2, 0, 0] });
-  addMesh(group, new THREE.BoxGeometry(0.012, 0.11, 0.012), body, [0, 0.04, 0.066], { rotation: [0, 0, 0.35] });
-  addMesh(group, new THREE.BoxGeometry(0.012, 0.14, 0.012), body, [0.045, 0.02, 0.066], { rotation: [0, 0, -1.2] });
+  const palette = item.palette || {};
+  const body = itemMaterial(palette.primary || "#343337", "darkMetal", { repeat: [2, 2], roughness: 0.48 });
+  const brass = itemMaterial(palette.accent || "#c39a5e", "metal", { repeat: [2, 2] });
+  const faceTexture = makeClockFaceTexture(palette.accent || "#c09a63");
+  const faceMaterial = standardMaterial("#f4ecdd", {
+    map: faceTexture, roughness: 0.42, metalness: 0, envMapIntensity: 0.35,
+    physical: true, clearcoat: 0.8, clearcoatRoughness: 0.08,
+  });
+  const handMaterial = itemMaterial("#2f2a25", "matte", { roughness: 0.5 });
+  const secondMaterial = itemMaterial(palette.accent || "#c39a5e", "metal", { repeat: [1, 1], roughness: 0.4 });
+
+  addMesh(group, new THREE.CylinderGeometry(0.235, 0.235, 0.05, 56), body, [0, 0, 0.025], { rotation: [Math.PI / 2, 0, 0] });
+  addMesh(group, new THREE.CircleGeometry(0.2, 56), faceMaterial, [0, 0, 0.055], { castShadow: false, receiveShadow: false });
+  addRing(group, brass, 0.213, 0.013, [0, 0, 0.052], { radialSegments: 12, tubularSegments: 56, rotation: [0, 0, 0] });
+
+  // Classic 10:10 staging: tapered hands on a shared pivot just above the face.
+  const handGeometry = (length, width) => {
+    const shape = new THREE.Shape();
+    shape.moveTo(-width * 0.55, -0.012);
+    shape.lineTo(width * 0.55, -0.012);
+    shape.lineTo(width * 0.2, length);
+    shape.lineTo(-width * 0.2, length);
+    shape.closePath();
+    return new THREE.ShapeGeometry(shape);
+  };
+  const hand = (length, width, turn, material, pinSize) => {
+    const pivot = new THREE.Group();
+    pivot.position.set(0, 0, 0.066);
+    pivot.rotation.z = -turn;
+    const mesh = new THREE.Mesh(handGeometry(length, width), material);
+    mesh.castShadow = false;
+    mesh.receiveShadow = false;
+    pivot.add(mesh);
+    if (pinSize) {
+      const pin = new THREE.Mesh(new THREE.CylinderGeometry(pinSize, pinSize, 0.008, 12), brass);
+      pin.rotation.x = Math.PI / 2;
+      pin.position.z = 0.004;
+      pivot.add(pin);
+    }
+    group.add(pivot);
+  };
+  hand(0.104, 0.015, (10.25 / 12) * Math.PI * 2, handMaterial, 0.012);
+  hand(0.15, 0.01, (10 / 60) * Math.PI * 2, handMaterial);
+  hand(0.168, 0.0045, (35 / 60) * Math.PI * 2, secondMaterial);
+
+  group.userData.disposableTextures = [faceTexture];
   return group;
 }
 
 function buildCandle(item) {
   const group = new THREE.Group();
-  const metal = standardMaterial(item.palette.primary || "#c6a46a", { roughness: 0.38, metalness: 0.7, envMapIntensity: 0.5 });
-  const wax = standardMaterial(item.palette.accent || "#f2dfb8", { roughness: 0.85, metalness: 0 });
-  const flame = new THREE.MeshBasicMaterial({ color: 0xffc477, toneMapped: false });
-  addMesh(group, new THREE.CylinderGeometry(0.11, 0.13, 0.035, 24), metal, [0, 0.018, 0]);
-  addMesh(group, new THREE.CylinderGeometry(0.045, 0.055, 0.02, 18), metal, [0, 0.045, 0]);
-  addMesh(group, new THREE.CylinderGeometry(0.032, 0.038, 0.16, 18), wax, [0, 0.13, 0]);
-  addMesh(group, new THREE.ConeGeometry(0.018, 0.06, 12), flame, [0, 0.24, 0], { castShadow: false, receiveShadow: false });
+  const palette = item.palette || {};
+  const metal = itemMaterial(palette.primary || "#c6a46a", "metal", { repeat: [2, 2] });
+  const wax = itemMaterial(palette.accent || "#f2dfb8", "matte", { roughness: 0.62, envMapIntensity: 0.26 });
+  const wickMaterial = itemMaterial("#3b332b", "matte", { roughness: 0.95 });
+  const flameOuter = new THREE.MeshBasicMaterial({ color: 0xffb45e, transparent: true, opacity: 0.85, blending: THREE.AdditiveBlending, depthWrite: false, toneMapped: false });
+  const flameCore = new THREE.MeshBasicMaterial({ color: 0xfff2cf, toneMapped: false });
+
+  // Brass tray, turned stem, cup and a softly melted wax pillar.
+  addLathe(group, metal, [
+    [0, 0], [0.105, 0], [0.118, 0.008], [0.118, 0.022],
+    [0.104, 0.026], [0.098, 0.016], [0, 0.012],
+  ], [0, 0.002, 0], { segments: 36 });
+  addRod(group, metal, [0, 0.02, 0], [0, 0.085, 0], 0.016, 0.011, { segments: 16 });
+  addLathe(group, metal, [
+    [0, 0], [0.05, 0], [0.062, 0.012], [0.062, 0.045],
+    [0.056, 0.048], [0.052, 0.03], [0, 0.03],
+  ], [0, 0.1, 0], { segments: 32 });
+  addLathe(group, wax, [
+    [0, 0], [0.041, 0], [0.044, 0.012], [0.043, 0.11],
+    [0.04, 0.14], [0.03, 0.148], [0, 0.144],
+  ], [0, 0.138, 0], { segments: 32 });
+  addRing(group, wax, 0.034, 0.004, [0, 0.278, 0], { radialSegments: 6, tubularSegments: 28 });
+  addRod(group, wickMaterial, [0, 0.276, 0], [0, 0.298, 0], 0.0035, 0.0025, { segments: 6 });
+
+  addMesh(group, new THREE.ConeGeometry(0.013, 0.045, 12), flameOuter, [0, 0.318, 0], { castShadow: false, receiveShadow: false });
+  addMesh(group, new THREE.ConeGeometry(0.007, 0.028, 10), flameCore, [0, 0.312, 0], { castShadow: false, receiveShadow: false });
   const glow = new THREE.Sprite(new THREE.SpriteMaterial({
     map: textures.particle, color: 0xffc477, transparent: true, opacity: 0.3,
     blending: THREE.AdditiveBlending, depthWrite: false, toneMapped: false,
   }));
-  glow.position.set(0, 0.25, 0);
-  glow.scale.set(0.22, 0.22, 1);
+  glow.position.set(0, 0.318, 0);
+  glow.scale.set(0.27, 0.27, 1);
   group.add(glow);
   addContactShadow(group, 0.24, 0.14);
   return group;
@@ -826,18 +1445,41 @@ function buildCandle(item) {
 
 function buildBooks(item) {
   const group = new THREE.Group();
-  const cover = standardMaterial(item.palette.primary || "#7a3f36", { roughness: 0.75, metalness: 0.02 });
-  const pages = standardMaterial("#e7dcc5", { roughness: 0.95, metalness: 0 });
-  const band = standardMaterial(item.palette.accent || "#c7a766", { roughness: 0.55, metalness: 0.2 });
+  const palette = item.palette || {};
+  const cover = itemMaterial(palette.primary || "#7a3f36", "fabric", { repeat: [2, 2], roughness: 0.82 });
+  const paper = itemMaterial("#e8ddc7", "matte", { roughness: 0.95 });
+  const band = itemMaterial(palette.accent || "#c7a766", "metal", { repeat: [2, 2], roughness: 0.5, metalness: 0.35 });
+
   const specs = [
-    [0.34, 0.055, 0.24, 0.03, 0.05, cover],
-    [0.31, 0.05, 0.22, 0.085, -0.04, band],
-    [0.29, 0.045, 0.21, 0.135, 0.06, cover],
-    [0.26, 0.04, 0.19, 0.18, -0.02, pages],
+    { x: 0, z: 0, width: 0.33, thickness: 0.052, depth: 0.25, angle: 0.08 },
+    { x: -0.008, z: 0.01, width: 0.3, thickness: 0.046, depth: 0.23, angle: -0.09 },
+    { x: 0.006, z: -0.008, width: 0.275, thickness: 0.04, depth: 0.21, angle: 0.15 },
+    { x: -0.004, z: 0.004, width: 0.245, thickness: 0.034, depth: 0.195, angle: -0.05 },
   ];
-  for (const [width, height, depth, y, turn, material] of specs) {
-    addMesh(group, roundedBoxGeometry(width, height, depth, 0.012), material, [0, y, 0], { rotation: [0, turn, 0] });
+
+  let bottom = 0;
+  let top = null;
+  for (const spec of specs) {
+    const book = new THREE.Group();
+    book.position.set(spec.x, bottom + spec.thickness / 2, spec.z);
+    book.rotation.y = spec.angle;
+    group.add(book);
+    addMesh(book, roundedBoxGeometry(spec.width - 0.016, spec.thickness - 0.006, spec.depth - 0.012, 0.003), paper, [0.007, 0, 0.002]);
+    addMesh(book, roundedBoxGeometry(spec.width, 0.004, spec.depth, 0.002), cover, [0, -spec.thickness / 2 + 0.002, 0]);
+    addMesh(book, roundedBoxGeometry(spec.width, 0.004, spec.depth, 0.002), cover, [0, spec.thickness / 2 - 0.002, 0]);
+    addMesh(book, roundedBoxGeometry(0.014, spec.thickness, spec.depth, 0.002), cover, [-spec.width / 2 + 0.007, 0, 0]);
+    addMesh(book, roundedBoxGeometry(0.017, 0.016, spec.depth * 0.55, 0.002), band, [-spec.width / 2 + 0.007, spec.thickness * 0.12, 0]);
+    top = { y: bottom + spec.thickness, spec };
+    bottom += spec.thickness;
   }
+
+  // A ribbon marker on the top volume keeps the stack from feeling inert.
+  const ribbon = new THREE.Mesh(new THREE.BoxGeometry(0.022, 0.0025, 0.13), band);
+  ribbon.position.set(top.spec.x, top.y + 0.001, top.spec.z + top.spec.depth * 0.42);
+  ribbon.rotation.y = top.spec.angle;
+  ribbon.castShadow = false;
+  group.add(ribbon);
+
   addContactShadow(group, 0.4, 0.28);
   return group;
 }
@@ -850,6 +1492,7 @@ function artworkPhotoUrl(url) {
 
 function buildArtwork(item) {
   const group = new THREE.Group();
+  const palette = item.palette || {};
   const aspect = Math.max(0.25, Math.min(4, Number(item.imageAspect) || 1.4));
   const maxWidth = 0.74;
   const maxHeight = 0.56;
@@ -859,14 +1502,19 @@ function buildArtwork(item) {
     artHeight = maxHeight;
     artWidth = maxHeight * aspect;
   }
-  const frameMaterial = standardMaterial(item.palette.accent || "#c8a06a", { roughness: 0.55, metalness: 0.15 });
-  addMesh(group, roundedBoxGeometry(artWidth + 0.14, artHeight + 0.14, 0.06, 0.025), frameMaterial, [0, 0, 0.035], { castShadow: false, receiveShadow: true });
-  addMesh(group, new THREE.PlaneGeometry(artWidth + 0.055, artHeight + 0.055),
-    standardMaterial("#efe7d6", { roughness: 0.92, metalness: 0 }), [0, 0, 0.066], { castShadow: false, receiveShadow: true });
-  const placeholder = makeArtTexture(item.palette.primary, item.palette.accent);
-  const artMaterial = new THREE.MeshStandardMaterial({ map: placeholder, roughness: 0.78, metalness: 0, envMapIntensity: 0.12 });
+  const frameMaterial = itemMaterial(palette.accent || "#c8a06a", "wood", { repeat: [2, 2], roughness: 0.5 });
+  const linerMaterial = itemMaterial(tint(palette.accent || "#c8a06a", 0.72), "matte", { roughness: 0.62, metalness: 0.25, envMapIntensity: 0.35 });
+  const matMaterial = standardMaterial("#f1e9da", { roughness: 0.92, metalness: 0 });
+
+  // Deep outer frame, a fine liner and a generous mat: a proper gallery hang.
+  addMesh(group, roundedBoxGeometry(artWidth + 0.16, artHeight + 0.16, 0.052, 0.026), frameMaterial, [0, 0, 0.032], { castShadow: false, receiveShadow: true });
+  addMesh(group, roundedBoxGeometry(artWidth + 0.1, artHeight + 0.1, 0.012, 0.008), linerMaterial, [0, 0, 0.053], { castShadow: false, receiveShadow: true });
+  addMesh(group, new THREE.PlaneGeometry(artWidth + 0.06, artHeight + 0.06), matMaterial, [0, 0, 0.06], { castShadow: false, receiveShadow: true });
+
+  const placeholder = makeArtTexture(palette.primary, palette.accent);
+  const artMaterial = new THREE.MeshStandardMaterial({ map: placeholder, roughness: 0.72, metalness: 0, envMapIntensity: 0.12 });
   const art = new THREE.Mesh(new THREE.PlaneGeometry(artWidth, artHeight), artMaterial);
-  art.position.set(0, 0, 0.069);
+  art.position.set(0, 0, 0.063);
   art.castShadow = false;
   art.receiveShadow = true;
   group.add(art);
@@ -884,7 +1532,7 @@ function buildArtwork(item) {
         return;
       }
       texture.colorSpace = THREE.SRGBColorSpace;
-      texture.anisotropy = 4;
+      texture.anisotropy = textureAnisotropy;
       artMaterial.map = texture;
       artMaterial.needsUpdate = true;
       group.userData.disposableTextures.push(texture);
@@ -898,13 +1546,35 @@ function buildArtwork(item) {
 
 function buildLightFixture(item) {
   const group = new THREE.Group();
-  const metal = standardMaterial(item.palette.primary || "#2c2b30", { roughness: 0.4, metalness: 0.7, envMapIntensity: 0.5 });
-  const glowMaterial = standardMaterial(item.palette.accent || "#f3d7ad", {
-    roughness: 0.6, emissive: item.palette.emissive || "#ffd29d", emissiveIntensity: 0.9, side: THREE.DoubleSide,
+  const palette = item.palette || {};
+  const metal = itemMaterial(palette.primary || "#2c2b30", "darkMetal", { repeat: [2, 2], roughness: 0.42 });
+  const brass = itemMaterial("#b08d57", "metal", { repeat: [2, 2] });
+  const shadeMap = sharedTexture("fabric", 4, 2);
+  const glowMaterial = standardMaterial(palette.accent || "#f3d7ad", {
+    roughness: 0.8, metalness: 0.02, side: THREE.DoubleSide, envMapIntensity: 0.18,
+    map: shadeMap, bumpMap: shadeMap, bumpScale: 0.002,
+    emissive: palette.emissive || "#ffd29d", emissiveIntensity: 0.9,
   });
-  addMesh(group, new THREE.CylinderGeometry(0.022, 0.022, 0.2, 10), metal, [0, -0.1, 0]);
-  addMesh(group, new THREE.ConeGeometry(0.18, 0.16, 24, 1, true), glowMaterial, [0, -0.28, 0], { castShadow: false });
-  addMesh(group, new THREE.SphereGeometry(0.045, 14, 10), new THREE.MeshBasicMaterial({ color: 0xffe9c9, toneMapped: false }), [0, -0.33, 0], { castShadow: false, receiveShadow: false });
+  const bulbMaterial = new THREE.MeshBasicMaterial({ color: 0xffe9c9, toneMapped: false });
+
+  // Ceiling canopy, drop cord and a slim brass sleeve.
+  addMesh(group, new THREE.CylinderGeometry(0.09, 0.1, 0.028, 32), metal, [0, -0.014, 0]);
+  addRing(group, metal, 0.088, 0.005, [0, -0.028, 0], { radialSegments: 6, tubularSegments: 32 });
+  addRod(group, metal, [0, -0.03, 0], [0, -0.112, 0], 0.006, 0.006, { segments: 8 });
+  addMesh(group, new THREE.CylinderGeometry(0.012, 0.012, 0.026, 12), brass, [0, -0.116, 0]);
+
+  // Bell shade outside, warm liner inside so it reads from below.
+  addLathe(group, metal, [
+    [0.196, -0.36], [0.2, -0.348], [0.193, -0.32], [0.17, -0.26],
+    [0.13, -0.2], [0.085, -0.15], [0.045, -0.122], [0.028, -0.115],
+  ], [0, 0, 0], { segments: 48 });
+  addRing(group, metal, 0.196, 0.005, [0, -0.358, 0], { radialSegments: 8, tubularSegments: 48 });
+  addLathe(group, glowMaterial, [
+    [0.188, -0.35], [0.192, -0.338], [0.182, -0.312], [0.158, -0.255],
+    [0.12, -0.2], [0.078, -0.152], [0.04, -0.124], [0.026, -0.117],
+  ], [0, 0, 0], { segments: 48, castShadow: false });
+
+  addMesh(group, new THREE.SphereGeometry(0.045, 16, 12), bulbMaterial, [0, -0.33, 0], { castShadow: false, receiveShadow: false });
   const glow = new THREE.Sprite(new THREE.SpriteMaterial({
     map: textures.particle, color: 0xffd29d, transparent: true, opacity: 0.22,
     blending: THREE.AdditiveBlending, depthWrite: false, toneMapped: false,
@@ -1258,7 +1928,9 @@ function applyLighting(time) {
   }
   for (const emitter of fixtureGlowEmitters) {
     emitter.glowMaterial.emissive.copy(lampColor);
+    emitter.glowMaterial.emissiveIntensity = lampOn ? 0.9 * flicker : 0.03;
     emitter.glow.material.color.copy(lampColor);
+    emitter.glow.material.opacity = lampOn ? 0.24 * flicker : 0;
   }
   if (dust) {
     dust.material.opacity = moodCurrent.dust;
@@ -1551,14 +2223,31 @@ function ensureThumbnailRenderer() {
 
 function previewViewDirection(type) {
   if (type === "RUG") return new THREE.Vector3(0.35, 1.25, 0.85);
-  if (type === "LIGHT_FIXTURE") return new THREE.Vector3(0.42, 0.18, 1.18);
+  if (type === "LIGHT_FIXTURE") return new THREE.Vector3(0.42, -0.22, 1.18);
   if (type === "ARTWORK" || type === "CLOCK") return new THREE.Vector3(0.28, 0.1, 1.2);
   if (type === "LAMP") return new THREE.Vector3(0.58, 0.26, 1.08);
   return new THREE.Vector3(0.55, 0.42, 1.08);
 }
 
+function previewBounds(group) {
+  const box = new THREE.Box3();
+  group.updateWorldMatrix(true, true);
+  group.traverse((object) => {
+    if (object.userData && (object.userData.contactShadow || object.userData.lightPool)) return;
+    if (object.isSprite || object.isPoints || object.isLine) return;
+    if (!object.geometry) return;
+    if (!object.geometry.boundingBox) object.geometry.computeBoundingBox();
+    if (!object.geometry.boundingBox) return;
+    const bounds = object.geometry.boundingBox.clone();
+    bounds.applyMatrix4(object.matrixWorld);
+    box.union(bounds);
+  });
+  return box;
+}
+
 function framePreviewCamera(camera, group, width, height, type) {
-  const box = new THREE.Box3().setFromObject(group);
+  const box = previewBounds(group);
+  if (box.isEmpty()) box.setFromObject(group);
   const size = box.getSize(new THREE.Vector3());
   const center = box.getCenter(new THREE.Vector3());
   group.position.sub(center);
@@ -1578,6 +2267,10 @@ function buildPreviewGroup(item) {
   if (!item || typeof item !== "object") return null;
   const group = buildItem(item);
   if (!group) return null;
+  // Product shots read cleaner without the baked floor shadow disc.
+  group.traverse((object) => {
+    if (object.userData && (object.userData.contactShadow || object.userData.lightPool)) object.visible = false;
+  });
   const scale = Array.isArray(item.scale) && item.scale.length === 3 ? item.scale : [1, 1, 1];
   group.scale.set(
     Math.max(0.05, Number(scale[0]) || 1),
@@ -1870,6 +2563,7 @@ function init() {
     textures.floorTile = makeFloorTexture("TILE");
     textures.floorCarpet = makeFloorTexture("CARPET");
     textures.floorStone = makeFloorTexture("STONE");
+    makeItemTextures();
 
     renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: false, powerPreference: "high-performance" });
     renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.8));
@@ -1879,6 +2573,7 @@ function init() {
     renderer.shadowMap.enabled = true;
     renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     renderer.setClearColor(0x111114, 1);
+    upgradeTextureQuality();
 
     scene = new THREE.Scene();
     scene.background = new THREE.Color(0x111114);
