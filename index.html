@@ -342,9 +342,21 @@
               <span class="card-foot" id="collection-count">0 items</span>
             </button>
 
-            <button class="bento-card log-card" data-open="log">
-              <span class="card-head"><span class="card-kicker">Log</span><span class="log-card-live"><span class="live-dot"><span></span>LIVE</span></span></span>
-              <span class="log-card-title" id="log-last">Waiting for the first heartbeat</span>
+            <button class="bento-card log-card" data-open="log" aria-label="Open live log">
+              <span class="log-card-aurora" aria-hidden="true"></span>
+              <span class="log-card-grid" aria-hidden="true"></span>
+              <span class="log-card-scan" aria-hidden="true"></span>
+              <span class="log-card-head">
+                <span class="log-card-head-main">
+                  <span class="card-kicker">Live Log</span>
+                  <span class="log-card-live"><span class="live-dot"><span></span>LIVE</span></span>
+                </span>
+                <span class="log-card-open" aria-hidden="true">Open <i data-lucide="arrow-up-right"></i></span>
+              </span>
+              <span class="log-card-body">
+                <span class="log-card-eq" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span>
+                <span class="log-card-title" id="log-last">Waiting for the first heartbeat</span>
+              </span>
               <span class="card-foot" id="log-count">0 events · 0 tokens</span>
             </button>
           </div>
