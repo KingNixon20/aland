@@ -330,15 +330,29 @@
               <i class="phone-arrow" data-lucide="arrow-up-right"></i>
             </button>
 
-            <button class="bento-card talent-card" data-open="talent">
+            <button class="bento-card talent-card" data-open="talent" aria-label="Open talents">
+              <span class="talent-aura" aria-hidden="true"></span>
+              <span class="talent-orbit" aria-hidden="true"></span>
+              <span class="talent-sheen" aria-hidden="true"></span>
               <span class="card-head"><span class="card-kicker">Talent</span><i data-lucide="arrow-up-right"></i></span>
-              <span class="talent-slots"><span><i data-lucide="plus"></i></span><span><i data-lucide="lock-keyhole"></i></span><span><i data-lucide="lock-keyhole"></i></span></span>
+              <span class="talent-slots" aria-hidden="true">
+                <span class="talent-slot is-next"><span class="talent-medallion"><i data-lucide="plus"></i></span></span>
+                <span class="talent-slot is-locked"><span class="talent-medallion"><i data-lucide="lock-keyhole"></i></span></span>
+                <span class="talent-slot is-locked"><span class="talent-medallion"><i data-lucide="lock-keyhole"></i></span></span>
+              </span>
               <span class="card-foot" id="talent-count">0 unlocked</span>
             </button>
 
-            <button class="bento-card collection-card" data-open="collections">
+            <button class="bento-card collection-card" data-open="collections" aria-label="Open collections">
+              <span class="collection-aura" aria-hidden="true"></span>
+              <span class="collection-orbit" aria-hidden="true"></span>
+              <span class="collection-sheen" aria-hidden="true"></span>
               <span class="card-head"><span class="card-kicker">Collections</span><i data-lucide="arrow-up-right"></i></span>
-              <span class="collection-slots"><span><i data-lucide="shapes"></i></span><span><i data-lucide="sparkles"></i></span><span><i data-lucide="plus"></i></span></span>
+              <span class="collection-slots" aria-hidden="true">
+                <span class="collection-slot is-filled"><i data-lucide="shapes"></i></span>
+                <span class="collection-slot is-filled is-alt"><i data-lucide="sparkles"></i></span>
+                <span class="collection-slot is-empty"><i data-lucide="plus"></i></span>
+              </span>
               <span class="card-foot" id="collection-count">0 items</span>
             </button>
 
