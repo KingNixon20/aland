@@ -287,7 +287,7 @@ test("Explore renders the product grid and opens the product detail sheet", asyn
   markup = root.querySelector("#phone-app-shell").innerHTML;
   assert.match(markup, /abay-sheet/);
   assert.match(markup, /Ten phone-ready gradients/);
-  assert.match(markup, /No ratings yet|100% positive/);
+  assert.match(markup, /No reviews yet|No ratings yet|100% positive/);
   assert.match(markup, /data-abay-buy="listing-1"/);
   assert.match(markup, /Buy It Now/);
   assert.match(markup, /demo order/);
@@ -352,3 +352,63 @@ test("Storefront shows the banner, bio, feedback, and active showcase", async ()
   assert.match(markup, /data-abay-edit-store/);
   assert.match(markup, /data-abay-listing="listing-1"/);
 });
+test("Product sheets and storefront surface ratings, reviews, and the fake buyer", async () => {
+  const review = {
+    id: "review-1", listingId: "listing-1", rating: 5, reviewerName: "Moss",
+    comment: "Exactly as described.", createdAt: "2026-11-28T12:00:00.000Z",
+  };
+  const ratedListing = {
+    ...overviewPayload().listings[0],
+    rating: { count: 1, average: 5, score: 100 },
+    reviews: [review],
+    sellerFeedback: { count: 1, score: 100, rating: 5, reviews: 1 },
+  };
+  const payload = overviewPayload({
+    feed: [ratedListing],
+    listings: [ratedListing],
+    reviews: [review],
+    rating: { count: 1, average: 5, score: 100 },
+    fakeBuyers: [{ name: "Moss", handle: "moss.thrift" }, { name: "June", handle: "june.paper" }],
+    orders: {
+      ...overviewPayload().orders,
+      purchases: [{
+        id: "order-3", listingId: "listing-1", listingTitle: "Agent Toolkit",
+        sellerHandle: "June Studio", buyerId: "test", buyerName: "Theo",
+        amountAl: 4, quantity: 1, status: "delivered", statusLabel: "DELIVERED",
+        deliveryType: "manual", deliveryLabel: "Custom Order", buyerNote: "",
+        deliveryNote: "Attached the files.", hasAttachment: false, review: null,
+        createdAt: "2026-11-27T09:00:00.000Z", deliveredAt: "2026-11-27T10:00:00.000Z",
+      }],
+    },
+  });
+  const { root, listeners } = await openAbay({ payload });
+
+  listeners.root.click(click(targetFor("[data-abay-listing]", { abayListing: "listing-1" })));
+  await new Promise((resolve) => setImmediate(resolve));
+  let markup = root.querySelector("#phone-app-shell").innerHTML;
+  assert.match(markup, /abay-reviews-block/);
+  assert.match(markup, /Exactly as described\./);
+  assert.match(markup, /Moss/);
+  assert.match(markup, /abay-stars/);
+
+  listeners.root.click(click(targetFor("[data-abay-tab]", { abayTab: "orders" })));
+  listeners.root.click(click(targetFor("[data-abay-order-filter]", { abayOrderFilter: "purchases" })));
+  markup = root.querySelector("#phone-app-shell").innerHTML;
+  assert.match(markup, /data-abay-review="order-3"/);
+  assert.match(markup, /Leave a review/);
+
+  listeners.root.click(click(targetFor("[data-abay-review]", { abayReview: "order-3" })));
+  markup = root.querySelector("#phone-app-shell").innerHTML;
+  assert.match(markup, /data-abay-review-form/);
+  assert.match(markup, /name="rating"/);
+  assert.match(markup, /name="comment"/);
+  assert.match(markup, /Post review/);
+
+  listeners.root.click(click(targetFor("[data-abay-tab]", { abayTab: "storefront" })));
+  markup = root.querySelector("#phone-app-shell").innerHTML;
+  assert.match(markup, /Recent reviews/);
+  assert.match(markup, /Exactly as described\./);
+  assert.match(markup, /Fake buyers/);
+  assert.match(markup, /Moss, June/);
+});
+

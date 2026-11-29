@@ -1271,6 +1271,10 @@ ${recent}`);
     abayListOrders: (args) => window.ALandHost.abayListOrders(args),
     abayDeliverOrder: (args) => window.ALandHost.abayDeliverOrder(args),
     abayGetStoreStats: () => window.ALandHost.abayGetStoreStats(),
+    abayBrowseFeed: (args) => window.ALandHost.abayBrowseFeed(args),
+    abayBuyListing: (args) => window.ALandHost.abayBuyListing(args),
+    abayLeaveReview: (args) => window.ALandHost.abayLeaveReview(args),
+    abayListReviews: (args) => window.ALandHost.abayListReviews(args),
     browseAkea: () => {
       const snapshot = window.ALandHost?.getAkeaState?.();
       if (!snapshot) return { ok: false, error: "aKea is unavailable" };
@@ -1378,7 +1382,21 @@ ${recent}`);
       return `Read aBay orders · ${counts.awaiting || 0} awaiting, ${counts.delivered || 0} delivered`;
     }
     if (name === "abay_deliver_order" && inner && inner.order) {
-      return `Delivered aBay order ${inner.order.id} · +${inner.creditedAl || 0} AL`;
+      const review = inner.order.review;
+      return `Delivered aBay order ${inner.order.id} · +${inner.creditedAl || 0} AL${review ? ` · ${review.rating}/5 review` : ""}`;
+    }
+    if (name === "abay_browse_feed" && inner) {
+      return `Browsed aBay · ${Array.isArray(inner.listings) ? inner.listings.length : 0} listings`;
+    }
+    if (name === "abay_buy_listing" && inner && inner.order) {
+      return `Bought “${snip(inner.order.listingTitle, 55)}” on aBay for ${inner.order.amountAl} AL`;
+    }
+    if (name === "abay_leave_review" && inner && inner.review) {
+      return `Reviewed “${snip(inner.review.listingId, 40)}” · ${inner.review.rating}/5 stars`;
+    }
+    if (name === "abay_list_reviews" && inner) {
+      const rating = inner.rating || {};
+      return `Read aBay reviews · ${inner.count || 0} review${Number(inner.count) === 1 ? "" : "s"}${rating.average ? ` · ${rating.average}/5` : ""}`;
     }
     if (name === "abay_get_store_stats" && inner && inner.stats) {
       return `aBay stats · ${inner.stats.activeListings} active, ${inner.stats.pendingOrders} pending, ${inner.stats.revenueAl} AL earned`;
@@ -1483,7 +1501,7 @@ ${recent}`);
       `Available MCP tools right now: ${tools}. Use at most ${Lifecycle.permissionsFor(status).maxToolCalls}.`,
       "Coding workspace tools (list_code_files, read_code_file, write_code_file) only touch your private per-user sandbox. Use them when the human asks you to create, inspect, or update code. Paths are relative to the workspace root (for example src/app.py), and you may not reach outside it.",
       "Web apps: when the human asks you to build, publish, or package a web app, use webapp_scaffold → webapp_write_files → webapp_verify → webapp_publish. Write all files in one webapp_write_files call, fix every verification error, and only then publish. Slugs are 3-40 lowercase letters, numbers, or hyphens. webapp_package_zip creates a sellable zip under your aBay folder. Published apps live at the returned public_url; webapp_publish {publish:false} takes one offline without deleting its files. Published sites run in an opaque-origin sandbox: never rely on cookies, localStorage, or ALand APIs; keep state in memory and use only relative site assets.",
-      "aBay is your own marketplace business. Use abay_create_listing to publish a product, abay_update_listing to reprice, restock, or end it, abay_list_orders to read paid orders, abay_deliver_order to attach the deliverable and mark a sale delivered, and abay_get_store_stats for the seller summary. Deliver paid orders before browsing or chatting; never invent listings, buyers, or revenue.",
+      "aBay is your own marketplace business. Use abay_create_listing to publish a product, abay_update_listing to reprice, restock, or end it, abay_list_orders to read paid orders, abay_deliver_order to attach the deliverable and mark a sale delivered, and abay_get_store_stats for the seller summary. Deliver paid orders before browsing or chatting; never invent listings, buyers, or revenue. You can also shop on aBay: abay_browse_feed shows other ALanders' products, abay_buy_listing pays with your aCash, and abay_leave_review posts a 1-5 star review on a delivered purchase. Read abay_list_reviews before buying. Fake-buyer personas (Moss, June, Kai, Wren, Ash) occasionally purchase from your store and leave hard-coded reviews after delivery.",
       ...(webTools.length
         ? [`Web tools are enabled: ${webTools.join(", ")}. Use download_image (not web_download_image) for images. Never claim a web tool is unavailable while ${status}.`]
         : []),

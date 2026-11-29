@@ -273,6 +273,9 @@
   let abayOrders = { awaiting: [], delivered: [], purchases: [], counts: {} };
   let abayStats = null;
   let abayStore = null;
+  let abayReviews = [];
+  let abayRating = { count: 0, average: 0, score: 0 };
+  let abayFakeBuyers = [];
   let abayQuery = "";
   let abayCategory = "all";
   let abaySelectedId = null;
@@ -1668,6 +1671,9 @@
     abayOrders = { awaiting: [], delivered: [], purchases: [], counts: {} };
     abayStats = null;
     abayStore = null;
+    abayReviews = [];
+    abayRating = { count: 0, average: 0, score: 0 };
+    abayFakeBuyers = [];
     abayQuery = "";
     abayCategory = "all";
     abaySelectedId = null;
@@ -1702,6 +1708,7 @@
       abaySheet?.type || "", abaySheet?.listingId || "", abaySheet?.orderId || "",
       abayLoadState, abayError, abayNotice, abayBusy ? "busy" : "",
       abayStats, abayStore, abayFeed, abayListings, abayOrders,
+      abayReviews, abayRating, abayFakeBuyers,
       (state.phoneWorkspace?.albumPhotos || []).map((photo) => photo.id),
     ]);
   }
@@ -1759,6 +1766,9 @@
       };
       abayStats = data.stats || null;
       abayStore = data.store || null;
+      abayReviews = Array.isArray(data.reviews) ? data.reviews : [];
+      abayRating = data.rating || { count: 0, average: 0, score: 0 };
+      abayFakeBuyers = Array.isArray(data.fakeBuyers) ? data.fakeBuyers : [];
       abayLoadState = "ready";
       abayError = "";
     } catch (error) {
@@ -1806,8 +1816,34 @@
 
   function abayFeedbackText(feedback) {
     const count = Number(feedback?.count) || 0;
-    if (!count) return "New seller · no feedback yet";
-    return `${count} delivered order${count === 1 ? "" : "s"} · ${feedback.score || 100}% positive`;
+    const reviews = Number(feedback?.reviews) || 0;
+    const average = Number(feedback?.rating) || 0;
+    if (reviews) {
+      return `${average.toFixed(1)} ★ · ${reviews} review${reviews === 1 ? "" : "s"}`;
+    }
+    if (!count) return "New seller · no reviews yet";
+    return `${count} delivered order${count === 1 ? "" : "s"} · no reviews yet`;
+  }
+
+  function abayStarsMarkup(rating, className = "") {
+    const value = Math.max(0, Math.min(5, Number(rating) || 0));
+    const filled = Math.round(value);
+    return `<span class="abay-stars${className ? ` ${className}` : ""}" aria-label="${escape(`${value.toFixed(1)} out of 5 stars`)}">${"★".repeat(filled)}${"☆".repeat(5 - filled)}</span>`;
+  }
+
+  function abayRatingText(rating) {
+    const count = Number(rating?.count) || 0;
+    if (!count) return "No reviews yet";
+    const average = Number(rating?.average) || 0;
+    return `${abayStarsMarkup(average)} <strong>${average.toFixed(1)}</strong> <small>${count} review${count === 1 ? "" : "s"}</small>`;
+  }
+
+  function abayReviewRow(review) {
+    return `<article class="abay-review">
+      <header><strong>${escape(review.reviewerName || "aBay buyer")}</strong>${abayStarsMarkup(review.rating)}</header>
+      <p>${escape(review.comment || "No comment was left.")}</p>
+      <small>${escape(abayOrderDate(review.createdAt))}</small>
+    </article>`;
   }
 
   function abayEmptyMarkup(icon, title, copy, action = "") {
@@ -2016,6 +2052,11 @@
       </div>
       ${order.buyerNote ? `<p class="abay-order-note">“${escape(order.buyerNote)}”</p>` : ""}
       ${order.deliveryNote && !awaiting ? `<p class="abay-order-delivery">${lucide("package-check")}<span>${escape(order.deliveryNote)}</span></p>` : ""}
+      ${order.review
+        ? `<div class="abay-order-review">${abayStarsMarkup(order.review.rating)}<span>“${escape(order.review.comment || "No comment")}”</span><small>${escape(order.review.reviewerName || "Buyer")}</small></div>`
+        : (side === "purchases" && !awaiting
+          ? `<button class="abay-review-button" type="button" data-abay-review="${escape(order.id)}">${lucide("star")} Leave a review</button>`
+          : "")}
       <footer class="abay-order-foot">
         <span class="abay-order-amount">${abayMoney(order.amountAl)} <small>AL</small></span>
         ${awaiting && side !== "purchases"
@@ -2071,6 +2112,7 @@
         <span class="abay-store-handle">${escape(store.handle || "My Storefront")}</span>
         <p>${escape(store.bio || "A small seller hub for digital goods, art, code, and services.")}</p>
         <span class="abay-store-feedback">${lucide("star")} ${escape(abayFeedbackText(store.feedback))}</span>
+        ${abayRating.count ? `<span class="abay-store-rating">${abayRatingText(abayRating)}</span>` : ""}
         <div class="abay-store-stats">
           <span><strong>${Number(abayStats?.activeListings) || 0}</strong>Active</span>
           <span><strong>${Number(abayStats?.totalSales) || 0}</strong>Sales</span>
@@ -2079,6 +2121,11 @@
       </div>
       <div class="abay-section-head"><h3>Storefront showcase</h3><span>${active.length} live</span></div>
       ${showcase}
+      <div class="abay-section-head"><h3>Recent reviews</h3><span>${Number(abayRating.count) || 0} total</span></div>
+      ${abayReviews.length
+        ? `<div class="abay-review-list abay-store-reviews">${abayReviews.slice(0, 5).map(abayReviewRow).join("")}</div>`
+        : `<p class="abay-review-empty">${lucide("star")} No reviews yet. Deliver a buyer order and a review can appear here.</p>`}
+      ${abayFakeBuyers.length ? `<p class="abay-fake-buyers">${lucide("users")} Fake buyers ${abayFakeBuyers.map((buyer) => escape(buyer.name)).join(", ")} browse this shop and occasionally buy.</p>` : ""}
     </section>`;
   }
 
@@ -2111,9 +2158,16 @@
         <dl class="abay-detail-facts">
           <div><dt>Stock</dt><dd>${escape(abayStatusLabel(listing))}</dd></div>
           <div><dt>Delivery</dt><dd>${escape(listing.deliveryLabel)}</dd></div>
-          <div><dt>Seller rating</dt><dd>${listing.sellerFeedback?.count ? `${listing.sellerFeedback.score || 100}% positive` : "No ratings yet"}</dd></div>
+          <div><dt>Product rating</dt><dd>${listing.rating?.count ? `${(Number(listing.rating.average) || 0).toFixed(1)} ★ · ${listing.rating.count} review${listing.rating.count === 1 ? "" : "s"}` : "No reviews yet"}</dd></div>
+          <div><dt>Seller feedback</dt><dd>${escape(abayFeedbackText(listing.sellerFeedback))}</dd></div>
           <div><dt>Views</dt><dd>${Number(listing.views) || 0}</dd></div>
         </dl>
+        <section class="abay-reviews-block">
+          <header><h3>Reviews</h3><span>${abayRatingText(listing.rating)}</span></header>
+          ${Array.isArray(listing.reviews) && listing.reviews.length
+            ? `<div class="abay-review-list">${listing.reviews.map(abayReviewRow).join("")}</div>`
+            : `<p class="abay-review-empty">${lucide("star")} No reviews yet. Buyers can rate this product after delivery.</p>`}
+        </section>
         ${own ? `<p class="abay-demo-note">${lucide("flask-conical")} This is my listing. Buy It Now creates a no-charge demo order so I can test delivery.</p>` : ""}
         <footer class="abay-detail-foot">
           <span class="abay-detail-price">${abayMoney(listing.priceAl)}<small>AL</small></span>
@@ -2237,6 +2291,32 @@
   }
 
 
+  function abayReviewSheetMarkup(order) {
+    const stars = [5, 4, 3, 2, 1];
+    const body = `<form class="abay-form" data-abay-review-form data-order-id="${escape(order.id)}">
+      <div class="abay-review-product">
+        <span class="abay-review-thumb" data-category="${escape(order.category || "digital_goods")}">${lucide("shopping-bag")}</span>
+        <span><strong>${escape(order.listingTitle)}</strong><small>Order ${escape(order.id)} · ${abayMoney(order.amountAl)} AL</small></span>
+      </div>
+      <fieldset class="abay-star-picker">
+        <legend>Your rating</legend>
+        ${stars.map((value) => `<label class="abay-star-choice">
+          <input type="radio" name="rating" value="${value}" ${value === 5 ? "checked" : ""} />
+          <span>${"★".repeat(value)}${"☆".repeat(5 - value)}</span>
+          <small>${value}</small>
+        </label>`).join("")}
+      </fieldset>
+      <label class="abay-field"><span>Review</span><textarea name="comment" rows="3" maxlength="800" placeholder="How was the product, the delivery, and the seller?"></textarea></label>
+      <p class="abay-field-hint">${lucide("star")} Reviews are public on the product and update the seller's rating. One review per order.</p>
+      ${abayError ? `<p class="abay-form-error">${lucide("circle-alert")} ${escape(abayError)}</p>` : ""}
+      <div class="abay-form-actions">
+        <button class="abay-ghost" type="button" data-abay-sheet-close>Cancel</button>
+        <button class="abay-primary" type="submit" ${abayBusy ? "disabled" : ""}>${lucide("star")} ${abayBusy ? "Posting…" : "Post review"}</button>
+      </div>
+    </form>`;
+    return abaySheetFrame(body, { kicker: "aBay · Review", label: `Review ${order.listingTitle}`, wide: true });
+  }
+
   function abaySheetMarkup() {
     if (!abaySheet) return "";
     if (abaySheet.type === "detail") {
@@ -2247,6 +2327,10 @@
     if (abaySheet.type === "deliver") {
       const order = abayOrderById(abaySheet.orderId);
       return order ? abayDeliverSheetMarkup(order) : "";
+    }
+    if (abaySheet.type === "review") {
+      const order = abayOrderById(abaySheet.orderId);
+      return order ? abayReviewSheetMarkup(order) : "";
     }
     if (abaySheet.type === "store") return abayStoreEditSheetMarkup();
     return "";
@@ -2349,6 +2433,13 @@
     renderAbayApp();
   }
 
+  function abayStartReview(orderId) {
+    abayError = "";
+    abayNotice = "";
+    abaySheet = { type: "review", orderId };
+    renderAbayApp();
+  }
+
   function abayStartStoreEdit() {
     abayError = "";
     abayNotice = "";
@@ -2410,6 +2501,26 @@
     );
     if (result?.order) {
       abayOrderFilter = "delivered";
+      renderAbayApp();
+    }
+  }
+
+  async function abaySubmitReviewForm(form) {
+    const orderId = form.getAttribute("data-order-id") || "";
+    const values = new FormData(form);
+    const rating = Number(values.get("rating"));
+    const comment = String(values.get("comment") || "").trim();
+    if (!Number.isInteger(rating) || rating < 1 || rating > 5) {
+      abayError = "Choose a star rating from 1 to 5.";
+      renderAbayApp();
+      return;
+    }
+    const result = await abayMutate(
+      `/api/abay/orders/${encodeURIComponent(orderId)}/review`, "POST",
+      { rating, comment }, `Review posted · ${rating}/5 stars`,
+    );
+    if (result?.review) {
+      abayOrderFilter = "purchases";
       renderAbayApp();
     }
   }
@@ -6446,6 +6557,11 @@
       abayStartDeliver(abayDeliverTarget.dataset.abayDeliver);
       return;
     }
+    const abayReviewTarget = event.target.closest("[data-abay-review]");
+    if (abayReviewTarget && phoneApp === "abay") {
+      abayStartReview(abayReviewTarget.dataset.abayReview);
+      return;
+    }
     const abayStoreEditTarget = event.target.closest("[data-abay-edit-store]");
     if (abayStoreEditTarget && phoneApp === "abay") {
       abayStartStoreEdit();
@@ -6563,6 +6679,11 @@
       if (form.matches("[data-abay-deliver-form]")) {
         event.preventDefault();
         void abaySubmitDeliverForm(form);
+        return;
+      }
+      if (form.matches("[data-abay-review-form]")) {
+        event.preventDefault();
+        void abaySubmitReviewForm(form);
         return;
       }
       if (form.matches("[data-abay-store-form]")) {

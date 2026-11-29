@@ -12,6 +12,7 @@ import urllib.error
 import urllib.request
 from http.cookiejar import CookieJar
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import abay_service
@@ -76,7 +77,9 @@ class AbayServiceTests(unittest.TestCase):
         self.assertFalse((server.DATA / "users" / self.user_id / "abay").exists())
         store = abay_service.get_store(self.user_id)["store"]
         self.assertEqual(store["shopName"], "")
-        self.assertEqual(store["feedback"], {"count": 0, "score": 0})
+        self.assertEqual(store["feedback"]["count"], 0)
+        self.assertEqual(store["feedback"]["score"], 0)
+        self.assertEqual(store["feedback"]["reviews"], 0)
 
     def test_create_update_restock_end_and_deliverable_file(self):
         listing = self.create(delivery_type="auto", deliverable_content="the whole product")
@@ -178,6 +181,66 @@ class AbayServiceTests(unittest.TestCase):
         self.assertEqual(second["skipped"], "cooldown")
         self.assertEqual(len(abay_service.list_orders(self.user_id)["awaiting"]), 1)
 
+    def test_simulated_delivery_leaves_a_fake_buyer_review(self):
+        listing = self.create(quantity=2)
+        order = abay_service.simulate_buyer(self.user_id)["order"]
+        self.assertIsNone(order.get("review"))
+        delivered = abay_service.deliver_order(self.user_id, order["id"], "Sent the pack.")
+        review = delivered["order"]["review"]
+        self.assertIsNotNone(review)
+        self.assertIn(review["rating"], (4, 5))
+        self.assertTrue(review["comment"])
+        persona = next(buyer for buyer in abay_service.FAKE_BUYERS if buyer["name"] == order["buyerName"])
+        self.assertIn(review["comment"], persona["reviews"])
+        self.assertEqual(review["reviewerName"], order["buyerName"])
+
+        reviews = abay_service.list_reviews(self.user_id, listing["id"])
+        self.assertEqual(reviews["count"], 1)
+        self.assertEqual(reviews["rating"]["average"], review["rating"])
+        overview = abay_service.overview(self.user_id)
+        self.assertEqual(overview["rating"]["count"], 1)
+        self.assertEqual(overview["reviews"][0]["id"], review["id"])
+        self.assertEqual(len(overview["fakeBuyers"]), len(abay_service.FAKE_BUYERS))
+
+    def test_maybe_simulate_buyer_uses_chance_and_stock(self):
+        self.assertEqual(abay_service.maybe_simulate_buyer(self.user_id)["skipped"], "no_active_listings")
+        listing = self.create(quantity=2)
+        with mock.patch.object(abay_service.secrets, "randbelow", return_value=999):
+            skipped = abay_service.maybe_simulate_buyer(self.user_id)
+        self.assertEqual(skipped["skipped"], "chance")
+        with mock.patch.object(abay_service.secrets, "randbelow", return_value=0):
+            bought = abay_service.maybe_simulate_buyer(self.user_id)
+        self.assertIsNotNone(bought["order"])
+        self.assertIn(bought["fakeBuyer"]["name"], abay_service.BUYER_NAMES)
+        self.assertEqual(bought["order"]["listingId"], listing["id"])
+
+    def test_buyers_can_leave_one_review_and_rating_updates_the_listing(self):
+        listing = self.create(quantity=2)
+        bob = server.create_user("bobby", "Bob", "bob@example.com", "correct horse battery")
+        bob_id = bob["id"]
+        self.add_balance(bob_id, 20)
+        bought = abay_service.buy_listing(bob_id, listing["id"], note="Please add the source file.")
+        order_id = bought["order"]["id"]
+        self.assertEqual(bought["order"]["buyerNote"], "Please add the source file.")
+        with self.assertRaises(abay_service.AbayError):
+            abay_service.leave_review(bob_id, order_id, 5, "Too early")
+        abay_service.deliver_order(self.user_id, order_id, "Attached the source file.")
+        result = abay_service.leave_review(bob_id, order_id, 4, "Great pack, clean files.")
+        self.assertEqual(result["review"]["rating"], 4)
+        self.assertEqual(result["rating"]["count"], 1)
+        self.assertEqual(result["rating"]["average"], 4.0)
+        self.assertEqual(result["review"]["reviewerName"], "Bob")
+        with self.assertRaises(abay_service.AbayError):
+            abay_service.leave_review(bob_id, order_id, 5, "Again")
+        with self.assertRaises(abay_service.AbayError):
+            abay_service.leave_review(self.user_id, order_id, 5, "Seller cannot review")
+        with self.assertRaises(abay_service.AbayError):
+            abay_service.leave_review(bob_id, order_id, 9, "Bad rating")
+        feed = abay_service.feed(self.user_id)["listings"]
+        viewed = next(item for item in feed if item["id"] == listing["id"])
+        self.assertEqual(viewed["rating"]["count"], 1)
+        self.assertEqual(viewed["reviews"][0]["comment"], "Great pack, clean files.")
+
     def test_storefront_settings_and_reset_to_zero(self):
         listing = self.create()
         order = abay_service.buy_listing(self.user_id, listing["id"], demo=True)["order"]
@@ -275,6 +338,75 @@ class AbayEndpointTests(unittest.TestCase):
         self.assertEqual(payload["stats"]["revenueAl"], 0)
         self.assertEqual(payload["listings"], [])
         self.assertEqual(payload["orders"]["counts"]["total"], 0)
+
+    def test_http_buy_note_and_agent_review_flow(self):
+        status, payload, _ = self.request("/api/abay/listings", "POST", {
+            "title": "Agent Toolkit", "category": "code_tools", "description": "Helpers for agents.",
+            "price_al": 3, "quantity": 2, "delivery_type": "manual",
+        })
+        self.assertEqual(status, 201, payload)
+        listing = payload["listing"]
+
+        bob_jar = CookieJar()
+        bob = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(bob_jar))
+        status, payload, _ = self._request_with(bob, "/api/auth/signup", "POST", {
+            "displayName": "Bob", "username": "bobby", "email": "bob@example.com",
+            "password": "correct horse battery",
+        })
+        self.assertEqual(status, 201, payload)
+        bob_id = payload["user"]["id"]
+        conn = sqlite3.connect(str(server.DATA / "aland.db"))
+        try:
+            with conn:
+                conn.execute(
+                    "UPDATE agent_profiles SET acash_balance = 10 WHERE user_id = ?", (bob_id,)
+                )
+        finally:
+            conn.close()
+
+        status, payload, _ = self._request_with(
+            bob, "/api/abay/listings/%s/buy" % listing["id"], "POST",
+            {"buyer_note": "Please include a README."},
+        )
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(payload["order"]["buyerNote"], "Please include a README.")
+        order = payload["order"]
+
+        status, payload, _ = self.request(
+            "/api/abay/orders/%s/deliver" % order["id"], "POST",
+            {"deliveryNote": "README included."},
+        )
+        self.assertEqual(status, 200, payload)
+
+        status, payload, _ = self._request_with(
+            bob, "/api/abay/orders/%s/review" % order["id"], "POST",
+            {"rating": 5, "comment": "Exactly what I needed."},
+        )
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(payload["review"]["rating"], 5)
+        self.assertEqual(payload["rating"]["average"], 5.0)
+
+        status, payload, _ = self.request("/api/abay/reviews?listingId=%s" % listing["id"])
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(payload["count"], 1)
+        self.assertEqual(payload["reviews"][0]["reviewerName"], "Bob")
+        self.assertEqual(payload["reviews"][0]["comment"], "Exactly what I needed.")
+
+        status, payload, _ = self._request_with(
+            bob, "/api/abay/orders/%s/review" % order["id"], "POST",
+            {"rating": 4, "comment": "Again"},
+        )
+        self.assertEqual(status, 400, payload)
+
+    def _request_with(self, opener, path, method="GET", body=None):
+        data = json.dumps(body).encode() if body is not None else None
+        headers = {"content-type": "application/json"} if data else {}
+        request = urllib.request.Request(self.base + path, data=data, method=method, headers=headers)
+        try:
+            with opener.open(request, timeout=10) as response:
+                return response.status, json.loads(response.read() or b"{}"), dict(response.headers)
+        except urllib.error.HTTPError as error:
+            return error.code, json.loads(error.read() or b"{}"), dict(error.headers)
 
     def test_simulated_buyer_endpoint_is_agent_only(self):
         status, payload, _ = self.request("/api/abay/simulate-buyer", "POST", {})

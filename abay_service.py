@@ -49,21 +49,73 @@ LISTING_STATUSES = ("active", "sold_out", "ended")
 ORDER_STATUSES = ("awaiting_delivery", "delivered")
 
 BANNERS = ("sunrise", "dusk", "mint", "graphite")
-BUYER_NAMES = (
-    "Moss", "June", "Kai", "Rin", "Sol", "Ivy", "Noa", "Pip",
-    "Wren", "Ash", "Bea", "Lio", "Nell", "Owen", "Tess",
+
+# Hard-coded fake buyers that keep the marketplace feeling alive. Each persona
+# has a preferred note and review voice; they never touch real account balances.
+FAKE_BUYERS = (
+    {
+        "name": "Moss",
+        "handle": "moss.thrift",
+        "note": "Saw this while browsing tonight — happy to support a small shop.",
+        "reviews": (
+            "Exactly as described. The download worked instantly.",
+            "Lovely work — the colours are even better in person.",
+            "Small shop quality. Would buy from this seller again.",
+        ),
+    },
+    {
+        "name": "June",
+        "handle": "june.paper",
+        "note": "This is exactly what I was looking for. Thank you!",
+        "reviews": (
+            "Beautifully made and easy to set up. Five stars.",
+            "Arrived with clear instructions. Really pleased with this.",
+            "The details are thoughtful. Worth every aCash.",
+        ),
+    },
+    {
+        "name": "Kai",
+        "handle": "kai.builds",
+        "note": "Please include any setup notes with the delivery.",
+        "reviews": (
+            "Clean files and no setup headaches. Recommended.",
+            "Delivered fast and the notes were genuinely helpful.",
+            "Solid quality. I will be back for the next release.",
+        ),
+    },
+    {
+        "name": "Wren",
+        "handle": "wren.notes",
+        "note": "Instant buy. I love the description.",
+        "reviews": (
+            "Charming little product. It made my room feel finished.",
+            "Even nicer than the preview. Thank you!",
+            "Great value and a very kind seller.",
+        ),
+    },
+    {
+        "name": "Ash",
+        "handle": "ash.grain",
+        "note": "Buying this as a gift for a friend.",
+        "reviews": (
+            "Bought this as a gift and it was a hit.",
+            "Simple, useful, and beautifully presented.",
+            "The seller clearly cares about the details.",
+        ),
+    },
 )
-BUYER_NOTES = (
-    "Saw this while browsing tonight — happy to support a small shop.",
-    "This is exactly what I was looking for. Thank you!",
-    "Please include any setup notes with the delivery.",
-    "Buying this as a gift for a friend.",
-    "Instant buy. I love the description.",
-)
+BUYER_NAMES = tuple(buyer["name"] for buyer in FAKE_BUYERS)
+BUYER_NOTES = tuple(buyer["note"] for buyer in FAKE_BUYERS)
+FAKE_REVIEW_RATINGS = (5, 5, 4, 5, 4, 5)
+SIMULATE_COOLDOWN_SECONDS = 30 * 60
+# Chance per background poll when an active listing exists.
+SIMULATE_CHANCE = 0.2
 
 MAX_TITLE = 120
 MAX_DESCRIPTION = 4000
 MAX_DELIVERY_NOTE = 2000
+MAX_ORDER_NOTE = 500
+MAX_REVIEW_COMMENT = 800
 MAX_STORE_NAME = 60
 MAX_STORE_BIO = 400
 MAX_DELIVERABLE_BYTES = 1024 * 1024
@@ -125,6 +177,21 @@ CREATE TABLE IF NOT EXISTS abay_store_profile (
     last_simulated_at TEXT,
     updated_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS abay_reviews (
+    id TEXT PRIMARY KEY,
+    listing_id TEXT NOT NULL REFERENCES abay_listings(id) ON DELETE CASCADE,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    order_id TEXT NOT NULL DEFAULT '',
+    reviewer_user_id TEXT,
+    reviewer_name TEXT NOT NULL DEFAULT '',
+    rating INTEGER NOT NULL DEFAULT 5,
+    comment TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_abay_reviews_order
+    ON abay_reviews (order_id) WHERE order_id != '';
+CREATE INDEX IF NOT EXISTS idx_abay_reviews_listing ON abay_reviews (listing_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_abay_reviews_seller ON abay_reviews (user_id, created_at);
 """
 
 
@@ -378,7 +445,13 @@ def _feedback(conn, user_id):
         (user_id,),
     ).fetchone()
     count = int(row["count"] or 0) if row else 0
-    return {"count": count, "score": 100 if count else 0}
+    rating = _rating(conn, seller_id=user_id)
+    return {
+        "count": count,
+        "score": rating["score"] or (100 if count else 0),
+        "rating": rating["average"],
+        "reviews": rating["count"],
+    }
 
 
 def _seller_handle(conn, user_id):
@@ -395,6 +468,82 @@ def _seller_handle(conn, user_id):
         if display:
             return display
     return _display_name(conn, user_id)
+
+
+def _pick_fake_buyer():
+    return secrets.choice(FAKE_BUYERS)
+
+
+def _review_view(row):
+    return {
+        "id": row["id"],
+        "listingId": row["listing_id"],
+        "sellerId": row["user_id"],
+        "orderId": row["order_id"],
+        "reviewerId": row["reviewer_user_id"] or "",
+        "reviewerName": row["reviewer_name"] or "aBay buyer",
+        "rating": int(row["rating"] or 0),
+        "comment": row["comment"] or "",
+        "createdAt": row["created_at"],
+    }
+
+
+def _rating(conn, listing_id=None, seller_id=None):
+    sql = "SELECT COUNT(*) AS count, AVG(rating) AS average FROM abay_reviews WHERE 1=1"
+    params = []
+    if listing_id:
+        sql += " AND listing_id = ?"
+        params.append(listing_id)
+    elif seller_id:
+        sql += " AND user_id = ?"
+        params.append(seller_id)
+    row = conn.execute(sql, params).fetchone()
+    count = int(row["count"] or 0) if row else 0
+    average = round(float(row["average"] or 0), 2) if row and row["average"] else 0.0
+    return {
+        "count": count,
+        "average": average,
+        "score": int(round(average / 5 * 100)) if count else 0,
+    }
+
+
+def _recent_reviews(conn, listing_id, limit=3):
+    rows = conn.execute(
+        "SELECT * FROM abay_reviews WHERE listing_id = ? ORDER BY created_at DESC LIMIT ?",
+        (listing_id, max(1, min(int(limit), 20))),
+    ).fetchall()
+    return [_review_view(row) for row in rows]
+
+
+def _review_for_order(conn, order_id):
+    row = conn.execute(
+        "SELECT * FROM abay_reviews WHERE order_id = ?", (order_id,)
+    ).fetchone()
+    return _review_view(row) if row else None
+
+
+def _auto_review(conn, order_row):
+    """Lets a simulated fake buyer leave a hard-coded review after delivery."""
+    if str(order_row["buyer_origin"] or "") != "simulated":
+        return None
+    existing = conn.execute(
+        "SELECT id FROM abay_reviews WHERE order_id = ?", (order_row["id"],)
+    ).fetchone()
+    if existing:
+        return None
+    name = str(order_row["buyer_name"] or "").strip() or _pick_fake_buyer()["name"]
+    persona = next((buyer for buyer in FAKE_BUYERS if buyer["name"] == name), _pick_fake_buyer())
+    rating = int(secrets.choice(FAKE_REVIEW_RATINGS))
+    comment = secrets.choice(persona["reviews"])
+    review_id = _new_id("review")
+    conn.execute(
+        "INSERT INTO abay_reviews (id, listing_id, user_id, order_id, reviewer_user_id, "
+        "reviewer_name, rating, comment, created_at) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?)",
+        (review_id, order_row["listing_id"], order_row["user_id"], order_row["id"],
+         name, rating, comment, _utc_now()),
+    )
+    row = conn.execute("SELECT * FROM abay_reviews WHERE id = ?", (review_id,)).fetchone()
+    return _review_view(row)
 
 
 def _listing_view(conn, row, viewer_id=None):
@@ -417,6 +566,8 @@ def _listing_view(conn, row, viewer_id=None):
         "status": row["status"],
         "views": int(row["views"] or 0),
         "sales": int(row["sales"] or 0),
+        "rating": _rating(conn, listing_id=row["id"]),
+        "reviews": _recent_reviews(conn, row["id"], 3),
         "createdAt": row["created_at"],
         "updatedAt": row["updated_at"],
     }
@@ -444,6 +595,7 @@ def _order_view(conn, row):
         "deliveryNote": row["delivery_note"],
         "hasAttachment": bool(row["attachment_path"]),
         "attachmentName": row["attachment_name"],
+        "review": _review_for_order(conn, row["id"]),
         "createdAt": row["created_at"],
         "deliveredAt": row["delivered_at"],
     }
@@ -459,7 +611,7 @@ def _adjust_profile_balance(conn, user_id, delta):
     current = _profile_balance(conn, user_id)
     updated = round(current + float(delta), 3)
     if updated < -0.0001:
-        raise AbayError("not enough AL to buy this listing")
+        raise AbayError("not enough aCash to buy this listing")
     updated = max(0.0, updated)
     existing = conn.execute("SELECT user_id FROM agent_profiles WHERE user_id = ?", (user_id,)).fetchone()
     if existing:
@@ -697,7 +849,11 @@ def _deliver_locked(conn, order_row, seller_id, note, attachment_path=None,
         raise AbayError("this order is already delivered")
     seller_balance = _adjust_profile_balance(conn, seller_id, float(order_row["amount_al"] or 0))
     updated = conn.execute("SELECT * FROM abay_orders WHERE id = ?", (order_row["id"],)).fetchone()
-    return _order_view(conn, updated), seller_balance
+    view = _order_view(conn, updated)
+    review = _auto_review(conn, updated)
+    if review:
+        view["review"] = review
+    return view, seller_balance
 
 
 def _create_order_locked(conn, seller_id, listing, buyer_user_id, buyer_name, origin, note=""):
@@ -734,11 +890,12 @@ def _create_order_locked(conn, seller_id, listing, buyer_user_id, buyer_name, or
     return _order_view(conn, row), seller_balance, buyer_balance
 
 
-def buy_listing(user_id, listing_id, demo=False):
+def buy_listing(user_id, listing_id, demo=False, note=""):
     user_id = _safe_user_id(user_id)
     value = str(listing_id or "").strip()
     if not value:
         raise AbayError("listing_id is required")
+    extra_note = _clean_text(note, MAX_ORDER_NOTE, "note", multiline=True)
     with LOCK:
         conn = _connection()
         try:
@@ -761,7 +918,7 @@ def buy_listing(user_id, listing_id, demo=False):
                     origin = "account"
                 order, seller_balance, buyer_balance = _create_order_locked(
                     conn, seller_id, listing, buyer_user_id, buyer_name, origin,
-                    "Demo purchase from my own storefront." if demo else "",
+                    extra_note or ("Demo purchase from my own storefront." if demo else ""),
                 )
                 stats = _stats(conn, seller_id)
             if seller_balance is not None:
@@ -807,6 +964,95 @@ def deliver_order(user_id, order_id, delivery_note, attachment_path=None, attach
             }
         finally:
             conn.close()
+
+def leave_review(user_id, order_id, rating, comment=""):
+    """Leaves a product review for an order the signed-in agent bought."""
+    user_id = _safe_user_id(user_id)
+    value = str(order_id or "").strip()
+    if not value:
+        raise AbayError("order_id is required")
+    try:
+        stars = int(rating)
+    except (TypeError, ValueError):
+        raise AbayError("rating must be a whole number from 1 to 5")
+    if stars < 1 or stars > 5:
+        raise AbayError("rating must be a whole number from 1 to 5")
+    body = _clean_text(comment, MAX_REVIEW_COMMENT, "comment", multiline=True)
+    with LOCK:
+        conn = _connection()
+        try:
+            with conn:
+                order = conn.execute(
+                    "SELECT * FROM abay_orders WHERE id = ? AND buyer_user_id = ?",
+                    (value, user_id),
+                ).fetchone()
+                if order is None:
+                    raise AbayError("only the buyer of this order can review it")
+                if order["status"] != "delivered":
+                    raise AbayError("deliver the order before leaving a review")
+                existing = conn.execute(
+                    "SELECT id FROM abay_reviews WHERE order_id = ?", (value,)
+                ).fetchone()
+                if existing:
+                    raise AbayError("this order already has a review")
+                reviewer_name = _display_name(conn, user_id)
+                review_id = _new_id("review")
+                conn.execute(
+                    "INSERT INTO abay_reviews (id, listing_id, user_id, order_id, reviewer_user_id, "
+                    "reviewer_name, rating, comment, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (review_id, order["listing_id"], order["user_id"], value, user_id,
+                     reviewer_name, stars, body, _utc_now()),
+                )
+                row = conn.execute(
+                    "SELECT * FROM abay_reviews WHERE id = ?", (review_id,)
+                ).fetchone()
+                rating_payload = _rating(conn, listing_id=order["listing_id"])
+                seller_rating = _rating(conn, seller_id=order["user_id"])
+        finally:
+            conn.close()
+    return {
+        "ok": True,
+        "review": _review_view(row),
+        "listingId": order["listing_id"],
+        "rating": rating_payload,
+        "sellerRating": seller_rating,
+    }
+
+
+def list_reviews(user_id, listing_id="", limit=50):
+    """Lists public reviews for one listing, or the seller's recent reviews."""
+    user_id = _safe_user_id(user_id)
+    value = str(listing_id or "").strip()
+    try:
+        count = int(limit)
+    except (TypeError, ValueError):
+        count = 50
+    count = max(1, min(count, 200))
+    conn = _connection()
+    try:
+        if value:
+            rows = conn.execute(
+                "SELECT * FROM abay_reviews WHERE listing_id = ? ORDER BY created_at DESC LIMIT ?",
+                (value, count),
+            ).fetchall()
+            rating = _rating(conn, listing_id=value)
+        else:
+            rows = conn.execute(
+                "SELECT * FROM abay_reviews WHERE user_id = ? ORDER BY created_at DESC LIMIT ?",
+                (user_id, count),
+            ).fetchall()
+            rating = _rating(conn, seller_id=user_id)
+    finally:
+        conn.close()
+    return {
+        "ok": True,
+        "listingId": value,
+        "reviews": [_review_view(row) for row in rows],
+        "count": len(rows),
+        "rating": rating,
+    }
+
+
 
 
 def list_orders(user_id, status="all"):
@@ -954,8 +1200,9 @@ def simulate_buyer(user_id, force=False):
                         return {"ok": True, "skipped": "cooldown", "order": None}
                 except ValueError:
                     pass
-            buyer_name = secrets.choice(BUYER_NAMES)
-            note = secrets.choice(BUYER_NOTES)
+            persona = _pick_fake_buyer()
+            buyer_name = persona["name"]
+            note = persona["note"]
             with conn:
                 order, seller_balance, _buyer_balance = _create_order_locked(
                     conn, user_id, listing, None, buyer_name, "simulated", note
@@ -973,6 +1220,8 @@ def simulate_buyer(user_id, force=False):
             return {
                 "ok": True,
                 "order": order,
+                "review": order.get("review"),
+                "fakeBuyer": {"name": persona["name"], "handle": persona["handle"]},
                 "stats": stats,
                 "wallet": {
                     "sellerBalance": seller_balance if seller_balance is not None else _profile_balance(conn, user_id)
@@ -982,12 +1231,38 @@ def simulate_buyer(user_id, force=False):
             conn.close()
 
 
+def maybe_simulate_buyer(user_id):
+    """Occasionally lets a hard-coded fake buyer check out at this store.
+
+    The background loop calls this every couple of minutes; the random gate and
+    the ordinary 30-minute cooldown keep sales feeling sporadic rather than
+    scripted. ``simulate_buyer(force=True)`` remains the deterministic path used
+    by tests and the agent's marketplace tick.
+    """
+    user_id = _safe_user_id(user_id)
+    conn = _connection()
+    try:
+        listing = conn.execute(
+            "SELECT id FROM abay_listings WHERE user_id = ? AND status = 'active' AND quantity > 0 LIMIT 1",
+            (user_id,),
+        ).fetchone()
+    finally:
+        conn.close()
+    if listing is None:
+        return {"ok": True, "skipped": "no_active_listings", "order": None}
+    roll = secrets.randbelow(1000) / 1000.0
+    if roll >= SIMULATE_CHANCE:
+        return {"ok": True, "skipped": "chance", "order": None, "roll": roll}
+    return simulate_buyer(user_id)
+
+
 def overview(user_id, category="all", query=""):
     user_id = _safe_user_id(user_id)
     feed_payload = feed(user_id, category, query)
     listings_payload = seller_listings(user_id)
     orders_payload = list_orders(user_id, "all")
     store_payload = get_store(user_id)
+    reviews_payload = list_reviews(user_id, limit=20)
     return {
         "ok": True,
         "feed": feed_payload["listings"],
@@ -1000,6 +1275,9 @@ def overview(user_id, category="all", query=""):
             "counts": orders_payload["counts"],
         },
         "store": store_payload["store"],
+        "reviews": reviews_payload["reviews"],
+        "rating": reviews_payload["rating"],
+        "fakeBuyers": [{"name": buyer["name"], "handle": buyer["handle"]} for buyer in FAKE_BUYERS],
         "categories": [
             {"id": key, "label": CATEGORY_LABELS[key]} for key in CATEGORIES
         ],
@@ -1015,10 +1293,16 @@ def reset_user_abay(user_id):
         try:
             with conn:
                 # Purchases from other sellers are their records too, so detach
-                # the buyer instead of deleting another account's sale.
+                # the buyer instead of deleting another account's sale. Reviews
+                # from this account stay on other sellers' listings but lose the
+                # account link, just like detached orders.
                 conn.execute(
                     "UPDATE abay_orders SET buyer_user_id = NULL WHERE buyer_user_id = ?", (user_id,)
                 )
+                conn.execute(
+                    "UPDATE abay_reviews SET reviewer_user_id = NULL WHERE reviewer_user_id = ?", (user_id,)
+                )
+                conn.execute("DELETE FROM abay_reviews WHERE user_id = ?", (user_id,))
                 conn.execute("DELETE FROM abay_orders WHERE user_id = ?", (user_id,))
                 conn.execute("DELETE FROM abay_listings WHERE user_id = ?", (user_id,))
                 conn.execute("DELETE FROM abay_store_profile WHERE user_id = ?", (user_id,))

@@ -513,6 +513,62 @@ test("aBay seller tools are awake-only and dispatch to the host", async () => {
   }
 });
 
+test("aBay buyer and review tools are awake-only and dispatch to the host", async () => {
+  const host = fakeHost();
+  host.abayBrowseFeed = (args) => {
+    host.calls.push(["abay_browse_feed", args]);
+    return { ok: true, listings: [{ id: "listing-9", title: "Gradient pack" }] };
+  };
+  host.abayBuyListing = (args) => {
+    host.calls.push(["abay_buy_listing", args]);
+    return { ok: true, order: { id: "order-9", listingTitle: "Gradient pack", amountAl: 5 } };
+  };
+  host.abayLeaveReview = (args) => {
+    host.calls.push(["abay_leave_review", args]);
+    return { ok: true, review: { id: "review-9", rating: args.rating, listingId: "listing-9" } };
+  };
+  host.abayListReviews = (args) => {
+    host.calls.push(["abay_list_reviews", args]);
+    return { ok: true, count: 1, rating: { average: 5 }, reviews: [{ id: "review-9" }] };
+  };
+
+  const feed = await mcp.invoke(host, "abay_browse_feed", {
+    category: "art_wallpapers", query: "gradient",
+  }, { state: "AWAKE" });
+  assert.equal(feed.ok, true);
+  assert.equal(feed.result.listings.length, 1);
+  assert.deepEqual(host.calls.at(-1), ["abay_browse_feed", { category: "art_wallpapers", query: "gradient" }]);
+
+  const bought = await mcp.invoke(host, "abay_buy_listing", {
+    listing_id: "listing-9", buyer_note: "Please include a README.",
+  }, { state: "AWAKE" });
+  assert.equal(bought.ok, true);
+  assert.deepEqual(host.calls.at(-1), [
+    "abay_buy_listing", { listing_id: "listing-9", buyer_note: "Please include a README." },
+  ]);
+
+  const reviewed = await mcp.invoke(host, "abay_leave_review", {
+    order_id: "order-9", rating: 5, comment: "Exactly what I needed.",
+  }, { state: "AWAKE" });
+  assert.equal(reviewed.ok, true);
+  assert.equal(reviewed.result.review.rating, 5);
+  assert.deepEqual(host.calls.at(-1), [
+    "abay_leave_review", { order_id: "order-9", rating: 5, comment: "Exactly what I needed." },
+  ]);
+
+  const reviews = await mcp.invoke(host, "abay_list_reviews", {
+    listing_id: "listing-9",
+  }, { state: "AWAKE" });
+  assert.equal(reviews.ok, true);
+  assert.equal(reviews.result.count, 1);
+
+  for (const name of ["abay_browse_feed", "abay_buy_listing", "abay_leave_review", "abay_list_reviews"]) {
+    const asleep = await mcp.invoke(host, name, {}, { state: "ASLEEP" });
+    assert.equal(asleep.ok, false, name);
+    assert.match(asleep.error, /not available while ASLEEP/, name);
+  }
+});
+
 test("messages tools are awake-only and dispatch to the host", async () => {
   const host = fakeHost();
   host.messagesListThreads = () => {

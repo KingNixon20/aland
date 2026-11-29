@@ -1466,12 +1466,21 @@ window.ALandHost = {
   abayGetStoreStats() {
     return abayHostRequest("/api/abay/stats");
   },
+  abayBrowseFeed(args = {}) {
+    const query = [];
+    const category = args.category && args.category !== "all" ? String(args.category) : "";
+    if (category) query.push(`category=${encodeURIComponent(category)}`);
+    if (args.query) query.push(`q=${encodeURIComponent(String(args.query).slice(0, 120))}`);
+    return abayHostRequest(`/api/abay/feed${query.length ? `?${query.join("&")}` : ""}`);
+  },
   async abayBuyListing(args = {}) {
     const listingId = args.listing_id ?? args.listingId;
     if (!listingId) return { ok: false, error: "listing_id is required" };
+    const body = { demo: args.demo === true };
+    const note = args.buyer_note ?? args.buyerNote;
+    if (note) body.buyer_note = String(note).slice(0, 500);
     const result = await abayHostRequest(
-      `/api/abay/listings/${encodeURIComponent(listingId)}/buy`, "POST",
-      { demo: args.demo === true }
+      `/api/abay/listings/${encodeURIComponent(listingId)}/buy`, "POST", body
     );
     if (result.ok && result.order) {
       abayHostNote(
@@ -1480,6 +1489,32 @@ window.ALandHost = {
       );
     }
     return result;
+  },
+  async abayLeaveReview(args = {}) {
+    const orderId = args.order_id ?? args.orderId;
+    if (!orderId) return { ok: false, error: "order_id is required" };
+    const rating = Number(args.rating);
+    if (!Number.isInteger(rating) || rating < 1 || rating > 5) {
+      return { ok: false, error: "rating must be a whole number from 1 to 5" };
+    }
+    const result = await abayHostRequest(
+      `/api/abay/orders/${encodeURIComponent(orderId)}/review`, "POST",
+      { rating, comment: String(args.comment || "").slice(0, 800) }
+    );
+    if (result.ok && result.review) {
+      abayHostNote(
+        `Reviewed aBay order ${orderId} · ${result.review.rating}/5 stars`,
+        "star"
+      );
+    }
+    return result;
+  },
+  abayListReviews(args = {}) {
+    const listingId = args.listing_id ?? args.listingId;
+    const path = listingId
+      ? `/api/abay/reviews?listingId=${encodeURIComponent(listingId)}`
+      : "/api/abay/reviews";
+    return abayHostRequest(path);
   },
   abaySimulateBuyer() {
     return abayHostRequest("/api/abay/simulate-buyer", "POST", {});

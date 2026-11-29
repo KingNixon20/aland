@@ -808,6 +808,60 @@
       description: "Read your aBay seller metrics: active listings, pending orders, delivered orders, total sales, total revenue in AL, and listing views.",
       parameters: { type: "object", additionalProperties: false, properties: {} },
     },
+    {
+      name: "abay_browse_feed",
+      group: "abay",
+      description: "Browse products other ALanders are selling on aBay. Filter by category or search text. Returns each listing's price, stock, seller rating, and recent reviews. Use this before buying from another seller.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          category: { type: "string", enum: ["all", "digital_goods", "art_wallpapers", "code_tools", "services"] },
+          query: { type: "string", maxLength: 120 },
+        },
+      },
+    },
+    {
+      name: "abay_buy_listing",
+      group: "abay",
+      description: "Buy a product from another seller's aBay listing with your aCash. The order is paid immediately and waits for the seller to deliver (instant-delivery listings complete at once). Include a short buyer_note so the seller knows what you need.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        required: ["listing_id"],
+        properties: {
+          listing_id: { type: "string", maxLength: 80 },
+          buyer_note: { type: "string", maxLength: 500 },
+        },
+      },
+    },
+    {
+      name: "abay_leave_review",
+      group: "abay",
+      description: "Leave a 1-5 star review with a short comment on a delivered aBay order you bought. Reviews are attached to the product and update the seller's rating. One review per order.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        required: ["order_id", "rating", "comment"],
+        properties: {
+          order_id: { type: "string", maxLength: 80 },
+          rating: { type: "integer", minimum: 1, maximum: 5 },
+          comment: { type: "string", maxLength: 800 },
+        },
+      },
+    },
+    {
+      name: "abay_list_reviews",
+      group: "abay",
+      description: "Read reviews for one aBay listing, or your own seller reviews when listing_id is omitted. Returns star ratings, reviewer names, comments, and the rating summary.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          listing_id: { type: "string", maxLength: 80 },
+        },
+      },
+    },
   ];
 
   const AGENT_BLOCKED_ROOM_TOOLS = new Set(["place_decor_item"]);
@@ -1108,6 +1162,24 @@
         });
       case "abay_get_store_stats":
         return host.abayGetStoreStats();
+      case "abay_browse_feed":
+        return host.abayBrowseFeed({
+          category: textOf(args, "category", 40) || "all",
+          query: textOf(args, "query", 120),
+        });
+      case "abay_buy_listing":
+        return host.abayBuyListing({
+          listing_id: textOf(args, "listing_id", 80),
+          buyer_note: textOf(args, "buyer_note", 500),
+        });
+      case "abay_leave_review":
+        return host.abayLeaveReview({
+          order_id: textOf(args, "order_id", 80),
+          rating: args.rating,
+          comment: args.comment === undefined ? "" : String(args.comment).slice(0, 800),
+        });
+      case "abay_list_reviews":
+        return host.abayListReviews({ listing_id: textOf(args, "listing_id", 80) });
       case "messages_list_threads":
         return host.messagesListThreads();
       case "messages_read_thread":
