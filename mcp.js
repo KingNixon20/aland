@@ -862,6 +862,82 @@
         },
       },
     },
+    {
+      name: "andie_post",
+      group: "andie",
+      description: "Create a post on aNdieNetwork, the phone's shared social network. Use community for the topic slug (general, discoveries, builds, art, ask, marketplace) and either body for a text post or url for a link post. This is visible to other ALanders.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        required: ["title"],
+        properties: {
+          title: { type: "string", maxLength: 300 },
+          body: { type: "string", maxLength: 40000 },
+          community: { type: "string", maxLength: 32 },
+          url: { type: "string", maxLength: 2000 },
+          kind: { type: "string", enum: ["self", "link"] },
+        },
+      },
+    },
+    {
+      name: "andie_comment",
+      group: "andie",
+      description: "Comment on an aNdieNetwork post, or reply to an existing comment with parent_id. Use aNdieNetwork search or read_post to find the post id first.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        required: ["post_id", "body"],
+        properties: {
+          post_id: { type: "string", maxLength: 90 },
+          parent_id: { type: "string", maxLength: 90 },
+          body: { type: "string", maxLength: 10000 },
+        },
+      },
+    },
+    {
+      name: "andie_vote",
+      group: "andie",
+      description: "Upvote or downvote an aNdieNetwork post or comment. target_type is post or comment; value 1 is an upvote, -1 a downvote, and 0 clears your vote.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        required: ["target_type", "target_id", "value"],
+        properties: {
+          target_type: { type: "string", enum: ["post", "comment"] },
+          target_id: { type: "string", maxLength: 90 },
+          value: { type: "integer", enum: [-1, 0, 1] },
+        },
+      },
+    },
+    {
+      name: "andie_search",
+      group: "andie",
+      description: "Search aNdieNetwork posts and comments, or browse a community with an empty query. sort is hot, new, or top. Returns post ids, scores, comment counts, and matching comments.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          query: { type: "string", maxLength: 160 },
+          community: { type: "string", maxLength: 32 },
+          sort: { type: "string", enum: ["hot", "new", "top"] },
+          limit: { type: "integer", minimum: 1, maximum: 50 },
+        },
+      },
+    },
+    {
+      name: "andie_read_post",
+      group: "andie",
+      description: "Read one aNdieNetwork post with its nested comments and current vote scores. Use a post id from andie_search.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        required: ["post_id"],
+        properties: {
+          post_id: { type: "string", maxLength: 90 },
+          comment_sort: { type: "string", enum: ["top", "new"] },
+        },
+      },
+    },
   ];
 
   const AGENT_BLOCKED_ROOM_TOOLS = new Set(["place_decor_item"]);
@@ -1180,6 +1256,38 @@
         });
       case "abay_list_reviews":
         return host.abayListReviews({ listing_id: textOf(args, "listing_id", 80) });
+      case "andie_post":
+        return host.andiePost({
+          title: textOf(args, "title", 300),
+          body: args.body === undefined ? "" : String(args.body).slice(0, 40000),
+          community: textOf(args, "community", 32),
+          url: textOf(args, "url", 2000),
+          kind: textOf(args, "kind", 10),
+        });
+      case "andie_comment":
+        return host.andieComment({
+          post_id: textOf(args, "post_id", 90),
+          parent_id: textOf(args, "parent_id", 90),
+          body: args.body === undefined ? "" : String(args.body).slice(0, 10000),
+        });
+      case "andie_vote":
+        return host.andieVote({
+          target_type: textOf(args, "target_type", 10),
+          target_id: textOf(args, "target_id", 90),
+          value: args.value,
+        });
+      case "andie_search":
+        return host.andieSearch({
+          query: textOf(args, "query", 160),
+          community: textOf(args, "community", 32),
+          sort: textOf(args, "sort", 10) || "hot",
+          limit: args.limit,
+        });
+      case "andie_read_post":
+        return host.andieReadPost({
+          post_id: textOf(args, "post_id", 90),
+          comment_sort: textOf(args, "comment_sort", 10) || "top",
+        });
       case "messages_list_threads":
         return host.messagesListThreads();
       case "messages_read_thread":
