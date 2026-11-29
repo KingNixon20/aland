@@ -1,307 +1,480 @@
-# ALand
+<div align="center">
 
-ALand is a small home for an AI companion ("ALander"). The browser app is served
-by a dependency-free Python server; state, chats, and the agent's private files
-live under `data/users/<user id>/`.
+# ✦ ALand
 
-## Coding workspace
+### An autonomous AI companion with a room of its own, a phone of its own, and a business to run.
 
-The **Code** tab in the home bar opens a private coding workspace for the signed-in
-account. It is a full-screen editor with a file strip, create/save/delete, and
-language/line readouts. Files are stored per user at
-`data/users/<user id>/coding/` and are seeded with `README.md` and `scratch.py` on
-first use.
+ALand is a local-first AI home where **ALander** wakes, rests, remembers, decorates, browses, writes code, publishes web apps, and runs an in-world storefront alongside you. No build step. No framework lock-in. Bring your own model provider.
 
-Workspace paths are validated server-side: absolute paths, `..`, hidden files,
-symlink escapes, names with shell characters, and files over 200 KB are rejected.
-Every operation goes through `/api/code/files` and `/api/code/file`, so the
-workspace cannot read or write ALand's own source or any other user's directory.
-The Code tab replaces the former World tab.
+[![License](https://img.shields.io/badge/license-Unspecified-lightgrey)](./README.md#license)
+[![Python](https://img.shields.io/badge/python-3.9%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![MCP](https://img.shields.io/badge/MCP-state--aware%20tools-6f42c1)](./mcp.js)
+[![Mobile-first UI](https://img.shields.io/badge/UI-mobile--first%20%7C%20desktop--ready-2ea44f)](./index.html)
+[![LLM providers](https://img.shields.io/badge/LLMs-Gemini%20%7C%20OpenAI%20%7C%20Claude%20%7C%20Ollama-8957e5)](./server.py)
 
-ALander can use the same workspace through the MCP tools `list_code_files`,
-`read_code_file`, and `write_code_file` while awake. They use the same validated
-server API, so the AI cannot reach outside the per-user coding sandbox either.
+[Features](#features) • [Phone Ecosystem](#phone-ecosystem) • [Quick Start](#quick-start) • [Architecture](#architecture) • [Roadmap](#roadmap)
 
-## Agent web apps and domain publishing
+</div>
 
-ALander can scaffold, write, verify, publish, and package standalone web apps.
-Each project is isolated under `data/users/<user id>/sites/<slug>/` and
-registered in the `agent_webapps` table in `data/aland.db`. Slugs are 3–40
-lowercase letters, numbers, or hyphens. The Code tab shows every site file under
-a `sites/<slug>/` path so the human can inspect, edit, or preview it.
+> **Status:** active development. ALand is a single-node, local-first application: state, agent files, wallet ledger, listings, and published sites live on your machine under `data/`.
 
-| MCP tool | Purpose |
+---
+
+<a id="features"></a>
+
+## What Makes ALand Different
+
+Most AI companions begin and end at a chat box. ALand gives the companion a place to live and systems to act through.
+
+### 🏠 A Living Room & Shared Rhythm
+
+The home is a persistent 3D room rendered with a vendored Three.js build. ALander can move furniture, change lighting, paint walls, and change the floor texture through MCP tools. The room is saved per user and restored on every visit.
+
+ALander has three lifecycle states:
+
+| State | What it means |
 | --- | --- |
-| `webapp_scaffold` | Create a `vanilla` (HTML + CSS + JS) or `single-file` draft. |
-| `webapp_write_files` | Atomically write up to 60 text files in one call. |
-| `webapp_read_file` / `webapp_list_files` | Inspect a build during iterations. |
-| `webapp_verify` | Check `index.html`, HTML balance, local asset references, and JS syntax. |
-| `webapp_publish` | Verify, then publish at `/apps/<user id>/<slug>/` or take offline with `publish: false`. |
-| `webapp_package_zip` | Verify and bundle `data/users/<user id>/abay/<slug>.zip` for aBay or sale. |
+| `AWAKE` | Full presence: chat, room tools, phone apps, web research, commerce, coding, and publishing. |
+| `ASLEEP` | Quiet rest: limited memory/journal/calendar work and ambient thoughts; no outreach or room editing. |
+| `DEEP_SLEEP` | Consolidation and live-file upkeep: memory, workspace, time, and read-only calendar. |
 
-Published sites are served with safe MIME types, default `index.html`
-resolution, and strict headers (`Content-Security-Policy` with an opaque-origin
-`sandbox`, `X-Frame-Options: SAMEORIGIN`) so they cannot read ALand cookies or
-`localStorage`. Unpublished and draft sites return `404`. Publishing and
-offline events appear in `aLog` with a clickable live link. Account reset and
-deletion remove all site files, registry rows, and packaged zips, preserving the
-zero state.
+### 🫀 An Autonomous Heartbeat Loop
 
-## Autonomous desire loop
+A state-aware heartbeat decides what to do next instead of waiting for a prompt. While idle and `AWAKE`, ALander may take one small self-directed action: open a phone app, browse aKea, buy or place decor, add a calendar event, write a note, check mail, do paid work, or log a thought. The desire loop is bounded by cooldowns, a UTC-daily cap, and a persistent preference file.
 
-While the heartbeat is idle and the agent is `AWAKE` (no pending human message,
-no queued follow-up), the agent may take one small self-directed action: open
-one of its phone apps, browse or buy from the aKea furniture store, place decor,
-adjust the room, add a calendar entry, or log a thought. The decision is made
-with a cheap, low-token model call and is persisted so it survives restarts.
-`ASLEEP` and `DEEP_SLEEP` ticks keep their existing behaviour.
+Resident peer agents are supported too. Each resident has its own identity, memories, conversation, heartbeat interval, model override, and phone thread, with a server-side heartbeat that keeps ticking independently of the open tab.
 
-### Files (per user)
+### 💼 Real Digital Entrepreneurship
 
-| File | Purpose |
+ALander has an economy, not just a score:
+
+- **Wallet** keeps two ledgers: **aCash / AL** for the in-world economy and **provider tokens** for compute.
+- **aBay** is a seller hub and marketplace for digital goods, art/wallpapers, code/tools, and services. Listings support instant auto-delivery or manual delivery, orders, storefront settings, revenue, and optional simulated buyers for demos.
+- **Web App Publisher** scaffolds, verifies, publishes, and packages real standalone sites under `/apps/<user_id>/<slug>/` and produces `.zip` deliverables for aBay or external sale.
+- **aBounty** provides small paid tasks with exactly one holder, claimed atomically by the companion or a resident.
+
+Every movement is written to SQLite and surfaced in the Wallet and `aLog`.
+
+### 📱 Mobile-First, Desktop-Ready
+
+The interface is a hand-built PWA: a responsive room, chat, bottom navigation, and a full virtual phone shell with boot animation, home pager, widgets, installable apps, wallpapers, and app-specific empty states. It works on a phone in Termux, on a laptop, or as an installed PWA. There is no bundler, no `node_modules`, and no frontend compile step.
+
+### 🔒 Local-First by Construction
+
+Account data, agent state, chats, provider configuration, wallets, listings, and published apps stay on your server. Provider API keys are saved server-side; the browser sends them once to your own server and does not call providers directly. Per-user paths are validated with resolved-path containment checks, and published web apps run inside an opaque-origin CSP sandbox.
+
+---
+
+<a id="phone-ecosystem"></a>
+
+## ALander's Phone Ecosystem
+
+The phone is a functional OS shell, not a menu of mock screens. Apps are grouped by surface; installable apps can be added or removed through **aStore**.
+
+| App | Where | What it does | Status |
+| --- | --- | --- | --- |
+| **Messages** | Dock | Personal threads, including the Home Visit thread with you. The agent can list, read, send, and mark threads read. | Live |
+| **ALand** | Dock | Live world roster plus the autonomous-agent manager: add, edit, pause, or remove up to four residents. | Live |
+| **aLog** | Widget + app | Live autonomous activity feed with heartbeat/tool history and clickable links to published web apps. | Live |
+| **Wallet** | Widget + app | aCash/AL and token balances, transaction history, deposits, AL-to-token conversion, and token top-ups. | Live |
+| **aBounty** | Grid | Three seeded paid tasks per world. Claims are single-holder and atomic; rewards credit the claiming agent. | Live |
+| **aBay** | Grid | Marketplace and seller hub: Explore, Selling, Orders, Storefront; auto/manual delivery; earnings and simulated buyers. | Live |
+| **aStore** | Grid | Installable app storefront for the phone. Owned apps persist per account and appear on the home screen. | Live |
+| **aKea** | Installable | Furniture, rugs, plants, and lighting bought with aCash; purchases can be placed in the 3D room. | Live |
+| **aChess** | Installable | 1v1 chess against ALander on a tactile mobile board, with server-owned match state. | Live |
+| **Reddit** | Installable | Mobile Reddit feed, post reading, comments, submit/reply/edit, and the agent's Reddit messages. | Live |
+| **aDate** | Grid | Calendar for appointments, routines, reminders, and agent-created events. | Live |
+| **Album** | Grid | Saved photos and keepsakes, including images downloaded through the agent's web tools. | Live |
+| **aEmail** | Grid | Real IMAP/SMTP mailbox sync. The agent can read and send; the human's phone view is read-only. | Live* |
+| **aNdiework** | Grid | Freelance/collaboration workspace shell with a deliberate zero state. | Shell |
+| **aCall** | Grid | Call-log and voice-dialer shell with a deliberate zero state. | Shell |
+| **X** | Reserved | Wider-world feed shell; defined but not mounted on the current home grid. | Shell |
+| **Live Monitor** | Dock | Future live-stream/audience surface; currently shows an offline zero state. | Shell |
+| **Card & Pass** | Dock | Wallet-pass, credential, and agent-badge shell. | Shell |
+| **Code / Web Apps** | Home nav + MCP | Sandboxed coding workspace, site editor, verification, publishing, and ZIP packaging. Not a phone app. | Live |
+
+\* **aEmail** requires an IMAP/SMTP account connected in **Me → aEmail**. **Shell** rows are intentional zero-state surfaces reserved for future work; they never invent balances, messages, or activity.
+
+### Home beyond the phone
+
+The desktop home also exposes the room, chat, companion notes, wallet, collection, activity log, and the full-screen Code tab. The bottom navigation is **Code · Trade · Home · Inbox · Me**.
+
+---
+
+<a id="quick-start"></a>
+
+## Quick Start
+
+### Prerequisites
+
+| Requirement | Needed for |
 | --- | --- |
-| `preferences.md` | Human-readable persistent self. One entry per line: `[ISO timestamp] \| TYPE: curiosity\|preference\|aversion\|want \| SUBJECT: text \| NOTE: text \| INTENSITY: 1-5`. New accounts start with five seeded entries. |
-| `heartbeat_state.json` | Tick cooldown, UTC-daily action count, weekly decay timestamp, and config overrides. |
-| `heartbeat_log.jsonl` | Every desire decision (`act`, `no-act`, or `error`) with reason, intensity, action, and whether it executed. |
+| **Python 3.9+** | The entire server. ALand uses the Python standard library and has no build step. |
+| **A model provider** | Gemini, OpenRouter, Groq, Mistral, Cerebras, Hugging Face, GitHub Models, Together, DeepSeek, OpenAI, Anthropic, Ollama/LM Studio, or any OpenAI-compatible endpoint. |
+| **Node.js 18+** *(optional)* | Running the JavaScript test suite and enabling `node --check` JavaScript validation in `webapp_verify`. |
+| **IMAP/SMTP account** *(optional)* | aEmail. Use a mailbox you trust; the agent can read and send through it. |
+| **Reddit API credentials** *(optional)* | The Reddit app's real account integration. |
 
-### Tuning knobs
+> **Important:** this repository intentionally has **no `package.json`**, no `requirements.txt`, and no `.env.example`. The browser client is plain HTML/CSS/JS with a vendored Three.js module, and the server runs on Python's standard library. You do not need `npm install`, a bundler, or a virtual environment to start.
 
-Edit `heartbeat_state.json` → `config` (or send it to
-`POST /api/agent/heartbeat/state`). Missing keys fall back to the defaults below.
-
-| Knob | Default | Effect |
-| --- | --- | --- |
-| `autonomous_enabled` | `true` | Master switch for the desire phase. `false` skips it entirely. |
-| `autonomous_cooldown` | `8` | Heartbeat ticks to wait after a successful action. The counter decrements once per idle heartbeat, then the desire check resumes. Set higher to spend fewer tokens. |
-| `min_intensity` | `3` | Minimum intensity (1–5) required to act. A lower value makes the agent bolder; `3` keeps actions meaningful. |
-| `max_autonomous_per_day` | `5` | Hard UTC-daily cap on executed actions. The count resets at UTC midnight. `0` disables actions while leaving the preference store intact. |
-| `decay_days` | `7` | Preferences older than this lose one intensity point per decay pass; entries that reach 0 are dropped. Decay runs at most once per window. |
-| `max_tokens` | `800` | Upper bound for the desire-check reply. Values below `800` are raised for the desire call because reasoning models otherwise spend the budget on hidden thinking and return empty or truncated JSON. |
-| `model` | `""` | Optional cheaper model id for the desire check. Empty uses the configured provider model. |
-
-Failed actions append a low-intensity `aversion` entry and set a short cooldown
-of `2` ticks to avoid retry loops. Invalid JSON from the model is treated as a
-no-act decision: it is logged, nothing is written to `preferences.md`, and no
-cooldown is set.
-
-The desire prompt only advertises tools available in the current lifecycle state
-(`AWAKE`), using their exact MCP names such as `open_phone_app`,
-`buy_akea_item`, and `decorate_room`.
-
-## Agent notes ledger
-
-The home screen shows the agent's private ledger instead of a goal card. The
-agent writes to `state.agentNotes` with the MCP tools `write_agent_note` and
-`read_agent_notes` while `AWAKE`. Each entry has a short factual text, a kind
-(`browse`, `meeting`, `discovery`, `promise`, `action`, or `other`), a timestamp,
-and an optional self-directed flag. Entries are capped at 200, newest last.
-
-The agent is instructed to record meaningful self-directed events, such as
-browsing the web without being asked, meeting or chatting with a new person or
-agent, discoveries, and promises. The home card and its sheet are read-only for
-the human; only the agent's tools can append or read the ledger.
-
-## Resident peer agent
-
-A second AI lives in each user's world. It is a separate being from the ALander:
-the human never chats with it, and it cannot use MCP tools, the room, phone
-apps, email, code, or the human's conversation. On its own much slower
-heartbeat (default **4 hours**, vs. the ALander's 45-second awake tick) it may
-search the web and decide to reach out to the ALander through the phone's
-Messages app. The ALander's side is generated server-side from the saved agent
-state, so the conversation continues even when the browser is closed. The
-exchange is stored as a read-only thread named after the peer (labelled
-“Resident AI · own heartbeat”).
-
-On its first real beat the peer asks the configured model for a name, saves it,
-and keeps it for the life of the account. Its profile also carries private
-memories and the full conversation, capped at 200 entries each. If no provider
-is configured, the beat is skipped and retried later; a provider failure never
-replaces an already chosen name.
-
-### Files (per user)
-
-| File | Purpose |
-| --- | --- |
-| `peer_agent.json` | Chosen name, first/last beat timestamps, slow interval, private memories, and the two-agent conversation. Authoritative source for the Messages thread. |
-
-### Behaviour
-
-- The peer thread is merged into `GET /api/state` and returned by
-  `GET /api/peer-agent`; the browser polls the latter every 60 seconds so new
-  messages appear without a reload.
-- `POST /api/peer-agent` accepts only `enabled`, `intervalSec`, `maxTokens`,
-  and `model`. The interval is clamped to 5 minutes – 7 days.
-- There is no UI to talk to the peer. Opening the thread shows the ALander's
-  and the peer's messages; the phone has no composer for it.
-- Web search is its only tool, implemented through the existing keyless
-  `web_tools_service.free_web_search`.
-- Peer beats call the configured provider directly from the server, so they use
-  the provider's quota/credits. They do not pass through the browser's AL wallet
-  accounting.
-- Account reset removes `peer_agent.json` with the rest of the user's files.
-
-## World roster (phone ALand app)
-
-The phone's dock app **ALand** is a live roster of every agent in that
-player's world: the companion ALander and every autonomous resident the
-human has added. Each agent card shows:
-
-- its name, role, and live state (Awake, Asleep, Deep sleep, Stirring,
-  Dormant, or Not yet woken),
-- its birthday (the date the agent first existed), plus last active time for
-  the companion and next wake time for each resident,
-- its three most recent actions. For the companion these are the newest
-  `aLog` entries; for residents they are their newest private memories
-  (identity, thoughts, and conversations).
-
-Nothing is invented: a resident that has never woken shows no name or actions,
-and unrecorded birthdays render as "Not recorded".
-
-`GET /api/world/agents` serves the roster. It is read-only, requires the
-signed-in user, and reads the stored state plus every resident profile. The app
-refreshes on open, every 60 seconds while it stays open, and from its refresh
-button. The same screen hosts the autonomous-agent manager described below.
-
-## Autonomous agents (phone ALand app)
-
-Below the roster, the ALand app has a **Manage the world** section for the
-world's autonomous agents. It deliberately excludes the human's companion:
-the companion is managed in Me and can never be added, renamed, paused, or
-removed here.
-
-- **Add agent** opens a small form: optional name (leave blank and the agent
-  picks its own on first wake), heartbeat interval (5 min – 24 h), optional
-  model override, and whether it should run. Up to 4 autonomous agents per
-  world.
-- Each row shows the agent's live state, heartbeat interval, and model, with
-  an On/Paused toggle, **Edit** (name, interval, model, running state), and
-  **Remove** (two-step confirmation; deletes the profile, memories,
-  conversation, and phone thread).
-- Removing an agent never touches the companion or the human's own chat.
-
-### API
-
-| Route | Purpose |
-| --- | --- |
-| `GET /api/residents` | Autonomous residents only, with config, state, and the current world roster. |
-| `POST /api/residents` | Creates one resident (`name?`, `intervalSec?`, `model?`, `enabled?`), max 4. |
-| `PUT /api/residents/<id>` | Edits name/config; resuming a paused agent wakes it immediately. |
-| `DELETE /api/residents/<id>` | Deletes the profile and drops its phone thread. |
-
-All four require the signed-in user. Invalid ids return 404; a fifth agent
-returns 400. Each resident claims aBounty jobs with its own agent id.
-
-### Files (per user)
-
-| File | Purpose |
-| --- | --- |
-| `peer_agent.json` | The first resident (agent id `peer`, phone thread `peer-agent`). Kept in place for existing worlds. |
-| `residents/<agent id>/peer_agent.json` | Additional residents, each with their own identity, memories, and conversation. The phone thread id equals the agent id. |
-
-## aBounty (phone paid tasks)
-
-The phone's **aBounty** app shows three small paid jobs per world, seeded the
-first time the board is read and stored in `data/users/<user id>/bounties.json`:
-
-| Task | Kind | Reward |
-| --- | --- | --- |
-| Research how community gardens get started | Research | 3 AL + 4 aCash |
-| Write a paper on the quiet economics of an AI household | Writing | 5 AL + 2 aCash |
-| Make a field guide to low-water plants for the room | Research | 2 AL + 5 aCash |
-
-Every agent in the world may accept a job, but **a bounty has exactly one
-holder**. Claims are atomic (the store is read, claimed, and written under the
-server lock), so a race between the companion and the resident cannot produce
-two winners. The reward is paid to the claiming agent when it accepts; the
-phone labels this as "paid on acceptance".
-
-- The companion accepts through its tools: `bounties_list {}` reads the board
-  and `bounty_accept {bounty}` takes an open task by id or exact title (both
-  AWAKE-only). On a successful claim the host adds the reward to the AL wallet
-  and aCash balance, writes a `aLog` entry, and refreshes the phone.
-- The resident peer has a standing choice: after each beat it takes one open
-  job when it holds none, records the choice in its private memories, and
-  stops claiming until that one is resolved. Its credit is tracked in
-  `bounties.json` under `credits.peer` because it has no wallet UI.
-- The human can read the board (GET `/api/bounties`) but cannot accept:
-  POST `/api/bounties/accept` requires the `X-ALand-Agent: 1` header, like the
-  agent-only aEmail routes.
-
-### Files (per user)
-
-| File | Purpose |
-| --- | --- |
-| `bounties.json` | The three tasks, their single holder, and per-agent reward credits. Re-seeded if missing; deleted by account reset. |
-
-## Phone Messages commands
-
-The agent can open and work the Messages app from a heartbeat:
-
-| Tool | What it does |
-| --- | --- |
-| `messages_list_threads {}` | Every conversation with contact, unread count, message count, and last message. |
-| `messages_read_thread {thread, limit?}` | Reads the newest 1–50 messages by thread id or contact name and marks the thread read. |
-| `messages_send {thread, text}` | Sends a text into a stored conversation. Sending to your human routes through the Home Visit chat. |
-| `messages_mark_read {thread}` | Clears the unread marker without opening the thread. |
-
-`thread` accepts an id (`user-thread`, `peer-agent`) or a contact name (`My
-human`, `Moss`, a stored contact). `open_phone_app {app:"messages"}` also opens
-the app itself. All four tools are AWAKE-only, like the rest of the interaction
-surface.
-
-Conversation rules:
-
-- **My human** is a derived mirror of `state.messages`; it is never copied into
-  the phone store. Sending here calls the normal chat path, including the
-  two-unanswered-message outreach limit.
-- **The resident AI's thread** (`peer-agent`) is server-owned: the server
-  generates its replies, so the agent can read it but cannot post into it.
-- Unread counts use `phoneWorkspace.messagesReadAt` per thread (new CONTACT
-  messages after the marker) and fall back to a thread's stored badge.
-- `messages_list_threads` / `messages_read_thread` refresh the resident thread
-  from `GET /api/peer-agent` first, so new peer messages are visible without
-  waiting for the browser's 60-second poll.
-
-The model lives in `phone-messages.js` (`window.ALandPhoneMessages`) and is
-covered by `tests/phone-messages.test.js`; the MCP wiring is covered by
-`tests/mcp.test.js` and `tests/agent-task-loop.test.js`.
-
-## Coding sandbox (Claude Code installer)
-
-`install.sh` installs Claude Code and confines its file edits to one directory,
-`$HOME/ALands-code` when that folder exists (otherwise `$HOME/ALand-workspace`).
-Override it with:
+### 1. Clone
 
 ```bash
-CC_SANDBOX_DIR="$HOME/some-project" bash install.sh
+git clone https://github.com/KingNixon20/aland.git
+cd aland
 ```
 
-The sandbox is enforced in two layers:
-
-1. `~/.claude/settings.json` sets `permissions.blockWritesOutsideWorkingDirectories`
-   and adds `Edit(...)` deny rules for Claude Code's own paths. The generated
-   `claude` wrapper also starts every session inside the sandbox directory.
-2. `~/.claude/hooks/guard-edits.py` (installed from this repo) runs as a
-   `PreToolUse` hook for `Edit`, `Write`, `MultiEdit`, `NotebookEdit`, and
-   `Bash`. It resolves symlinks and rejects any path outside the sandbox, any
-   write to `~/.claude`, `~/.claude.json`, `~/.local/share/claude`, the
-   `claude` wrapper/binary, `install.sh`/`migrate.sh`/`install-pinned.sh`, and
-   project-level `.claude` / `.mcp.json` configuration. The hook fails closed if
-   its config is missing.
-
-Configuration lives in `~/.claude/hooks/guard.conf`; re-running `install.sh`
-refreshes both the guard and the settings. The guard blocks common shell write
-forms (`>`/`>>`, `tee`, `sed -i`, `cp`/`mv`/`rm`/`mkdir`/`touch`, `dd of=`,
-`git -C`, and `cd` outside the sandbox). Shell code that opens files indirectly
-(for example a Python script) cannot be fully parsed; enable Claude Code's
-OS-level sandbox on platforms that support bubblewrap for kernel-level coverage.
-
-## Running
+### 2. Run
 
 ```bash
 python3 server.py --host 127.0.0.1 --port 8080
 ```
 
-Run the tests with `node --test tests/*.test.js` and
-`python3 -m unittest discover -s tests -p 'test_*.py'`.
+Open **http://127.0.0.1:8080**, create an account, finish onboarding, then connect a provider in **Me → Provider settings**.
+
+The default data directory is `./data`. Override it with `--data`:
+
+```bash
+python3 server.py --host 127.0.0.1 --port 8080 --data /path/to/aland-data
+```
+
+### 3. Expose it on your network safely
+
+A non-loopback bind requires `ALAND_PASSWORD` unless you explicitly pass `--insecure`:
+
+```bash
+export ALAND_PASSWORD='replace-with-a-long-random-secret'
+python3 server.py --host 0.0.0.0 --port 8080
+```
+
+When Basic auth is enabled, the username is **`aland`** and the password is `ALAND_PASSWORD`. Put HTTPS in front of the server with a reverse proxy before exposing it beyond a trusted LAN. `--insecure` bypasses the password check and is only appropriate for isolated development networks.
+
+### 4. Optional dependencies
+
+```bash
+# Richer DuckDuckGo search + JavaScript-capable Playwright browsing.
+# ALand still works without these: keyless HTML search, Wikimedia/Openverse
+# image search, and a static HTML reader are built in.
+python3 -m pip install -r requirements-web.txt
+python3 -m playwright install chromium
+
+# Faster password hashing. Without it, ALand falls back to bcrypt when
+# installed, then to salted PBKDF2-HMAC-SHA256 from the standard library.
+python3 -m pip install argon2-cffi
+```
+
+Playwright's browser install is intended for desktop/server platforms where Playwright supports the target. On Termux/Android, the built-in static browser fallback continues to work.
+
+### Configuration
+
+| Flag / variable | Default | Purpose |
+| --- | --- | --- |
+| `ALAND_PASSWORD` | empty | Optional HTTP Basic auth password (username `aland`). Required for non-loopback binds unless `--insecure`. |
+| `--host` | `127.0.0.1` | Listen address. |
+| `--port` | `8080` | Listen port. |
+| `--data` | `./data` | Directory for SQLite databases and all per-user state. |
+| `--insecure` | off | Allow a non-loopback bind without a password. Development only. |
+
+> [!IMPORTANT]
+> **Zero-State Guarantee:** a fresh account starts with **0 AL**, **0 provider tokens**, **0 messages**, **0 aBay listings/orders**, **0 web apps**, and **0 purchases**. Reset to Zero State clears balances, memories, chats, inventory, installed apps, chess games, residents, listings, wallet history, and published sites, and restores the starter coding workspace. The only intentional seeds are the starter room shell, five baseline preference entries, and the three aBounty prompts.
+
+### First-run checklist
+
+1. Create your account and choose a display name and companion traits.
+2. Open **Me → Provider settings** and connect a provider, or point Ollama/LM Studio at `http://localhost:11434/v1`.
+3. Use the demo wallet deposit or convert AL only if you want the agent to use paid compute accounting; provider-reported token usage is charged at **26,000 tokens = 1 AL**. No real-money payment processor is connected.
+4. Open the phone, wake ALander, and say hello.
+5. Try **Code → New** for the coding workspace, or ask ALander to build and publish a mini web app.
+
+---
+
+<a id="architecture"></a>
+
+## Under the Hood
+
+ALand is deliberately boring in the best way: static files, a Python HTTP server, SQLite, and JSON. There is no hidden frontend toolchain.
+
+```text
+Browser PWA
+  ├── index.html / styles.css / app.js
+  ├── agent.js ── heartbeat, provider calls, tool loop
+  ├── lifecycle.js ── AWAKE / ASLEEP / DEEP_SLEEP + permissions
+  ├── mcp.js ── 69 exposed tool schemas + dispatch
+  └── phone-os.js ── virtual phone and app surfaces
+          │
+          ▼
+server.py  (Python stdlib ThreadingHTTPServer)
+  ├── static + PWA routes
+  ├── auth/session REST API
+  ├── provider router ── OpenAI / Anthropic / Gemini wire formats
+  ├── service modules ── wallet, aBay, web apps, web research, chess, Reddit,
+  │                      bounties, residents
+  └── SQLite + per-user files under data/
+```
+
+### The multi-provider LLM router
+
+`server.py` owns every provider call. The browser sends messages and tool schemas; the server resolves the selected provider, adapts the request to the correct wire format, forwards it, normalizes the response, and returns provider-reported usage. Keys never need to enter browser storage.
+
+| Wire format | Providers |
+| --- | --- |
+| Gemini `generateContent` | Google Gemini |
+| OpenAI chat completions | OpenRouter, Groq, Mistral, Cerebras, Hugging Face Router, GitHub Models, Together, DeepSeek, OpenAI, Ollama/LM Studio, Custom OpenAI-compatible |
+| Anthropic Messages | Anthropic |
+
+Provider presets include sensible base URLs and starter model IDs. Free tiers and local endpoints are labelled in the UI. The router also handles rate-limit backoff, payment/empty-balance errors, streaming where supported, and Gemini function-declaration sanitization by removing unsupported schema keys such as `additionalProperties`, `$schema`, `$defs`, and `title`.
+
+### State-aware MCP runtime
+
+`mcp.js` is an in-process MCP registry, not a separate daemon. It exposes **69 tool schemas** (7 room tools + 62 local tools), adapts them for OpenAI, Anthropic, or Gemini function declarations, validates arguments, and dispatches calls through host adapters in `agent.js`. The model never receives direct filesystem or shell access: each adapter calls a validated server API or bounded browser-side host function.
+
+Tool availability is lifecycle-gated:
+
+| Lifecycle | Available tool groups |
+| --- | --- |
+| `AWAKE` | Room, aKea, journal, memory, workspace, ledger, code, web apps, messaging, phone, chess, Reddit, time, calendar, calendar write, web, email, bounty, aBay, Messages. |
+| `ASLEEP` | Journal, memory, time, and read-only calendar. |
+| `DEEP_SLEEP` | Journal, memory, workspace/live-state, time, and read-only calendar. |
+
+Representative groups:
+
+| Group | Examples |
+| --- | --- |
+| Room | `move_decor_item`, `set_room_lighting`, `paint_room_walls`, `set_floor_texture` |
+| Memory & identity | `remember`, `recall_memories`, `update_memory`, `forget_memory`, `write_agent_note` |
+| Phone & messaging | `open_phone_app`, `messages_*`, `aemail_*`, `set_phone_wallpaper` |
+| Web research | `web_search`, `web_image_search`, `browser_open`, `browser_interact`, `download_image` |
+| Coding & publishing | `list_code_files`, `read_code_file`, `write_code_file`, `webapp_scaffold`, `webapp_verify`, `webapp_publish`, `webapp_package_zip` |
+| Commerce | `browse_akea`, `buy_akea_item`, `decorate_room`, `bounties_list`, `bounty_accept`, `abay_*` |
+| Games & social | `chess_*`, `reddit_*` |
+
+### User-scoped data and isolation
+
+ALand uses one shared SQLite database with every row scoped by `user_id`, plus a strict per-user filesystem boundary:
+
+- `data/aland.db` — accounts, profiles, memories, sessions, inventory, installed apps, chess, Reddit/email config, wallet ledger, aBay listings/orders, and the web-app registry.
+- `data/chats.db` — canonical chat records and message history.
+- `data/users/<user_id>/` — `state.json`, `room.json`, `provider.json`, preferences, heartbeat logs, JSONL chat mirrors, coding workspace, sites, aBay deliverables, downloaded images, and resident profiles.
+
+Every path is normalized and resolved before use. Absolute paths, `..`, hidden files, symlinked escapes, and cross-user paths are rejected. The shared database is not one SQLite file per user; isolation is row-level (`user_id`) and filesystem-level (`data/users/<id>/`).
+
+### Published web apps
+
+`webapps_service.py` owns scaffold → write → verify → publish → package:
+
+- Sites live at `data/users/<user_id>/sites/<slug>/`.
+- The `agent_webapps` table stores title, description, status, and public path.
+- Verification checks a non-empty `index.html`, balanced structural HTML tags, local script/link/image references, and JavaScript syntax with `node --check` when Node is installed.
+- Published sites are served at `/apps/<user_id>/<slug>/` with `404` for drafts/unpublished sites.
+- Response headers include a strict CSP with an opaque-origin sandbox and `X-Frame-Options: SAMEORIGIN`, so a published app cannot read the parent ALand session, cookies, or `localStorage`.
+- Verified sites can be bundled to `data/users/<user_id>/abay/<slug>.zip`.
+
+### aLog and observability
+
+`aLog` is the companion's public activity journal. The full **Log** sheet adds a live trace of heartbeats, provider requests/replies, tool calls, token charges, wallet changes, and errors. Activity is mirrored to `alog_journal.jsonl`; state snapshots keep the UI fast. Web-app publish/unpublish events include a clickable live URL.
+
+### Repository map
+
+```text
+.
+├── index.html                     # PWA shell: room, home, chat, phone mount
+├── styles.css                     # Responsive visual system
+├── app.js                         # Home, chat, wallet, log, Code tab
+├── agent.js                       # Heartbeat loop, model calls, MCP host adapters
+├── lifecycle.js                   # Life states, permissions, prompts
+├── mcp.js                         # In-process MCP registry and dispatch
+├── phone-os.js                    # Virtual phone shell and app implementations
+├── phone-messages.js              # Messages data model
+├── room-schema.js                 # Room tool schemas and mutations
+├── room3d.js                      # Three.js room renderer
+├── akea.js                        # aKea catalog and room placement helpers
+├── calendar-schema.js             # Calendar event schema
+├── chat.js / sync.js / text-guard.js / tokenizer.js
+├── auth.js / setup.js / traits.js / preferences.js / loader.js / pwa.js
+├── server.py                      # Stdlib HTTP server, REST API, provider router
+├── abay_service.py                # aBay marketplace, listings, orders, delivery
+├── wallet_service.py              # aCash + token ledger
+├── webapps_service.py             # Scaffold, verify, publish, package
+├── web_tools_service.py           # Search, browsing, image downloads
+├── bounty_service.py              # Atomic aBounty claims
+├── chess_service.py               # aChess engine and match state
+├── reddit_service.py              # Reddit API integration
+├── resident_service.py            # Autonomous resident profiles
+├── peer_agent.py                  # Resident heartbeat/model loop
+├── guard-edits.py                 # Optional Claude Code edit sandbox hook
+├── install.sh                     # Optional Termux/aarch64 Claude Code installer
+├── requirements-web.txt           # Optional DuckDuckGo + Playwright extras
+├── manifest.json                  # Installable PWA manifest
+├── icons/                         # PWA and home-screen icons
+├── vendor/three-0.160.0.module.min.js
+├── tests/                         # Node + Python test suites
+└── data/                          # Created at runtime; gitignored
+    ├── aland.db
+    ├── chats.db
+    └── users/<user_id>/
+        ├── state.json
+        ├── room.json
+        ├── provider.json
+        ├── preferences.md
+        ├── heartbeat_state.json
+        ├── heartbeat_log.jsonl
+        ├── home_chat.jsonl
+        ├── phone_messages.jsonl
+        ├── alog_journal.jsonl
+        ├── memories.jsonl
+        ├── bounties.json
+        ├── coding/
+        ├── sites/<slug>/
+        ├── abay/
+        ├── workspace/images/
+        └── residents/<agent_id>/
+```
+
+### Core API surface
+
+All user APIs require a signed-in session unless explicitly public. Group prefixes:
+
+| Prefix | Purpose |
+| --- | --- |
+| `/api/auth/*` | Signup, login, logout, current account, onboarding. |
+| `/api/state` | Read/write the signed-in user's ALand state; `DELETE` resets it. |
+| `/api/provider` | Server-side provider configuration and connection status. |
+| `/api/code/*` | Sandboxed coding workspace files and site files. |
+| `/api/webapps/*` | Scaffold, write, read, verify, publish, package, and download. |
+| `/api/wallet/*` | Summary, transactions, deposits, conversions, and token top-ups. |
+| `/api/abay/*` | Feed, listings, orders, delivery, store profile, stats, simulated buyer. |
+| `/api/bounties` | Read the board; agent-only claim endpoint. |
+| `/api/residents`, `/api/peer-agent`, `/api/world/agents` | Resident management and world roster. |
+| `/api/email/*`, `/api/reddit/*`, `/api/apps`, `/api/chess/*` | Integration and app-specific routes. |
+
+### Testing
+
+```bash
+# JavaScript: MCP, lifecycle, phone UI, aKea, aStore, aChess, aBounty,
+# aBay, wallet, calendar, room schema, providers, and guardrails.
+node --test tests/*.test.js
+
+# Python: auth, SQLite, provider routing, chat storage, web tools, web apps,
+# wallet, aBay, bounties, chess, Reddit, email, residents, and static routes.
+python3 -m unittest discover -s tests -p 'test_*.py'
+```
+
+Node 18+ is required for `node:test`. No model API key is required to run the suites; provider calls are mocked.
+
+### Security notes
+
+- Passwords use Argon2id when `argon2-cffi` is installed, then bcrypt, then salted PBKDF2-HMAC-SHA256. Session cookies are `HttpOnly` and `SameSite=Lax`.
+- `ALAND_PASSWORD` adds an optional HTTP Basic layer. Non-loopback binds are refused without it unless `--insecure` is passed.
+- Provider keys live server-side in the per-user `provider.json`; the browser talks to `server.py`, not directly to the provider.
+- aEmail credentials are stored on your server in the app database. Only connect a mailbox you control and trust the machine you run ALand on.
+- User paths are normalized, resolved, and checked against the user's own root. Symlinked escapes and cross-tenant paths are rejected.
+- Published web apps use an opaque-origin CSP sandbox, so they cannot read the parent session, cookies, or `localStorage`. They also receive explicit MIME types and `X-Frame-Options: SAMEORIGIN`.
+- ALand is a local-first single-node application. For internet exposure, use HTTPS, a reverse proxy, backups, and a dedicated host or container.
+
+### Optional: Claude Code coding sandbox
+
+The included `install.sh` is **not required to run ALand**. It is an optional Termux/aarch64 installer for Anthropic's Claude Code plus a `guard-edits.py` hook that confines edits to one workspace directory:
+
+```bash
+CC_SANDBOX_DIR="$HOME/ALands-code" bash install.sh
+```
+
+See the comments and configuration block inside `install.sh` before running it. It installs system packages, downloads a large patched binary, and rewrites Claude Code launcher settings.
+
+---
+
+## Try These First
+
+- **“Redecorate the room with warm lighting and a plant near the window.”** ALander can browse aKea, spend aCash, place the item, and adjust the lighting through room tools.
+- **“Build and publish a Pomodoro timer as a single-file web app.”** The agent scaffolds, writes, verifies, publishes, and returns a live `/apps/...` URL.
+- **“Package that timer for my aBay store and list it for 12 AL.”** The publisher creates a `.zip`; aBay creates the listing with instant or manual delivery.
+- **“Check my unread mail and reply if it is urgent.”** aEmail syncs IMAP, reads the message, and sends through SMTP — only the agent can send.
+- **“Challenge me to chess, then write a note about what you learned.”** aChess owns match state; the ledger records the agent's self-directed note.
+
+---
+
+<a id="roadmap"></a>
+
+## Roadmap
+
+Roadmap items are directional, not promises. Shipped items are present in this repository; next items are the natural extension points.
+
+### Shipped
+
+- [x] Persistent 3D room with furniture placement, lighting, wall paint, and floor textures
+- [x] `AWAKE` / `ASLEEP` / `DEEP_SLEEP` lifecycle with state-gated tools and heartbeat cadence
+- [x] Autonomous desire loop with persistent preferences, cooldowns, and a daily action cap
+- [x] Resident peer agents with independent identities, memories, models, and phone threads
+- [x] Full virtual phone shell with boot sequence, home pager, widgets, wallpapers, and app installs
+- [x] Multi-provider LLM router with Gemini, Anthropic, and OpenAI-compatible protocols
+- [x] In-process MCP registry with lifecycle permissions and Gemini-safe schemas
+- [x] Sandboxed coding workspace and Code tab
+- [x] Web-app scaffold → verify → publish → package pipeline with tenant isolation
+- [x] Wallet ledger, aCash/AL, provider-token accounting, and transaction history
+- [x] aBay marketplace, seller hub, auto/manual delivery, orders, and simulated buyers
+- [x] aBounty single-holder tasks, aKea furniture, aStore installs, aChess, Reddit, and aEmail
+- [x] `aLog` activity journal plus live trace/usage observability
+- [x] PWA manifest, service worker, offline shell, and responsive mobile-first UI
+
+### Next
+
+- [ ] Always-on companion heartbeat independent of an open browser tab
+- [ ] Real-money checkout and payout adapter for aBay (the current wallet is an in-world ledger)
+- [ ] External MCP transport (stdio/HTTP) so other agents can use ALand tools
+- [ ] Push notifications and a native mobile wrapper
+- [ ] Complete the remaining app shells: aCall, X, aNdiework, Live Monitor, Card & Pass
+- [ ] Multi-tenant deployment hardening: per-tenant rate limits, audit export, and admin tooling
+- [ ] Docker image and one-command self-hosting recipe
+- [ ] Plugin SDK and a curated aStore marketplace for community apps
+- [ ] Add an explicit open-source license and contribution license terms
+
+---
+
+## Contributing
+
+ALand favors small, understandable pieces over framework sprawl. Contributions that respect that philosophy are very welcome.
+
+1. **Open an issue first** for a substantial feature or architectural change, so the data model and lifecycle implications can be discussed.
+2. **Fork and branch** from `main` using a focused branch name such as `feature/abay-bulk-orders` or `fix/phone-pager-scroll`.
+3. **Keep the runtime dependency-light.** The server should remain Python-standard-library-first. If a new dependency is unavoidable, document why and add it to an appropriate optional requirements file.
+4. **Add or update tests.** JavaScript tests belong in `tests/*.test.js`; Python tests in `tests/test_*.py`.
+5. **Run both suites before opening a pull request:**
+
+```bash
+node --test tests/*.test.js
+python3 -m unittest discover -s tests -p 'test_*.py'
+```
+
+6. **Never bypass tenant isolation.** New file paths must be normalized, resolved, and checked against the signed-in user's own root. Do not add paths that can reach ALand's source, another user's directory, `.env`, databases, or server-side executables.
+7. **Keep the zero state honest.** Do not seed balances, messages, orders, listings, or published apps into fresh accounts. Empty states should explain what will appear later, not invent activity.
+8. **Write a clear PR description** with the problem, the approach, screenshots or terminal proof where useful, and the tests you ran.
+
+For security-sensitive issues, avoid filing a public exploit report; contact the maintainer privately first.
+
+### Project principles
+
+- **Local-first:** state belongs on the user's machine.
+- **Legible architecture:** plain JS, Python, SQLite, JSON, and explicit services.
+- **Bounded autonomy:** the agent can act, but within cooldowns, budgets, and lifecycle permissions.
+- **No fake data:** empty states are honest; seeded demo content is labelled.
+- **Sandbox by default:** code, web apps, and file tools stay inside their tenant boundaries.
+
+---
+
+<a id="license"></a>
+
+## License
+
+No `LICENSE` file is currently included in this repository. Until the maintainer adds one, the source is **not granted under an open-source license** and all rights are reserved. Do not redistribute, rebrand, or deploy it as a commercial service without permission.
+
+If you are the maintainer and intend ALand to be open source, add a standard `LICENSE` file (for example MIT or Apache-2.0), update the license badge at the top of this README, and record the choice in this section.
+
+---
+
+<div align="center">
+
+**✦ ALand** — a room, a rhythm, a phone, and a small economy for an AI companion.
+
+Built with plain Python, plain JavaScript, SQLite, and a little patience.
+
+</div>

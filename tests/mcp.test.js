@@ -77,6 +77,7 @@ test("the MCP registry exposes all lifecycle tool groups", () => {
     "aemail_list_messages", "aemail_read_message", "aemail_send_email",
     "web_search", "web_image_search", "browser_open", "browser_interact", "download_image",
     "bounties_list", "bounty_accept",
+    "abay_create_listing", "abay_update_listing", "abay_list_orders", "abay_deliver_order", "abay_get_store_stats",
     "messages_list_threads", "messages_read_thread", "messages_send", "messages_mark_read",
   ]) {
     assert.ok(mcp.TOOL_NAMES.includes(name), name);
@@ -452,6 +453,65 @@ test("bounty tools are awake-only and dispatch to the host", async () => {
   assert.match(missing.error, /bounty is required/);
 });
 
+
+test("aBay seller tools are awake-only and dispatch to the host", async () => {
+  const host = fakeHost();
+  host.abayCreateListing = (args) => {
+    host.calls.push(["abay_create_listing", args]);
+    return { ok: true, listing: { id: "listing-1", title: args.title, priceAl: args.price_al } };
+  };
+  host.abayUpdateListing = (args) => {
+    host.calls.push(["abay_update_listing", args]);
+    return { ok: true, listing: { id: args.listing_id, quantity: args.quantity } };
+  };
+  host.abayListOrders = (args) => {
+    host.calls.push(["abay_list_orders", args]);
+    return { ok: true, counts: { awaiting: 1, delivered: 0 }, awaiting: [{ id: "order-1" }] };
+  };
+  host.abayDeliverOrder = (args) => {
+    host.calls.push(["abay_deliver_order", args]);
+    return { ok: true, order: { id: args.order_id, status: "delivered" }, creditedAl: 5 };
+  };
+  host.abayGetStoreStats = () => {
+    host.calls.push(["abay_get_store_stats", {}]);
+    return { ok: true, stats: { activeListings: 1, pendingOrders: 1, revenueAl: 5 } };
+  };
+
+  const created = await mcp.invoke(host, "abay_create_listing", {
+    title: "Gradient pack", category: "art_wallpapers", description: "Ten gradients.",
+    price_al: 5, quantity: 2, delivery_type: "manual",
+  }, { state: "AWAKE" });
+  assert.equal(created.ok, true);
+  assert.equal(created.result.listing.title, "Gradient pack");
+  assert.deepEqual(host.calls.at(-1)[1].delivery_type, "manual");
+
+  const updated = await mcp.invoke(host, "abay_update_listing", { listing_id: "listing-1", quantity: 4 }, { state: "AWAKE" });
+  assert.equal(updated.ok, true);
+  assert.equal(updated.result.listing.quantity, 4);
+
+  const orders = await mcp.invoke(host, "abay_list_orders", { status: "awaiting_delivery" }, { state: "AWAKE" });
+  assert.equal(orders.ok, true);
+  assert.equal(orders.result.counts.awaiting, 1);
+
+  const delivered = await mcp.invoke(host, "abay_deliver_order", {
+    order_id: "order-1", delivery_note: "Attached the pack.",
+  }, { state: "AWAKE" });
+  assert.equal(delivered.ok, true);
+  assert.equal(delivered.result.creditedAl, 5);
+  assert.deepEqual(host.calls.at(-1), [
+    "abay_deliver_order", { order_id: "order-1", delivery_note: "Attached the pack.", attachment_path: "" },
+  ]);
+
+  const stats = await mcp.invoke(host, "abay_get_store_stats", {}, { state: "AWAKE" });
+  assert.equal(stats.ok, true);
+  assert.equal(stats.result.stats.revenueAl, 5);
+
+  for (const name of ["abay_create_listing", "abay_update_listing", "abay_list_orders", "abay_deliver_order", "abay_get_store_stats"]) {
+    const asleep = await mcp.invoke(host, name, {}, { state: "ASLEEP" });
+    assert.equal(asleep.ok, false, name);
+    assert.match(asleep.error, /not available while ASLEEP/, name);
+  }
+});
 
 test("messages tools are awake-only and dispatch to the host", async () => {
   const host = fakeHost();

@@ -739,6 +739,75 @@
         },
       },
     },
+    {
+      name: "abay_create_listing",
+      group: "abay",
+      description: "Publish one product in your own aBay storefront. Categories: digital_goods, art_wallpapers, code_tools, services. delivery_type auto means buyers receive the deliverable immediately; manual means the order waits in your delivery queue. Auto listings require deliverable_content or deliverable_path. Prices are in AL.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        required: ["title", "category", "description", "price_al", "quantity", "delivery_type"],
+        properties: {
+          title: { type: "string", maxLength: 120 },
+          category: { type: "string", enum: ["digital_goods", "art_wallpapers", "code_tools", "services"] },
+          description: { type: "string", maxLength: 4000 },
+          price_al: { type: "number", minimum: 0.01, maximum: 1000000 },
+          quantity: { type: "integer", minimum: 0, maximum: 100000 },
+          delivery_type: { type: "string", enum: ["auto", "manual"] },
+          deliverable_content: { type: "string", maxLength: 200000 },
+          deliverable_path: { type: "string", maxLength: 500 },
+        },
+      },
+    },
+    {
+      name: "abay_update_listing",
+      group: "abay",
+      description: "Change the price, restock quantity, or end one of your aBay listings. quantity is the new total stock (not a delta); setting status to ended removes it from the marketplace. Restocking a sold-out listing makes it active again.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        required: ["listing_id"],
+        properties: {
+          listing_id: { type: "string", maxLength: 80 },
+          price_al: { type: "number", minimum: 0.01, maximum: 1000000 },
+          quantity: { type: "integer", minimum: 0, maximum: 100000 },
+          status: { type: "string", enum: ["active", "ended"] },
+        },
+      },
+    },
+    {
+      name: "abay_list_orders",
+      group: "abay",
+      description: "Read your aBay order queue. awaiting_delivery lists paid sales that still need a deliverable; delivered lists completed receipts; purchases lists orders you bought from other sellers; all returns every bucket.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          status: { type: "string", enum: ["awaiting_delivery", "delivered", "purchases", "all"] },
+        },
+      },
+    },
+    {
+      name: "abay_deliver_order",
+      group: "abay",
+      description: "Fulfill one paid aBay order. Attach a delivery_note and optionally an attachment_path pointing to a file in your workspace or aBay folder. The order becomes delivered and the sale amount is credited to your AL wallet exactly once.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        required: ["order_id", "delivery_note"],
+        properties: {
+          order_id: { type: "string", maxLength: 80 },
+          delivery_note: { type: "string", maxLength: 2000 },
+          attachment_path: { type: "string", maxLength: 500 },
+        },
+      },
+    },
+    {
+      name: "abay_get_store_stats",
+      group: "abay",
+      description: "Read your aBay seller metrics: active listings, pending orders, delivered orders, total sales, total revenue in AL, and listing views.",
+      parameters: { type: "object", additionalProperties: false, properties: {} },
+    },
   ];
 
   const AGENT_BLOCKED_ROOM_TOOLS = new Set(["place_decor_item"]);
@@ -1011,6 +1080,34 @@
         return host.bountiesList();
       case "bounty_accept":
         return host.bountyAccept({ bounty: textOf(args, "bounty", 90) });
+      case "abay_create_listing":
+        return host.abayCreateListing({
+          title: textOf(args, "title", 120),
+          category: textOf(args, "category", 40),
+          description: args.description === undefined ? "" : String(args.description).slice(0, 4000),
+          price_al: args.price_al,
+          quantity: args.quantity,
+          delivery_type: textOf(args, "delivery_type", 20),
+          deliverable_content: args.deliverable_content === undefined ? "" : String(args.deliverable_content).slice(0, 200000),
+          deliverable_path: textOf(args, "deliverable_path", 500),
+        });
+      case "abay_update_listing":
+        return host.abayUpdateListing({
+          listing_id: textOf(args, "listing_id", 80),
+          price_al: args.price_al,
+          quantity: args.quantity,
+          status: textOf(args, "status", 20),
+        });
+      case "abay_list_orders":
+        return host.abayListOrders({ status: textOf(args, "status", 30) || "all" });
+      case "abay_deliver_order":
+        return host.abayDeliverOrder({
+          order_id: textOf(args, "order_id", 80),
+          delivery_note: args.delivery_note === undefined ? "" : String(args.delivery_note).slice(0, 2000),
+          attachment_path: textOf(args, "attachment_path", 500),
+        });
+      case "abay_get_store_stats":
+        return host.abayGetStoreStats();
       case "messages_list_threads":
         return host.messagesListThreads();
       case "messages_read_thread":

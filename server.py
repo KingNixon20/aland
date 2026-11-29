@@ -44,11 +44,13 @@ from pathlib import Path
 from urllib import error as urlerror, parse as urlparse, request as urlrequest
 from urllib.parse import quote, urlsplit
 
+import abay_service
 import bounty_service
 import chess_service
 import peer_agent
 import reddit_service
 import resident_service
+import wallet_service
 import web_tools_service
 import webapps_service
 
@@ -600,6 +602,7 @@ def init_db():
     """Creates the authentication database and its tables if they are missing."""
     conn = _auth_connection()
     conn.close()
+    wallet_service.configure(DATA)
     (DATA / USERS_DIR_NAME).mkdir(parents=True, exist_ok=True)
 
 
@@ -1684,7 +1687,7 @@ def _profile_number(value):
         return 0
     if number != number or number in (float("inf"), float("-inf")):
         return 0
-    return max(0, round(number, 2))
+    return max(0, round(number, 3))
 
 
 def sync_agent_profile(user_id, state):
@@ -1836,6 +1839,11 @@ def write_user_state(user_id, state):
     sync_user_records(user_id, state)
     mirror_user_state_chats(user_id, state)
     mirror_user_auxiliary_files(user_id, state)
+    try:
+        wallet_service.configure(DATA)
+        wallet_service.backfill_user_wallet(user_id)
+    except (ValueError, sqlite3.Error):
+        traceback.print_exc()
 
 
 def read_user_provider_config(user_id):
@@ -2866,6 +2874,16 @@ def reset_user_account(user_id):
     shutil.rmtree(user_dir(user_id) / resident_service.RESIDENTS_DIR, ignore_errors=True)
     resident_service.ensure_legacy(user_dir(user_id))
     (user_dir(user_id) / bounty_service.BOUNTY_FILE).unlink(missing_ok=True)
+    try:
+        abay_service.configure(DATA)
+        abay_service.reset_user_abay(user_id)
+    except (ValueError, OSError, sqlite3.Error):
+        pass
+    try:
+        wallet_service.configure(DATA)
+        wallet_service.reset_user_wallet(user_id)
+    except (ValueError, OSError, sqlite3.Error):
+        pass
     reset_user_code_workspace(user_id)
     return {"ok": True, "userId": user_id, "room": _load_starter_room()}
 
@@ -2881,6 +2899,16 @@ def delete_user_account(user_id):
     try:
         webapps_service.configure(DATA)
         webapps_service.reset_user_webapps(user_id)
+    except (ValueError, OSError, sqlite3.Error):
+        pass
+    try:
+        abay_service.configure(DATA)
+        abay_service.reset_user_abay(user_id)
+    except (ValueError, OSError, sqlite3.Error):
+        pass
+    try:
+        wallet_service.configure(DATA)
+        wallet_service.reset_user_wallet(user_id)
     except (ValueError, OSError, sqlite3.Error):
         pass
     conn = _auth_connection()
@@ -3415,6 +3443,11 @@ def complete_onboarding(user_id, body):
     state.setdefault("room", profile.get("room") or _load_starter_room())
     state["savedAt"] = int(time.time() * 1000)
     write_user_state(user_id, state)
+    try:
+        wallet_service.configure(DATA)
+        wallet_service.backfill_user_wallet(user_id)
+    except (ValueError, sqlite3.Error):
+        traceback.print_exc()
     return account_snapshot(user_id)
 
 
@@ -5626,6 +5659,86 @@ class Handler(BaseHTTPRequestHandler):
                 with lock:
                     reset_user_account(user_id)
                 return self._json(200, {"ok": True})
+
+        # ---- Wallet ledger ----
+        elif path == "/api/wallet/summary":
+            if method != "GET":
+                return self._err(405, "method not allowed")
+            wallet_service.configure(DATA)
+            return self._json(200, wallet_service.summary(
+                user_id, q("account") or "all", q("days") or 30,
+            ))
+        elif path == "/api/wallet/transactions":
+            wallet_service.configure(DATA)
+            if method == "GET":
+                return self._json(200, wallet_service.transactions(
+                    user_id,
+                    account=q("account") or "all",
+                    category=q("category") or "all",
+                    direction=q("direction") or "all",
+                    query=q("q", "query") or "",
+                    limit=q("limit") or 200,
+                ))
+            if method == "POST":
+                body = self._body_json()
+                if not isinstance(body, dict):
+                    raise ValueError("wallet transaction must be an object")
+                with lock:
+                    result = wallet_service.record(
+                        user_id,
+                        str(body.get("accountType") or body.get("account_type") or "acash"),
+                        str(body.get("direction") or "debit"),
+                        body.get("amount"),
+                        body.get("balanceAfter", body.get("balance_after")),
+                        category=str(body.get("category") or "deposit"),
+                        title=str(body.get("title") or ""),
+                        subtitle=str(body.get("subtitle") or ""),
+                        reference_id=str(body.get("referenceId") or body.get("reference_id") or ""),
+                        created_at=body.get("createdAt") or body.get("created_at"),
+                        adjust=as_bool(body.get("adjust"), False),
+                    )
+                return self._json(200, result)
+            return self._err(405, "method not allowed")
+        elif path == "/api/wallet/deposit":
+            if method != "POST":
+                return self._err(405, "method not allowed")
+            body = self._body_json()
+            if not isinstance(body, dict):
+                raise ValueError("deposit must be an object")
+            wallet_service.configure(DATA)
+            with lock:
+                result = wallet_service.deposit(
+                    user_id, body.get("amount"),
+                    title=str(body.get("title") or ""),
+                    subtitle=str(body.get("subtitle") or ""),
+                    reference_id=str(body.get("referenceId") or body.get("reference_id") or ""),
+                )
+            return self._json(200, result)
+        elif path == "/api/wallet/convert":
+            if method != "POST":
+                return self._err(405, "method not allowed")
+            body = self._body_json()
+            if not isinstance(body, dict):
+                raise ValueError("conversion must be an object")
+            wallet_service.configure(DATA)
+            with lock:
+                result = wallet_service.convert(user_id, body.get("amount"))
+            return self._json(200, result)
+        elif path == "/api/wallet/topup":
+            if method != "POST":
+                return self._err(405, "method not allowed")
+            body = self._body_json()
+            if not isinstance(body, dict):
+                raise ValueError("top-up must be an object")
+            wallet_service.configure(DATA)
+            with lock:
+                result = wallet_service.top_up_tokens(
+                    user_id, body.get("amount"),
+                    unit=str(body.get("unit") or "al"),
+                    title=str(body.get("title") or ""),
+                    subtitle=str(body.get("subtitle") or ""),
+                )
+            return self._json(200, result)
         elif path == "/api/peer-agent":
             # Status/config for the first resident. It has no chat composer:
             # the human observes the thread but never talks to it.
@@ -5705,6 +5818,99 @@ class Handler(BaseHTTPRequestHandler):
             if not result.get("ok"):
                 return self._json(int(result.get("code") or 400), claim_bounty_payload(user_id, result))
             return self._json(200, claim_bounty_payload(user_id, result))
+        elif path == "/api/abay/overview":
+            if method != "GET":
+                return self._err(405, "method not allowed")
+            abay_service.configure(DATA)
+            return self._json(200, abay_service.overview(user_id, q("category") or "all", q("q") or q("query")))
+        elif path == "/api/abay/feed":
+            if method != "GET":
+                return self._err(405, "method not allowed")
+            abay_service.configure(DATA)
+            return self._json(200, abay_service.feed(user_id, q("category") or "all", q("q") or q("query")))
+        elif path == "/api/abay/listings":
+            abay_service.configure(DATA)
+            if method == "GET":
+                return self._json(200, abay_service.seller_listings(user_id))
+            if method == "POST":
+                body = self._body_json()
+                with lock:
+                    return self._json(201, abay_service.create_listing(user_id, body))
+            return self._err(405, "method not allowed")
+        elif path.startswith("/api/abay/listings/"):
+            abay_service.configure(DATA)
+            remainder = path[len("/api/abay/listings/"):].strip("/")
+            listing_id = urlparse.unquote(remainder.split("/")[0])[:80]
+            action = remainder.split("/")[1] if "/" in remainder else ""
+            if not listing_id:
+                return self._err(404, "no listing with that id")
+            if action == "view" and method == "POST":
+                return self._json(200, abay_service.touch_view(user_id, listing_id))
+            if action == "buy" and method == "POST":
+                body = self._body_json()
+                demo = bool(body.get("demo")) if isinstance(body, dict) else False
+                with lock:
+                    return self._json(200, abay_service.buy_listing(user_id, listing_id, demo=demo))
+            if not action and method == "PUT":
+                body = self._body_json()
+                with lock:
+                    return self._json(200, abay_service.update_listing(user_id, listing_id, body))
+            if not action and method == "DELETE":
+                with lock:
+                    return self._json(200, abay_service.update_listing(
+                        user_id, listing_id, {"status": "ended"}
+                    ))
+            return self._err(405, "method not allowed")
+        elif path == "/api/abay/orders":
+            if method != "GET":
+                return self._err(405, "method not allowed")
+            abay_service.configure(DATA)
+            return self._json(200, abay_service.list_orders(
+                user_id, q("status") or "all"
+            ))
+        elif path.startswith("/api/abay/orders/") and path.endswith("/deliver"):
+            if method != "POST":
+                return self._err(405, "method not allowed")
+            abay_service.configure(DATA)
+            order_id = urlparse.unquote(path[len("/api/abay/orders/"):-len("/deliver")]).strip("/")[:80]
+            if not order_id:
+                return self._err(404, "no order with that id")
+            body = self._body_json()
+            if not isinstance(body, dict):
+                raise ValueError("delivery must be an object")
+            with lock:
+                return self._json(200, abay_service.deliver_order(
+                    user_id,
+                    order_id,
+                    str(body.get("delivery_note") or body.get("deliveryNote") or ""),
+                    body.get("attachment_path") or body.get("attachmentPath"),
+                    body.get("attachment_data_url") or body.get("attachmentDataUrl"),
+                ))
+        elif path == "/api/abay/stats":
+            if method != "GET":
+                return self._err(405, "method not allowed")
+            abay_service.configure(DATA)
+            return self._json(200, abay_service.stats(user_id))
+        elif path == "/api/abay/store":
+            abay_service.configure(DATA)
+            if method == "GET":
+                return self._json(200, abay_service.get_store(user_id))
+            if method == "PUT":
+                body = self._body_json()
+                with lock:
+                    return self._json(200, abay_service.update_store(user_id, body))
+            return self._err(405, "method not allowed")
+        elif path == "/api/abay/simulate-buyer":
+            # Buyer demand is generated by the agent heartbeat, never by a
+            # human browsing the marketplace.
+            if self.headers.get("X-ALand-Agent") != "1":
+                return self._err(403, "agent runtime only")
+            if method != "POST":
+                return self._err(405, "method not allowed")
+            abay_service.configure(DATA)
+            with lock:
+                return self._json(200, abay_service.simulate_buyer(user_id))
+
         elif path == "/api/chats":
             channel = (q("channel") or "HOME_CHAT").upper()
             thread_id = q("threadId", "thread_id") or None

@@ -87,6 +87,7 @@ const DEFAULT_STATE = {
   },
   aLog: [],
   agentNotes: [],
+  abayOrders: [],
   traceLog: [],
   billing: { totalTokens: 0, totalSpent: 0, calls: 0, accounting: "provider" },
   inbox: [],
@@ -522,6 +523,9 @@ function loadState() {
         };
       })(),
       inbox: Array.isArray(saved.inbox) ? saved.inbox : [],
+      abayOrders: (Array.isArray(saved.abayOrders) ? saved.abayOrders : [])
+        .filter((order) => order && typeof order === "object")
+        .slice(-50),
       memories: normalizeMemoryList(saved.memories),
     };
     next.agent.status = lifecycle ? lifecycle.normalizeState(next.agent.status) : (ROOM_STATES[next.agent.status] ? next.agent.status : "ASLEEP");
@@ -780,6 +784,47 @@ function clearTrace() {
 }
 
 // ---- Token billing and wallet top-up ----
+function walletLedgerRequest(entry) {
+  if (typeof fetch !== "function" || !entry) return;
+  try {
+    fetch("/api/wallet/transactions", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(entry),
+    }).then((response) => response.json().catch(() => ({})).then((payload) => {
+      if (response.ok) {
+        window.dispatchEvent(new CustomEvent("aland:wallet-updated", { detail: payload }));
+      }
+    })).catch(() => {});
+  } catch (_) {
+    // The wallet ledger is best-effort; local state still updates.
+  }
+}
+
+function walletTopUpRequest(amount, reason) {
+  if (typeof fetch !== "function") return;
+  try {
+    fetch("/api/wallet/topup", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        amount,
+        unit: "al",
+        title: "Token top-up",
+        subtitle: reason || "Added provider token allowance",
+      }),
+    }).then((response) => response.json().catch(() => ({}))).then((payload) => {
+      if (payload && payload.ok) {
+        window.dispatchEvent(new CustomEvent("aland:wallet-updated", { detail: payload }));
+      }
+    }).catch(() => {});
+  } catch (_) {
+    // Ignore offline failures; the local top-up still stands.
+  }
+}
+
 function chargeTokens(tokens, meta) {
   const balance = Math.max(0, Number(state.agent.walletBalance) || 0);
   const reportedTotal = Math.max(0, Math.round(Number(tokens) || 0));
@@ -802,6 +847,21 @@ function chargeTokens(tokens, meta) {
   state.billing.totalSpent = roundAL((Number(state.billing.totalSpent) || 0) + charged);
   state.billing.calls = Math.max(0, Math.round(Number(state.billing.calls) || 0)) + 1;
   const shortfall = Math.max(0, usage.shortfall);
+  const rate = Number(window.ALandTokenizer?.RATE_TOKENS_PER_AL) || 26000;
+  const eventLabel = String(meta?.event || "chat").trim() || "chat";
+  const eventTitle = eventLabel.charAt(0).toUpperCase() + eventLabel.slice(1);
+  const modelLabel = String(meta?.model || "Provider").trim() || "Provider";
+  walletLedgerRequest({
+    accountType: "tokens",
+    direction: "debit",
+    amount: total,
+    balanceAfter: Math.max(0, Math.round((Number(state.agent.walletBalance) || 0) * rate)),
+    category: "llm_usage",
+    title: `${eventTitle} compute`,
+    subtitle: `${modelLabel} · ${eventTitle}`,
+    referenceId: eventLabel.toLowerCase(),
+    adjust: false,
+  });
   pushTrace({
     kind: "wallet",
     title: `Charged ${formatAL(charged)} AL`,
@@ -821,6 +881,7 @@ function topUpWallet(amount) {
   const value = roundAL(Number(amount));
   if (!Number.isFinite(value) || value <= 0) return false;
   state.agent.walletBalance = roundAL((Number(state.agent.walletBalance) || 0) + value);
+  walletTopUpRequest(value, `+${formatAL(value)} AL of compute allowance`);
   pushTrace({
     kind: "wallet",
     title: `Topped up ${formatAL(value)} AL`,
@@ -961,6 +1022,52 @@ function logRedditAction(summary, title) {
 }
 
 // Public bridge for the 3D renderer and the future autonomy tool loop.
+function abayHostApply(payload) {
+  const wallet = payload && payload.wallet;
+  if (wallet) {
+    const seller = Number(wallet.sellerBalance);
+    const buyer = Number(wallet.buyerBalance);
+    if (Number.isFinite(seller)) state.agent.cashBalance = roundCash(seller);
+    if (Number.isFinite(buyer)) state.agent.cashBalance = roundCash(buyer);
+  }
+  if (payload && payload.ok) {
+    saveState();
+    render();
+    refreshOpenWalletSheet();
+    window.dispatchEvent(new CustomEvent("aland:wallet-updated", { detail: payload }));
+  }
+  return payload;
+}
+
+function abayHostNote(summary, icon = "tag") {
+  if (!summary) return;
+  state.aLog.push({ summary: String(summary).slice(0, 240), icon, at: new Date().toISOString() });
+  if (state.aLog.length > 200) state.aLog.splice(0, state.aLog.length - 200);
+  saveState();
+  render();
+  window.ALandPhone?.refresh?.();
+}
+
+async function abayHostRequest(path, method = "GET", body = null) {
+  try {
+    const response = await fetch(path, {
+      method,
+      credentials: "same-origin",
+      headers: body ? { "content-type": "application/json", "X-ALand-Agent": "1" } : { "X-ALand-Agent": "1" },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok || payload.ok === false) {
+      return { ok: false, error: payload.error || `aBay returned ${response.status}` };
+    }
+    abayHostApply(payload);
+    window.dispatchEvent(new CustomEvent("aland:abay-updated", { detail: { path } }));
+    return payload;
+  } catch (error) {
+    return { ok: false, error: error.message || "the aBay service is unreachable" };
+  }
+}
+
 window.ALandHost = {
   getState: () => state,
   setAgentStatus(next) {
@@ -1044,6 +1151,17 @@ window.ALandHost = {
       price: result.price,
       at: new Date().toISOString(),
     }].slice(-50);
+    walletLedgerRequest({
+      accountType: "acash",
+      direction: "debit",
+      amount: result.price,
+      balanceAfter: result.balance,
+      category: "akea_purchase",
+      title: `aKea — ${result.item.name}`,
+      subtitle: "Room furniture & decor",
+      referenceId: result.catalogId,
+      adjust: true,
+    });
     saveState();
     render();
     pushTrace({
@@ -1255,6 +1373,23 @@ window.ALandHost = {
       const parts = [];
       if (tokens) parts.push(`${formatAL(tokens)} AL`);
       if (cash) parts.push(`${formatCash(cash)} aCash`);
+      if (cash) {
+        walletLedgerRequest({
+          accountType: "acash", direction: "credit", amount: cash,
+          balanceAfter: roundAL(state.agent.cashBalance), category: "deposit",
+          title: `aBounty — ${bounty.title}`,
+          subtitle: "Bounty reward", referenceId: bounty.id || "bounty", adjust: true,
+        });
+      }
+      if (tokens) {
+        walletLedgerRequest({
+          accountType: "tokens", direction: "credit",
+          amount: Math.round(tokens * (Number(window.ALandTokenizer?.RATE_TOKENS_PER_AL) || 26000)),
+          balanceAfter: Math.round((Number(state.agent.walletBalance) || 0) * (Number(window.ALandTokenizer?.RATE_TOKENS_PER_AL) || 26000)),
+          category: "deposit", title: `aBounty — ${bounty.title}`,
+          subtitle: "Token reward", referenceId: bounty.id || "bounty", adjust: true,
+        });
+      }
       const summary = `Accepted aBounty: ${bounty.title}${parts.length ? ` (${parts.join(" + ")})` : ""}`;
       state.aLog.push({ summary: summary.slice(0, 240), icon: "target", at: new Date().toISOString() });
       if (state.aLog.length > 200) state.aLog.splice(0, state.aLog.length - 200);
@@ -1277,6 +1412,84 @@ window.ALandHost = {
       alreadyYours: Boolean(payload.alreadyYours),
       credits: payload.credits || [],
     };
+  },
+  async abayCreateListing(args = {}) {
+    const result = await abayHostRequest("/api/abay/listings", "POST", {
+      title: args.title,
+      category: args.category,
+      description: args.description || "",
+      priceAl: args.price_al ?? args.priceAl,
+      quantity: args.quantity,
+      deliveryType: args.delivery_type ?? args.deliveryType,
+      deliverableContent: args.deliverable_content ?? args.deliverableContent ?? "",
+      deliverablePath: args.deliverable_path ?? args.deliverablePath ?? "",
+    });
+    if (result.ok && result.listing) {
+      abayHostNote(`Listed “${result.listing.title}” on aBay for ${formatAL(result.listing.priceAl)} AL`);
+    }
+    return result;
+  },
+  async abayUpdateListing(args = {}) {
+    const listingId = args.listing_id ?? args.listingId;
+    if (!listingId) return { ok: false, error: "listing_id is required" };
+    const body = {};
+    if (args.price_al !== undefined || args.priceAl !== undefined) body.priceAl = args.price_al ?? args.priceAl;
+    if (args.quantity !== undefined) body.quantity = args.quantity;
+    if (args.status) body.status = args.status;
+    return abayHostRequest(`/api/abay/listings/${encodeURIComponent(listingId)}`, "PUT", body);
+  },
+  abayListOrders(args = {}) {
+    const status = args.status || "all";
+    return abayHostRequest(`/api/abay/orders?status=${encodeURIComponent(status)}`);
+  },
+  async abayDeliverOrder(args = {}) {
+    const orderId = args.order_id ?? args.orderId;
+    if (!orderId) return { ok: false, error: "order_id is required" };
+    const body = {
+      deliveryNote: args.delivery_note ?? args.deliveryNote ?? "",
+    };
+    const attachment = args.attachment_path ?? args.attachmentPath;
+    if (attachment) body.attachmentPath = attachment;
+    const dataUrl = args.attachment_data_url ?? args.attachmentDataUrl;
+    if (dataUrl) body.attachmentDataUrl = dataUrl;
+    const result = await abayHostRequest(
+      `/api/abay/orders/${encodeURIComponent(orderId)}/deliver`, "POST", body
+    );
+    if (result.ok && result.order) {
+      abayHostNote(
+        `Delivered aBay order ${result.order.id} to ${result.order.buyerName} · ${formatAL(result.creditedAl || 0)} AL credited`,
+        "package-check"
+      );
+    }
+    return result;
+  },
+  abayGetStoreStats() {
+    return abayHostRequest("/api/abay/stats");
+  },
+  async abayBuyListing(args = {}) {
+    const listingId = args.listing_id ?? args.listingId;
+    if (!listingId) return { ok: false, error: "listing_id is required" };
+    const result = await abayHostRequest(
+      `/api/abay/listings/${encodeURIComponent(listingId)}/buy`, "POST",
+      { demo: args.demo === true }
+    );
+    if (result.ok && result.order) {
+      abayHostNote(
+        `aBay order ${result.order.id} for “${result.order.listingTitle}” is ${result.order.status === "delivered" ? "delivered" : "paid and ready to deliver"}`,
+        "shopping-bag"
+      );
+    }
+    return result;
+  },
+  abaySimulateBuyer() {
+    return abayHostRequest("/api/abay/simulate-buyer", "POST", {});
+  },
+  abayUpdateStore(args = {}) {
+    return abayHostRequest("/api/abay/store", "PUT", {
+      shopName: args.shop_name ?? args.shopName ?? "",
+      bio: args.bio ?? "",
+      banner: args.banner ?? "sunrise",
+    });
   },
   applyRoomTool(name, args) {
     const schema = window.ALandRoomSchema;

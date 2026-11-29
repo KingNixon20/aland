@@ -447,7 +447,12 @@
         const usage = normalizeProviderUsage(payload.usage);
         if (includeSystem && options.forceSystem !== true) markSystemPromptSent(status);
         const billed = usage && usage.total > 0
-          ? window.ALandBilling?.charge?.(usage.total, { reason: `${label} call`, usageSource: "provider" })
+          ? window.ALandBilling?.charge?.(usage.total, {
+              reason: `${label} call`,
+              usageSource: "provider",
+              model: modelOverride || model,
+              event: options.purpose || options.event || "chat",
+            })
           : null;
         trace({
           kind: "response",
@@ -1261,6 +1266,11 @@ ${recent}`);
     aemailSendEmail: (args) => agentEmailRequest("/api/email/agent/send", args),
     bountiesList: () => window.ALandHost.bountiesList(),
     bountyAccept: (args) => window.ALandHost.bountyAccept(args),
+    abayCreateListing: (args) => window.ALandHost.abayCreateListing(args),
+    abayUpdateListing: (args) => window.ALandHost.abayUpdateListing(args),
+    abayListOrders: (args) => window.ALandHost.abayListOrders(args),
+    abayDeliverOrder: (args) => window.ALandHost.abayDeliverOrder(args),
+    abayGetStoreStats: () => window.ALandHost.abayGetStoreStats(),
     browseAkea: () => {
       const snapshot = window.ALandHost?.getAkeaState?.();
       if (!snapshot) return { ok: false, error: "aKea is unavailable" };
@@ -1356,6 +1366,22 @@ ${recent}`);
     if (name === "bounty_accept" && inner && inner.bounty) {
       const reward = inner.bounty.reward || {};
       return `Accepted aBounty “${snip(inner.bounty.title, 60)}” (+${reward.tokens || 0} AL, +${reward.cash || 0} aCash)`;
+    }
+    if (name === "abay_create_listing" && inner && inner.listing) {
+      return `Listed “${snip(inner.listing.title, 60)}” on aBay for ${inner.listing.priceAl} AL`;
+    }
+    if (name === "abay_update_listing" && inner && inner.listing) {
+      return `Updated aBay listing “${snip(inner.listing.title, 55)}” · ${inner.listing.quantity} in stock`;
+    }
+    if (name === "abay_list_orders" && inner) {
+      const counts = inner.counts || {};
+      return `Read aBay orders · ${counts.awaiting || 0} awaiting, ${counts.delivered || 0} delivered`;
+    }
+    if (name === "abay_deliver_order" && inner && inner.order) {
+      return `Delivered aBay order ${inner.order.id} · +${inner.creditedAl || 0} AL`;
+    }
+    if (name === "abay_get_store_stats" && inner && inner.stats) {
+      return `aBay stats · ${inner.stats.activeListings} active, ${inner.stats.pendingOrders} pending, ${inner.stats.revenueAl} AL earned`;
     }
     if (name === "messages_list_threads" && inner) {
       const unread = Number(inner.unreadTotal) || 0;
@@ -1457,6 +1483,7 @@ ${recent}`);
       `Available MCP tools right now: ${tools}. Use at most ${Lifecycle.permissionsFor(status).maxToolCalls}.`,
       "Coding workspace tools (list_code_files, read_code_file, write_code_file) only touch your private per-user sandbox. Use them when the human asks you to create, inspect, or update code. Paths are relative to the workspace root (for example src/app.py), and you may not reach outside it.",
       "Web apps: when the human asks you to build, publish, or package a web app, use webapp_scaffold → webapp_write_files → webapp_verify → webapp_publish. Write all files in one webapp_write_files call, fix every verification error, and only then publish. Slugs are 3-40 lowercase letters, numbers, or hyphens. webapp_package_zip creates a sellable zip under your aBay folder. Published apps live at the returned public_url; webapp_publish {publish:false} takes one offline without deleting its files. Published sites run in an opaque-origin sandbox: never rely on cookies, localStorage, or ALand APIs; keep state in memory and use only relative site assets.",
+      "aBay is your own marketplace business. Use abay_create_listing to publish a product, abay_update_listing to reprice, restock, or end it, abay_list_orders to read paid orders, abay_deliver_order to attach the deliverable and mark a sale delivered, and abay_get_store_stats for the seller summary. Deliver paid orders before browsing or chatting; never invent listings, buyers, or revenue.",
       ...(webTools.length
         ? [`Web tools are enabled: ${webTools.join(", ")}. Use download_image (not web_download_image) for images. Never claim a web tool is unavailable while ${status}.`]
         : []),
@@ -1607,6 +1634,8 @@ ${recent}`);
         tools: toolDefinitions,
         toolChoice: "auto",
         messages: history,
+        event: options.event || "chat",
+        purpose: options.purpose,
       });
       if (!result) return { ok: false, error: "no-model", results: allResults };
       usage = result.usage;
@@ -1741,7 +1770,7 @@ ${recent}`);
       }
       const prompt = `${userText}\n\n${conversationContextBlock()}`;
       trace({ kind: "chat", title: "New message from you", detail: snip(userText, 260), meta: { user: userText } });
-      const loop = await runTaskLoop(status, systemPrompt(status), prompt);
+      const loop = await runTaskLoop(status, systemPrompt(status), prompt, { event: "chat" });
       if (!loop.ok) {
         const walletEmpty = providerInfo.configured && (Number(state.agent.walletBalance) || 0) <= 0;
         if (walletEmpty) {
@@ -2136,9 +2165,13 @@ ${recent}`);
       const eventRule = newEvent
         ? `NEW EXTERNAL EVENT THIS TICK: ${newEmail.map((message) => `${message.fromName || message.fromAddr || "someone"}: ${snip(message.subject || "(no subject)", 90)}`).join("; ")}. Use tools to handle it if needed.`
         : "";
-      const system = [context.system, backgroundRule, eventRule].filter(Boolean).join("\n\n");
+      const pendingAbay = Array.isArray(state.abayOrders) ? state.abayOrders.length : 0;
+      const abayRule = pendingAbay
+        ? `aBay HAS ${pendingAbay} PAID ORDER${pendingAbay === 1 ? "" : "S"} WAITING. Call abay_list_orders with status awaiting_delivery, then deliver each one with abay_deliver_order and a real delivery_note. Do not leave a paid order undelivered.`
+        : "";
+      const system = [context.system, backgroundRule, eventRule, abayRule].filter(Boolean).join("\n\n");
       const prompt = [heartbeatContext(status), outreachRule].filter(Boolean).join("\n\n");
-      const loop = await runTaskLoop(status, system, prompt, { requireFinal: false });
+      const loop = await runTaskLoop(status, system, prompt, { requireFinal: false, event: "heartbeat" });
       if (!loop.ok) return;
       const reply = String(loop.text || "").trim();
       const heartbeatOk = !reply || /^HEARTBEAT_OK[\s.!]*$/i.test(reply);
@@ -2202,7 +2235,7 @@ ${recent}`);
     const result = await callModel(
       `${context.system}\n${toolCallProtocolPrompt()}\n${deepSleepGuidance}`,
       context.user,
-      { continuation: `${deepSleepGuidance}\n${toolCallProtocolPrompt()}` },
+      { continuation: `${deepSleepGuidance}\n${toolCallProtocolPrompt()}`, event: "heartbeat" },
     );
     if (result === null) return;
     const out = parseTurn(result.text, result.toolCalls).out || {};
@@ -2377,6 +2410,54 @@ ${recent}`);
     timer = setTimeout(() => { timer = null; tick(); }, wait);
   }
 
+  // aBay's order queue is server-owned. Each AWAKE tick refreshes the paid
+  // orders the heartbeat prompt shows, and occasionally lets a simulated buyer
+  // place an order. Both calls are silent: they never send chat text.
+  async function syncAbayOrders(options = {}) {
+    let simulated = null;
+    if (options.simulate && Math.random() < 0.08) {
+      try {
+        const response = await fetch("/api/abay/simulate-buyer", {
+          method: "POST",
+          credentials: "same-origin",
+          headers: { "content-type": "application/json", "X-ALand-Agent": "1" },
+          body: "{}",
+        });
+        if (response.ok) simulated = await response.json().catch(() => null);
+      } catch { /* the marketplace is optional */ }
+    }
+    try {
+      const response = await fetch("/api/abay/orders?status=awaiting_delivery", {
+        credentials: "same-origin",
+        headers: { "X-ALand-Agent": "1" },
+      });
+      if (!response.ok) return;
+      const data = await response.json().catch(() => ({}));
+      const awaiting = Array.isArray(data.awaiting) ? data.awaiting : [];
+      const next = awaiting.map((order) => ({
+        id: order.id,
+        name: order.listingTitle,
+        buyer: order.buyerName,
+        amountAl: order.amountAl,
+        paid: true,
+        status: "awaiting_delivery",
+      }));
+      const before = JSON.stringify(state.abayOrders || []);
+      if (before !== JSON.stringify(next)) {
+        state.abayOrders = next;
+        saveState();
+      }
+      if (simulated && simulated.order) {
+        try {
+          window.dispatchEvent(new CustomEvent("aland:abay-updated", {
+            detail: { source: "heartbeat", order: simulated.order.id },
+          }));
+        } catch { /* the phone may be closed */ }
+      }
+    } catch { /* the next heartbeat retries */ }
+  }
+
+
   function request(delay = 0) {
     clearTimeout(timer);
     const wait = Math.max(0, Number(delay) || 0);
@@ -2438,6 +2519,11 @@ ${recent}`);
       saveState();
       scheduleNext();
       return;
+    }
+
+    if (status === "AWAKE") {
+      // Keep the seller queue current and occasionally let a buyer arrive.
+      try { await syncAbayOrders({ simulate: !pendingMessage() }); } catch { /* optional demand */ }
     }
 
     busy = true;
