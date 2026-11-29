@@ -40,6 +40,26 @@ test("native tool calls win and raw content is discarded", () => {
   assert.equal(turn.discardedContent, true);
 });
 
+test("truncated native tool arguments surface an error instead of {}", () => {
+  const turn = guard.parseAgentTurnOutput("", [{
+    type: "function",
+    function: { name: "webapp_write_files", arguments: '{"slug":"quiet-timer","files":[{"path":"index.html","content":"<!doctype html>' },
+  }]);
+  assert.equal(turn.actions.length, 1);
+  assert.deepEqual(turn.actions[0].args, {});
+  assert.match(turn.actions[0].argsError, /truncated or invalid JSON/);
+});
+
+test("backend-reported argumentsError is preserved on the action", () => {
+  const turn = guard.parseAgentTurnOutput("", [{
+    type: "function",
+    function: { name: "webapp_write_files", arguments: "{}" },
+    argumentsError: "Tool arguments were truncated or invalid JSON (likely hit max output tokens).",
+  }]);
+  assert.equal(turn.actions.length, 1);
+  assert.match(turn.actions[0].argsError, /truncated or invalid JSON/);
+});
+
 test("sanitizeUserFacingText unwraps reply objects and leaves plain text alone", () => {
   assert.equal(guard.sanitizeUserFacingText('{"reply": "All done."}'), "All done.");
   assert.equal(guard.sanitizeUserFacingText("All done."), "All done.");

@@ -655,7 +655,7 @@
     {
       name: "webapp_write_files",
       group: "webapps",
-      description: "Write one or more text files into an existing scaffolded web app. files is an array of { path, content } objects; paths are relative to the site root, such as index.html, styles.css, app.js, or assets/data.json. Unsafe paths and server-side executables are rejected. Use one call to write all files for a build. If slug is omitted, the runtime reuses the app you most recently scaffolded or edited.",
+      description: "Write one or more text files into an existing scaffolded web app. Always pass slug and files explicitly. files is an array of { path, content } objects; paths are relative to the site root, such as index.html, styles.css, app.js, or assets/data.json. Unsafe paths and server-side executables are rejected. For a large app prefer webapp_write_file once per file so one payload cannot be truncated. If slug is omitted, the runtime reuses the app you most recently scaffolded or edited.",
       parameters: {
         type: "object",
         required: ["slug", "files"],
@@ -674,6 +674,20 @@
               },
             },
           },
+        },
+      },
+    },
+    {
+      name: "webapp_write_file",
+      group: "webapps",
+      description: "Write exactly one text file into an existing scaffolded web app. Use this for larger builds: call it once for index.html, then once for styles.css, then once for app.js. Passing slug, path, and content explicitly avoids output-token truncation. If slug is omitted, the runtime reuses the app you most recently scaffolded or edited.",
+      parameters: {
+        type: "object",
+        required: ["slug", "path", "content"],
+        properties: {
+          slug: { type: "string", minLength: 3, maxLength: 40 },
+          path: { type: "string", maxLength: 200 },
+          content: { type: "string", maxLength: 524288 },
         },
       },
     },
@@ -1099,6 +1113,12 @@
               content: file && file.content !== undefined ? String(file.content).slice(0, 524288) : "",
             }))
             : [],
+        });
+      case "webapp_write_file":
+        return host.webappWriteFile({
+          slug: textOf(args, "slug", 40),
+          path: textOf(args, "path", 200),
+          content: args.content === undefined ? "" : String(args.content).slice(0, 524288),
         });
       case "webapp_read_file":
         return host.webappReadFile({

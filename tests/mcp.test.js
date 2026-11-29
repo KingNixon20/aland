@@ -20,6 +20,7 @@ function fakeHost(overrides = {}) {
     writeCodeFile(args) { this.calls.push(["write_code_file", args]); return { ok: true, file: { path: args.path, size: args.content.length } }; },
     webappScaffold(args) { this.calls.push(["webapp_scaffold", args]); return { ok: true, slug: args.slug, title: args.title, status: "draft", files: ["index.html", "styles.css", "app.js"] }; },
     webappWriteFiles(args) { this.calls.push(["webapp_write_files", args]); return { ok: true, slug: args.slug, count: args.files.length, written: args.files.map((file) => ({ path: file.path, size: file.content.length })) }; },
+    webappWriteFile(args) { this.calls.push(["webapp_write_file", args]); return { ok: true, slug: args.slug, count: 1, written: [{ path: args.path, size: args.content.length }] }; },
     webappReadFile(args) { this.calls.push(["webapp_read_file", args]); return { ok: true, slug: args.slug, file: { path: args.path, content: "<!doctype html>" } }; },
     webappListFiles(args) { this.calls.push(["webapp_list_files", args]); return { ok: true, slug: args.slug, count: 1, files: [{ path: "index.html", size: 10 }] }; },
     webappVerify(args) { this.calls.push(["webapp_verify", args]); return { ok: true, slug: args.slug, checks: [], errors: [], warnings: [] }; },
@@ -67,7 +68,7 @@ test("the MCP registry exposes all lifecycle tool groups", () => {
     "log_activity", "remember", "recall_memories",
     "update_memory", "forget_memory", "read_live_state", "write_live_state", "send_message",
     "list_code_files", "read_code_file", "write_code_file",
-    "webapp_scaffold", "webapp_write_files", "webapp_read_file", "webapp_list_files",
+    "webapp_scaffold", "webapp_write_files", "webapp_write_file", "webapp_read_file", "webapp_list_files",
     "webapp_verify", "webapp_publish", "webapp_package_zip",
     "schedule_followup_turn",
     "set_phone_wallpaper",
@@ -698,7 +699,7 @@ test("messages tools are awake-only and dispatch to the host", async () => {
 test("web-app tools are awake-only, Gemini-safe, and dispatch to the host", async () => {
   const host = fakeHost();
   const names = [
-    "webapp_scaffold", "webapp_write_files", "webapp_read_file",
+    "webapp_scaffold", "webapp_write_files", "webapp_write_file", "webapp_read_file",
     "webapp_list_files", "webapp_verify", "webapp_publish", "webapp_package_zip",
   ];
   for (const name of names) {
@@ -737,6 +738,15 @@ test("web-app tools are awake-only, Gemini-safe, and dispatch to the host", asyn
   assert.equal(written.ok, true);
   assert.equal(written.result.count, 2);
   assert.equal(host.calls.at(-1)[1].files[0].content, html);
+
+  const single = await mcp.invoke(host, "webapp_write_file", {
+    slug: "pomodoro-timer", path: "styles.css", content: "body { color: #111; }",
+  }, { state: "AWAKE" });
+  assert.equal(single.ok, true);
+  assert.equal(single.result.count, 1);
+  assert.deepEqual(host.calls.at(-1), ["webapp_write_file", {
+    slug: "pomodoro-timer", path: "styles.css", content: "body { color: #111; }",
+  }]);
 
   const published = await mcp.invoke(host, "webapp_publish", {
     slug: "pomodoro-timer", publish: true,

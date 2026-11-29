@@ -72,7 +72,12 @@ async function runScenario(actions, options = {}) {
         chatCalls += 1;
         const text = typeof entry === "string" ? entry : (entry?.text || "");
         const toolCalls = entry && typeof entry === "object" ? entry.toolCalls : undefined;
-        return jsonResponse({ text, ...(toolCalls ? { toolCalls } : {}), usage: { prompt: 10, completion: 5, total: 15 } });
+        return jsonResponse({
+          text,
+          ...(toolCalls ? { toolCalls } : {}),
+          ...(entry && typeof entry === "object" && entry.finishReason ? { finishReason: entry.finishReason } : {}),
+          usage: { prompt: 10, completion: 5, total: 15 },
+        });
       }
       if (value.includes("/api/web/")) {
         let body = {};
@@ -739,5 +744,86 @@ test("reading a thread marks it read and the resident thread refuses sends", asy
   assert.match(chatPrompts[1].user, /TOOL messages_send FAILED/);
   assert.ok(state.phoneWorkspace.messagesReadAt["user-thread"]);
   assert.equal(state.phoneWorkspace.messagesThreads[0].messages.length, 1);
+});
+
+test("chat tool turns request an 8192-token output budget", async () => {
+  const { chatPrompts } = await runScenario(
+    [{ name: "time_now", args: {} }],
+    { responses: [JSON.stringify({ reply: "It is noon." })] },
+  );
+  assert.equal(chatPrompts[0].max_tokens, 8192);
+});
+
+test("a truncated tool argument payload becomes a structured tool error", async () => {
+  const { apiCalls, chatPrompts } = await runScenario([], {
+    firstResponse: {
+      text: "",
+      toolCalls: [{
+        id: "call_1",
+        type: "function",
+        function: {
+          name: "webapp_write_files",
+          arguments: '{"slug":"quiet-timer","files":[{"path":"index.html","content":"<!doctype html>',
+        },
+      }],
+    },
+    responses: [JSON.stringify({ reply: "I will write one file at a time." })],
+    waitMs: 300,
+  });
+  assert.equal(apiCalls.some((call) => call.path.endsWith("/files")), false);
+  assert.match(chatPrompts[1].user, /TOOL webapp_write_files FAILED/);
+  assert.match(chatPrompts[1].user, /truncated or invalid JSON/);
+  assert.match(chatPrompts[1].user, /single-file updates/);
+});
+
+test("an empty tool call that hit the output limit is reported as truncated", async () => {
+  const { apiCalls, chatPrompts } = await runScenario([], {
+    firstResponse: {
+      text: "",
+      finishReason: "length",
+      toolCalls: [{
+        id: "call_1",
+        type: "function",
+        function: { name: "webapp_write_files", arguments: "{}" },
+      }],
+    },
+    responses: [JSON.stringify({ reply: "I will retry with smaller writes." })],
+    waitMs: 300,
+  });
+  assert.equal(apiCalls.some((call) => call.path.endsWith("/files")), false);
+  assert.match(chatPrompts[1].user, /TOOL webapp_write_files FAILED/);
+  assert.match(chatPrompts[1].user, /truncated or invalid JSON/);
+});
+
+test("webapp_write_file writes one file and reuses the scaffolded slug", async () => {
+  const { apiCalls, chatPrompts } = await runScenario([], {
+    firstResponse: JSON.stringify({
+      actions: [
+        { name: "webapp_scaffold", args: { slug: "quiet-timer", title: "Quiet Timer" } },
+        { name: "webapp_write_file", args: { path: "styles.css", content: "body { color: #111; }" } },
+      ],
+    }),
+    responses: [JSON.stringify({ reply: "The styles are in." })],
+    waitMs: 300,
+  });
+  const files = apiCalls.find((call) => call.path.endsWith("/files"));
+  assert.ok(files, "webapp_write_file should reach the server");
+test("a response truncated before a complete tool call triggers one corrective retry", async () => {
+  const { chatPrompts, chatCalls } = await runScenario([], {
+    firstResponse: {
+      text: '{"actions":[{"name":"webapp_write_files","args":{"slug":"quiet-timer","files":[{"path":"index.html","content":"<!doctype html>',
+      finishReason: "length",
+    },
+    responses: [JSON.stringify({ reply: "I will write one file per call." })],
+    waitMs: 320,
+  });
+  assert.ok(chatCalls >= 2);
+  assert.match(chatPrompts[1].user, /output token limit/);
+  assert.match(chatPrompts[1].user, /webapp_write_file once per file/);
+});
+
+  assert.equal(files.body.slug, "quiet-timer");
+  assert.deepEqual(files.body.files, [{ path: "styles.css", content: "body { color: #111; }" }]);
+  assert.match(chatPrompts[1].user, /TOOL webapp_write_file SUCCEEDED/);
 });
 
