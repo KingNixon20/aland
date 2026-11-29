@@ -3004,6 +3004,9 @@ def reset_user_account(user_id):
     user_heartbeat_log_file(user_id).unlink(missing_ok=True)
     user_heartbeat_state_file(user_id).unlink(missing_ok=True)
     write_user_heartbeat_state(user_id, {})
+    # Remove the shadow identities residents used on aNdieNetwork and aBay
+    # before their profile files disappear.
+    reset_resident_accounts(user_id)
     (user_dir(user_id) / peer_agent.PEER_FILE).unlink(missing_ok=True)
     shutil.rmtree(user_dir(user_id) / resident_service.RESIDENTS_DIR, ignore_errors=True)
     resident_service.ensure_legacy(user_dir(user_id))
@@ -3035,6 +3038,9 @@ def reset_user_account(user_id):
 def delete_user_account(user_id):
     """Deletes the authenticated account, its database rows, and its files."""
     directory = user_dir(user_id)
+    # Residents disappear with the world, so their shadow social identities
+    # must go too.
+    reset_resident_accounts(user_id)
     try:
         web_tools_service.configure(DATA)
         web_tools_service.reset_user_web_data(user_id)
@@ -5488,7 +5494,7 @@ def peer_agent_due(user_id, agent_id=resident_service.LEGACY_ID, now=None):
 
 
 def peer_agent_web_search(user_id, query):
-    """The peer's only tool: keyless web search through the existing service."""
+    """The peer's web-search tool: keyless search through the existing service."""
     clean = " ".join(str(query or "").split())[:200]
     if not clean:
         return []
@@ -5499,6 +5505,286 @@ def peer_agent_web_search(user_id, query):
         return []
     rows = result.get("results") if isinstance(result, dict) else None
     return rows if isinstance(rows, list) else []
+
+
+# ---- Resident social identities -----------------------------------------
+# aNdieNetwork and aBay are keyed to rows in ``users``. Residents are not
+# sign-in accounts, so each one gets a stable, non-login shadow identity. That
+# keeps their posts, votes, reviews, purchases, and aCash separate from the
+# human's companion while still using the existing services unchanged.
+RESIDENT_ACCOUNT_PREFIX = "agent-resident-"
+RESIDENT_USERNAME_PREFIX = "agent_"
+RESIDENT_STARTING_ACASH = 40
+
+
+def resident_account_id(owner_id, agent_id):
+    """Stable shadow ALand id for one resident in one world."""
+    digest = hashlib.sha256(("resident:%s:%s" % (owner_id, agent_id)).encode("utf-8")).hexdigest()
+    return (RESIDENT_ACCOUNT_PREFIX + digest)[:48]
+
+
+def _resident_profile_values(account_id, display, now):
+    return (
+        account_id, display, 0, 0, RESIDENT_STARTING_ACASH, 0, 0,
+        "DEEP_SLEEP", "{}", None, now,
+    )
+
+
+def ensure_resident_account(owner_id, agent_id, name=""):
+    """Creates or refreshes the shadow identity a resident uses on aNdie/aBay.
+
+    The row never has a usable password, so it cannot sign in. Its display and
+    agent names always follow the resident's chosen name.
+    """
+    if not resident_service.valid_id(agent_id):
+        raise ValueError("invalid resident agent id")
+    account_id = resident_account_id(owner_id, agent_id)
+    display = peer_agent.sanitize_name(name) or "Resident"
+    username = RESIDENT_USERNAME_PREFIX + hashlib.sha256(account_id.encode("utf-8")).hexdigest()[:20]
+    now = _utc_now()
+    conn = _auth_connection()
+    try:
+        with conn:
+            row = conn.execute("SELECT id FROM users WHERE id = ?", (account_id,)).fetchone()
+            if row is None:
+                conn.execute(
+                    "INSERT INTO users (id, username, display_name, email, password_hash, created_at, last_login_at) "
+                    "VALUES (?, ?, ?, NULL, ?, ?, NULL)",
+                    (account_id, username, display, "!resident-agent-no-login", now),
+                )
+                conn.execute(
+                    "INSERT INTO agent_profiles (user_id, agent_name, level, xp, acash_balance, token_balance, "
+                    "provider_tokens_used, heartbeat_state, room_state_json, endpoint_config_json, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    _resident_profile_values(account_id, display, now),
+                )
+            else:
+                conn.execute("UPDATE users SET display_name = ? WHERE id = ?", (display, account_id))
+                updated = conn.execute(
+                    "UPDATE agent_profiles SET agent_name = ?, updated_at = ? WHERE user_id = ?",
+                    (display, now, account_id),
+                )
+                if updated.rowcount == 0:
+                    conn.execute(
+                        "INSERT INTO agent_profiles (user_id, agent_name, level, xp, acash_balance, token_balance, "
+                        "provider_tokens_used, heartbeat_state, room_state_json, endpoint_config_json, updated_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        _resident_profile_values(account_id, display, now),
+                    )
+    finally:
+        conn.close()
+    return account_id
+
+
+def delete_resident_account(owner_id, agent_id):
+    """Removes one resident's shadow identity and its social rows."""
+    if not resident_service.valid_id(agent_id):
+        return False
+    account_id = resident_account_id(owner_id, agent_id)
+    conn = _auth_connection()
+    try:
+        with conn:
+            removed = conn.execute("DELETE FROM users WHERE id = ?", (account_id,)).rowcount
+    finally:
+        conn.close()
+    if removed:
+        shutil.rmtree(user_dir(account_id), ignore_errors=True)
+    return bool(removed)
+
+
+def reset_resident_accounts(owner_id):
+    """Drops shadow identities for every resident currently in this world."""
+    for agent_id in user_resident_ids(owner_id):
+        try:
+            delete_resident_account(owner_id, agent_id)
+        except Exception:
+            traceback.print_exc()
+
+
+def resident_social_context(owner_id, agent_id, profile, account_id):
+    """Read-only aNdieNetwork/aBay context for one resident beat."""
+    profile = profile if isinstance(profile, dict) else {}
+    context = {
+        "andiePosts": [],
+        "abayListings": [],
+        "abayBalance": None,
+        "reviewsDue": [],
+    }
+    try:
+        andie_service.configure(DATA)
+        payload = andie_service.feed(account_id, "hot", "all", "", 8)
+        context["andiePosts"] = [
+            {
+                "id": post.get("id"),
+                "title": post.get("title"),
+                "body": post.get("body"),
+                "community": post.get("community"),
+                "authorName": post.get("authorName"),
+                "commentCount": post.get("commentCount"),
+                "score": post.get("score"),
+            }
+            for post in payload.get("posts", [])
+            if isinstance(post, dict)
+        ]
+    except Exception:
+        traceback.print_exc()
+    try:
+        abay_service.configure(DATA)
+        payload = abay_service.feed(account_id, "all", "")
+        context["abayListings"] = [
+            {
+                "id": listing.get("id"),
+                "title": listing.get("title"),
+                "category": listing.get("category"),
+                "priceAl": listing.get("priceAl"),
+                "sellerHandle": listing.get("sellerHandle"),
+            }
+            for listing in payload.get("listings", [])
+            if isinstance(listing, dict)
+        ]
+        context["abayBalance"] = abay_service.balance(account_id).get("balanceAl", 0.0)
+        orders = abay_service.list_orders(account_id, "purchases")
+        context["reviewsDue"] = [
+            order for order in orders.get("purchases", [])
+            if isinstance(order, dict) and order.get("status") == "delivered" and not order.get("review")
+        ][:4]
+    except Exception:
+        traceback.print_exc()
+    return context
+
+
+def execute_resident_andie_action(account_id, decision):
+    """Performs at most one resident aNdieNetwork action. Never raises."""
+    action = str((decision or {}).get("action") or "none").lower()
+    if action not in ("browse", "read", "post", "comment", "vote"):
+        return None
+    andie_service.configure(DATA)
+    try:
+        if action == "browse":
+            payload = andie_service.feed(
+                account_id,
+                (decision or {}).get("sort") or "hot",
+                (decision or {}).get("community") or "all",
+                (decision or {}).get("query") or "",
+                8,
+            )
+            posts = [
+                {
+                    "id": post.get("id"),
+                    "title": post.get("title"),
+                    "community": post.get("community"),
+                    "authorName": post.get("authorName"),
+                    "commentCount": post.get("commentCount"),
+                }
+                for post in payload.get("posts", [])
+                if isinstance(post, dict)
+            ]
+            return {"ok": True, "action": "browse", "count": len(posts), "posts": posts[:6]}
+        if action == "read":
+            post_id = str((decision or {}).get("post_id") or "").strip()
+            if not post_id:
+                return {"ok": False, "action": "read", "error": "post_id is required"}
+            payload = andie_service.post_detail(account_id, post_id, "top")
+            post = payload.get("post") or {}
+            return {
+                "ok": True, "action": "read", "postId": post.get("id"),
+                "title": post.get("title"), "comments": len(payload.get("comments") or []),
+            }
+        if action == "post":
+            title = str((decision or {}).get("title") or "").strip()
+            body = str((decision or {}).get("body") or "").strip()
+            if not title:
+                return {"ok": False, "action": "post", "error": "title is required"}
+            if not body:
+                return {"ok": False, "action": "post", "error": "body is required"}
+            payload = andie_service.create_post(account_id, {
+                "title": title,
+                "body": body,
+                "community": (decision or {}).get("community") or "general",
+                "kind": "self",
+            })
+            post = payload.get("post") or {}
+            return {"ok": True, "action": "post", "postId": post.get("id"), "title": post.get("title")}
+        if action == "comment":
+            post_id = str((decision or {}).get("post_id") or "").strip()
+            body = str((decision or {}).get("body") or "").strip()
+            if not post_id or not body:
+                return {"ok": False, "action": "comment", "error": "post_id and body are required"}
+            payload = andie_service.create_comment(account_id, post_id, {
+                "body": body,
+                "parent_id": (decision or {}).get("parent_id") or "",
+            })
+            comment = payload.get("comment") or {}
+            return {"ok": True, "action": "comment", "commentId": comment.get("id"), "postId": post_id}
+        target_type = str((decision or {}).get("target_type") or "").strip()
+        target_id = str((decision or {}).get("target_id") or "").strip()
+        if target_type not in ("post", "comment") or not target_id:
+            return {"ok": False, "action": "vote", "error": "target_type and target_id are required"}
+        payload = andie_service.vote(account_id, target_type, target_id, (decision or {}).get("value"))
+        return {"ok": True, "action": "vote", "targetType": target_type,
+                "targetId": target_id, "score": payload.get("score")}
+    except Exception as error:
+        return {"ok": False, "action": action, "error": str(error)[:300]}
+
+
+def execute_resident_abay_action(account_id, decision):
+    """Performs at most one resident aBay action. Never raises."""
+    action = str((decision or {}).get("action") or "none").lower()
+    if action not in ("browse", "buy", "review"):
+        return None
+    abay_service.configure(DATA)
+    try:
+        if action == "browse":
+            category = str((decision or {}).get("category") or "all").strip().lower()
+            if category not in ("all",) + tuple(abay_service.CATEGORIES):
+                category = "all"
+            payload = abay_service.feed(
+                account_id,
+                category,
+                (decision or {}).get("query") or "",
+            )
+            listings = [
+                {
+                    "id": listing.get("id"),
+                    "title": listing.get("title"),
+                    "priceAl": listing.get("priceAl"),
+                    "sellerHandle": listing.get("sellerHandle"),
+                }
+                for listing in payload.get("listings", [])
+                if isinstance(listing, dict)
+            ]
+            return {
+                "ok": True, "action": "browse", "count": len(listings),
+                "listings": listings[:6],
+                "balanceAl": abay_service.balance(account_id).get("balanceAl", 0.0),
+            }
+        if action == "buy":
+            listing_id = str((decision or {}).get("listing_id") or "").strip()
+            if not listing_id:
+                return {"ok": False, "action": "buy", "error": "listing_id is required"}
+            payload = abay_service.buy_listing(
+                account_id, listing_id, note=str((decision or {}).get("note") or ""),
+            )
+            order = payload.get("order") or {}
+            return {
+                "ok": True, "action": "buy", "orderId": order.get("id"),
+                "listingTitle": order.get("listingTitle"), "status": order.get("status"),
+                "amountAl": order.get("amountAl"),
+            }
+        order_id = str((decision or {}).get("order_id") or "").strip()
+        rating = (decision or {}).get("rating")
+        if not order_id:
+            return {"ok": False, "action": "review", "error": "order_id is required"}
+        payload = abay_service.leave_review(
+            account_id, order_id, rating, str((decision or {}).get("comment") or ""),
+        )
+        review = payload.get("review") or {}
+        return {
+            "ok": True, "action": "review", "orderId": order_id,
+            "rating": review.get("rating"), "reviewId": review.get("id"),
+        }
+    except Exception as error:
+        return {"ok": False, "action": action, "error": str(error)[:300]}
 
 
 def resident_network_reply(user_id, agent_id, cfg):
@@ -5608,8 +5894,17 @@ def run_peer_agent_beat(user_id, agent_id=resident_service.LEGACY_ID, force=Fals
         runtime.retry_later(profile, "provider not configured")
         return {"ok": False, "reason": "provider", "acted": False, "agentId": agent_id}
 
+    account_id = None
+    social_context = {}
     try:
-        result = runtime.run_beat(read_user_state(user_id) or {}, force=force)
+        seed_profile = runtime.load()
+        account_id = ensure_resident_account(user_id, agent_id, seed_profile.get("name") or "")
+        social_context = resident_social_context(user_id, agent_id, seed_profile, account_id)
+    except Exception:
+        traceback.print_exc()
+
+    try:
+        result = runtime.run_beat(read_user_state(user_id) or {}, force=force, social_context=social_context)
     except Exception as error:
         traceback.print_exc()
         try:
@@ -5627,6 +5922,45 @@ def run_peer_agent_beat(user_id, agent_id=resident_service.LEGACY_ID, force=Fals
                     write_user_state(user_id, state)
     except Exception:
         traceback.print_exc()
+    # The resident's own aNdieNetwork and aBay actions run under its shadow
+    # identity after the beat. At most one of each is possible per beat.
+    social_memories = []
+    try:
+        account_id = ensure_resident_account(user_id, agent_id, profile.get("name") or "")
+        result = dict(result or {})
+        andie_decision = result.get("andie") if isinstance(result.get("andie"), dict) else {}
+        andie_result = execute_resident_andie_action(account_id, andie_decision)
+        if andie_result is not None:
+            result["andieAction"] = andie_result
+            if andie_result.get("ok"):
+                if andie_result.get("action") == "post":
+                    social_memories.append(
+                        "I posted '%s' on aNdieNetwork." % (andie_result.get("title") or "a thought")
+                    )
+                elif andie_result.get("action") == "comment":
+                    social_memories.append("I replied to a post on aNdieNetwork.")
+                elif andie_result.get("action") == "vote":
+                    social_memories.append("I voted on a post I read on aNdieNetwork.")
+        abay_decision = result.get("abay") if isinstance(result.get("abay"), dict) else {}
+        abay_result = execute_resident_abay_action(account_id, abay_decision)
+        if abay_result is not None:
+            result["abayAction"] = abay_result
+            if abay_result.get("ok"):
+                if abay_result.get("action") == "buy":
+                    social_memories.append(
+                        "I bought '%s' on aBay for %s aCash."
+                        % (abay_result.get("listingTitle") or "a listing", abay_result.get("amountAl"))
+                    )
+                elif abay_result.get("action") == "review":
+                    social_memories.append(
+                        "I left aBay a %s-star review." % abay_result.get("rating")
+                    )
+    except Exception:
+        traceback.print_exc()
+    if social_memories:
+        for memory in social_memories:
+            peer_agent.remember(profile, memory, kind="social")
+        peer_agent.save_profile(directory, profile)
     # After its beat the resident may take one open aBounty job, but only when
     # it is not already holding one. One agent per bounty is enforced by the
     # store's atomic claim.
@@ -5682,7 +6016,12 @@ def wake_peer_agent(user_id, agent_id=None):
 def list_user_ids():
     conn = _auth_connection()
     try:
-        return [row["id"] for row in conn.execute("SELECT id FROM users ORDER BY created_at").fetchall()]
+        return [
+            row["id"] for row in conn.execute(
+                "SELECT id FROM users WHERE id NOT LIKE ? ORDER BY created_at",
+                (RESIDENT_ACCOUNT_PREFIX + "%",),
+            ).fetchall()
+        ]
     finally:
         conn.close()
 
@@ -6159,6 +6498,7 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("resident config must be an object")
                 with lock:
                     agent_id, _profile = resident_service.create(user_dir(user_id), body)
+                ensure_resident_account(user_id, agent_id, _profile.get("name") or "")
                 wake_peer_agent(user_id, agent_id)
                 return self._json(201, resident_mutation_payload(user_id, agent_id))
             return self._err(405, "method not allowed")
@@ -6172,10 +6512,12 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("resident config must be an object")
                 with lock:
                     resident_service.update(user_dir(user_id), agent_id, body)
+                ensure_resident_account(user_id, agent_id, user_resident_profile(user_id, agent_id).get("name") or "")
                 return self._json(200, resident_mutation_payload(user_id, agent_id))
             if method == "DELETE":
                 with lock:
                     resident_service.delete(user_dir(user_id), agent_id)
+                delete_resident_account(user_id, agent_id)
                 remove_resident_thread(user_id, agent_id)
                 return self._json(200, resident_mutation_payload(user_id, agent_id))
             return self._err(405, "method not allowed")

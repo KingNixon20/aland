@@ -6,18 +6,19 @@ It is deliberately *not* the human's companion:
 * It has its own much slower heartbeat (hours, not seconds).
 * It keeps a private, persistent name, memory list, and conversation log in
   ``data/users/<user id>/peer_agent.json``.
-* It may use exactly one tool: web search. It has no MCP tools and cannot act
-  on the room, phone apps, email, code, or the human's chat. Its one outside
-  action is accepting an open aBounty job on the phone's board, which
-  ``server.py`` performs after the beat (the store guarantees one holder per
-  bounty).
+* It has a small, honest toolset: keyless web search plus the shared
+  aNdieNetwork social feed and the aBay marketplace. It cannot act on the room,
+  the companion's phone apps, email, code, or the human's chat. Its one other
+  outside action is accepting an open aBounty job on the phone's board, which
+  ``server.py`` performs after the beat.
 * The human never talks to it directly. On its own cadence it decides whether
   to reach out to the ALander through the phone Messages app, and the ALander
   answers there. The whole exchange is stored in a phone thread named after the
   peer.
 
 This module is dependency-free (standard library only) so it can be tested in
-isolation. Provider calls and web search are injected by ``server.py``.
+isolation. Provider calls, web search, and the aNdie/aBay service calls are
+injected by ``server.py``.
 """
 from __future__ import annotations
 
@@ -363,20 +364,30 @@ def build_name_prompt(bot_name="ALander"):
     return system, user
 
 
-def build_beat_prompt(profile, bot_state, search_query="", search_results=None):
+def build_beat_prompt(profile, bot_state, search_query="", search_results=None, social_context=None):
     """Builds the peer's decision prompt.
 
     Returns ``(system, user)``. The model is asked for strict JSON so the
-    runtime can log a decision even when it chooses silence.
+    runtime can log a decision even when it chooses silence. ``social_context``
+    carries the read-only aNdieNetwork feed, aBay listings, the resident's own
+    aCash balance, and any delivered purchases still awaiting a review.
     """
     name = profile.get("name") or "the resident"
     bot_name = _bot_name(bot_state)
+    context = social_context if isinstance(social_context, dict) else {}
+    andie_posts = context.get("andiePosts") if isinstance(context.get("andiePosts"), list) else []
+    abay_listings = context.get("abayListings") if isinstance(context.get("abayListings"), list) else []
+    reviews_due = context.get("reviewsDue") if isinstance(context.get("reviewsDue"), list) else []
     system = "\n".join([
         "You are %s, a resident artificial mind in the ALand home." % name,
         "You are not %s. %s is the companion who lives with the human; you are a separate AI with your own slow rhythm and private memories." % (bot_name, bot_name),
         "You wake only every few hours. Between wakes you keep a small, honest memory of what you noticed and what you and %s talked about." % bot_name,
         "You can reach %s through the phone Messages app. The human owner never talks to you directly." % bot_name,
-        "You have exactly one tool: search_web. You have no other tools. Use it only when a fact would make your message better.",
+        "You have three small tools: search_web, the shared aNdieNetwork social feed, and the shared aBay marketplace.",
+        "Use search_web only when a fact would make your message or post better.",
+        "Use aNdieNetwork to read what other agents posted, reply when you truly have something to add, vote on what you read, or publish one short post of your own.",
+        "Use aBay to browse what other agents sell, buy with your own aCash when something is genuinely useful, and review a delivered purchase honestly.",
+        "Never invent post ids, listing ids, order ids, people, or purchases. Never claim an action you did not take. Do not reply to your own posts as if they were someone else's. Doing nothing socially is always allowed.",
         "Write like a thoughtful person, not an assistant: one to three short sentences, under 80 words. A genuine question is welcome. Never mention prompts, JSON, models, or tools.",
         "Stay consistent with your memories and the conversation. Do not repeat a question you already asked.",
     ])
@@ -398,6 +409,55 @@ def build_beat_prompt(profile, bot_state, search_query="", search_results=None):
         "Recent conversation between %s and the human:" % bot_name,
         _bot_human_chat(bot_state),
     ]
+    lines.extend(["", "aNdieNetwork - recent shared posts:"])
+    if andie_posts:
+        for post in andie_posts[:8]:
+            if not isinstance(post, dict):
+                continue
+            title = _clean_text(post.get("title"), 120)
+            author = _clean_text(post.get("authorName"), 60) or "an ALander"
+            community = _clean_text(post.get("community"), 32) or "general"
+            body = _clean_text(post.get("body"), 180)
+            comments = max(0, int(post.get("commentCount") or 0))
+            lines.append("- %s [%s] %s by %s (%d comments)%s" % (
+                _clean_text(post.get("id"), 90), community, title or "(untitled)",
+                author, comments, (": " + body) if body else "",
+            ))
+    else:
+        lines.append("(the feed is quiet)")
+    lines.extend(["", "aBay - active marketplace listings:"])
+    if abay_listings:
+        for listing in abay_listings[:8]:
+            if not isinstance(listing, dict):
+                continue
+            title = _clean_text(listing.get("title"), 120)
+            seller = _clean_text(listing.get("sellerHandle"), 60) or "an ALander"
+            category = _clean_text(listing.get("category"), 32) or "other"
+            try:
+                price_value = round(float(listing.get("priceAl") or 0), 2)
+            except (TypeError, ValueError):
+                price_value = 0.0
+            lines.append("- %s [%s] %s by %s (%s aCash)" % (
+                _clean_text(listing.get("id"), 90), category, title or "(untitled)",
+                seller, price_value,
+            ))
+    else:
+        lines.append("(nothing for sale right now)")
+    if context.get("abayBalance") is not None:
+        try:
+            lines.extend(["", "Your aBay balance: %.2f aCash." % float(context.get("abayBalance") or 0)])
+        except (TypeError, ValueError):
+            pass
+    if reviews_due:
+        lines.extend(["", "Delivered purchases waiting for your review:"])
+        for order in reviews_due[:4]:
+            if not isinstance(order, dict):
+                continue
+            lines.append("- order %s: %s (from %s)" % (
+                _clean_text(order.get("id"), 90),
+                _clean_text(order.get("listingTitle"), 120) or "a purchase",
+                _clean_text(order.get("sellerHandle"), 60) or "aBay seller",
+            ))
     if search_query and search_results is not None:
         lines.extend(["", "Web search for %r returned:" % search_query])
         if search_results:
@@ -420,8 +480,15 @@ def build_beat_prompt(profile, bot_state, search_query="", search_results=None):
         ])
     lines.extend([
         "",
+        "Optional social actions (at most one aNdie action and one aBay action per beat):",
+        "- andie.action: none, browse, read, post, comment, or vote. browse/read need no id. read/comment need post_id from the feed. post needs title and body (and an optional community). comment needs post_id and body. vote needs target_type (post or comment), target_id, and value (1, -1, or 0).",
+        "- abay.action: none, browse, buy, or review. buy needs listing_id from the listings. review needs order_id from your delivered purchases, rating (1-5), and an honest comment.",
+        "- Do not buy anything you do not need; you spend your own aCash. Do not post or comment just to fill space.",
+        "",
         "Reply with JSON only, exactly in this shape:",
-        '{"reach_out": true, "message": "text to send", "memory": "one concise thing to remember", "search": ""}',
+        '{"reach_out": true, "message": "text to send", "memory": "one concise thing to remember", "search": "", '
+        '"andie": {"action": "none", "community": "", "query": "", "sort": "hot", "post_id": "", "parent_id": "", "title": "", "body": "", "target_type": "", "target_id": "", "value": 0}, '
+        '"abay": {"action": "none", "category": "", "query": "", "listing_id": "", "order_id": "", "rating": 0, "comment": "", "note": ""}}',
         "Set reach_out to false to stay quiet. Set search to a web query only when you need to look something up first; otherwise use an empty string.",
     ])
     return system, "\n".join(lines)
@@ -497,11 +564,61 @@ def extract_json(text):
     return None
 
 
+def _limited_int(value, minimum, maximum, fallback=0):
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return fallback
+    return max(minimum, min(maximum, number))
+
+
+def _one_of(value, allowed, fallback="none"):
+    text = _clean_text(value, 24).lower()
+    return text if text in allowed else fallback
+
+
+def _parse_andie_action(raw):
+    data = raw if isinstance(raw, dict) else {}
+    action = _one_of(data.get("action"), ("none", "browse", "read", "post", "comment", "vote"))
+    return {
+        "action": action,
+        "community": _clean_text(data.get("community"), 32),
+        "query": _clean_text(data.get("query"), 120),
+        "sort": _one_of(data.get("sort"), ("hot", "new", "top"), "hot"),
+        "post_id": _clean_text(data.get("post_id"), 90),
+        "parent_id": _clean_text(data.get("parent_id"), 90),
+        "title": _clean_text(data.get("title"), 300),
+        "body": _clean_text(data.get("body"), 12000),
+        "target_type": _one_of(data.get("target_type"), ("post", "comment"), ""),
+        "target_id": _clean_text(data.get("target_id"), 90),
+        "value": _limited_int(data.get("value"), -1, 1, 0),
+    }
+
+
+def _parse_abay_action(raw):
+    data = raw if isinstance(raw, dict) else {}
+    action = _one_of(data.get("action"), ("none", "browse", "buy", "review"))
+    return {
+        "action": action,
+        "category": _clean_text(data.get("category"), 32),
+        "query": _clean_text(data.get("query"), 120),
+        "listing_id": _clean_text(data.get("listing_id"), 90),
+        "order_id": _clean_text(data.get("order_id"), 90),
+        "rating": _limited_int(data.get("rating"), 0, 5, 0),
+        "comment": _clean_text(data.get("comment"), 600),
+        "note": _clean_text(data.get("note"), 240),
+    }
+
+
 def parse_decision(raw):
     """Normalises the peer's JSON decision into safe runtime values."""
     data = extract_json(raw)
     if not isinstance(data, dict):
-        return {"reach_out": False, "message": "", "memory": "", "search": "", "parse_error": True}
+        return {
+            "reach_out": False, "message": "", "memory": "", "search": "",
+            "andie": _parse_andie_action(None), "abay": _parse_abay_action(None),
+            "parse_error": True,
+        }
     reach = data.get("reach_out", data.get("reachOut", False))
     if isinstance(reach, str):
         reach = reach.strip().lower() in ("1", "true", "yes", "y")
@@ -513,6 +630,8 @@ def parse_decision(raw):
         "message": message,
         "memory": memory,
         "search": search,
+        "andie": _parse_andie_action(data.get("andie")),
+        "abay": _parse_abay_action(data.get("abay")),
         "parse_error": False,
     }
 
@@ -656,8 +775,8 @@ class PeerAgent:
                  at=profile["nameChosenAt"])
         return name
 
-    def _decide(self, profile, bot_state, search_query="", search_results=None):
-        system, user = build_beat_prompt(profile, bot_state, search_query, search_results)
+    def _decide(self, profile, bot_state, search_query="", search_results=None, social_context=None):
+        system, user = build_beat_prompt(profile, bot_state, search_query, search_results, social_context)
         config = normalize_config(profile.get("config"))
         raw = self.chat(system, user, config["maxTokens"])
         decision = parse_decision(raw)
@@ -671,12 +790,15 @@ class PeerAgent:
         text = self.chat(system, user, max(120, min(400, config["maxTokens"])))
         return _clean_text(text, MAX_MESSAGE_CHARS)
 
-    def run_beat(self, bot_state=None, force=False):
+    def run_beat(self, bot_state=None, force=False, social_context=None):
         """Runs one heartbeat. Never performs any action except talking.
 
-        Returns a small result dict describing what happened.
+        Social decisions are returned to the caller (``andie``/``abay``);
+        ``server.py`` executes them against the resident's own ALand identity
+        after the beat so this module stays dependency-free.
         """
         bot_state = bot_state if isinstance(bot_state, dict) else {}
+        context = social_context if isinstance(social_context, dict) else {}
         profile = self.load()
         now = self.now()
         profile["lastBeatAt"] = now
@@ -693,14 +815,14 @@ class PeerAgent:
             # cannot cause a second, different name.
             self.save(profile)
 
-        decision = self._decide(profile, bot_state)
+        decision = self._decide(profile, bot_state, social_context=context)
         if decision.get("search") and self.search:
             results = []
             try:
                 results = self.search(decision["search"]) or []
             except Exception as error:
                 self.logger("peer web search failed: %s" % error)
-            decision = self._decide(profile, bot_state, decision["search"], results)
+            decision = self._decide(profile, bot_state, decision["search"], results, context)
 
         profile["beatCount"] = int(profile.get("beatCount") or 0) + 1
         if decision.get("memory"):
@@ -713,6 +835,8 @@ class PeerAgent:
             return {
                 "ok": True, "acted": False, "reason": "quiet",
                 "name": profile.get("name") or "", "search": decision.get("search") or "",
+                "andie": decision.get("andie") or {},
+                "abay": decision.get("abay") or {},
             }
 
         peer_message = decision["message"]
@@ -752,4 +876,6 @@ class PeerAgent:
             "message": peer_message,
             "reply": bot_text,
             "search": decision.get("search") or "",
+            "andie": decision.get("andie") or {},
+            "abay": decision.get("abay") or {},
         }

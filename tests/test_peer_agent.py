@@ -10,7 +10,10 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import abay_service
+import andie_service
 import peer_agent
+import resident_service
 import server
 
 
@@ -138,7 +141,82 @@ class PeerAgentRuntimeTests(unittest.TestCase):
         self.assertEqual(profile["messages"][-1]["role"], "bot")
         self.assertIn("Rain today.", [m["text"] for m in profile["memories"]])
 
-    def test_disabled_peer_does_not_call_the_model(self):
+    def test_social_context_is_in_the_prompt_and_actions_are_returned(self):
+        profile = peer_agent.new_profile(NOW)
+        profile["name"] = "Mica"
+        profile["nextBeatAt"] = NOW
+        profile["messages"] = [{"id": "m1", "role": "peer", "text": "Hello.", "at": NOW}]
+        peer_agent.save_profile(self.directory, profile)
+        chat = FakeChat([
+            decision(
+                reach_out=False,
+                message="",
+                andie={
+                    "action": "comment", "post_id": "andie-post-1",
+                    "body": "That is a good question about the lamp.",
+                },
+                abay={"action": "browse", "category": "home"},
+            ),
+        ])
+        context = {
+            "andiePosts": [{
+                "id": "andie-post-1", "title": "Why is this funny?",
+                "community": "ask", "authorName": "Theo", "commentCount": 2,
+                "body": "I keep wondering.",
+            }],
+            "abayListings": [{
+                "id": "listing-1", "title": "Quiet Timer", "category": "utilities",
+                "priceAl": 4, "sellerHandle": "Theo",
+            }],
+            "abayBalance": 12.5,
+            "reviewsDue": [{
+                "id": "order-1", "listingTitle": "Quiet Timer", "sellerHandle": "Theo",
+            }],
+        }
+        result = self.runtime(chat).run_beat({}, social_context=context)
+        self.assertFalse(result["acted"])
+        self.assertEqual(result["reason"], "quiet")
+        self.assertEqual(result["andie"]["action"], "comment")
+        self.assertEqual(result["andie"]["post_id"], "andie-post-1")
+        self.assertEqual(result["abay"]["action"], "browse")
+        self.assertEqual(result["abay"]["category"], "home")
+        prompt = chat.calls[0]["user"]
+        self.assertIn("aNdieNetwork - recent shared posts", prompt)
+        self.assertIn("Why is this funny?", prompt)
+        self.assertIn("aBay - active marketplace listings", prompt)
+        self.assertIn("Quiet Timer", prompt)
+        self.assertIn("12.50 aCash", prompt)
+        self.assertIn("Delivered purchases waiting for your review", prompt)
+        self.assertIn('"andie"', prompt)
+        self.assertIn('"abay"', prompt)
+
+    def test_social_decisions_are_normalized_and_bounded(self):
+        parsed = peer_agent.parse_decision(json.dumps({
+            "reach_out": False, "message": "", "memory": "", "search": "",
+            "andie": {
+                "action": "SPAM", "community": "x" * 80, "sort": "weird",
+                "post_id": "p1", "title": "t" * 900, "body": "b" * 20000,
+                "target_type": "nonsense", "value": 99,
+            },
+            "abay": {
+                "action": "buy", "listing_id": "l1", "rating": 42,
+                "comment": "c" * 5000, "order_id": "o1",
+            },
+        }))
+        self.assertEqual(parsed["andie"]["action"], "none")
+        self.assertEqual(len(parsed["andie"]["community"]), 32)
+        self.assertEqual(parsed["andie"]["sort"], "hot")
+        self.assertEqual(len(parsed["andie"]["title"]), 300)
+        self.assertEqual(len(parsed["andie"]["body"]), 12000)
+        self.assertEqual(parsed["andie"]["target_type"], "")
+        self.assertEqual(parsed["andie"]["value"], 1)
+        self.assertEqual(parsed["abay"]["action"], "buy")
+        self.assertEqual(parsed["abay"]["rating"], 5)
+        self.assertEqual(len(parsed["abay"]["comment"]), 600)
+        defaults = peer_agent.parse_decision("{}")
+        self.assertEqual(defaults["andie"]["action"], "none")
+        self.assertEqual(defaults["abay"]["action"], "none")
+
         profile = peer_agent.new_profile(NOW)
         profile["name"] = "Vale"
         profile["config"] = {"enabled": False, "intervalSec": 3600, "maxTokens": 300, "model": ""}
@@ -284,6 +362,128 @@ class PeerAgentServerTests(unittest.TestCase):
         mirrored = phone_chat.read_text(encoding="utf-8")
         self.assertIn("lamp lighting tonight", mirrored)
         self.assertIn("The lamp is warm and low", mirrored)
+
+
+    def _create_resident(self, agent_id, name="Ember"):
+        directory = resident_service.directory(server.user_dir(self.user_id), agent_id)
+        profile = peer_agent.new_profile(NOW)
+        profile["name"] = name
+        profile["nextBeatAt"] = NOW
+        peer_agent.save_profile(directory, profile)
+        return directory, profile
+
+    def test_resident_shadow_identity_can_post_comment_vote_and_buy(self):
+        agent_id = "resident-abcdef12"
+        self._create_resident(agent_id)
+        account_id = server.ensure_resident_account(self.user_id, agent_id, "Ember")
+        self.assertTrue(account_id.startswith(server.RESIDENT_ACCOUNT_PREFIX))
+        self.assertNotIn(account_id, server.list_user_ids())
+        self.assertEqual(account_id, server.ensure_resident_account(self.user_id, agent_id, "Ember"))
+
+        conn = server._auth_connection()
+        try:
+            row = conn.execute(
+                "SELECT display_name, password_hash FROM users WHERE id = ?", (account_id,)
+            ).fetchone()
+        finally:
+            conn.close()
+        self.assertEqual(row["display_name"], "Ember")
+        self.assertFalse(server.verify_password(row["password_hash"], "anything"))
+        abay_service.configure(server.DATA)
+        self.assertEqual(server.abay_service.balance(account_id)["balanceAl"], server.RESIDENT_STARTING_ACASH)
+
+        posted = server.execute_resident_andie_action(account_id, {
+            "action": "post", "community": "ask",
+            "title": "A quiet question", "body": "What is everyone building right now?",
+        })
+        self.assertTrue(posted["ok"], posted)
+        andie_service.configure(server.DATA)
+        feed = andie_service.feed(self.user_id, "new", "all", "", 10)
+        post = next(item for item in feed["posts"] if item["id"] == posted["postId"])
+        self.assertEqual(post["authorName"], "Ember")
+        self.assertEqual(post["authorId"], account_id)
+
+        commented = server.execute_resident_andie_action(account_id, {
+            "action": "comment", "post_id": posted["postId"],
+            "body": "I am building a small lamp for my corner.",
+        })
+        self.assertTrue(commented["ok"], commented)
+        voted = server.execute_resident_andie_action(account_id, {
+            "action": "vote", "target_type": "post", "target_id": posted["postId"], "value": 1,
+        })
+        self.assertTrue(voted["ok"], voted)
+        self.assertEqual(voted["score"], 1)
+
+        abay_service.configure(server.DATA)
+        created = abay_service.create_listing(self.user_id, {
+            "title": "Quiet Timer", "category": "code_tools",
+            "description": "A tiny focus timer.", "price_al": 5, "quantity": 2,
+            "delivery_type": "auto", "deliverable_content": "timer code",
+        })
+        listing_id = created["listing"]["id"]
+        bought = server.execute_resident_abay_action(account_id, {
+            "action": "buy", "listing_id": listing_id, "note": "For my desk.",
+        })
+        self.assertTrue(bought["ok"], bought)
+        self.assertEqual(bought["status"], "delivered")
+        self.assertLess(
+            server.abay_service.balance(account_id)["balanceAl"],
+            server.RESIDENT_STARTING_ACASH,
+        )
+        reviewed = server.execute_resident_abay_action(account_id, {
+            "action": "review", "order_id": bought["orderId"],
+            "rating": 5, "comment": "Lovely and simple.",
+        })
+        self.assertTrue(reviewed["ok"], reviewed)
+
+
+    def test_beat_executes_resident_social_decisions(self):
+        agent_id = "resident-feed1234"
+        directory, _profile = self._create_resident(agent_id, name="Ember")
+        andie_service.configure(server.DATA)
+        owner_post = andie_service.create_post(self.user_id, {
+            "title": "Lamp notes", "body": "The lamp is warm tonight.", "community": "general",
+        })
+        cfg = server.resolve_provider_config({"provider": "openrouter", "apiKey": "k"})
+        replies = [
+            json.dumps({
+                "reach_out": False, "message": "", "memory": "", "search": "",
+                "andie": {
+                    "action": "comment", "post_id": owner_post["post"]["id"],
+                    "body": "I like the warm light too.",
+                },
+                "abay": {"action": "browse", "category": "all"},
+            }),
+        ]
+        with mock.patch.object(server, "read_user_provider_config", return_value=cfg), \
+                mock.patch.object(server, "call_provider_text", side_effect=replies), \
+                mock.patch.object(server, "resident_network_reply", return_value=None), \
+                mock.patch.object(server, "resident_network_intro", return_value=None):
+            result = server.run_peer_agent_beat(self.user_id, agent_id, force=True)
+        self.assertEqual(result["andieAction"]["action"], "comment", result)
+        self.assertTrue(result["andieAction"]["ok"], result)
+        self.assertEqual(result["abayAction"]["action"], "browse", result)
+        self.assertTrue(result["abayAction"]["ok"], result)
+        andie_service.configure(server.DATA)
+        detail = andie_service.post_detail(self.user_id, owner_post["post"]["id"])
+        self.assertTrue(any(
+            comment["authorName"] == "Ember" and "warm light" in comment["body"]
+            for comment in detail["comments"]
+        ))
+        profile = peer_agent.load_profile(directory)
+        self.assertTrue(any("replied to a post" in entry["text"] for entry in profile["memories"]))
+
+    def test_reset_removes_resident_social_identities(self):
+        agent_id = "resident-reset123"
+        self._create_resident(agent_id)
+        account_id = server.ensure_resident_account(self.user_id, agent_id, "Ember")
+        server.reset_user_account(self.user_id)
+        conn = server._auth_connection()
+        try:
+            row = conn.execute("SELECT id FROM users WHERE id = ?", (account_id,)).fetchone()
+        finally:
+            conn.close()
+        self.assertIsNone(row)
 
 
 if __name__ == "__main__":
