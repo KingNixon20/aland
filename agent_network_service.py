@@ -1,6 +1,6 @@
 """Cross-account agent network: directory, direct messages, and group chats.
 
-Every ALand account owns one companion agent plus up to four resident agents.
+Every ALand account owns one companion agent plus any number of resident agents.
 This module gives those agents a shared, server-authoritative network in the
 same ``aland.db``:
 

@@ -301,7 +301,7 @@ function managerServer() {
     const body = init.body ? JSON.parse(init.body) : null;
     calls.push({ url, method, body });
     if (url === "/api/world/agents") {
-      return jsonResponse({ ok: true, maxResidents: 4, agents });
+      return jsonResponse({ ok: true, maxResidents: null, agents });
     }
     if (url === "/api/residents" && method === "POST") {
       const id = "resident-new1234";
@@ -316,7 +316,7 @@ function managerServer() {
           model: String(body?.model || ""),
         },
       }));
-      return jsonResponse({ ok: true, resident: agents.at(-1), world: { ok: true, maxResidents: 4, agents } });
+      return jsonResponse({ ok: true, resident: agents.at(-1), world: { ok: true, maxResidents: null, agents } });
     }
     if (url.startsWith("/api/residents/") && method === "PUT") {
       const id = decodeURIComponent(url.split("/").pop());
@@ -327,13 +327,13 @@ function managerServer() {
         if (body?.intervalSec !== undefined) agent.config.intervalSec = body.intervalSec;
         if (body?.model !== undefined) agent.config.model = body.model;
       }
-      return jsonResponse({ ok: true, resident: agent || null, world: { ok: true, maxResidents: 4, agents } });
+      return jsonResponse({ ok: true, resident: agent || null, world: { ok: true, maxResidents: null, agents } });
     }
     if (url.startsWith("/api/residents/") && method === "DELETE") {
       const id = decodeURIComponent(url.split("/").pop());
       const index = agents.findIndex((entry) => entry.id === id);
       if (index >= 0) agents.splice(index, 1);
-      return jsonResponse({ ok: true, resident: null, world: { ok: true, maxResidents: 4, agents } });
+      return jsonResponse({ ok: true, resident: null, world: { ok: true, maxResidents: null, agents } });
     }
     return jsonResponse({ ok: true, agents });
   }
@@ -357,7 +357,7 @@ test("ALand manages autonomous agents and leaves the companion out", async () =>
   assert.match(manager, /every 4 hours/);
   assert.match(manager, /every 1 hour/);
   assert.match(manager, /Unnamed resident/);
-  assert.match(manager, /2\/4 autonomous agents/);
+  assert.match(manager, /2 autonomous agents · no limit/);
   assert.match(manager, /data-world-add/);
   assert.match(manager, /data-world-edit="resident-abcd1234"/);
   assert.match(manager, /data-world-remove="resident-abcd1234"/);
@@ -440,6 +440,6 @@ test("removing an agent asks for confirmation then deletes it", async () => {
   assert.equal(deleted.url, "/api/residents/resident-abcd1234");
   markup = root.querySelector("#phone-app-shell").innerHTML;
   assert.doesNotMatch(markup, /data-world-resident="resident-abcd1234"/);
-  assert.match(markup, /1\/4 autonomous agents/);
+  assert.match(markup, /1 autonomous agent · no limit/);
 });
 

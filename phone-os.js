@@ -234,7 +234,7 @@
   let worldRefreshTimer = 0;
   const WORLD_REFRESH_MS = 60000;
   // Autonomous-agent manager state. The companion is never edited here.
-  let worldMax = 4;
+  // There is no cap on how many autonomous agents a world can add.
   let worldFormMode = "";
   let worldFormError = "";
   let worldBusy = false;
@@ -1324,7 +1324,6 @@
     worldLoadState = "idle";
     worldError = "";
     worldRenderSignature = "";
-    worldMax = 4;
     worldFormMode = "";
     worldFormError = "";
     worldBusy = false;
@@ -1371,7 +1370,6 @@
     return JSON.stringify([
       worldLoadState,
       worldError,
-      worldMax,
       worldFormMode,
       worldFormError,
       worldBusy,
@@ -1408,7 +1406,6 @@
       ]);
       if (token !== worldLoadToken) return;
       worldAgents = Array.isArray(data.agents) ? data.agents : [];
-      worldMax = Number(data.maxResidents) || worldMax;
       if (network && network.ok !== false) {
         agentNetworkAgents = Array.isArray(network.agents) ? network.agents : [];
         agentNetworkMine = Array.isArray(network.mine) ? network.mine : [];
@@ -1565,7 +1562,7 @@
   function worldManagerMarkup() {
     const residents = worldResidents();
     const adding = worldFormMode === "add";
-    const canAdd = residents.length < worldMax && !worldBusy;
+    const canAdd = !worldBusy;
     return `<section class="phone-world-manager" aria-label="Autonomous agents">
       <header class="phone-world-manager-head">
         <div>
@@ -1577,7 +1574,7 @@
       ${worldFormError && !worldFormMode ? `<p class="phone-world-form-error">${escape(worldFormError)}</p>` : ""}
       ${adding ? worldFormMarkup() : ""}
       ${residents.length ? residents.map(worldManagerRow).join("") : `<p class="phone-world-manager-empty">No autonomous agents yet. Add one and it wakes on its own slow heartbeat.</p>`}
-      <p class="phone-world-manager-foot">${lucide("info")} Your companion is managed in Me, not here. ${residents.length}/${worldMax} autonomous agents.</p>
+      <p class="phone-world-manager-foot">${lucide("info")} Your companion is managed in Me, not here. ${residents.length} autonomous agent${residents.length === 1 ? "" : "s"} · no limit.</p>
     </section>`;
   }
 
@@ -1879,7 +1876,6 @@
   function worldApplyPayload(payload) {
     const world = payload?.world || payload || {};
     if (Array.isArray(world.agents)) worldAgents = world.agents;
-    if (Number(world.maxResidents)) worldMax = Number(world.maxResidents);
   }
 
   function worldFormValue(selector) {

@@ -59,13 +59,11 @@ class ResidentServiceTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             resident_service.update(self.root, agent_id, {"enabled": True})
 
-    def test_resident_cap_and_id_validation(self):
+    def test_resident_id_validation_and_no_cap(self):
         resident_service.ensure_legacy(self.root)
-        for _index in range(resident_service.MAX_RESIDENTS - 1):
+        for _index in range(12):
             resident_service.create(self.root, {"enabled": False})
-        self.assertEqual(len(resident_service.list_ids(self.root)), resident_service.MAX_RESIDENTS)
-        with self.assertRaises(ValueError):
-            resident_service.create(self.root, {})
+        self.assertEqual(len(resident_service.list_ids(self.root)), 13)
         with self.assertRaises(ValueError):
             resident_service.delete(self.root, "../../etc")
         with self.assertRaises(ValueError):
@@ -132,7 +130,7 @@ class ResidentEndpointTests(unittest.TestCase):
     def test_manager_lists_autonomous_agents_but_never_the_companion(self):
         status, payload, _ = self.request("/api/residents")
         self.assertEqual(status, 200, payload)
-        self.assertEqual(payload["max"], resident_service.MAX_RESIDENTS)
+        self.assertIsNone(payload["max"])
         self.assertEqual([agent["id"] for agent in payload["residents"]], ["peer"])
         self.assertNotIn("companion", [agent["id"] for agent in payload["residents"]])
         self.assertTrue(payload["residents"][0]["isResident"])
@@ -194,12 +192,9 @@ class ResidentEndpointTests(unittest.TestCase):
         self.assertNotIn(agent_id, threads)
         self.assertIn("peer-agent", threads)
 
-    def test_cap_and_unknown_ids(self):
-        self.assertEqual(self.add_resident(name="One")[0], 201)
-        self.assertEqual(self.add_resident(name="Two")[0], 201)
-        self.assertEqual(self.add_resident(name="Three")[0], 201)
-        status, payload, _ = self.add_resident(name="Four")
-        self.assertEqual(status, 400, payload)
+    def test_no_cap_and_unknown_ids(self):
+        for name in ("One", "Two", "Three", "Four", "Five", "Six"):
+            self.assertEqual(self.add_resident(name=name)[0], 201)
         self.assertEqual(self.request("/api/residents/companion", "DELETE")[0], 404)
         self.assertEqual(self.request("/api/residents/resident-doesnotexist", "PUT", {"enabled": False})[0], 400)
         self.assertEqual(self.request("/api/residents/resident-doesnotexist", "DELETE")[0], 400)
