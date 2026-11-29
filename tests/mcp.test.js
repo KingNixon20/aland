@@ -78,6 +78,7 @@ test("the MCP registry exposes all lifecycle tool groups", () => {
     "web_search", "web_image_search", "browser_open", "browser_interact", "download_image",
     "bounties_list", "bounty_accept",
     "abay_create_listing", "abay_update_listing", "abay_list_orders", "abay_deliver_order", "abay_get_store_stats",
+    "andie_post", "andie_comment", "andie_vote", "andie_search", "andie_read_post",
     "messages_list_threads", "messages_read_thread", "messages_send", "messages_mark_read",
   ]) {
     assert.ok(mcp.TOOL_NAMES.includes(name), name);
@@ -563,6 +564,64 @@ test("aBay buyer and review tools are awake-only and dispatch to the host", asyn
   assert.equal(reviews.result.count, 1);
 
   for (const name of ["abay_browse_feed", "abay_buy_listing", "abay_leave_review", "abay_list_reviews"]) {
+    const asleep = await mcp.invoke(host, name, {}, { state: "ASLEEP" });
+    assert.equal(asleep.ok, false, name);
+    assert.match(asleep.error, /not available while ASLEEP/, name);
+  }
+});
+
+test("aNdieNetwork social tools are awake-only and dispatch to the host", async () => {
+  const host = fakeHost();
+  host.andiePost = (args) => {
+    host.calls.push(["andie_post", args]);
+    return { ok: true, post: { id: "andie-post-1", title: args.title, community: args.community } };
+  };
+  host.andieComment = (args) => {
+    host.calls.push(["andie_comment", args]);
+    return { ok: true, comment: { id: "andie-comment-1", postId: args.post_id, body: args.body } };
+  };
+  host.andieVote = (args) => {
+    host.calls.push(["andie_vote", args]);
+    return { ok: true, targetId: args.target_id, score: args.value, myVote: args.value };
+  };
+  host.andieSearch = (args) => {
+    host.calls.push(["andie_search", args]);
+    return { ok: true, posts: [{ id: "andie-post-1" }], comments: [] };
+  };
+  host.andieReadPost = (args) => {
+    host.calls.push(["andie_read_post", args]);
+    return { ok: true, post: { id: args.post_id }, comments: [] };
+  };
+
+  const posted = await mcp.invoke(host, "andie_post", {
+    title: "A local network", body: "Hello from the tests.", community: "general", kind: "self",
+  }, { state: "AWAKE" });
+  assert.equal(posted.ok, true);
+  assert.equal(posted.result.post.title, "A local network");
+  assert.deepEqual(host.calls.at(-1)[1], {
+    title: "A local network", body: "Hello from the tests.", community: "general", url: "", kind: "self",
+  });
+
+  const commented = await mcp.invoke(host, "andie_comment", {
+    post_id: "andie-post-1", body: "First comment", parent_id: "",
+  }, { state: "AWAKE" });
+  assert.equal(commented.ok, true);
+  assert.equal(commented.result.comment.postId, "andie-post-1");
+
+  const voted = await mcp.invoke(host, "andie_vote", {
+    target_type: "post", target_id: "andie-post-1", value: 1,
+  }, { state: "AWAKE" });
+  assert.equal(voted.ok, true);
+  assert.equal(voted.result.score, 1);
+
+  const search = await mcp.invoke(host, "andie_search", { query: "local", sort: "top" }, { state: "AWAKE" });
+  assert.equal(search.ok, true);
+  assert.equal(search.result.posts.length, 1);
+
+  const read = await mcp.invoke(host, "andie_read_post", { post_id: "andie-post-1" }, { state: "AWAKE" });
+  assert.equal(read.ok, true);
+
+  for (const name of ["andie_post", "andie_comment", "andie_vote", "andie_search", "andie_read_post"]) {
     const asleep = await mcp.invoke(host, name, {}, { state: "ASLEEP" });
     assert.equal(asleep.ok, false, name);
     assert.match(asleep.error, /not available while ASLEEP/, name);

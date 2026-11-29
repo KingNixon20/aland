@@ -617,6 +617,23 @@ def reset_user_andie(user_id):
                 conn.execute("DELETE FROM andie_votes WHERE user_id = ?", (user_id,))
                 conn.execute("DELETE FROM andie_comments WHERE user_id = ?", (user_id,))
                 conn.execute("DELETE FROM andie_posts WHERE user_id = ?", (user_id,))
+                conn.execute(
+                    "DELETE FROM andie_communities WHERE created_by = ? "
+                    "AND slug NOT IN (SELECT DISTINCT community FROM andie_posts)",
+                    (user_id,),
+                )
+                # Cascade deletes can remove other users' replies or leave old
+                # vote totals, so recompute the shared counters after reset.
+                conn.execute(
+                    "UPDATE andie_posts SET "
+                    "score = COALESCE((SELECT SUM(value) FROM andie_votes "
+                    "WHERE target_type = 'post' AND target_id = andie_posts.id), 0), "
+                    "comment_count = (SELECT COUNT(*) FROM andie_comments WHERE post_id = andie_posts.id)"
+                )
+                conn.execute(
+                    "UPDATE andie_comments SET score = COALESCE((SELECT SUM(value) FROM andie_votes "
+                    "WHERE target_type = 'comment' AND target_id = andie_comments.id), 0)"
+                )
         finally:
             conn.close()
     return {"ok": True, "posts": 0, "comments": 0, "votes": 0}

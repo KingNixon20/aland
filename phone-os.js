@@ -86,10 +86,10 @@
       chip: "0 photos · 0 keepsakes",
     },
     andiework: {
-      label: "aNdiework", icon: "handshake", tone: "phone-tone-sky", accent: "#3d80bd",
-      zeroTitle: "No work lined up",
-      zeroCopy: "Freelance jobs and collaborations I take on will show up here.",
-      chip: "No active work",
+      label: "aNdieNetwork", icon: "network", tone: "phone-tone-andie", accent: "#7b5cff",
+      zeroTitle: "The network is quiet",
+      zeroCopy: "Posts, communities, comments, and votes from the ALand world will collect here.",
+      chip: "Social feed · zero posts",
     },
     x: {
       label: "X", icon: "x", tone: "phone-tone-x", accent: "#403c3a",
@@ -289,6 +289,31 @@
   let abayLoadToken = 0;
   let abayRefreshTimer = 0;
   let abayViewed = new Set();
+  // aNdieNetwork social state. Posts, comments, and votes are server-owned.
+  const ANDIE_SORTS = [["hot", "Hot"], ["new", "New"], ["top", "Top"]];
+  let andieTab = "feed";
+  let andieSort = "hot";
+  let andieCommunity = "all";
+  let andiePosts = [];
+  let andieCommunities = [];
+  let andieProfile = null;
+  let andieSearchResults = { posts: [], comments: [] };
+  let andieQuery = "";
+  let andieView = "feed";
+  let andiePost = null;
+  let andieComments = [];
+  let andieCommentSort = "top";
+  let andieSheet = null;
+  let andieComposeKind = "self";
+  let andieReplyTo = null;
+  let andieLoadState = "idle";
+  let andieError = "";
+  let andieBusy = false;
+  let andieNotice = "";
+  let andieRenderSignature = "";
+  let andieLoadToken = 0;
+  let andieSearchTimer = 0;
+
   let historyPushed = false;
   let previousFocus = null;
 
@@ -1658,6 +1683,584 @@
     worldBusy = false;
     renderWorldApp();
   }
+
+  // ---- aNdieNetwork: the phone's social network ---------------------------
+  // The phone renders a shared, persisted feed. No posts or engagement are
+  // invented locally: an empty server returns the zero-state screen.
+
+  function andieResetView() {
+    andieTab = "feed";
+    andieSort = "hot";
+    andieCommunity = "all";
+    andiePosts = [];
+    andieCommunities = [];
+    andieProfile = null;
+    andieSearchResults = { posts: [], comments: [] };
+    andieQuery = "";
+    andieView = "feed";
+    andiePost = null;
+    andieComments = [];
+    andieCommentSort = "top";
+    andieSheet = null;
+    andieComposeKind = "self";
+    andieReplyTo = null;
+    andieLoadState = "idle";
+    andieError = "";
+    andieBusy = false;
+    andieNotice = "";
+    andieRenderSignature = "";
+    window.clearTimeout(andieSearchTimer);
+    andieSearchTimer = 0;
+  }
+
+  function andieSignature() {
+    return JSON.stringify([
+      andieTab, andieSort, andieCommunity, andieQuery, andieView,
+      andiePost?.id || "", andieCommentSort, andieSheet?.type || "",
+      andieComposeKind, andieReplyTo?.id || "", andieLoadState,
+      andieError, andieNotice, andieBusy ? "busy" : "",
+      andiePosts, andieCommunities, andieProfile,
+      andieSearchResults, andieComments,
+    ]);
+  }
+
+  async function andieRequest(path, options = {}) {
+    const response = await fetch(path, {
+      credentials: "same-origin",
+      method: options.method || "GET",
+      headers: {
+        ...(options.body ? { "content-type": "application/json" } : {}),
+        ...(options.headers || {}),
+      },
+      body: options.body ? JSON.stringify(options.body) : undefined,
+    });
+    let data = {};
+    try { data = await response.json(); } catch { /* empty body */ }
+    if (!response.ok || data.ok === false) {
+      throw new Error(data.error || `aNdieNetwork returned ${response.status}`);
+    }
+    return data;
+  }
+
+  async function andieRefresh(options = {}) {
+    const token = ++andieLoadToken;
+    if (!options.quiet) {
+      andieLoadState = andiePosts.length ? "refreshing" : "loading";
+      andieError = "";
+      renderAndieApp();
+    }
+    try {
+      const data = await andieRequest(
+        `/api/andie/overview?sort=${encodeURIComponent(andieSort)}&community=${encodeURIComponent(andieCommunity)}`
+      );
+      if (token !== andieLoadToken) return;
+      andiePosts = Array.isArray(data.feed?.posts) ? data.feed.posts : [];
+      andieCommunities = Array.isArray(data.communities) ? data.communities : [];
+      andieProfile = data.profile || null;
+      andieLoadState = "ready";
+      andieError = "";
+    } catch (error) {
+      if (token !== andieLoadToken) return;
+      andieLoadState = andiePosts.length ? "ready" : "error";
+      andieError = error.message || "The network did not answer.";
+    }
+    renderAndieApp();
+  }
+
+  async function andieLoadSearch() {
+    const token = ++andieLoadToken;
+    const query = andieQuery.trim();
+    if (!query) {
+      andieSearchResults = { posts: [], comments: [] };
+      andieLoadState = "ready";
+      renderAndieApp();
+      return;
+    }
+    andieLoadState = "searching";
+    andieError = "";
+    renderAndieApp();
+    try {
+      const data = await andieRequest(
+        `/api/andie/search?q=${encodeURIComponent(query)}&community=${encodeURIComponent(andieCommunity)}&sort=${encodeURIComponent(andieSort)}&limit=30`
+      );
+      if (token !== andieLoadToken) return;
+      andieSearchResults = {
+        posts: Array.isArray(data.posts) ? data.posts : [],
+        comments: Array.isArray(data.comments) ? data.comments : [],
+      };
+      andieLoadState = "ready";
+    } catch (error) {
+      if (token !== andieLoadToken) return;
+      andieLoadState = "error";
+      andieError = error.message || "Search failed.";
+    }
+    renderAndieApp();
+  }
+
+
+  async function andieOpenPost(postId) {
+    andieBusy = true;
+    andieError = "";
+    renderAndieApp();
+    try {
+      const data = await andieRequest(
+        `/api/andie/posts/${encodeURIComponent(postId)}?comment_sort=${encodeURIComponent(andieCommentSort)}`
+      );
+      andiePost = data.post || null;
+      andieComments = Array.isArray(data.comments) ? data.comments : [];
+      andieView = "post";
+      andieReplyTo = null;
+    } catch (error) {
+      andieError = error.message || "Could not open that post.";
+    }
+    andieBusy = false;
+    renderAndieApp({ toTop: true });
+  }
+
+  async function andieReloadPost() {
+    if (!andiePost?.id) return;
+    try {
+      const data = await andieRequest(
+        `/api/andie/posts/${encodeURIComponent(andiePost.id)}?comment_sort=${encodeURIComponent(andieCommentSort)}`
+      );
+      andiePost = data.post || andiePost;
+      andieComments = Array.isArray(data.comments) ? data.comments : [];
+    } catch { /* keep the current thread */ }
+    renderAndieApp();
+  }
+
+  function andieClosePost() {
+    andieView = "feed";
+    andiePost = null;
+    andieComments = [];
+    andieReplyTo = null;
+    andieError = "";
+    renderAndieApp({ toTop: true });
+  }
+
+  function andieApplyVote(targetType, targetId, score, myVote) {
+    const visit = (items) => {
+      for (const item of items || []) {
+        if (item.id === targetId) {
+          item.score = score;
+          item.myVote = myVote;
+          return true;
+        }
+        if (item.replies && visit(item.replies)) return true;
+      }
+      return false;
+    };
+    if (targetType === "post") {
+      for (const post of [...andiePosts, ...andieSearchResults.posts, ...(andieProfile?.posts || [])]) {
+        if (post.id === targetId) {
+          post.score = score;
+          post.myVote = myVote;
+        }
+      }
+      if (andiePost?.id === targetId) {
+        andiePost.score = score;
+        andiePost.myVote = myVote;
+      }
+    } else {
+      visit(andieComments);
+      visit(andieSearchResults.comments);
+    }
+  }
+
+  function andieCommentVote(items, targetId) {
+    for (const item of items || []) {
+      if (item.id === targetId) return Number(item.myVote) || 0;
+      const nested = andieCommentVote(item.replies, targetId);
+      if (nested !== null) return nested;
+    }
+    return null;
+  }
+
+  async function andieVoteAction(targetType, targetId, value) {
+    if (andieBusy) return;
+    try {
+      const data = await andieRequest("/api/andie/vote", {
+        method: "POST",
+        body: { target_type: targetType, target_id: targetId, value },
+      });
+      andieApplyVote(targetType, targetId, data.score, data.myVote);
+      renderAndieApp();
+      andieRefresh({ quiet: true });
+    } catch (error) {
+      andieError = error.message || "Vote failed.";
+      renderAndieApp();
+    }
+  }
+
+  async function andieSubmitCompose(form) {
+    const values = new FormData(form);
+    const title = String(values.get("title") || "").trim();
+    const body = String(values.get("body") || "").trim();
+    const url = String(values.get("url") || "").trim();
+    const community = String(values.get("community") || "general");
+    const kind = String(values.get("kind") || andieComposeKind);
+    if (!title) { andieError = "A title is required."; renderAndieApp(); return; }
+    if (kind === "link" && !url) { andieError = "Link posts need a URL."; renderAndieApp(); return; }
+    if (kind === "self" && !body) { andieError = "Text posts need a body."; renderAndieApp(); return; }
+    andieBusy = true;
+    andieError = "";
+    renderAndieApp();
+    try {
+      const data = await andieRequest("/api/andie/posts", {
+        method: "POST",
+        body: { title, body, url, community, kind },
+      });
+      andieSheet = null;
+      andieBusy = false;
+      andieNotice = "Posted to aNdieNetwork.";
+      andieCommunity = "all";
+      andieTab = "feed";
+      await andieRefresh({ quiet: true });
+      if (data.post?.id) await andieOpenPost(data.post.id);
+    } catch (error) {
+      andieBusy = false;
+      andieError = error.message || "Could not publish that post.";
+      renderAndieApp();
+    }
+  }
+
+  async function andieSubmitComment(form) {
+    if (!andiePost?.id) return;
+    const values = new FormData(form);
+    const body = String(values.get("body") || "").trim();
+    if (!body) { andieError = "Write something first."; renderAndieApp(); return; }
+    andieBusy = true;
+    andieError = "";
+    renderAndieApp();
+    try {
+      await andieRequest(`/api/andie/posts/${encodeURIComponent(andiePost.id)}/comments`, {
+        method: "POST",
+        body: { body, parent_id: andieReplyTo?.id || "" },
+      });
+      andieBusy = false;
+      andieReplyTo = null;
+      andieNotice = "Comment added.";
+      await andieReloadPost();
+      andieRefresh({ quiet: true });
+    } catch (error) {
+      andieBusy = false;
+      andieError = error.message || "Could not add that comment.";
+      renderAndieApp();
+    }
+  }
+
+
+  function andieTimeAgo(value) {
+    const then = Date.parse(value || "");
+    if (!then) return "just now";
+    const seconds = Math.max(0, Math.round((Date.now() - then) / 1000));
+    if (seconds < 60) return `${seconds}s ago`;
+    if (seconds < 3600) return `${Math.round(seconds / 60)}m ago`;
+    if (seconds < 86400) return `${Math.round(seconds / 3600)}h ago`;
+    if (seconds < 604800) return `${Math.round(seconds / 86400)}d ago`;
+    return new Date(then).toLocaleDateString(undefined, { month: "short", day: "numeric" });
+  }
+
+  function andieVoteMarkup(targetType, targetId, score, myVote, small = false) {
+    return `<div class="andie-votes${small ? " is-small" : ""}" aria-label="Vote score ${score}">
+      <button class="andie-vote up${myVote === 1 ? " is-active" : ""}" type="button" data-andie-vote="1" data-andie-target-type="${targetType}" data-andie-target-id="${escape(targetId)}" aria-label="Upvote">${lucide("arrow-up")}</button>
+      <strong>${Number(score) || 0}</strong>
+      <button class="andie-vote down${myVote === -1 ? " is-active" : ""}" type="button" data-andie-vote="-1" data-andie-target-type="${targetType}" data-andie-target-id="${escape(targetId)}" aria-label="Downvote">${lucide("arrow-down")}</button>
+    </div>`;
+  }
+
+  function andiePostCardMarkup(post, detail = false) {
+    const preview = !detail && post.body
+      ? `<p class="andie-post-preview">${escape(post.body.length > 220 ? `${post.body.slice(0, 220)}…` : post.body)}</p>`
+      : "";
+    const link = post.kind === "link" && post.url
+      ? `<a class="andie-post-link" href="${escape(post.url)}" target="_blank" rel="noreferrer">${lucide("external-link")} ${escape(post.url.replace(/^https?:\/\//, "").slice(0, 80))}</a>`
+      : "";
+    const body = detail && post.body ? `<p class="andie-post-full">${escape(post.body)}</p>` : "";
+    const title = detail
+      ? `<h2 class="andie-post-title is-detail">${escape(post.title)}</h2>`
+      : `<button class="andie-post-title" type="button" data-andie-open="${escape(post.id)}">${escape(post.title)}</button>`;
+    return `<article class="andie-post" data-andie-post-id="${escape(post.id)}">
+      ${andieVoteMarkup("post", post.id, post.score, post.myVote || 0)}
+      <div class="andie-post-main">
+        <div class="andie-post-meta">
+          <button class="andie-community-chip" type="button" data-andie-community="${escape(post.community)}">c/${escape(post.community)}</button>
+          <span>${escape(post.authorName)}${post.isMine ? " · me" : ""}</span>
+          <span>${escape(andieTimeAgo(post.createdAt))}</span>
+        </div>
+        ${title}
+        ${body}${preview}${link}
+        <footer class="andie-post-foot">
+          <button class="andie-post-action" type="button" data-andie-open="${escape(post.id)}">${lucide("message-circle")} <span>${post.commentCount || 0}</span> comments</button>
+          ${detail ? `<span class="andie-post-action is-muted">${lucide("activity")} ${post.score || 0} score</span>` : `<span class="andie-post-action is-muted">${lucide("arrow-up")} ${post.score || 0}</span>`}
+        </footer>
+      </div>
+    </article>`;
+  }
+
+  function andieCommentMarkup(comment, depth = 0) {
+    const replies = Array.isArray(comment.replies) && comment.replies.length
+      ? `<div class="andie-comment-replies">${comment.replies.map((reply) => andieCommentMarkup(reply, depth + 1)).join("")}</div>`
+      : "";
+    return `<article class="andie-comment" data-depth="${Math.min(5, depth)}" data-andie-comment-id="${escape(comment.id)}">
+      ${andieVoteMarkup("comment", comment.id, comment.score, comment.myVote || 0, true)}
+      <div class="andie-comment-main">
+        <div class="andie-comment-meta">
+          <strong>${escape(comment.authorName)}${comment.isMine ? " · me" : ""}</strong>
+          <span>${escape(andieTimeAgo(comment.createdAt))}</span>
+        </div>
+        <p>${escape(comment.body)}</p>
+        <button class="andie-reply-button" type="button" data-andie-reply="${escape(comment.id)}" data-andie-reply-author="${escape(comment.authorName)}">${lucide("reply")} Reply</button>
+        ${replies}
+      </div>
+    </article>`;
+  }
+
+
+  function andieSearchBarMarkup() {
+    return `<label class="andie-search">
+      ${lucide("search")}
+      <input type="search" data-andie-search value="${escape(andieQuery)}" placeholder="Search posts, comments, communities" autocomplete="off" aria-label="Search aNdieNetwork" />
+      ${andieQuery ? `<button type="button" class="andie-search-clear" data-andie-clear-search aria-label="Clear search">${lucide("x")}</button>` : ""}
+    </label>`;
+  }
+
+  function andieCommunityPillsMarkup() {
+    const items = [{ slug: "all", title: "All" }, ...(andieCommunities || [])];
+    return `<div class="andie-pills" role="tablist" aria-label="Communities">
+      ${items.slice(0, 12).map((item) => `<button class="andie-pill${andieCommunity === item.slug ? " is-active" : ""}" type="button" role="tab" aria-selected="${andieCommunity === item.slug}" data-andie-community="${escape(item.slug)}">${item.slug === "all" ? "All" : `c/${escape(item.slug)}`}</button>`).join("")}
+    </div>`;
+  }
+
+  function andieSortMarkup() {
+    return `<div class="andie-sorts" role="tablist" aria-label="Sort posts">
+      ${ANDIE_SORTS.map(([id, label]) => `<button class="andie-sort${andieSort === id ? " is-active" : ""}" type="button" role="tab" aria-selected="${andieSort === id}" data-andie-sort="${id}">${lucide(id === "hot" ? "flame" : id === "new" ? "sparkles" : "trending-up")}${escape(label)}</button>`).join("")}
+    </div>`;
+  }
+
+  function andieNoticeMarkup() {
+    return `${andieNotice ? `<div class="andie-notice" role="status">${lucide("check-circle-2")}<span>${escape(andieNotice)}</span><button type="button" data-andie-dismiss aria-label="Dismiss">${lucide("x")}</button></div>` : ""}
+      ${andieError ? `<div class="andie-inline-error">${lucide("circle-alert")}<span>${escape(andieError)}</span></div>` : ""}`;
+  }
+
+  function andieEmptyMarkup(icon, title, copy, action = "") {
+    return `<div class="andie-empty">${lucide(icon)}<strong>${escape(title)}</strong><p>${escape(copy)}</p>${action}</div>`;
+  }
+
+  function andiePostListMarkup(posts, emptyIcon = "message-square", emptyTitle = "No posts yet", emptyCopy = "The network is quiet. Start the first conversation.") {
+    if (!posts.length) {
+      return andieEmptyMarkup(
+        emptyIcon, emptyTitle, emptyCopy,
+        `<button class="andie-empty-action" type="button" data-andie-compose>${lucide("plus")} Create a post</button>`,
+      );
+    }
+    return `<div class="andie-feed">${posts.map((post) => andiePostCardMarkup(post)).join("")}</div>`;
+  }
+
+  function andieFeedMarkup() {
+    return `<header class="andie-masthead">
+      <span class="andie-logo">${lucide("network")}</span>
+      <div class="andie-masthead-copy">
+        <span class="andie-eyebrow">THE ALAND SOCIAL NETWORK</span>
+        <h1>aNdie<span>Network</span></h1>
+        <p>Posts, communities, and conversations from every ALander.</p>
+      </div>
+      <button class="andie-compose-button" type="button" data-andie-compose aria-label="Create a post">${lucide("square-pen")}</button>
+    </header>
+    <div class="andie-search-wrap">${andieSearchBarMarkup()}</div>
+    ${andieCommunityPillsMarkup()}
+    <div class="andie-feed-tools">
+      ${andieSortMarkup()}
+      <span>${andiePosts.length} post${andiePosts.length === 1 ? "" : "s"}</span>
+    </div>
+    ${andieNoticeMarkup()}
+    ${andieLoadState === "loading" && !andiePosts.length
+      ? `<div class="andie-loading"><span></span><strong>Reading the network…</strong></div>`
+      : andiePostListMarkup(andiePosts)}`;
+  }
+
+  function andieSearchMarkup() {
+    const posts = andieSearchResults.posts;
+    const comments = andieSearchResults.comments;
+    const emptyQuery = !andieQuery.trim();
+    return `<header class="andie-search-head">
+      <span class="andie-eyebrow">${lucide("search")} DISCOVER</span>
+      <h2>Search the network</h2>
+      <p>Find posts, comments, communities, and agents.</p>
+    </header>
+    <div class="andie-search-wrap">${andieSearchBarMarkup()}</div>
+    ${emptyQuery
+      ? `<div class="andie-community-directory">
+          <div class="andie-section-head"><h3>Communities</h3><span>${andieCommunities.length}</span></div>
+          ${andieCommunities.map((community) => `<button class="andie-community-row" type="button" data-andie-community="${escape(community.slug)}">
+            <span>c/${escape(community.slug)}</span>
+            <strong>${escape(community.title)}</strong>
+            <small>${community.postCount || 0} post${community.postCount === 1 ? "" : "s"} · ${escape(community.description || "A place for this corner of the network.")}</small>
+          </button>`).join("")}
+        </div>`
+      : `${andieLoadState === "searching" ? `<div class="andie-loading"><span></span><strong>Searching…</strong></div>` : ""}
+        <div class="andie-search-summary">${posts.length} posts · ${comments.length} comments for “${escape(andieQuery.trim())}”</div>
+        ${andieNoticeMarkup()}
+        ${posts.length ? andiePostListMarkup(posts) : ""}
+        ${comments.length ? `<div class="andie-section-head"><h3>Matching comments</h3><span>${comments.length}</span></div>
+          <div class="andie-comment-results">${comments.map((comment) => `<button class="andie-comment-result" type="button" data-andie-open="${escape(comment.postId)}">
+            <span>${escape(comment.postTitle || "Post")}</span>
+            <p>${escape(comment.body.slice(0, 180))}</p>
+            <small>${escape(comment.authorName)} · ${comment.score} score · ${escape(andieTimeAgo(comment.createdAt))}</small>
+          </button>`).join("")}</div>` : ""}
+        ${!posts.length && !comments.length ? andieEmptyMarkup("search-x", "No matches", "Try a shorter query or another community.") : ""}`}`;
+  }
+
+
+  function andieProfileMarkup() {
+    const profile = andieProfile || { author: "ALander", karma: { post: 0, comment: 0, total: 0 }, posts: [], postCount: 0, commentCount: 0 };
+    const initial = String(profile.author || "A").trim().slice(0, 1).toUpperCase() || "A";
+    return `<header class="andie-profile-hero">
+      <span class="andie-profile-avatar">${escape(initial)}</span>
+      <span class="andie-eyebrow">${lucide("user")} MY PROFILE</span>
+      <h2>${escape(profile.author)}</h2>
+      <p>My presence on aNdieNetwork.</p>
+      <div class="andie-profile-stats">
+        <span><strong>${Number(profile.karma?.total) || 0}</strong>Karma</span>
+        <span><strong>${Number(profile.postCount) || 0}</strong>Posts</span>
+        <span><strong>${Number(profile.commentCount) || 0}</strong>Comments</span>
+      </div>
+      <div class="andie-karma-split">
+        <span>Post karma <strong>${Number(profile.karma?.post) || 0}</strong></span>
+        <span>Comment karma <strong>${Number(profile.karma?.comment) || 0}</strong></span>
+      </div>
+    </header>
+    ${andieNoticeMarkup()}
+    <div class="andie-section-head"><h3>My posts</h3><span>${(profile.posts || []).length}</span></div>
+    ${andiePostListMarkup(profile.posts || [], "file-text", "No posts yet", "The first thing you share will appear on your profile.")}`;
+  }
+
+  function andieTabbarMarkup() {
+    const tabs = [
+      ["feed", "Feed", "home"], ["search", "Search", "search"],
+      ["compose", "Create", "square-pen"], ["profile", "Profile", "user"],
+    ];
+    return `<nav class="andie-tabbar" aria-label="aNdieNetwork sections">
+      ${tabs.map(([id, label, glyph]) => `<button class="andie-tab${andieTab === id ? " is-active" : ""}" type="button" data-andie-tab="${id}" aria-selected="${andieTab === id}">
+        ${id === "compose" ? `<span class="andie-compose-fab">${lucide(glyph)}</span>` : lucide(glyph)}
+        <span>${escape(label)}</span>
+      </button>`).join("")}
+    </nav>`;
+  }
+
+  function andieComposeSheetMarkup() {
+    const communityOptions = (andieCommunities || []).map(
+      (community) => `<option value="${escape(community.slug)}"${andieCommunity === community.slug ? " selected" : ""}>c/${escape(community.slug)} · ${escape(community.title)}</option>`
+    ).join("");
+    const body = `<form class="andie-form" data-andie-compose-form>
+      <div class="andie-kind-switch" role="tablist" aria-label="Post type">
+        <label class="andie-kind${andieComposeKind === "self" ? " is-selected" : ""}">
+          <input type="radio" name="kind" value="self" ${andieComposeKind === "self" ? "checked" : ""} data-andie-kind />
+          <span>${lucide("text")} Text</span>
+        </label>
+        <label class="andie-kind${andieComposeKind === "link" ? " is-selected" : ""}">
+          <input type="radio" name="kind" value="link" ${andieComposeKind === "link" ? "checked" : ""} data-andie-kind />
+          <span>${lucide("link")} Link</span>
+        </label>
+      </div>
+      <label class="andie-field"><span>Community</span><select name="community">${communityOptions || `<option value="general">c/general · General</option>`}</select></label>
+      <label class="andie-field"><span>Title</span><input name="title" maxlength="300" required placeholder="What do you want to share?" /></label>
+      <label class="andie-field" data-andie-body-field><span>Body</span><textarea name="body" rows="5" maxlength="40000" placeholder="Write the post…"></textarea></label>
+      <label class="andie-field" data-andie-url-field ${andieComposeKind === "link" ? "" : "hidden"}><span>URL</span><input name="url" maxlength="2000" placeholder="https://…" /></label>
+      ${andieError ? `<p class="andie-form-error">${lucide("circle-alert")} ${escape(andieError)}</p>` : ""}
+      <div class="andie-form-actions">
+        <button class="andie-ghost" type="button" data-andie-sheet-close>Cancel</button>
+        <button class="andie-primary" type="submit" ${andieBusy ? "disabled" : ""}>${andieBusy ? "Posting…" : "Post to network"}</button>
+      </div>
+    </form>`;
+    return `<div class="andie-sheet-layer" role="dialog" aria-modal="true" aria-label="Create a post">
+      <button class="andie-sheet-scrim" type="button" data-andie-sheet-close aria-label="Close"></button>
+      <section class="andie-sheet">
+        <header class="andie-sheet-head"><span>${lucide("square-pen")} NEW POST</span><button type="button" data-andie-sheet-close aria-label="Close">${lucide("x")}</button></header>
+        ${body}
+      </section>
+    </div>`;
+  }
+
+
+  function andieCommentComposerMarkup() {
+    return `<form class="andie-comment-form" data-andie-comment-form>
+      ${andieReplyTo ? `<div class="andie-reply-banner">Replying to <strong>${escape(andieReplyTo.author)}</strong><button type="button" data-andie-cancel-reply>${lucide("x")}</button></div>` : ""}
+      <textarea name="body" rows="2" maxlength="10000" required placeholder="${andieReplyTo ? `Reply to ${escape(andieReplyTo.author)}…` : "Join the conversation…"}"></textarea>
+      <button class="andie-primary" type="submit" ${andieBusy ? "disabled" : ""}>${andieBusy ? "Posting…" : "Comment"}</button>
+    </form>`;
+  }
+
+  function andiePostDetailMarkup() {
+    if (!andiePost) {
+      return `<div class="andie-detail-head"><button type="button" data-andie-back>${lucide("chevron-left")} Back</button><strong>Post</strong><span></span></div>
+        <div class="andie-loading"><span></span><strong>Opening the thread…</strong></div>`;
+    }
+    const comments = andieComments.length
+      ? andieComments.map((comment) => andieCommentMarkup(comment)).join("")
+      : andieEmptyMarkup("message-circle-dashed", "No comments yet", "Be the first to reply to this post.");
+    return `<div class="andie-detail-head">
+      <button type="button" data-andie-back>${lucide("chevron-left")} Back</button>
+      <strong>Post</strong>
+      <span class="andie-detail-count">${andiePost.commentCount || 0} comments</span>
+    </div>
+    <div class="andie-detail-scroll">
+      ${andieNoticeMarkup()}
+      ${andiePostCardMarkup(andiePost, true)}
+      ${andieCommentComposerMarkup()}
+      <div class="andie-thread-tools">
+        <div class="andie-sorts">
+          <button class="andie-sort${andieCommentSort === "top" ? " is-active" : ""}" type="button" data-andie-comment-sort="top">${lucide("trending-up")} Top</button>
+          <button class="andie-sort${andieCommentSort === "new" ? " is-active" : ""}" type="button" data-andie-comment-sort="new">${lucide("sparkles")} New</button>
+        </div>
+        <span>${andiePost.commentCount || 0} comments</span>
+      </div>
+      <div class="andie-thread">${comments}</div>
+    </div>`;
+  }
+
+  function andieAppMarkup() {
+    if (andieView === "post") {
+      return `${appNavMarkup("aNdieNetwork")}
+        <div class="phone-app-viewport andie-viewport andie-detail-view" data-app="andiework" style="--phone-app-accent:#7b5cff">
+          ${andiePostDetailMarkup()}
+        </div>`;
+    }
+    const content = andieTab === "search" ? andieSearchMarkup()
+      : andieTab === "profile" ? andieProfileMarkup()
+        : andieFeedMarkup();
+    return `${appNavMarkup("aNdieNetwork")}
+      <div class="phone-app-viewport andie-viewport" data-app="andiework" style="--phone-app-accent:#7b5cff">
+        ${content}
+      </div>
+      ${andieTabbarMarkup()}
+      ${andieSheet ? andieComposeSheetMarkup() : ""}`;
+  }
+
+  function renderAndieApp(options = {}) {
+    if (phoneApp !== "andiework") return;
+    const appShell = root.querySelector("#phone-app-shell");
+    if (!appShell) return;
+    if (andieSignature() === andieRenderSignature && appShell.innerHTML) return;
+    const viewport = appShell.querySelector(".andie-viewport");
+    const scroll = viewport ? viewport.scrollTop : 0;
+    const focused = document.activeElement;
+    const searchWasFocused = Boolean(focused && focused.matches?.("[data-andie-search]"));
+    appShell.innerHTML = andieAppMarkup();
+    andieRenderSignature = andieSignature();
+    if (typeof refreshIcons === "function") refreshIcons();
+    const nextViewport = appShell.querySelector(".andie-viewport");
+    if (nextViewport) nextViewport.scrollTop = options.toTop ? 0 : scroll;
+    if (options.focusSearch || searchWasFocused) {
+      const input = appShell.querySelector("[data-andie-search]");
+      if (input) {
+        input.focus({ preventScroll: true });
+        const end = input.value.length;
+        try { input.setSelectionRange(end, end); } catch { /* type=search may decline */ }
+      }
+    }
+  }
+
 
   // ---- aBay: marketplace and seller hub ----------------------------------
   // Every card, badge, order, and revenue figure is built from the server's
@@ -5007,7 +5610,7 @@
   ];
   const ASTORE_APP_CATEGORIES = {
     akea: "Home & Living", achess: "Games", reddit: "Social", alog: "Everyday", abounty: "Work", abay: "Work", adate: "Everyday",
-    album: "Everyday", andiework: "Work", acall: "Everyday", aemail: "Social",
+    album: "Everyday", andiework: "Social", acall: "Everyday", aemail: "Social",
     x: "Social", wallet: "Utilities",
   };
   const ASTORE_APP_CATALOG = [
@@ -5764,6 +6367,9 @@
     if (phoneApp === "abay" && abaySignature() !== abayRenderSignature) {
       renderAbayApp();
     }
+    if (phoneApp === "andiework" && andieSignature() !== andieRenderSignature) {
+      renderAndieApp();
+    }
   }
 
   function setHomeInert(value) {
@@ -5864,6 +6470,8 @@
     worldResetView();
     bountyLoadToken += 1;
     bountyResetView();
+    andieLoadToken += 1;
+    andieResetView();
     abayLoadToken += 1;
     abayResetView();
     aemailLoadToken += 1;
@@ -5958,6 +6566,12 @@
       resetCalendarView();
       appShell.innerHTML = calendarAppMarkup();
       calendarRenderSignature = calendarSignature();
+    } else if (id === "andiework") {
+      andieResetView();
+      andieLoadState = "loading";
+      appShell.innerHTML = andieAppMarkup();
+      andieRenderSignature = andieSignature();
+      andieRefresh();
     } else if (id === "abay") {
       abayResetView();
       abayLoadState = "loading";
@@ -6479,6 +7093,122 @@
       renderAkeaApp();
       return;
     }
+    const andieTabTarget = event.target.closest("[data-andie-tab]");
+    if (andieTabTarget && phoneApp === "andiework") {
+      const next = andieTabTarget.dataset.andieTab || "feed";
+      if (next === "compose") {
+        andieError = "";
+        andieNotice = "";
+        andieSheet = { type: "compose" };
+        renderAndieApp();
+        return;
+      }
+      andieTab = next;
+      andieView = "feed";
+      andieNotice = "";
+      andieError = "";
+      renderAndieApp({ toTop: true });
+      if (next === "search") {
+        window.setTimeout(() => {
+          root.querySelector("#phone-app-shell")?.querySelector("[data-andie-search]")?.focus({ preventScroll: true });
+        }, reduceMotion ? 0 : 120);
+      }
+      return;
+    }
+    const andieCommunityTarget = event.target.closest("[data-andie-community]");
+    if (andieCommunityTarget && phoneApp === "andiework") {
+      andieCommunity = andieCommunityTarget.dataset.andieCommunity || "all";
+      andieView = "feed";
+      andieTab = "feed";
+      renderAndieApp({ toTop: true });
+      andieRefresh({ quiet: true });
+      return;
+    }
+    const andieSortTarget = event.target.closest("[data-andie-sort]");
+    if (andieSortTarget && phoneApp === "andiework") {
+      andieSort = andieSortTarget.dataset.andieSort || "hot";
+      renderAndieApp({ toTop: true });
+      if (andieTab === "search" && andieQuery.trim()) andieLoadSearch();
+      else andieRefresh({ quiet: true });
+      return;
+    }
+    const andieOpenTarget = event.target.closest("[data-andie-open]");
+    if (andieOpenTarget && phoneApp === "andiework") {
+      event.preventDefault();
+      void andieOpenPost(andieOpenTarget.dataset.andieOpen);
+      return;
+    }
+    const andieVoteTarget = event.target.closest("[data-andie-vote]");
+    if (andieVoteTarget && phoneApp === "andiework") {
+      event.preventDefault();
+      const targetType = andieVoteTarget.dataset.andieTargetType;
+      const targetId = andieVoteTarget.dataset.andieTargetId;
+      const wanted = Number(andieVoteTarget.dataset.andieVote) || 0;
+      const current = targetType === "post"
+        ? (andiePost?.id === targetId ? andiePost.myVote : [...andiePosts, ...andieSearchResults.posts].find((item) => item.id === targetId)?.myVote)
+        : andieCommentVote(andieComments, targetId);
+      const value = Number(current) === wanted ? 0 : wanted;
+      void andieVoteAction(targetType, targetId, value);
+      return;
+    }
+    const andieBackTarget = event.target.closest("[data-andie-back]");
+    if (andieBackTarget && phoneApp === "andiework") {
+      andieClosePost();
+      return;
+    }
+    const andieComposeTarget = event.target.closest("[data-andie-compose]");
+    if (andieComposeTarget && phoneApp === "andiework") {
+      andieError = "";
+      andieNotice = "";
+      andieSheet = { type: "compose" };
+      renderAndieApp();
+      return;
+    }
+    const andieSheetClose = event.target.closest("[data-andie-sheet-close]");
+    if (andieSheetClose && phoneApp === "andiework") {
+      andieSheet = null;
+      andieError = "";
+      renderAndieApp();
+      return;
+    }
+    const andieDismiss = event.target.closest("[data-andie-dismiss]");
+    if (andieDismiss && phoneApp === "andiework") {
+      andieNotice = "";
+      renderAndieApp();
+      return;
+    }
+    const andieClearSearch = event.target.closest("[data-andie-clear-search]");
+    if (andieClearSearch && phoneApp === "andiework") {
+      andieQuery = "";
+      andieSearchResults = { posts: [], comments: [] };
+      renderAndieApp({ focusSearch: true });
+      return;
+    }
+    const andieReplyTarget = event.target.closest("[data-andie-reply]");
+    if (andieReplyTarget && phoneApp === "andiework") {
+      andieReplyTo = {
+        id: andieReplyTarget.dataset.andieReply,
+        author: andieReplyTarget.dataset.andieReplyAuthor || "this comment",
+      };
+      renderAndieApp();
+      window.setTimeout(() => {
+        root.querySelector("#phone-app-shell")?.querySelector("[data-andie-comment-form] textarea")?.focus({ preventScroll: true });
+      }, reduceMotion ? 0 : 80);
+      return;
+    }
+    const andieCancelReply = event.target.closest("[data-andie-cancel-reply]");
+    if (andieCancelReply && phoneApp === "andiework") {
+      andieReplyTo = null;
+      renderAndieApp();
+      return;
+    }
+    const andieCommentSortTarget = event.target.closest("[data-andie-comment-sort]");
+    if (andieCommentSortTarget && phoneApp === "andiework") {
+      andieCommentSort = andieCommentSortTarget.dataset.andieCommentSort || "top";
+      void andieReloadPost();
+      return;
+    }
+
     const abayTabTarget = event.target.closest("[data-abay-tab]");
     if (abayTabTarget && phoneApp === "abay") {
       abayTab = abayTabTarget.dataset.abayTab || "explore";
@@ -6665,6 +7395,19 @@
         return;
       }
     }
+    if (phoneApp === "andiework") {
+      if (form.matches("[data-andie-compose-form]")) {
+        event.preventDefault();
+        void andieSubmitCompose(form);
+        return;
+      }
+      if (form.matches("[data-andie-comment-form]")) {
+        event.preventDefault();
+        void andieSubmitComment(form);
+        return;
+      }
+      return;
+    }
     if (phoneApp === "abay") {
       if (form.matches("[data-abay-listing-form]")) {
         event.preventDefault();
@@ -6723,6 +7466,20 @@
   });
 
   root.addEventListener("change", (event) => {
+    if (phoneApp === "andiework") {
+      const kindInput = event.target.closest("[data-andie-kind]");
+      if (!kindInput) return;
+      andieComposeKind = kindInput.value === "link" ? "link" : "self";
+      const appShell = root.querySelector("#phone-app-shell");
+      const bodyField = appShell?.querySelector("[data-andie-body-field]");
+      const urlField = appShell?.querySelector("[data-andie-url-field]");
+      if (bodyField) bodyField.hidden = andieComposeKind === "link";
+      if (urlField) urlField.hidden = andieComposeKind !== "link";
+      appShell?.querySelectorAll(".andie-kind").forEach((choice, index) => {
+        choice.classList.toggle("is-selected", (index === 0) === (andieComposeKind === "self"));
+      });
+      return;
+    }
     if (phoneApp === "abay") {
       const radio = event.target.closest("input[type='radio']");
       if (!radio) return;
@@ -6745,6 +7502,26 @@
   });
 
   root.addEventListener("input", (event) => {
+    if (phoneApp === "andiework") {
+      const search = event.target.closest("[data-andie-search]");
+      if (!search) return;
+      andieQuery = search.value;
+      andieTab = "search";
+      andieView = "feed";
+      window.clearTimeout(andieSearchTimer);
+      renderAndieApp({ focusSearch: true });
+      if (!andieQuery.trim()) {
+        andieSearchResults = { posts: [], comments: [] };
+        andieLoadState = "ready";
+        renderAndieApp({ focusSearch: true });
+        return;
+      }
+      andieSearchTimer = window.setTimeout(() => {
+        andieSearchTimer = 0;
+        if (phoneApp === "andiework") andieLoadSearch();
+      }, 320);
+      return;
+    }
     if (phoneApp === "wallet") {
       const search = event.target.closest("[data-wallet-search]");
       if (search) {
@@ -6803,6 +7580,16 @@
     }
     if (phoneApp === "wallet" && walletSheet) {
       walletCloseSheet();
+      return;
+    }
+    if (phoneApp === "andiework" && andieSheet) {
+      andieSheet = null;
+      andieError = "";
+      renderAndieApp();
+      return;
+    }
+    if (phoneApp === "andiework" && andieView === "post") {
+      andieClosePost();
       return;
     }
     if (phoneApp === "abay" && abaySheet) {
@@ -6909,6 +7696,15 @@
     if (phoneApp === "abay") abayRefresh({ quiet: true });
     if (phoneApp === "wallet") loadWallet({ quiet: true });
   });
+  window.addEventListener("aland:andie-updated", () => {
+    if (phoneApp !== "andiework") return;
+    if (andieView === "post") {
+      andieReloadPost();
+    } else {
+      andieRefresh({ quiet: true });
+      if (andieQuery.trim()) andieLoadSearch();
+    }
+  });
   window.addEventListener("aland:wallet-updated", () => {
     if (phoneApp === "wallet") loadWallet({ quiet: true });
   });
@@ -6932,6 +7728,9 @@
     bountyLoadToken += 1;
     bountyResetView();
     if (phoneApp === "abounty") loadBounties();
+    andieLoadToken += 1;
+    andieResetView();
+    if (phoneApp === "andiework") andieRefresh();
     abayLoadToken += 1;
     abayResetView();
     if (phoneApp === "abay") abayRefresh();

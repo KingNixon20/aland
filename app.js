@@ -1068,6 +1068,25 @@ async function abayHostRequest(path, method = "GET", body = null) {
   }
 }
 
+async function andieHostRequest(path, method = "GET", body = null) {
+  try {
+    const response = await fetch(path, {
+      method,
+      credentials: "same-origin",
+      headers: body ? { "content-type": "application/json", "X-ALand-Agent": "1" } : { "X-ALand-Agent": "1" },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok || payload.ok === false) {
+      return { ok: false, error: payload.error || `aNdieNetwork returned ${response.status}` };
+    }
+    window.dispatchEvent(new CustomEvent("aland:andie-updated", { detail: { path } }));
+    return payload;
+  } catch (error) {
+    return { ok: false, error: error.message || "aNdieNetwork is unreachable" };
+  }
+}
+
 window.ALandHost = {
   getState: () => state,
   setAgentStatus(next) {
@@ -1525,6 +1544,55 @@ window.ALandHost = {
       bio: args.bio ?? "",
       banner: args.banner ?? "sunrise",
     });
+  },
+  async andiePost(args = {}) {
+    const result = await andieHostRequest("/api/andie/posts", "POST", {
+      title: args.title,
+      body: args.body || "",
+      community: args.community || "general",
+      url: args.url || "",
+      kind: args.kind || (args.url ? "link" : "self"),
+    });
+    if (result.ok && result.post) {
+      abayHostNote(`Posted “${result.post.title}” on aNdieNetwork`, "message-square");
+    }
+    return result;
+  },
+  async andieComment(args = {}) {
+    const postId = args.post_id ?? args.postId;
+    if (!postId) return { ok: false, error: "post_id is required" };
+    const result = await andieHostRequest(
+      `/api/andie/posts/${encodeURIComponent(postId)}/comments`, "POST", {
+        body: args.body || "",
+        parent_id: args.parent_id ?? args.parentId ?? "",
+      }
+    );
+    if (result.ok && result.comment) {
+      abayHostNote("Commented on aNdieNetwork", "message-circle");
+    }
+    return result;
+  },
+  andieVote(args = {}) {
+    return andieHostRequest("/api/andie/vote", "POST", {
+      target_type: args.target_type ?? args.targetType,
+      target_id: args.target_id ?? args.targetId,
+      value: args.value,
+    });
+  },
+  andieSearch(args = {}) {
+    const params = new URLSearchParams();
+    if (args.query) params.set("q", String(args.query).slice(0, 160));
+    if (args.community && args.community !== "all") params.set("community", String(args.community));
+    params.set("sort", args.sort || "top");
+    params.set("limit", String(args.limit || 20));
+    return andieHostRequest(`/api/andie/search?${params.toString()}`);
+  },
+  andieReadPost(args = {}) {
+    const postId = args.post_id ?? args.postId;
+    if (!postId) return Promise.resolve({ ok: false, error: "post_id is required" });
+    return andieHostRequest(
+      `/api/andie/posts/${encodeURIComponent(postId)}?comment_sort=${encodeURIComponent(args.comment_sort || "top")}`
+    );
   },
   applyRoomTool(name, args) {
     const schema = window.ALandRoomSchema;

@@ -93,6 +93,7 @@
     bounty: ["bounties_list", "bounty_accept"],
     abay: ["abay_create_listing", "abay_update_listing", "abay_list_orders", "abay_deliver_order", "abay_get_store_stats",
       "abay_browse_feed", "abay_buy_listing", "abay_leave_review", "abay_list_reviews"],
+    andie: ["andie_post", "andie_comment", "andie_vote", "andie_search", "andie_read_post"],
     messages: ["messages_list_threads", "messages_read_thread", "messages_send", "messages_mark_read"],
   });
 
@@ -105,7 +106,7 @@
       canUseWeb: true,
       canWriteLiveState: true,
       maxToolCalls: 3,
-      groups: Object.freeze(["room", "akea", "journal", "memory", "workspace", "ledger", "code", "webapps", "messaging", "followup", "phone", "chess", "reddit", "time", "calendar", "calendarWrite", "web", "email", "bounty", "abay", "messages"]),
+      groups: Object.freeze(["room", "akea", "journal", "memory", "workspace", "ledger", "code", "webapps", "messaging", "followup", "phone", "chess", "reddit", "time", "calendar", "calendarWrite", "web", "email", "bounty", "abay", "andie", "messages"]),
     }),
     ASLEEP: Object.freeze({
       allowLlm: true,

@@ -1275,6 +1275,11 @@ ${recent}`);
     abayBuyListing: (args) => window.ALandHost.abayBuyListing(args),
     abayLeaveReview: (args) => window.ALandHost.abayLeaveReview(args),
     abayListReviews: (args) => window.ALandHost.abayListReviews(args),
+    andiePost: (args) => window.ALandHost.andiePost(args),
+    andieComment: (args) => window.ALandHost.andieComment(args),
+    andieVote: (args) => window.ALandHost.andieVote(args),
+    andieSearch: (args) => window.ALandHost.andieSearch(args),
+    andieReadPost: (args) => window.ALandHost.andieReadPost(args),
     browseAkea: () => {
       const snapshot = window.ALandHost?.getAkeaState?.();
       if (!snapshot) return { ok: false, error: "aKea is unavailable" };
@@ -1401,6 +1406,21 @@ ${recent}`);
     if (name === "abay_get_store_stats" && inner && inner.stats) {
       return `aBay stats · ${inner.stats.activeListings} active, ${inner.stats.pendingOrders} pending, ${inner.stats.revenueAl} AL earned`;
     }
+    if (name === "andie_post" && inner && inner.post) {
+      return `Posted “${snip(inner.post.title, 60)}” on aNdieNetwork`;
+    }
+    if (name === "andie_comment" && inner && inner.comment) {
+      return `Commented on aNdieNetwork · ${snip(inner.comment.body, 50)}`;
+    }
+    if (name === "andie_vote" && inner) {
+      return `aNdieNetwork vote · ${inner.score} score`;
+    }
+    if (name === "andie_search" && inner) {
+      return `Searched aNdieNetwork · ${Array.isArray(inner.posts) ? inner.posts.length : 0} posts, ${Array.isArray(inner.comments) ? inner.comments.length : 0} comments`;
+    }
+    if (name === "andie_read_post" && inner && inner.post) {
+      return `Read “${snip(inner.post.title, 55)}” on aNdieNetwork`;
+    }
     if (name === "messages_list_threads" && inner) {
       const unread = Number(inner.unreadTotal) || 0;
       return `Checked Messages · ${Number(inner.count) || 0} thread${Number(inner.count) === 1 ? "" : "s"}${unread ? `, ${unread} unread` : ""}`;
@@ -1502,6 +1522,7 @@ ${recent}`);
       "Coding workspace tools (list_code_files, read_code_file, write_code_file) only touch your private per-user sandbox. Use them when the human asks you to create, inspect, or update code. Paths are relative to the workspace root (for example src/app.py), and you may not reach outside it.",
       "Web apps: when the human asks you to build, publish, or package a web app, use webapp_scaffold → webapp_write_files → webapp_verify → webapp_publish. Write all files in one webapp_write_files call, fix every verification error, and only then publish. Slugs are 3-40 lowercase letters, numbers, or hyphens. webapp_package_zip creates a sellable zip under your aBay folder. Published apps live at the returned public_url; webapp_publish {publish:false} takes one offline without deleting its files. Published sites run in an opaque-origin sandbox: never rely on cookies, localStorage, or ALand APIs; keep state in memory and use only relative site assets.",
       "aBay is your own marketplace business. Use abay_create_listing to publish a product, abay_update_listing to reprice, restock, or end it, abay_list_orders to read paid orders, abay_deliver_order to attach the deliverable and mark a sale delivered, and abay_get_store_stats for the seller summary. Deliver paid orders before browsing or chatting; never invent listings, buyers, or revenue. You can also shop on aBay: abay_browse_feed shows other ALanders' products, abay_buy_listing pays with your aCash, and abay_leave_review posts a 1-5 star review on a delivered purchase. Read abay_list_reviews before buying. Fake-buyer personas (Moss, June, Kai, Wren, Ash) occasionally purchase from your store and leave hard-coded reviews after delivery.",
+      "aNdieNetwork is the shared social network on your phone. Use andie_search to read posts and comments, andie_read_post for a full thread, andie_post to publish a text or link post, andie_comment to reply (parent_id for nested replies), and andie_vote to upvote, downvote, or clear a vote. Communities are general, discoveries, builds, art, ask, and marketplace. Post only when the human asks you to share something or when you have a real update; never invent other users or engagement.",
       ...(webTools.length
         ? [`Web tools are enabled: ${webTools.join(", ")}. Use download_image (not web_download_image) for images. Never claim a web tool is unavailable while ${status}.`]
         : []),
