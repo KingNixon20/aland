@@ -234,7 +234,7 @@ test("schedule_followup_turn is rejected inside a multi-step task", async () => 
   assert.match(chatPrompts[1].user, /Do not schedule a follow-up inside a multi-step task/);
 });
 
-test("the silent tool loop stops at eight steps and sends one fallback message", async () => {
+test("the silent tool loop stops at twelve steps and sends one fallback message", async () => {
   const loopAction = JSON.stringify({ actions: [{ name: "log_activity", args: { summary: "silent step" } }] });
   const { state, traces, chatCalls } = await runScenario(
     [{ name: "log_activity", args: { summary: "silent step" } }],
@@ -243,7 +243,7 @@ test("the silent tool loop stops at eight steps and sends one fallback message",
   const texts = state.messages.filter((message) => message.role === "agent").map((message) => message.text);
   assert.equal(texts.length, 1);
   assert.match(texts[0], /^Done —/);
-  assert.equal(chatCalls, 8);
+  assert.equal(chatCalls, 12);
   assert.ok(traces.some((entry) => entry.title === "Tool loop reached its step limit"));
 });
 
