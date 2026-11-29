@@ -541,7 +541,7 @@
       "act=true only when a real action is warranted and intensity is at least the configured minimum.",
       'Use act=false, action=null and intensity 1 when nothing is worth doing.',
       "action must be one of the exact names listed under Personal intents or Available autonomous tools.",
-      "Prefer a personal intent when it matches a goal, a product idea, or a real social impulse. Otherwise choose one autonomous tool.",
+      "Prefer a personal intent when it matches a goal, a product idea, or a real social impulse. Otherwise choose one autonomous tool, including aNdieNetwork, Reddit, Messages, email, web, commerce, or any other MCP tool that fits the moment.",
       "args must be a JSON object that matches that intent or tool schema exactly.",
       "memory_append is one short first-person note describing what this taught you, or null when there is nothing lasting to remember.",
     ].join("\n");
@@ -552,7 +552,7 @@
       "Personal intents (exact names; choose at most one):",
       intentText,
       "",
-      "Available autonomous tools (exact names):",
+      "Available autonomous tools (exact names; social media and MCP tools included):",
       actionText,
       "",
       "Recent events:",

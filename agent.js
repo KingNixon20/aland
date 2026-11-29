@@ -1936,13 +1936,16 @@ ${recent}`);
   // Runs only when the heartbeat would otherwise be idle. It gets one small
   // cheapest-model call, may take at most one action, and is throttled by a
   // persisted tick cooldown plus a hard UTC-daily cap.
-  const DESIRE_ACTION_NAMES = [
-    "open_phone_app", "set_phone_wallpaper", "astore_install_app",
-    "browse_akea", "buy_akea_item", "decorate_room", "move_decor_item",
-    "set_room_lighting", "paint_room_walls", "set_floor_texture", "add_calendar_event", "log_activity", "write_agent_note",
-    "andie_search", "andie_read_post", "andie_post", "andie_comment", "andie_vote",
-    "astore_create_product",
+  // Autonomous desire actions are limited only by lifecycle permissions and
+  // the phone apps the agent has installed. Social media (aNdieNetwork,
+  // Reddit, Messages) and the rest of the MCP registry are all fair game.
+  // send_message stays out so unprompted chat keeps flowing through the
+  // outreach budget enforced by autonomousTick().
+  const DESIRE_PHONE_LOCKED_GROUPS = [
+    { prefix: "reddit_", app: "reddit" },
+    { prefix: "chess_", app: "achess" },
   ];
+  const DESIRE_EXCLUDED_ACTIONS = new Set(["send_message"]);
   // High-level self-directed intents are offered before single tool calls. They
   // are the heartbeat's way of asking "do I want to keep pushing a goal, make
   // something for aStore, or spend a moment on aNdieNetwork?".
@@ -2023,17 +2026,17 @@ ${recent}`);
 
   function desireActionCatalog(status) {
     if (!Preferences) return [];
-    const names = [...DESIRE_ACTION_NAMES];
-    const installed = installedPhoneApps();
-    if (installed.includes("reddit")) names.push("reddit_browse");
-    if (installed.includes("achess")) names.push("chess_get_board", "chess_make_move");
-    if (names.includes("open_phone_app")) {
-      const apps = window.ALandPhone && typeof window.ALandPhone.availableApps === "function"
-        ? window.ALandPhone.availableApps() : [];
-      if (!apps.length) names.splice(names.indexOf("open_phone_app"), 1);
-    }
+    const installed = new Set(installedPhoneApps());
+    const phone = window.ALandPhone;
+    const phoneReady = Boolean(phone && typeof phone.availableApps === "function" && phone.availableApps().length);
     return MCP.toolsForState(status)
-      .filter((tool) => names.includes(tool.name))
+      .filter((tool) => {
+        if (DESIRE_EXCLUDED_ACTIONS.has(tool.name)) return false;
+        const locked = DESIRE_PHONE_LOCKED_GROUPS.find((entry) => tool.name.startsWith(entry.prefix));
+        if (locked) return installed.has(locked.app);
+        if (tool.name === "open_phone_app") return phoneReady;
+        return true;
+      })
       .map((tool) => ({ name: tool.name, description: tool.description, parameters: tool.parameters }));
   }
 

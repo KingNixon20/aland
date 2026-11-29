@@ -56,7 +56,7 @@ async function runDesire(options = {}) {
     messages: [], memories: [], aLog: [],
     phoneWorkspace: {
       notes: [], drafts: [], contacts: [], messagesThreads: [], calendarEvents: [],
-      liveState: "", liveStateUpdatedAt: null, installedApps: ["akea", "achess", "reddit"],
+      liveState: "", liveStateUpdatedAt: null, installedApps: options.installedApps || ["akea", "achess", "reddit"],
       akeaPurchases: [], akeaOwned: [], akeaPlacements: [], astoreProducts: [],
       wallpaper: { kind: "preset", preset: "sand", at: null }, albumPhotos: [],
     },
@@ -119,6 +119,10 @@ async function runDesire(options = {}) {
       andiePost: async (args) => {
         hostCalls.push(["andie_post", args]);
         return { ok: true, post: { id: "andie-post-2", title: args.title, community: args.community } };
+      },
+      redditBrowse: async (args) => {
+        hostCalls.push(["reddit_browse", args]);
+        return { ok: true, posts: [{ id: "r1", title: "A quiet build" }], subreddit: args.subreddit || "popular" };
       },
       astoreCreateProduct: async (args) => {
         hostCalls.push(["astore_create_product", args]);
@@ -340,4 +344,39 @@ test("an older 300-token config is raised to the safe floor", async () => {
   const desire = chatPrompts.find((prompt) => prompt.purpose === "desire");
   assert.equal(desire.max_tokens, 800);
 });
+test("autonomous actions include social media and the broader MCP toolset", async () => {
+  const { chatPrompts } = await runDesire();
+  const desire = chatPrompts.find((prompt) => prompt.purpose === "desire");
+  assert.ok(desire);
+  for (const name of [
+    "andie_post", "andie_comment", "andie_vote",
+    "reddit_browse", "reddit_submit_post", "reddit_reply",
+    "messages_list_threads", "messages_send",
+    "aemail_send_email", "webapp_publish", "move_decor_item",
+  ]) {
+    assert.ok(desire.user.includes(`- ${name} `), `${name} missing from autonomous actions`);
+  }
+  assert.doesNotMatch(desire.user, /- send_message /, "chat outreach must stay behind the autonomous budget");
+});
+
+test("social tools follow the phone apps the agent has installed", async () => {
+  const { chatPrompts } = await runDesire({ installedApps: ["akea", "achess"] });
+  const desire = chatPrompts.find((prompt) => prompt.purpose === "desire");
+  assert.ok(desire);
+  assert.doesNotMatch(desire.user, /- reddit_browse /);
+  assert.doesNotMatch(desire.user, /- reddit_submit_post /);
+  assert.match(desire.user, /- chess_make_move /);
+});
+
+test("a social MCP action runs through the autonomous tool path", async () => {
+  const { hostCalls, preferences } = await runDesire({
+    desireText: actText({ action: "reddit_browse", args: { subreddit: "art" } }),
+  });
+  const browse = hostCalls.find(([name]) => name === "reddit_browse");
+  assert.ok(browse);
+  assert.equal(browse[1].subreddit, "art");
+  assert.equal(preferences.store.state.daily_count, 1);
+  assert.equal(preferences.store.decisions.find((entry) => entry.decision === "act").action, "reddit_browse");
+});
+
 
