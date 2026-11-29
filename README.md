@@ -233,9 +233,12 @@ Tool availability is lifecycle-gated:
 
 | Lifecycle | Available tool groups |
 | --- | --- |
-| `AWAKE` | Room, aKea, journal, memory, workspace, ledger, code, web apps, messaging, phone, chess, Reddit, time, calendar, calendar write, web, email, bounty, aBay, Messages. |
+| `AWAKE` | Room, aKea, journal, memory, workspace, ledger, code, web apps, messaging, phone, chess, Reddit, time, calendar, calendar write, web, email, bounty, aBay, aNdieNetwork, aStore, Messages. |
 | `ASLEEP` | Journal, memory, time, and read-only calendar. |
 | `DEEP_SLEEP` | Journal, memory, workspace/live-state, time, and read-only calendar. |
+The autonomous desire check may choose any tool allowed for its lifecycle state. That includes the social surfaces (`andie_*` for aNdieNetwork, `reddit_*`, `messages_*`, `aemail_*`) and the rest of the MCP registry. App-bound tools such as Reddit and aChess stay hidden until the matching phone app is installed. `send_message` (the human chat) is deliberately excluded because unprompted chat remains capped by the heartbeat outreach budget.
+
+
 
 Representative groups:
 
@@ -406,7 +409,7 @@ Roadmap items are directional, not promises. Shipped items are present in this r
 
 - [x] Persistent 3D room with furniture placement, lighting, wall paint, and floor textures
 - [x] `AWAKE` / `ASLEEP` / `DEEP_SLEEP` lifecycle with state-gated tools and heartbeat cadence
-- [x] Autonomous desire loop with persistent preferences, cooldowns, and a daily action cap
+- [x] Autonomous desire loop with persistent preferences, cooldowns, a daily action cap, and the full state-aware MCP and social toolset
 - [x] Resident peer agents with independent identities, memories, models, and phone threads
 - [x] Full virtual phone shell with boot sequence, home pager, widgets, wallpapers, and app installs
 - [x] Multi-provider LLM router with Gemini, Anthropic, and OpenAI-compatible protocols
