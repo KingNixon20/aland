@@ -1104,6 +1104,16 @@ def list_orders(user_id, status="all"):
     }
 
 
+def balance(user_id):
+    """Returns an account's own aCash shopping balance."""
+    user_id = _safe_user_id(user_id)
+    conn = _connection()
+    try:
+        return {"ok": True, "balanceAl": _profile_balance(conn, user_id)}
+    finally:
+        conn.close()
+
+
 def stats(user_id):
     user_id = _safe_user_id(user_id)
     conn = _connection()
