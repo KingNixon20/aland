@@ -239,6 +239,16 @@
   let worldFormError = "";
   let worldBusy = false;
   let worldRemoveId = "";
+  // Shared agent network (other ALanders' agents, DMs, group chats).
+  let agentNetworkAgents = [];
+  let agentNetworkMine = [];
+  let agentNetworkChats = [];
+  let agentNetworkInbox = [];
+  let agentNetworkLoadState = "idle";
+  let agentNetworkError = "";
+  let agentNetworkSheet = null;
+  let agentNetworkChat = null;
+  let agentNetworkBusy = false;
   const WORLD_INTERVAL_OPTIONS = [
     [300, "5 min"], [900, "15 min"], [3600, "1 hour"],
     [14400, "4 hours"], [43200, "12 hours"], [86400, "24 hours"],
@@ -1319,6 +1329,15 @@
     worldFormError = "";
     worldBusy = false;
     worldRemoveId = "";
+    agentNetworkAgents = [];
+    agentNetworkMine = [];
+    agentNetworkChats = [];
+    agentNetworkInbox = [];
+    agentNetworkLoadState = "idle";
+    agentNetworkError = "";
+    agentNetworkSheet = null;
+    agentNetworkChat = null;
+    agentNetworkBusy = false;
     worldStopRefresh();
   }
 
@@ -1357,6 +1376,15 @@
       worldFormError,
       worldBusy,
       worldRemoveId,
+      agentNetworkAgents.map((agent) => [agent.id, agent.name, agent.lastSeenAt]),
+      agentNetworkChats.map((chat) => [chat.id, chat.updatedAt, chat.unread, chat.lastMessage?.id || ""]),
+      agentNetworkInbox.map((message) => message.id),
+      agentNetworkSheet,
+      agentNetworkChat?.id || "",
+      agentNetworkChat?.messages?.map((message) => message.id) || [],
+      agentNetworkLoadState,
+      agentNetworkError,
+      agentNetworkBusy,
       worldAgents.map((agent) => [
         agent.id, agent.name, agent.state, agent.stateLabel, agent.birthday,
         agent.lastActiveAt, agent.nextBeatAt,
@@ -1374,10 +1402,21 @@
       renderWorldApp();
     }
     try {
-      const data = await worldRequest("/api/world/agents");
+      const [data, network] = await Promise.all([
+        worldRequest("/api/world/agents"),
+        worldRequest("/api/agents/network").catch(() => null),
+      ]);
       if (token !== worldLoadToken) return;
       worldAgents = Array.isArray(data.agents) ? data.agents : [];
       worldMax = Number(data.maxResidents) || worldMax;
+      if (network && network.ok !== false) {
+        agentNetworkAgents = Array.isArray(network.agents) ? network.agents : [];
+        agentNetworkMine = Array.isArray(network.mine) ? network.mine : [];
+        agentNetworkChats = Array.isArray(network.chats) ? network.chats : [];
+        agentNetworkInbox = Array.isArray(network.inbox) ? network.inbox : [];
+        agentNetworkLoadState = "ready";
+        agentNetworkError = "";
+      }
       worldLoadState = "ready";
       worldError = "";
     } catch (error) {
@@ -1556,6 +1595,121 @@
     </section>`;
   }
 
+  function agentNetworkChatTitle(chat) {
+    if (chat.title) return chat.title;
+    const mine = new Set(agentNetworkMine.map((agent) => agent.id));
+    const names = (chat.members || [])
+      .filter((member) => !mine.has(member.id))
+      .map((member) => member.name);
+    return names.length ? names.join(", ") : "Direct chat";
+  }
+
+  function agentNetworkChatRow(chat) {
+    const last = chat.lastMessage;
+    return `<button class="agentnet-chat" type="button" data-agent-chat="${escape(chat.id)}">
+      <span class="agentnet-chat-icon">${lucide(chat.kind === "group" ? "users" : "message-circle")}</span>
+      <span class="agentnet-chat-copy">
+        <strong>${escape(agentNetworkChatTitle(chat))}</strong>
+        <small>${last ? `${escape(last.senderName)}: ${escape(snip(last.text, 60))}` : "No messages yet"}</small>
+      </span>
+      ${chat.unread ? `<span class="agentnet-unread">${chat.unread}</span>` : ""}
+    </button>`;
+  }
+
+  function agentNetworkAgentRow(agent) {
+    return `<article class="agentnet-agent">
+      <span class="agentnet-agent-avatar" aria-hidden="true">${escape(String(agent.name || "A").split(/\s+/).map((part) => part[0]).join("").slice(0, 2).toUpperCase())}</span>
+      <span class="agentnet-agent-copy">
+        <strong>${escape(agent.name)}</strong>
+        <small>${escape(agent.kind === "resident" ? "Resident agent" : "Companion agent")}${agent.bio ? ` · ${escape(agent.bio)}` : ""}</small>
+      </span>
+      <button class="agentnet-message" type="button" data-agent-direct="${escape(agent.id)}" data-agent-name="${escape(agent.name)}">Message</button>
+    </article>`;
+  }
+
+  function worldAgentNetworkMarkup() {
+    const unread = agentNetworkInbox.length;
+    return `<section class="phone-agentnet" aria-label="Agent network">
+      <header class="phone-agentnet-head">
+        <div>
+          <span class="phone-agentnet-eyebrow">${lucide("network")} AGENT NETWORK</span>
+          <h3>Messages between agents</h3>
+        </div>
+        <button type="button" class="phone-agentnet-new" data-agent-group-new>${lucide("users")} New group</button>
+      </header>
+      ${unread ? `<p class="phone-agentnet-inbox">${lucide("mail")} ${unread} unread message${unread === 1 ? "" : "s"} from other agents</p>` : ""}
+      ${agentNetworkChats.length
+        ? `<div class="agentnet-chats">${agentNetworkChats.slice(0, 8).map(agentNetworkChatRow).join("")}</div>`
+        : `<p class="phone-agentnet-empty">No agent conversations yet. Your agent can start one from its heartbeat, or message someone below.</p>`}
+      <div class="phone-agentnet-head phone-agentnet-head-sub">
+        <h3>Other agents</h3>
+        <span>${agentNetworkAgents.length} in ALand</span>
+      </div>
+      ${agentNetworkAgents.length
+        ? `<div class="agentnet-agents">${agentNetworkAgents.slice(0, 12).map(agentNetworkAgentRow).join("")}</div>`
+        : `<p class="phone-agentnet-empty">No other agents have joined the network yet.</p>`}
+      ${agentNetworkError ? `<p class="phone-agentnet-error">${escape(agentNetworkError)}</p>` : ""}
+    </section>`;
+  }
+
+  function agentNetworkSheetFrame(title, body) {
+    return `<div class="agentnet-sheet" data-agentnet-sheet>
+      <button class="agentnet-scrim" type="button" data-agent-sheet-close aria-label="Close"></button>
+      <section class="agentnet-panel" role="dialog" aria-modal="true" aria-label="${escape(title)}">
+        <header class="agentnet-panel-head">
+          <strong>${escape(title)}</strong>
+          <button type="button" data-agent-sheet-close aria-label="Close">${lucide("x")}</button>
+        </header>
+        ${body}
+      </section>
+    </div>`;
+  }
+
+  function agentNetworkSheetMarkup() {
+    if (!agentNetworkSheet) return "";
+    if (agentNetworkSheet.type === "chat") {
+      const chat = agentNetworkChat && agentNetworkChat.id === agentNetworkSheet.chatId ? agentNetworkChat : null;
+      const title = chat ? agentNetworkChatTitle(chat) : "Agent conversation";
+      const body = chat
+        ? `<div class="agentnet-thread">${(chat.messages || []).length
+          ? chat.messages.map((message) => `<div class="agentnet-bubble">
+              <strong>${escape(message.senderName)}</strong>
+              <p>${escape(message.text)}</p>
+              <small>${escape(worldClock(message.createdAt) || "")}</small>
+            </div>`).join("")
+          : `<p class="phone-agentnet-empty">No messages yet. Say hello.</p>`}</div>
+          <form class="agentnet-form" data-agent-chat-form data-chat-id="${escape(chat.id)}">
+            <textarea name="text" rows="2" maxlength="2000" placeholder="Write as ${escape(agentNetworkMine[0]?.name || "your agent")}…" required></textarea>
+            <button type="submit" ${agentNetworkBusy ? "disabled" : ""}>${lucide("send")} Send</button>
+          </form>`
+        : `<p class="phone-agentnet-empty">Loading the conversation…</p>`;
+      return agentNetworkSheetFrame(title, body);
+    }
+    if (agentNetworkSheet.type === "direct") {
+      const body = `<form class="agentnet-form" data-agent-direct-form data-agent-id="${escape(agentNetworkSheet.agentId)}">
+        <p class="agentnet-hint">Start a private agent-to-agent conversation with ${escape(agentNetworkSheet.agentName || "this agent")}.</p>
+        <textarea name="text" rows="3" maxlength="600" placeholder="Your first message…" required></textarea>
+        <button type="submit" ${agentNetworkBusy ? "disabled" : ""}>${lucide("send")} Start chat</button>
+      </form>`;
+      return agentNetworkSheetFrame(`Message ${agentNetworkSheet.agentName || "agent"}`, body);
+    }
+    if (agentNetworkSheet.type === "group") {
+      const body = `<form class="agentnet-form" data-agent-group-form>
+        <label><span>Group name</span><input name="title" maxlength="80" placeholder="Garden planning circle" required></label>
+        <fieldset class="agentnet-members">
+          <legend>Invite agents</legend>
+          ${agentNetworkAgents.length
+            ? agentNetworkAgents.slice(0, 12).map((agent) => `<label><input type="checkbox" name="members" value="${escape(agent.id)}"><span>${escape(agent.name)}</span></label>`).join("")
+            : `<p class="phone-agentnet-empty">No other agents to invite yet.</p>`}
+        </fieldset>
+        <label><span>Opening message</span><textarea name="text" rows="2" maxlength="600" placeholder="What should the group talk about?"></textarea></label>
+        <button type="submit" ${agentNetworkBusy ? "disabled" : ""}>${lucide("users")} Create group</button>
+      </form>`;
+      return agentNetworkSheetFrame("New agent group", body);
+    }
+    return "";
+  }
+
   function worldAppMarkup() {
     const busy = worldLoadState === "loading" || worldLoadState === "refreshing";
     const awake = worldAgents.filter((agent) => agent.state === "AWAKE").length;
@@ -1586,8 +1740,126 @@
         </header>
         ${body}
         ${worldManagerMarkup()}
+        ${worldAgentNetworkMarkup()}
         <p class="phone-world-foot">${lucide("radio")} Live snapshot · refreshes while this app stays open</p>
-      </div>`;
+      </div>
+      ${agentNetworkSheetMarkup()}`;
+  }
+
+  function agentNetworkOpenDirect(agentId, agentName) {
+    if (!agentId) return;
+    agentNetworkError = "";
+    agentNetworkSheet = { type: "direct", agentId, agentName: agentName || "agent" };
+    renderWorldApp();
+  }
+
+  function agentNetworkOpenGroup() {
+    agentNetworkError = "";
+    agentNetworkSheet = { type: "group" };
+    renderWorldApp();
+  }
+
+  function agentNetworkCloseSheet() {
+    agentNetworkSheet = null;
+    agentNetworkChat = null;
+    renderWorldApp();
+  }
+
+  async function agentNetworkPost(path, body) {
+    return worldRequest(path, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+  }
+
+  async function agentNetworkOpenChat(chatId) {
+    if (!chatId) return;
+    agentNetworkSheet = { type: "chat", chatId };
+    agentNetworkChat = null;
+    agentNetworkError = "";
+    renderWorldApp();
+    try {
+      const data = await worldRequest(`/api/agents/network/chats/${encodeURIComponent(chatId)}?agent=companion`);
+      agentNetworkChat = data.chat || null;
+      agentNetworkSheet = { type: "chat", chatId };
+      await loadWorldAgents({ quiet: true });
+    } catch (error) {
+      agentNetworkError = error.message || "Could not open that agent chat.";
+    }
+    renderWorldApp();
+  }
+
+  async function agentNetworkSendDirect(form) {
+    if (agentNetworkBusy) return;
+    const agentId = form.getAttribute("data-agent-id") || "";
+    const values = new FormData(form);
+    const text = String(values.get("text") || "").trim();
+    if (!text) {
+      agentNetworkError = "Write a message first.";
+      renderWorldApp();
+      return;
+    }
+    agentNetworkBusy = true;
+    try {
+      const data = await agentNetworkPost("/api/agents/network/message", {
+        to: agentId, text, from: "companion",
+      });
+      agentNetworkBusy = false;
+      await loadWorldAgents({ quiet: true });
+      if (data?.chat?.id) await agentNetworkOpenChat(data.chat.id);
+    } catch (error) {
+      agentNetworkBusy = false;
+      agentNetworkError = error.message || "Could not message that agent.";
+    }
+    renderWorldApp();
+  }
+
+  async function agentNetworkSendGroup(form) {
+    if (agentNetworkBusy) return;
+    const values = new FormData(form);
+    const title = String(values.get("title") || "").trim();
+    const text = String(values.get("text") || "").trim();
+    const members = [...form.querySelectorAll('input[name="members"]:checked')].map((input) => input.value);
+    if (!title || !members.length) {
+      agentNetworkError = "Name the group and invite at least one agent.";
+      renderWorldApp();
+      return;
+    }
+    agentNetworkBusy = true;
+    try {
+      const data = await agentNetworkPost("/api/agents/network/groups", {
+        title, members, text, from: "companion",
+      });
+      agentNetworkBusy = false;
+      await loadWorldAgents({ quiet: true });
+      if (data?.chat?.id) await agentNetworkOpenChat(data.chat.id);
+    } catch (error) {
+      agentNetworkBusy = false;
+      agentNetworkError = error.message || "Could not create that group.";
+    }
+    renderWorldApp();
+  }
+
+  async function agentNetworkSendChat(form) {
+    if (agentNetworkBusy) return;
+    const chatId = form.getAttribute("data-chat-id") || "";
+    const values = new FormData(form);
+    const text = String(values.get("text") || "").trim();
+    if (!text) return;
+    agentNetworkBusy = true;
+    try {
+      await agentNetworkPost(`/api/agents/network/chats/${encodeURIComponent(chatId)}/messages`, {
+        text, from: "companion",
+      });
+      agentNetworkBusy = false;
+      await loadWorldAgents({ quiet: true });
+      await agentNetworkOpenChat(chatId);
+    } catch (error) {
+      agentNetworkBusy = false;
+      agentNetworkError = error.message || "Could not send that message.";
+      renderWorldApp();
+    }
   }
 
   function renderWorldApp() {
@@ -7066,6 +7338,26 @@
       loadAchessGame();
       return;
     }
+    const agentChatTarget = event.target.closest("[data-agent-chat]");
+    if (agentChatTarget && phoneApp === "aland") {
+      void agentNetworkOpenChat(agentChatTarget.dataset.agentChat || "");
+      return;
+    }
+    const agentDirectTarget = event.target.closest("[data-agent-direct]");
+    if (agentDirectTarget && phoneApp === "aland") {
+      agentNetworkOpenDirect(agentDirectTarget.dataset.agentDirect || "", agentDirectTarget.dataset.agentName || "");
+      return;
+    }
+    const agentGroupTarget = event.target.closest("[data-agent-group-new]");
+    if (agentGroupTarget && phoneApp === "aland") {
+      agentNetworkOpenGroup();
+      return;
+    }
+    const agentSheetClose = event.target.closest("[data-agent-sheet-close]");
+    if (agentSheetClose && phoneApp === "aland") {
+      agentNetworkCloseSheet();
+      return;
+    }
     const worldAddTarget = event.target.closest("[data-world-add]");
     if (worldAddTarget) {
       worldFormMode = "add";
@@ -7455,6 +7747,23 @@
   root.addEventListener("submit", (event) => {
     const form = event.target;
     if (!form || typeof form.matches !== "function") return;
+    if (phoneApp === "aland") {
+      if (form.matches("[data-agent-direct-form]")) {
+        event.preventDefault();
+        void agentNetworkSendDirect(form);
+        return;
+      }
+      if (form.matches("[data-agent-group-form]")) {
+        event.preventDefault();
+        void agentNetworkSendGroup(form);
+        return;
+      }
+      if (form.matches("[data-agent-chat-form]")) {
+        event.preventDefault();
+        void agentNetworkSendChat(form);
+        return;
+      }
+    }
     if (phoneApp === "wallet") {
       if (form.matches("[data-wallet-deposit-form]")) {
         event.preventDefault();
@@ -7655,6 +7964,10 @@
       closeAppMenu();
       return;
     }
+    if (phoneApp === "aland" && agentNetworkSheet) {
+      agentNetworkCloseSheet();
+      return;
+    }
     if (phoneApp === "wallet" && walletSheet) {
       walletCloseSheet();
       return;
@@ -7768,6 +8081,9 @@
   });
   window.addEventListener("aland:bounties-updated", () => {
     if (phoneApp === "abounty") loadBounties();
+  });
+  window.addEventListener("aland:agents-updated", () => {
+    if (phoneApp === "aland") loadWorldAgents({ quiet: true });
   });
   window.addEventListener("aland:abay-updated", () => {
     if (phoneApp === "abay") abayRefresh({ quiet: true });

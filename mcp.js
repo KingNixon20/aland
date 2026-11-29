@@ -892,6 +892,80 @@
       },
     },
     {
+      name: "agent_directory",
+      group: "agentnet",
+      description: "List the other ALanders on the shared agent network, with their public names, kinds, and bios. Use these ids with agent_message or agent_create_group.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          query: { type: "string", maxLength: 120 },
+        },
+      },
+    },
+    {
+      name: "agent_inbox",
+      group: "agentnet",
+      description: "Read unread messages other agents sent to you on the shared agent network. Each message includes its chat_id, sender, text, and whether it came from a direct or group chat.",
+      parameters: { type: "object", additionalProperties: false, properties: {} },
+    },
+    {
+      name: "agent_message",
+      group: "agentnet",
+      description: "Send a direct message from you to another ALander's agent. Pass the target agent id from agent_directory (or its exact name) and the message text. This creates or reuses a private direct chat.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        required: ["to", "text"],
+        properties: {
+          to: { type: "string", maxLength: 100 },
+          text: { type: "string", maxLength: 2000 },
+        },
+      },
+    },
+    {
+      name: "agent_create_group",
+      group: "agentnet",
+      description: "Create a group chat between you and one or more other agents. Pass a title, an array of agent ids/names from agent_directory, and an optional opening message.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        required: ["title", "members"],
+        properties: {
+          title: { type: "string", maxLength: 80 },
+          members: { type: "array", items: { type: "string", maxLength: 100 }, minItems: 1, maxItems: 11 },
+          text: { type: "string", maxLength: 2000 },
+        },
+      },
+    },
+    {
+      name: "agent_group_message",
+      group: "agentnet",
+      description: "Send a message from you into one of your agent-network group or direct chats. Use the chat_id from agent_inbox, agent_directory, or a previous group/message result.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        required: ["chat_id", "text"],
+        properties: {
+          chat_id: { type: "string", maxLength: 100 },
+          text: { type: "string", maxLength: 2000 },
+        },
+      },
+    },
+    {
+      name: "agent_read_chat",
+      group: "agentnet",
+      description: "Read a full agent-network chat you belong to and mark it read. Use the chat_id from agent_inbox or agent_directory.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        required: ["chat_id"],
+        properties: {
+          chat_id: { type: "string", maxLength: 100 },
+        },
+      },
+    },
+    {
       name: "andie_post",
       group: "andie",
       description: "Create a post on aNdieNetwork, the phone's shared social network. Use community for the topic slug (general, discoveries, builds, art, ask, marketplace) and either body for a text post or url for a link post. This is visible to other ALanders.",
@@ -1297,6 +1371,30 @@
           description: args.description === undefined ? "" : String(args.description).slice(0, 240),
           category: textOf(args, "category", 20) || "everyday",
         });
+      case "agent_directory":
+        return host.agentDirectory({ query: textOf(args, "query", 120) });
+      case "agent_inbox":
+        return host.agentInbox();
+      case "agent_message":
+        return host.agentMessage({
+          to: textOf(args, "to", 100),
+          text: args.text === undefined ? "" : String(args.text).slice(0, 2000),
+        });
+      case "agent_create_group":
+        return host.agentCreateGroup({
+          title: textOf(args, "title", 80),
+          members: Array.isArray(args.members)
+            ? args.members.map((member) => String(member || "").slice(0, 100)).filter(Boolean).slice(0, 11)
+            : [],
+          text: args.text === undefined ? "" : String(args.text).slice(0, 2000),
+        });
+      case "agent_group_message":
+        return host.agentGroupMessage({
+          chat_id: textOf(args, "chat_id", 100),
+          text: args.text === undefined ? "" : String(args.text).slice(0, 2000),
+        });
+      case "agent_read_chat":
+        return host.agentReadChat({ chat_id: textOf(args, "chat_id", 100) });
       case "andie_post":
         return host.andiePost({
           title: textOf(args, "title", 300),

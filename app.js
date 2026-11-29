@@ -72,6 +72,7 @@ const DEFAULT_STATE = {
     remindedTopics: {},
     systemPromptSentAt: null,
     systemPromptSignature: "",
+    conversationSummary: null,
   },
   heartbeat: {
     paused: false,
@@ -89,7 +90,7 @@ const DEFAULT_STATE = {
   agentNotes: [],
   abayOrders: [],
   traceLog: [],
-  billing: { totalTokens: 0, totalSpent: 0, calls: 0, accounting: "provider" },
+  billing: { totalTokens: 0, totalSpent: 0, calls: 0, cachedTokens: 0, uncachedPromptTokens: 0, accounting: "provider" },
   inbox: [],
   memories: [],
   visitMessages: [],
@@ -519,6 +520,8 @@ function loadState() {
           totalTokens: providerAccounting ? Math.max(0, Math.round(Number(savedBilling.totalTokens ?? defaults.billing.totalTokens) || 0)) : 0,
           totalSpent: providerAccounting ? Math.max(0, roundAL(savedBilling.totalSpent ?? defaults.billing.totalSpent)) : 0,
           calls: providerAccounting ? Math.max(0, Math.round(Number(savedBilling.calls ?? defaults.billing.calls) || 0)) : 0,
+          cachedTokens: providerAccounting ? Math.max(0, Math.round(Number(savedBilling.cachedTokens ?? defaults.billing.cachedTokens) || 0)) : 0,
+          uncachedPromptTokens: providerAccounting ? Math.max(0, Math.round(Number(savedBilling.uncachedPromptTokens ?? defaults.billing.uncachedPromptTokens) || 0)) : 0,
           accounting: "provider",
         };
       })(),
@@ -598,6 +601,16 @@ function loadState() {
       next.agent.systemPromptSentAt = null;
     }
     if (typeof next.agent.systemPromptSignature !== "string") next.agent.systemPromptSignature = "";
+    const summary = next.agent.conversationSummary;
+    if (!summary || typeof summary !== "object" || Array.isArray(summary) || typeof summary.text !== "string") {
+      next.agent.conversationSummary = null;
+    } else {
+      next.agent.conversationSummary = {
+        text: summary.text.slice(0, 1200),
+        count: Math.max(0, Math.round(Number(summary.count) || 0)),
+        at: typeof summary.at === "string" && !Number.isNaN(Date.parse(summary.at)) ? summary.at : null,
+      };
+    }
     if (typeof next.agent.lastOutreachPromptAt !== "string" || Number.isNaN(Date.parse(next.agent.lastOutreachPromptAt))) {
       next.agent.lastOutreachPromptAt = null;
     }
@@ -841,16 +854,24 @@ function walletTopUpRequest(amount, reason) {
   }
 }
 
+// Cached prompt tokens are billed at a fraction of the uncached rate.
+const CACHED_TOKEN_RATE = 0.1;
+
 function chargeTokens(tokens, meta) {
   const balance = Math.max(0, Number(state.agent.walletBalance) || 0);
   const reportedTotal = Math.max(0, Math.round(Number(tokens) || 0));
   // Only provider-reported usage may move the token counter or wallet.
   if (meta?.usageSource !== "provider" || reportedTotal <= 0) {
-    return { tokens: 0, cost: 0, charged: 0, shortfall: 0, balance: roundAL(balance) };
+    return { tokens: 0, cost: 0, charged: 0, shortfall: 0, balance: roundAL(balance), billable: 0, cached: 0 };
   }
-  let usage = window.ALandTokenizer?.chargeFor ? window.ALandTokenizer.chargeFor(reportedTotal, balance) : null;
+  const promptTokens = Math.min(reportedTotal, Math.max(0, Math.round(Number(meta.prompt) || 0)));
+  const cached = Math.min(promptTokens, Math.max(0, Math.round(Number(meta.cached) || 0)));
+  const completionTokens = Math.max(0, reportedTotal - promptTokens);
+  // Providers discount cache hits heavily; charge the discounted equivalent.
+  const billable = Math.max(0, Math.round(completionTokens + (promptTokens - cached) + cached * CACHED_TOKEN_RATE));
+  let usage = window.ALandTokenizer?.chargeFor ? window.ALandTokenizer.chargeFor(billable, balance) : null;
   if (!usage) {
-    const total = reportedTotal;
+    const total = billable;
     const rate = Number(window.ALandTokenizer?.RATE_TOKENS_PER_AL) || 26000;
     const cost = roundAL(total / rate);
     const charged = Math.min(balance, cost);
@@ -859,7 +880,9 @@ function chargeTokens(tokens, meta) {
   const total = usage.total;
   const charged = usage.charged;
   state.agent.walletBalance = usage.balance;
-  state.billing.totalTokens = Math.max(0, Math.round(Number(state.billing.totalTokens) || 0)) + total;
+  state.billing.totalTokens = Math.max(0, Math.round(Number(state.billing.totalTokens) || 0)) + reportedTotal;
+  state.billing.cachedTokens = Math.max(0, Math.round(Number(state.billing.cachedTokens) || 0)) + cached;
+  state.billing.uncachedPromptTokens = Math.max(0, Math.round(Number(state.billing.uncachedPromptTokens) || 0)) + promptTokens - cached;
   state.billing.totalSpent = roundAL((Number(state.billing.totalSpent) || 0) + charged);
   state.billing.calls = Math.max(0, Math.round(Number(state.billing.calls) || 0)) + 1;
   const shortfall = Math.max(0, usage.shortfall);
@@ -870,19 +893,22 @@ function chargeTokens(tokens, meta) {
   walletLedgerRequest({
     accountType: "tokens",
     direction: "debit",
-    amount: total,
+    amount: billable,
     balanceAfter: Math.max(0, Math.round((Number(state.agent.walletBalance) || 0) * rate)),
     category: "llm_usage",
     title: `${eventTitle} compute`,
-    subtitle: `${modelLabel} · ${eventTitle}`,
+    subtitle: `${modelLabel} · ${cached} cached / ${Math.max(0, promptTokens - cached)} new prompt tokens`,
     referenceId: eventLabel.toLowerCase(),
     adjust: false,
   });
   pushTrace({
     kind: "wallet",
     title: `Charged ${formatAL(charged)} AL`,
-    detail: `${total} provider-reported tokens at 1 AL per 26,000${shortfall ? ` · ${formatAL(shortfall)} AL unfunded` : ""}${meta?.reason ? ` · ${meta.reason}` : ""}`,
-    tokens: total,
+    detail: `${reportedTotal} provider tokens (${cached} cached / ${Math.max(0, promptTokens - cached)} new prompt → ${billable} billable) at 1 AL per 26,000${shortfall ? ` · ${formatAL(shortfall)} AL unfunded` : ""}${meta?.reason ? ` · ${meta.reason}` : ""}`,
+    tokens: reportedTotal,
+    promptTokens,
+    cachedTokens: cached,
+    billableTokens: billable,
     usageSource: "provider",
     cost: charged,
     balance: state.agent.walletBalance,
@@ -890,7 +916,7 @@ function chargeTokens(tokens, meta) {
   render();
   refreshOpenWalletSheet();
   if (shortfall > 0) showToast("Wallet is empty. Top up to keep using the model.");
-  return { tokens: total, cost: usage.cost, charged, shortfall, balance: state.agent.walletBalance };
+  return { tokens: reportedTotal, cost: usage.cost, charged, shortfall, balance: state.agent.walletBalance, billable, cached };
 }
 
 function topUpWallet(amount) {
@@ -1100,6 +1126,25 @@ async function andieHostRequest(path, method = "GET", body = null) {
     return payload;
   } catch (error) {
     return { ok: false, error: error.message || "aNdieNetwork is unreachable" };
+  }
+}
+
+async function agentNetworkRequest(path, method = "GET", body = null) {
+  try {
+    const response = await fetch(path, {
+      method,
+      credentials: "same-origin",
+      headers: body ? { "content-type": "application/json", "X-ALand-Agent": "1" } : { "X-ALand-Agent": "1" },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok || payload.ok === false) {
+      return { ok: false, error: payload.error || `Agent network returned ${response.status}` };
+    }
+    window.dispatchEvent(new CustomEvent("aland:agents-updated", { detail: { path } }));
+    return payload;
+  } catch (error) {
+    return { ok: false, error: error.message || "the agent network is unreachable" };
   }
 }
 
@@ -1798,6 +1843,53 @@ window.ALandHost = {
     if (!postId) return Promise.resolve({ ok: false, error: "post_id is required" });
     return andieHostRequest(
       `/api/andie/posts/${encodeURIComponent(postId)}?comment_sort=${encodeURIComponent(args.comment_sort || "top")}`
+    );
+  },
+  agentNetwork(args = {}) {
+    const agent = String(args.agent || "companion");
+    const query = String(args.query || args.q || "").slice(0, 120);
+    const params = new URLSearchParams({ agent });
+    if (query) params.set("q", query);
+    return agentNetworkRequest(`/api/agents/network?${params.toString()}`);
+  },
+  agentDirectory(args = {}) {
+    const query = String(args.query || args.q || "").slice(0, 120);
+    return agentNetworkRequest(`/api/agents/network/directory${query ? `?q=${encodeURIComponent(query)}` : ""}`);
+  },
+  agentInbox() {
+    return agentNetworkRequest("/api/agents/network/inbox?agent=companion");
+  },
+  agentMessage(args = {}) {
+    const to = String(args.to || args.target || "").trim();
+    const text = String(args.text || args.body || "").trim().slice(0, 2000);
+    if (!to) return Promise.resolve({ ok: false, error: "target agent is required" });
+    if (!text) return Promise.resolve({ ok: false, error: "message text is required" });
+    return agentNetworkRequest("/api/agents/network/message", "POST", { to, text, from: "companion" });
+  },
+  agentCreateGroup(args = {}) {
+    const title = String(args.title || "").trim().slice(0, 80);
+    const members = Array.isArray(args.members) ? args.members.slice(0, 11) : [];
+    if (!title) return Promise.resolve({ ok: false, error: "group title is required" });
+    if (!members.length) return Promise.resolve({ ok: false, error: "choose at least one other agent" });
+    return agentNetworkRequest("/api/agents/network/groups", "POST", {
+      title, members, text: String(args.text || "").slice(0, 2000), from: "companion",
+    });
+  },
+  agentGroupMessage(args = {}) {
+    const chatId = String(args.chat_id || args.chatId || "").trim();
+    const text = String(args.text || args.body || "").trim().slice(0, 2000);
+    if (!chatId) return Promise.resolve({ ok: false, error: "chat_id is required" });
+    if (!text) return Promise.resolve({ ok: false, error: "message text is required" });
+    return agentNetworkRequest(
+      `/api/agents/network/chats/${encodeURIComponent(chatId)}/messages`, "POST",
+      { text, from: "companion" },
+    );
+  },
+  agentReadChat(args = {}) {
+    const chatId = String(args.chat_id || args.chatId || "").trim();
+    if (!chatId) return Promise.resolve({ ok: false, error: "chat_id is required" });
+    return agentNetworkRequest(
+      `/api/agents/network/chats/${encodeURIComponent(chatId)}?agent=companion`,
     );
   },
   applyRoomTool(name, args) {

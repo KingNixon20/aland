@@ -49,6 +49,29 @@ class CodeWorkspaceTests(unittest.TestCase):
         paths = {entry["path"] for entry in server.list_user_code_files(self.user_id)}
         self.assertIn("src/lib/notes.txt", paths)
 
+    def test_repo_map_is_compact_deterministic_and_cached(self):
+        server.write_user_code_file(
+            self.user_id, "src/app.py",
+            "class App:\n    pass\n\ndef main():\n    return 1\n",
+        )
+        server.write_user_code_file(
+            self.user_id, "web/app.js",
+            "export function boot() {}\nconst state = () => ({});\n",
+        )
+        first = server.code_workspace_map(self.user_id)
+        second = server.code_workspace_map(self.user_id)
+        self.assertEqual(first, second)
+        self.assertIn("src/app.py -> class App, def main", first)
+        self.assertIn("web/app.js -> fn boot, const state", first)
+        self.assertIn("read_code_file", first)
+        self.assertNotIn("return 1", first)
+        self.assertNotIn("export function boot", first)
+
+        server.write_user_code_file(self.user_id, "src/extra.py", "def helper():\n    return 2\n")
+        updated = server.code_workspace_map(self.user_id)
+        self.assertIn("src/extra.py -> def helper", updated)
+        self.assertNotEqual(first, updated)
+
     def test_delete_prunes_empty_folders(self):
         server.write_user_code_file(self.user_id, "a/b/c.txt", "x")
         server.delete_user_code_file(self.user_id, "a/b/c.txt")

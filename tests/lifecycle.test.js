@@ -233,14 +233,16 @@ test("messaging idle detection offers optional outreach only when awake", () => 
 
   const awake = lifecycle.buildTickContext({ state: "AWAKE", now, messaging: idle });
   assert.equal(awake.outreachDue, true);
-  assert.match(awake.system, /Optional outreach/);
-  assert.match(awake.system, /you do not have to/i);
+  assert.doesNotMatch(awake.system, /Optional outreach/);
+  assert.doesNotMatch(awake.system, /TIME:|WALLET:/);
+  assert.match(awake.user, /Optional outreach/);
+  assert.match(awake.user, /you do not have to/i);
   assert.match(awake.user, /OUTREACH QUESTION/);
   assert.match(awake.user, /MESSAGING: last exchange/);
 
   const asleep = lifecycle.buildTickContext({ state: "ASLEEP", now, messaging: idle });
   assert.equal(asleep.outreachDue, false);
-  assert.doesNotMatch(asleep.system, /Optional outreach/);
+  assert.doesNotMatch(asleep.user, /Optional outreach/);
 });
 
 test("consolidation dedupes, tags, ranks, and prunes noise", () => {

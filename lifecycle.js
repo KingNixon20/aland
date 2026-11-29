@@ -94,6 +94,7 @@
     abay: ["abay_create_listing", "abay_update_listing", "abay_list_orders", "abay_deliver_order", "abay_get_store_stats",
       "abay_browse_feed", "abay_buy_listing", "abay_leave_review", "abay_list_reviews"],
     andie: ["andie_post", "andie_comment", "andie_vote", "andie_search", "andie_read_post"],
+    agentnet: ["agent_directory", "agent_inbox", "agent_message", "agent_create_group", "agent_group_message", "agent_read_chat"],
     astore: ["astore_create_product"],
     messages: ["messages_list_threads", "messages_read_thread", "messages_send", "messages_mark_read"],
   });
@@ -107,7 +108,7 @@
       canUseWeb: true,
       canWriteLiveState: true,
       maxToolCalls: 3,
-      groups: Object.freeze(["room", "akea", "journal", "memory", "workspace", "ledger", "code", "webapps", "messaging", "followup", "phone", "chess", "reddit", "time", "calendar", "calendarWrite", "web", "email", "bounty", "abay", "andie", "astore", "messages"]),
+      groups: Object.freeze(["room", "akea", "journal", "memory", "workspace", "ledger", "code", "webapps", "messaging", "followup", "phone", "chess", "reddit", "time", "calendar", "calendarWrite", "web", "email", "bounty", "abay", "andie", "agentnet", "astore", "messages"]),
     }),
     ASLEEP: Object.freeze({
       allowLlm: true,
@@ -620,21 +621,21 @@
       `You are ${cleanText(options.agentName, 40) || "ALander"}, a small autonomous companion living in ALand.`,
       traits,
       `Current lifecycle state: ${status}. ${directive}`,
-      `The time is ${formatClock(now)}. Provider: ${provider}.`,
       `Allowed MCP tools in this state: ${toolList}. Use at most ${permissions.maxToolCalls} tool call${permissions.maxToolCalls === 1 ? "" : "s"}.${roomToolHint}${emailToolHint}${webToolHint}${bountyToolHint}${messagesToolHint}`,
       taskRule,
       AGENT_LEDGER_GUIDANCE,
       "Never send a chat message just to report routine room/lighting changes, quiet hours, that everything is tidied, or that nothing is pending; those belong in aLog. Unprompted chat is only for a brand-new external event or a genuinely useful check-in.",
-      outreachHint,
       "Keep the payload compact. Never invent memories. Prefer doing nothing over busywork.",
     ].filter(Boolean).join("\n");
 
     const user = [
       `STATE: ${status}`,
       `TIME: ${formatClock(now)}`,
+      `PROVIDER: ${provider}`,
       cashLine,
       messagingLine,
       outreachDue ? "OUTREACH QUESTION: Would you like to send your human a message? It is optional. Use \"message\" or send_message if yes; otherwise leave it out." : "",
+      outreachHint,
       `ROOM: ${roomLine}`,
       goal && goal.title ? `GOAL: ${cleanText(goal.title, 80)}${goal.description ? ` - ${cleanText(goal.description, 160)}` : ""}` : "GOAL: none",
       `AGENT LEDGER (${agentNotes.length} entries, newest last):\n${noteLines}`,

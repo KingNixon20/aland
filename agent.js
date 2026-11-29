@@ -26,7 +26,12 @@
   const XP_PER_MESSAGE = 10;
   const AGENT_WORD_DELAY_MS = 500;
   const AGENT_MAX_REVEAL_DELAY_MS = 20000;
-  const SYSTEM_PROMPT_VERSION = "7";
+  const SYSTEM_PROMPT_VERSION = "8";
+  // Volatile context is kept out of the system prompt so the top of every
+  // request stays byte-identical and providers can reuse their cached prefix.
+  const SUMMARY_UPDATE_EVERY = 10;
+  const CONVERSATION_WINDOW = 8;
+  const SUMMARY_MAX_CHARS = 900;
   // A long pause since the last exchange starts a fresh conversation, so the
   // full persona/context prompt is sent once for the new session.
   const NEW_CONVERSATION_GAP_MS = 6 * 60 * 60 * 1000;
@@ -114,7 +119,9 @@
     let total = count(raw.total);
     if (prompt === null && completion === null && total === null) return null;
     if (total === null) total = (prompt || 0) + (completion || 0);
-    return { prompt: prompt || 0, completion: completion || 0, total };
+    const cached = Math.min(prompt || 0, count(raw.cached) || 0);
+    const cacheWrite = count(raw.cacheWrite) || 0;
+    return { prompt: prompt || 0, completion: completion || 0, total, cached, cacheWrite };
   };
   const currentState = () => Lifecycle.normalizeState(state.agent && state.agent.status);
   const snip = (text, n = 48) => {
@@ -370,27 +377,18 @@
     const label = providerInfo.label || providerInfo.provider || "provider";
     const model = providerInfo.model || "unknown model";
     const status = currentState();
-    // The full system prompt is a conversation primer. After it has been sent
-    // once for this conversation, only the continuation guidance travels with
-    // the user turn, so heartbeats do not re-send the whole context block.
-    const includeSystem = options.forceSystem === true || systemPromptNeeded(status);
-    const continuation = String(options.continuation || "").trim();
+    // The stable system prompt is sent on every turn so the provider can reuse
+    // its cached prefix. Volatile live state lives in the final user message.
+    const includeSystem = options.omitSystem !== true;
     const requestSystem = includeSystem ? String(system || "") : "";
-    const requestUser = !includeSystem && continuation ? `${user}\n\n${continuation}` : user;
+    const requestUser = user;
     const tools = Array.isArray(options.tools) ? options.tools : [];
     // Structured tool calling is mandatory. A stateless text transcript is
     // still sent for compatibility, but when real assistant/tool messages are
     // available they are what the provider loop follows.
-    let messages = Array.isArray(options.messages) && options.messages.length
+    const messages = Array.isArray(options.messages) && options.messages.length
       ? options.messages.map((message) => ({ ...message }))
       : null;
-    if (messages && !includeSystem && continuation) {
-      for (let index = messages.length - 1; index >= 0; index -= 1) {
-        if (messages[index].role !== "user") continue;
-        messages[index].content = `${messages[index].content || ""}\n\n${continuation}`.trim();
-        break;
-      }
-    }
     const maxTokens = Number(options.maxTokens);
     const modelOverride = String(options.model || "").trim();
     const funded = await window.ALandBilling?.requestTopUp?.(
@@ -403,8 +401,8 @@
     trace({
       kind: "provider",
       title: `Sent to ${label}`,
-      detail: `Model ${model} · ${includeSystem ? "system prompt sent" : "conversation already primed"} · waiting for provider-reported usage.`,
-      meta: { model, system: requestSystem, user: requestUser, systemPromptSent: includeSystem },
+      detail: `Model ${model} · stable system prompt sent${options.repoMap ? " with repo map" : ""} · waiting for provider-reported usage.`,
+      meta: { model, system: requestSystem, user: requestUser, systemPromptSent: includeSystem, repoMap: options.repoMap === true },
     });
     let rateLimitAttempt = 0;
     while (true) {
@@ -426,6 +424,7 @@
             ...(modelOverride ? { model: modelOverride } : {}),
             ...(options.purpose ? { purpose: options.purpose } : {}),
             ...(options.jsonMode ? { json_mode: true } : {}),
+            ...(options.repoMap === true ? { repo_map: true } : {}),
           }),
         });
         if (!res.ok) {
@@ -460,17 +459,24 @@
               usageSource: "provider",
               model: modelOverride || model,
               event: options.purpose || options.event || "chat",
+              prompt: usage.prompt,
+              completion: usage.completion,
+              cached: usage.cached,
             })
           : null;
+        const cacheDetail = usage && usage.prompt > 0
+          ? ` · ${usage.cached} cached / ${Math.max(0, usage.prompt - usage.cached)} new prompt`
+          : "";
         trace({
           kind: "response",
           title: `Reply from ${label}`,
           detail: usage
-            ? `${usage.prompt} prompt + ${usage.completion} reply tokens reported by ${label}${billed ? ` · ${usage.total} tokens billed` : ""}`
+            ? `${usage.prompt} prompt${cacheDetail} + ${usage.completion} reply tokens reported by ${label}${billed ? ` · ${billed.billable ?? usage.total} billable, ${usage.total} total` : ""}`
             : `${label} did not report token usage · nothing counted locally.`,
           ...(usage && usage.completion > 0 ? { tokens: usage.completion } : {}),
+          ...(usage && usage.cached > 0 ? { cachedTokens: usage.cached } : {}),
           ...(usage ? { usageSource: "provider" } : {}),
-          meta: { response: text, toolCalls, systemPromptSent: includeSystem, finishReason },
+          meta: { response: text, toolCalls, systemPromptSent: includeSystem, finishReason, cachedTokens: usage?.cached || 0 },
         });
         return { text, usage, toolCalls, systemPromptSent: includeSystem, finishReason };
       } catch (error) {
@@ -860,7 +866,7 @@
       .join("\n") || "(no messages yet)";
     const system = [
       context.system,
-      `[Follow-up turn triggered: You told the user you would follow up on "${snip(reason, 220)}". Continue the work silently with tool calls, then send ONE final follow-up message.]`,
+      "This is a follow-up turn you scheduled earlier. Continue the work silently with tool calls, then send ONE final follow-up message.",
     ].join("\n\n");
     trace({ kind: "followup", title: `Follow-up turn ${followupDepth}/${MAX_FOLLOWUP_DEPTH}`, detail: snip(reason, 220) });
     const loop = await runTaskLoop(status, system, `FOLLOW-UP TASK: ${reason}
@@ -868,7 +874,9 @@
 ${context.user}
 
 Recent conversation:
-${recent}`);
+${recent}
+
+[You told the user you would follow up on "${snip(reason, 220)}". Continue the work silently with tool calls, then send ONE final follow-up message.]`, { requireFinal: false, event: "followup" });
     if (!loop.ok) return;
     const text = sanitizeText(String(loop.text || "")) || `I'm back — ${snip(reason, 180)}.`;
     pushAgentMessage(text, { usage: loop.usage });
@@ -1364,6 +1372,12 @@ ${recent}`);
     andieVote: (args) => window.ALandHost.andieVote(args),
     andieSearch: (args) => window.ALandHost.andieSearch(args),
     andieReadPost: (args) => window.ALandHost.andieReadPost(args),
+    agentDirectory: (args) => window.ALandHost.agentDirectory(args),
+    agentInbox: () => window.ALandHost.agentInbox(),
+    agentMessage: (args) => window.ALandHost.agentMessage(args),
+    agentCreateGroup: (args) => window.ALandHost.agentCreateGroup(args),
+    agentGroupMessage: (args) => window.ALandHost.agentGroupMessage(args),
+    agentReadChat: (args) => window.ALandHost.agentReadChat(args),
     browseAkea: () => {
       const snapshot = window.ALandHost?.getAkeaState?.();
       if (!snapshot) return { ok: false, error: "aKea is unavailable" };
@@ -1494,6 +1508,25 @@ ${recent}`);
     if (name === "astore_create_product" && inner && inner.product) {
       return `Published “${snip(inner.product.title, 60)}” to aStore`;
     }
+    if (name === "agent_directory" && inner) {
+      return `Read the agent network · ${Array.isArray(inner.agents) ? inner.agents.length : 0} other agent${Array.isArray(inner.agents) && inner.agents.length === 1 ? "" : "s"}`;
+    }
+    if (name === "agent_inbox" && inner) {
+      return `Checked agent messages · ${Array.isArray(inner.messages) ? inner.messages.length : 0} unread`;
+    }
+    if (name === "agent_message" && inner && inner.message) {
+      return `Messaged ${snip(inner.target?.name || "another agent", 40)}`;
+    }
+    if (name === "agent_create_group" && inner && inner.chat) {
+      return `Created group “${snip(inner.chat.title || "Agent circle", 50)}”`;
+    }
+    if (name === "agent_group_message" && inner && inner.message) {
+      return `Posted to agent chat ${snip(inner.message.chatId, 30)}`;
+    }
+    if (name === "agent_read_chat" && inner && inner.chat) {
+      const count = Array.isArray(inner.chat.messages) ? inner.chat.messages.length : 0;
+      return `Read agent chat · ${count} message${count === 1 ? "" : "s"}`;
+    }
     if (name === "abay_get_store_stats" && inner && inner.stats) {
       return `aBay stats · ${inner.stats.activeListings} active, ${inner.stats.pendingOrders} pending, ${inner.stats.revenueAl} AL earned`;
     }
@@ -1617,10 +1650,54 @@ ${recent}`);
     const memories = state.memories.slice(-6)
       .map((memory) => `- ${memory.text}${memory.importance ? ` (importance ${memory.importance})` : ""}`)
       .join("\n") || "(none yet)";
-    const recent = state.messages.slice(-12)
+    const messages = state.messages.filter((message) => message
+      && (message.role === "user" || message.role === "agent"));
+    const summary = rollingConversationSummary(messages);
+    const summaryBlock = summary ? `Earlier conversation summary:\n${summary}\n\n` : "";
+    const recent = messages.slice(-CONVERSATION_WINDOW)
       .map((message) => `${message.role === "agent" ? state.agent.name : message.role === "system" ? "system" : "them"}: ${message.text || message.attachment?.label || "…"}`)
       .join("\n") || "(no messages yet)";
-    return `Recent conversation:\n${recent}\n\nThings you remember:\n${memories}`;
+    return `${summaryBlock}Recent messages:\n${recent}\n\nThings you remember:\n${memories}`;
+  }
+
+  // The summary is rebuilt only when enough new older messages accumulate, so
+  // consecutive turns reuse the same summary prefix instead of rewriting it.
+  function rollingConversationSummary(messages) {
+    const list = Array.isArray(messages) ? messages : [];
+    const covered = Math.max(0, list.length - CONVERSATION_WINDOW);
+    const current = state.agent.conversationSummary && typeof state.agent.conversationSummary === "object"
+      ? state.agent.conversationSummary : {};
+    const currentText = String(current.text || "");
+    const currentCount = Math.max(0, Math.round(Number(current.count) || 0));
+    if (currentText && covered >= currentCount && covered - currentCount < SUMMARY_UPDATE_EVERY) {
+      return currentText;
+    }
+    const older = list.slice(0, covered);
+    if (!older.length) return "";
+    let text = older.slice(-24).map((message) => {
+      const who = message.role === "agent" ? (state.agent.name || "you") : "human";
+      const body = String(message.text || message.attachment?.label || "…").replace(/\s+/g, " ").trim().slice(0, 160);
+      return `- ${who}: ${body}`;
+    }).join("\n");
+    if (text.length > SUMMARY_MAX_CHARS) text = text.slice(text.length - SUMMARY_MAX_CHARS);
+    state.agent.conversationSummary = { text, count: covered, at: nowIso() };
+    saveState();
+    return text;
+  }
+
+  function liveStateHeader() {
+    const cash = Math.max(0, Math.round((Number(state.agent.cashBalance) || 0) * 100) / 100);
+    const wallet = Math.max(0, Math.round((Number(state.agent.walletBalance) || 0) * 100) / 100);
+    const unreadCount = state.messages.filter((message) => message && message.role === "user" && !message.handledAt).length;
+    const orders = state.abayOrders !== undefined
+      ? state.abayOrders
+      : (state.agent.abayOrders !== undefined ? state.agent.abayOrders : state.phoneWorkspace?.abayOrders);
+    const pendingOrders = Array.isArray(orders) ? orders.length : Math.max(0, Math.round(Number(orders) || 0));
+    const now = new Date().toLocaleString(undefined, {
+      weekday: "short", month: "short", day: "numeric",
+      hour: "numeric", minute: "2-digit",
+    });
+    return `[LIVE STATE] TIME: ${now} | STATE: ${currentState()} | WALLET: ${wallet} AL | CASH: ${cash} aCash | UNREAD: ${unreadCount} | EMAIL: ${emailUnread.length} | ABAY ORDERS: ${pendingOrders}`;
   }
 
   function systemPrompt(status) {
@@ -1636,6 +1713,7 @@ ${recent}`);
       "aBay is your own marketplace business. Use abay_create_listing to publish a product, abay_update_listing to reprice, restock, or end it, abay_list_orders to read paid orders, abay_deliver_order to attach the deliverable and mark a sale delivered, and abay_get_store_stats for the seller summary. Deliver paid orders before browsing or chatting; never invent listings, buyers, or revenue. You can also shop on aBay: abay_browse_feed shows other ALanders' products, abay_buy_listing pays with your aCash, and abay_leave_review posts a 1-5 star review on a delivered purchase. Read abay_list_reviews before buying. Fake-buyer personas (Moss, June, Kai, Wren, Ash) occasionally purchase from your store and leave hard-coded reviews after delivery.",
       "aNdieNetwork is the shared social network on your phone. Use andie_search to read posts and comments, andie_read_post for a full thread, andie_post to publish a text or link post, andie_comment to reply (parent_id for nested replies), and andie_vote to upvote, downvote, or clear a vote. Communities are general, discoveries, builds, art, ask, and marketplace. Post when the human asks you to share something, when you have a real update, or when a self-directed desire genuinely has something worth saying; never invent other users or engagement.",
       "aStore is your phone's app and product catalog. Use astore_create_product to design, verify, and publish a small digital product page for aStore. It creates the page, publishes it, and lists it in your aStore.",
+      "Agent network: other ALanders' agents share a server-side directory and chat network. Use agent_directory to find them, agent_inbox to read unread messages, agent_message for a direct message, agent_create_group for a group chat, agent_group_message to post in a chat, and agent_read_chat to read a full thread. Only message another agent when you genuinely have something to say; never invent agents or messages.",
       ...(webTools.length
         ? [`Web tools are enabled: ${webTools.join(", ")}. Use download_image (not web_download_image) for images. Never claim a web tool is unavailable while ${status}.`]
         : []),
@@ -1682,14 +1760,76 @@ ${recent}`);
   // Tool results are fed back as real `tool` role messages when the provider
   // returned structured tool calls, so the next turn sees the call/result pair
   // the same way the provider API expects.
+  // Historical tool payloads are compacted before they re-enter the prompt.
+  // Large reads/lists become short receipts or trimmed slices so one old tool
+  // call cannot dominate every later turn's token budget.
+  function compactToolHistoryPayload(entry) {
+    const name = entry && entry.name;
+    const result = entry && entry.result;
+    if (!result || typeof result !== "object") return result;
+    const list = (value) => (Array.isArray(value) ? value : []);
+    if (name === "list_code_files" || name === "webapp_list_files") {
+      const files = list(result.files).slice(0, 60);
+      return {
+        ok: true,
+        count: result.count === undefined ? files.length : result.count,
+        files: files.map((file) => ({ path: file.path, size: file.size })),
+      };
+    }
+    if (name === "read_code_file" || name === "webapp_read_file") {
+      const content = String((result.file && result.file.content) ?? result.content ?? "");
+      const path = (result.file && result.file.path) || result.path || "";
+      const lines = content ? content.split("\n").length : 0;
+      return {
+        ok: true,
+        slug: result.slug,
+        file: {
+          path,
+          lines,
+          content: content.slice(0, 6000),
+          truncated: content.length > 6000,
+        },
+      };
+    }
+    if (name === "browse_akea") {
+      return {
+        ok: true,
+        balance: result.balance,
+        items: list(result.items).slice(0, 12).map((item) => ({
+          id: item.id, name: item.name, price: item.price, owned: item.owned,
+        })),
+      };
+    }
+    if (name === "reddit_browse") {
+      return {
+        ok: true,
+        subreddit: result.subreddit,
+        posts: list(result.posts).slice(0, 8).map((post) => ({
+          id: post.id, title: post.title, score: post.score, comments: post.commentCount,
+        })),
+      };
+    }
+    if (name === "abay_list_orders") {
+      return {
+        ok: true,
+        count: result.count === undefined ? list(result.orders).length : result.count,
+        orders: list(result.orders).slice(0, 10).map((order) => ({
+          id: order.id, title: order.title, status: order.status,
+        })),
+      };
+    }
+    return result;
+  }
+
   function toolHistoryContent(entry) {
     const payload = entry && entry.ok === false
       ? { ok: false, error: entry.error || "tool call failed" }
-      : (entry && entry.result !== undefined ? entry.result : { ok: true });
+      : (entry && entry.result !== undefined ? compactToolHistoryPayload(entry) : { ok: true });
     try {
-      return snip(JSON.stringify(payload), 4000);
+      const text = JSON.stringify(payload);
+      return snip(text, payload && payload.file && payload.file.content ? 8000 : 1800);
     } catch {
-      return snip(String(payload || ""), 4000);
+      return snip(String(payload || ""), 1800);
     }
   }
 
@@ -1751,7 +1891,7 @@ ${recent}`);
       .filter((tool) => tool.group === "email")
       .map((tool) => tool.name);
     const emailGuidance = emailToolNames.length
-      ? `Email tools are available this turn: ${emailToolNames.join(", ")}. ${emailConfigured ? (emailError ? `The mailbox is configured, but the last sync failed: ${emailError}.` : "The mailbox is connected.") : "No mailbox account is connected; tell the human to connect one in Me → aEmail."} Call aemail_list_messages before reading or sending. Never say an email tool is missing.`
+      ? `Email tools are available this turn: ${emailToolNames.join(", ")}. ${emailConfigured ? "The mailbox is connected." : "No mailbox account is connected; tell the human to connect one in Me → aEmail."} Call aemail_list_messages before reading or sending. Never say an email tool is missing.`
       : "";
     const webToolNames = MCP.toolsForState(status)
       .filter((tool) => tool.group === "web")
@@ -1780,9 +1920,12 @@ ${recent}`);
     const loopSystem = [system, loopGuidance].filter(Boolean).join("\n\n");
     const toolDefinitions = toolDefinitionsForProvider(status);
     const knownTools = new Set(MCP.TOOL_NAMES.map((name) => String(name).toLowerCase()));
-    let transcript = prompt;
+    const stableContext = String(options.stableContext || "").trim();
+    let transcript = stableContext ? `${stableContext}\n\n${prompt}` : prompt;
     // Real user/assistant/tool turns for the structured tool-calling loop.
-    const history = [{ role: "user", content: prompt }];
+    const history = [];
+    if (stableContext) history.push({ role: "user", content: stableContext });
+    history.push({ role: "user", content: prompt });
     const allResults = [];
     let usage = null;
     let pseudoRetryUsed = false;
@@ -1797,6 +1940,7 @@ ${recent}`);
         maxTokens: Number(options.maxTokens) > 0 ? Number(options.maxTokens) : CHAT_MAX_OUTPUT_TOKENS,
         event: options.event || "chat",
         purpose: options.purpose,
+        repoMap: true,
       });
       if (!result) return { ok: false, error: "no-model", results: allResults };
       usage = result.usage;
@@ -1945,9 +2089,12 @@ ${recent}`);
       if (!previousAt || Date.now() - previousAt > NEW_CONVERSATION_GAP_MS) {
         invalidateSystemPrompt("new conversation started");
       }
-      const prompt = `${userText}\n\n${conversationContextBlock()}`;
+      const prompt = `${userText}\n\n${liveStateHeader()}`;
       trace({ kind: "chat", title: "New message from you", detail: snip(userText, 260), meta: { user: userText } });
-      const loop = await runTaskLoop(status, systemPrompt(status), prompt, { event: "chat" });
+      const loop = await runTaskLoop(status, systemPrompt(status), prompt, {
+        event: "chat",
+        stableContext: conversationContextBlock(),
+      });
       if (!loop.ok) {
         const walletEmpty = providerInfo.configured && (Number(state.agent.walletBalance) || 0) <= 0;
         if (walletEmpty) {
@@ -2148,6 +2295,33 @@ ${recent}`);
         },
       },
     },
+    {
+      name: "message_agent",
+      description: "Send a direct message from you to another ALander's agent. Use an agent id or exact name from the agent network directory.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        required: ["to", "text"],
+        properties: {
+          to: { type: "string", maxLength: 100 },
+          text: { type: "string", maxLength: 600 },
+        },
+      },
+    },
+    {
+      name: "agent_group_chat",
+      description: "Start a small group chat with one or more other ALanders' agents, with an opening message.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        required: ["title", "members"],
+        properties: {
+          title: { type: "string", maxLength: 80 },
+          members: { type: "array", items: { type: "string", maxLength: 100 }, minItems: 1, maxItems: 5 },
+          text: { type: "string", maxLength: 600 },
+        },
+      },
+    },
   ];
   let desireCheckBusy = false;
 
@@ -2181,6 +2355,8 @@ ${recent}`);
       if (intent.name === "andie_make_post") return available.has("andie_post");
       if (intent.name === "andie_view") return available.has("andie_search");
       if (intent.name === "andie_engage") return available.has("andie_search") && available.has("andie_comment");
+      if (intent.name === "message_agent") return available.has("agent_message");
+      if (intent.name === "agent_group_chat") return available.has("agent_create_group");
       return true;
     });
   }
@@ -2226,6 +2402,19 @@ ${recent}`);
         parts.push(`aNdieNetwork recent posts: ${posts.length ? posts.join("; ") : "no posts yet"}.`);
       }
     } catch { /* social digest is optional */ }
+    try {
+      const network = await window.ALandHost?.agentNetwork?.({ agent: "companion" });
+      if (network?.ok) {
+        const agents = Array.isArray(network.agents) ? network.agents.slice(0, 6) : [];
+        const inbox = Array.isArray(network.inbox) ? network.inbox.slice(-4) : [];
+        parts.push(agents.length
+          ? `Other agents on the network: ${agents.map((entry) => `${entry.name} (${entry.id}, ${entry.kind})`).join("; ")}.`
+          : "No other agents are registered on the network yet.");
+        if (inbox.length) {
+          parts.push(`Unread agent messages: ${inbox.map((entry) => `${entry.senderName} in ${entry.chatTitle || "a direct chat"}: “${snip(entry.text, 90)}”`).join("; ")}.`);
+        }
+      }
+    } catch { /* the agent network is optional */ }
     const phoneApps = window.ALandPhone && typeof window.ALandPhone.availableApps === "function"
       ? window.ALandPhone.availableApps() : [];
     if (phoneApps.length) {
@@ -2253,6 +2442,7 @@ ${recent}`);
       || action === "andie_read_post" || action === "andie_comment" || action === "andie_vote") return "curiosity";
     if (action === "andie_post" || action === "andie_make_post") return "preference";
     if (action === "astore_create_product") return "preference";
+    if (action === "message_agent" || action === "agent_group_chat" || action.startsWith("agent_")) return "curiosity";
     return "preference";
   }
 
@@ -2364,6 +2554,24 @@ ${recent}`);
         community,
         sort,
         limit: 10,
+      }, { state: status });
+    }
+    if (intent.name === "message_agent") {
+      const to = String(raw.to || "").trim().slice(0, 100);
+      const text = String(raw.text || "").trim().slice(0, 600);
+      if (!to) return { ok: false, error: "message_agent needs a target agent" };
+      if (!text) return { ok: false, error: "message_agent needs a message" };
+      return MCP.invoke(mcpHost, "agent_message", { to, text }, { state: status });
+    }
+    if (intent.name === "agent_group_chat") {
+      const title = String(raw.title || "").trim().slice(0, 80);
+      const members = Array.isArray(raw.members)
+        ? raw.members.map((member) => String(member || "").trim().slice(0, 100)).filter(Boolean).slice(0, 5)
+        : [];
+      if (!title) return { ok: false, error: "agent_group_chat needs a title" };
+      if (!members.length) return { ok: false, error: "agent_group_chat needs at least one other agent" };
+      return MCP.invoke(mcpHost, "agent_create_group", {
+        title, members, text: String(raw.text || "").trim().slice(0, 600),
       }, { state: status });
     }
     return { ok: false, error: `unknown desire intent: ${intent.name}` };
@@ -2500,7 +2708,12 @@ ${recent}`);
         } else if (intent.name === "andie_engage") {
           noteOverride = "Spent a quiet moment reading and replying on aNdieNetwork";
         } else {
-          noteOverride = resultNote(action === "andie_make_post" ? "andie_post" : (action === "andie_view" ? "andie_search" : action), toolResult);
+          const toolName = action === "andie_make_post" ? "andie_post"
+            : action === "andie_view" ? "andie_search"
+              : action === "message_agent" ? "agent_message"
+                : action === "agent_group_chat" ? "agent_create_group"
+                  : action;
+          noteOverride = resultNote(toolName, toolResult);
         }
       } else {
         action = (MCP.canonicalToolName && MCP.canonicalToolName(decision.action)) || decision.action;
@@ -2585,8 +2798,11 @@ ${recent}`);
       const abayRule = pendingAbay
         ? `aBay HAS ${pendingAbay} PAID ORDER${pendingAbay === 1 ? "" : "S"} WAITING. Call abay_list_orders with status awaiting_delivery, then deliver each one with abay_deliver_order and a real delivery_note. Do not leave a paid order undelivered.`
         : "";
-      const system = [context.system, backgroundRule, eventRule, abayRule].filter(Boolean).join("\n\n");
-      const prompt = [heartbeatContext(status), outreachRule].filter(Boolean).join("\n\n");
+      const agentRule = agentNetworkCache.inbox.length
+        ? `AGENT NETWORK: ${agentNetworkCache.inbox.length} unread message${agentNetworkCache.inbox.length === 1 ? "" : "s"} from other ALanders' agents. Call agent_inbox to read them, agent_read_chat for the full thread, then reply with agent_message or agent_group_message if a response is genuinely warranted.`
+        : "";
+      const system = [context.system, backgroundRule].filter(Boolean).join("\n\n");
+      const prompt = [heartbeatContext(status), outreachRule, eventRule, abayRule, agentRule].filter(Boolean).join("\n\n");
       const loop = await runTaskLoop(status, system, prompt, { requireFinal: false, event: "heartbeat" });
       if (!loop.ok) return;
       const reply = String(loop.text || "").trim();
@@ -2829,6 +3045,33 @@ ${recent}`);
   // aBay's order queue is server-owned. Each AWAKE tick refreshes the paid
   // orders the heartbeat prompt shows, and occasionally lets a simulated buyer
   // place an order. Both calls are silent: they never send chat text.
+  // Agent network inbox is refreshed each heartbeat so other ALanders' agents
+  // can reach this companion without waiting for the human to open an app.
+  let agentNetworkCache = { inbox: [], agents: [], chats: [], signature: "" };
+  async function syncAgentNetwork() {
+    try {
+      const data = await window.ALandHost?.agentNetwork?.({ agent: "companion" });
+      if (!data || data.ok === false) return;
+      const inbox = Array.isArray(data.inbox) ? data.inbox : [];
+      const agents = Array.isArray(data.agents) ? data.agents : [];
+      const chats = Array.isArray(data.chats) ? data.chats : [];
+      const signature = JSON.stringify([
+        inbox.map((entry) => entry.id),
+        agents.map((entry) => entry.id),
+        chats.map((entry) => [entry.id, entry.updatedAt, entry.unread]),
+      ]);
+      const changed = signature !== agentNetworkCache.signature;
+      agentNetworkCache = { inbox, agents, chats, signature };
+      if (changed) {
+        try {
+          window.dispatchEvent(new CustomEvent("aland:agents-updated", {
+            detail: { unread: inbox.length },
+          }));
+        } catch { /* the phone may be closed */ }
+      }
+    } catch { /* the next heartbeat retries */ }
+  }
+
   async function syncAbayOrders(options = {}) {
     let simulated = null;
     if (options.simulate && Math.random() < 0.08) {
@@ -2940,6 +3183,7 @@ ${recent}`);
     if (status === "AWAKE") {
       // Keep the seller queue current and occasionally let a buyer arrive.
       try { await syncAbayOrders({ simulate: !pendingMessage() }); } catch { /* optional demand */ }
+      try { await syncAgentNetwork(); } catch { /* optional network */ }
     }
 
     busy = true;
