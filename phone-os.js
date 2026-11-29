@@ -5103,6 +5103,8 @@
           balance: tokens, balanceAl: walletRound(tokens / 26000), currency: "tok",
           earned: 0, spent: 0, earned30: 0, spent30: 0, transactions: 0,
           providerTokensUsed: Math.max(0, Math.round(Number(state.billing?.totalTokens) || 0)),
+          cachedTokens: Math.max(0, Math.round(Number(state.billing?.cachedTokens) || 0)),
+          uncachedPromptTokens: Math.max(0, Math.round(Number(state.billing?.uncachedPromptTokens) || 0)),
           heartbeatBurn: 0, activeBurn: 0, heartbeatBurn30: 0, activeBurn30: 0,
           usageByModel: {}, usageByEvent: {}, conversionRate: 26000,
         },
@@ -5310,6 +5312,7 @@
     const active = Number(data.activeBurn30 ?? data.activeBurn) || 0;
     const totalBurn = heartbeat + active;
     const heartbeatPct = totalBurn ? Math.round((heartbeat / totalBurn) * 100) : 0;
+    const cached = Math.max(0, Math.round(Number(data.cachedTokens ?? state.billing?.cachedTokens) || 0));
     const rate = walletRate();
     return `<section class="wallet-hero wallet-hero-tokens" aria-label="Provider token balance">
       <div class="wallet-hero-head">
@@ -5317,7 +5320,7 @@
         <span class="wallet-status-pill is-muted"><i aria-hidden="true"></i>Compute Pool</span>
       </div>
       <div class="wallet-balance wallet-balance-tokens" data-wallet-token><strong>${escape(walletTokens(balance))}</strong><span>tok</span></div>
-      <p class="wallet-hero-sub">Provider tokens used · ${escape(walletTokens(used))} tok</p>
+      <p class="wallet-hero-sub">Provider tokens used · ${escape(walletTokens(used))} tok${cached ? ` · ${escape(walletTokens(cached))} cached` : ""}</p>
       <div class="wallet-burn">
         <div class="wallet-burn-head">
           <span>Burn rate</span>
@@ -5544,12 +5547,18 @@
       const heartbeat = Number(data.heartbeatBurn) || 0;
       const active = Number(data.activeBurn) || 0;
       const total = heartbeat + active;
+      const cached = Math.max(0, Math.round(Number(data.cachedTokens ?? state.billing?.cachedTokens) || 0));
+      const uncached = Math.max(0, Math.round(Number(data.uncachedPromptTokens ?? state.billing?.uncachedPromptTokens) || 0));
       const rows = [
         ["Available tokens", `${walletTokens(walletTokenBalance())} tok`],
         ["Provider tokens used", `${walletTokens(data.providerTokensUsed)} tok`],
         ["Total token burn", `${walletTokens(total)} tok`],
         ["Heartbeat / background", `${walletTokens(heartbeat)} tok`],
         ["Active chat & tools", `${walletTokens(active)} tok`],
+        ...(cached || uncached ? [
+          ["Cached prompt tokens", `${walletTokens(cached)} tok`],
+          ["New prompt tokens", `${walletTokens(uncached)} tok`],
+        ] : []),
         ["Conversion rate", `1 AL = ${walletTokens(walletRate())} tokens`],
       ];
       const body = `<dl class="wallet-statement-rows">${rows.map(([label, value]) => `<div><dt>${escape(label)}</dt><dd>${escape(value)}</dd></div>`).join("")}</dl>`;

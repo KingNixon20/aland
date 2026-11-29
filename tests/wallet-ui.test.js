@@ -111,7 +111,7 @@ function buildPhone(stateOverrides = {}) {
   context.dispatchEvent = () => {};
   vm.createContext(context);
   vm.runInContext(fs.readFileSync(path.join(__dirname, "..", "phone-os.js"), "utf8"), context, { filename: "phone-os.js" });
-  return { phone: context.ALandPhone, root, scheduled, listeners };
+  return { phone: context.ALandPhone, root, scheduled, listeners, state };
 }
 
 function click(listeners, selector, dataset) {
@@ -169,4 +169,17 @@ test("opening a receipt without fetched rows keeps the ledger intact", () => {
   assert.match(markup, /wallet-stage/);
   assert.match(markup, /data-wallet-account="acash"/);
 });
+test("the token wallet surfaces cached prompt tokens", () => {
+  const { phone, root, state, listeners } = buildPhone();
+  state.billing.totalTokens = 25200;
+  state.billing.cachedTokens = 24000;
+  state.billing.uncachedPromptTokens = 1200;
+  phone.open();
+  phone.openApp("wallet");
+  click(listeners, "[data-wallet-account]", { walletAccount: "tokens" });
+  const markup = root.querySelector("#phone-app-shell").innerHTML;
+  assert.match(markup, /Provider tokens used/);
+  assert.match(markup, /cached/);
+});
+
 

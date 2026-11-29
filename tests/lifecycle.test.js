@@ -245,6 +245,24 @@ test("messaging idle detection offers optional outreach only when awake", () => 
   assert.doesNotMatch(asleep.user, /Optional outreach/);
 });
 
+test("tick context keeps volatile state out of the system prompt", () => {
+  const roomOne = { moodLighting: "DAYLIGHT_SOFT", lampOn: true, wallColor: "#222227", floorTexture: "POLISHED", floorColor: "#141417", lightColor: "#ffd29d", items: [] };
+  const roomTwo = { ...roomOne, moodLighting: "EVENING_WARM", lampOn: false, items: [{ id: "lamp" }] };
+  const first = lifecycle.buildTickContext({
+    state: "AWAKE", now: "2026-11-27T08:00:00Z", cash: 10, room: roomOne,
+    agentName: "Theo", memories: [], agentNotes: [], aLog: [],
+  });
+  const second = lifecycle.buildTickContext({
+    state: "AWAKE", now: "2026-11-27T21:00:00Z", cash: 999, room: roomTwo,
+    agentName: "Theo", memories: [], agentNotes: [], aLog: [],
+  });
+  assert.equal(first.system, second.system, "system prompt must stay byte-identical");
+  assert.doesNotMatch(first.system, /TIME:|WALLET:|CASH:/);
+  assert.notEqual(first.user, second.user);
+  assert.match(first.user, /TIME:/);
+  assert.match(second.user, /CASH: 999 aCash/);
+});
+
 test("consolidation dedupes, tags, ranks, and prunes noise", () => {
   const now = "2026-11-26T12:00:00Z";
   const old = "2026-10-01T12:00:00Z";
