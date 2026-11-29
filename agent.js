@@ -8,7 +8,7 @@
   if (!Lifecycle || !MCP) return;
 
   const MAX_ATTEMPTS = 3;
-  const MAX_AGENT_STEPS = 8;
+  const MAX_AGENT_STEPS = 12;
   // A provider that reports 402 (payment required) cannot recover by retrying,
   // so pause model calls until the account is topped up instead of burning
   // heartbeats and filling the journal with identical failures.
