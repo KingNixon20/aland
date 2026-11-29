@@ -182,6 +182,10 @@ DESIRE_DEFAULT_CONFIG = {
     "decay_days": 7,
     "max_tokens": 800,
     "model": "",
+    # aNdieNetwork is offered its own social moments so the shared action budget
+    # cannot starve the social app.
+    "social_interval_minutes": 90,
+    "max_social_per_day": 3,
 }
 # Baseline self for a brand-new agent. Seeded once into preferences.md.
 DESIRE_SEED_ENTRIES = (
@@ -1211,6 +1215,14 @@ def normalize_desire_config(raw):
         "decay_days": _clamp_int(source.get("decay_days"), 1, 365, DESIRE_DEFAULT_CONFIG["decay_days"]),
         "max_tokens": _clamp_int(source.get("max_tokens"), 50, 1000, DESIRE_DEFAULT_CONFIG["max_tokens"]),
         "model": _clean_preference_text(source.get("model") or "", 200),
+        "social_interval_minutes": _clamp_int(
+            source.get("social_interval_minutes"), 15, 1440,
+            DESIRE_DEFAULT_CONFIG["social_interval_minutes"],
+        ),
+        "max_social_per_day": _clamp_int(
+            source.get("max_social_per_day"), 0, 10,
+            DESIRE_DEFAULT_CONFIG["max_social_per_day"],
+        ),
     }
 
 
@@ -1403,12 +1415,24 @@ def _normalize_heartbeat_state(raw):
     if stored_date != today:
         stored_date = today
         daily_count = 0
+    social_date = str(source.get("social_date") or today)[:10]
+    social_count = _clamp_int(source.get("social_count"), 0, 1000000, 0)
+    if social_date != today:
+        social_date = today
+        social_count = 0
     return {
         "cooldown": _clamp_int(source.get("cooldown"), 0, 1000000, 0),
         "daily_count": daily_count,
         "daily_date": stored_date,
+        "social_count": social_count,
+        "social_date": social_date,
         "last_decay_at": source.get("last_decay_at") if isinstance(source.get("last_decay_at"), str) else None,
         "last_action_at": source.get("last_action_at") if isinstance(source.get("last_action_at"), str) else None,
+        "last_social_at": source.get("last_social_at") if isinstance(source.get("last_social_at"), str) else None,
+        "last_social_attempt_at": (
+            source.get("last_social_attempt_at")
+            if isinstance(source.get("last_social_attempt_at"), str) else None
+        ),
         "config": normalize_desire_config(source.get("config")),
         "updated_at": source.get("updated_at") if isinstance(source.get("updated_at"), str) else None,
     }
@@ -1420,7 +1444,9 @@ def read_user_heartbeat_state(user_id):
     state = _normalize_heartbeat_state(raw)
     # Persist the reset so the UTC-midnight rollover is durable even if the
     # browser closes before the next desire check.
-    if not isinstance(raw, dict) or str(raw.get("daily_date") or "")[:10] != state["daily_date"]:
+    if (not isinstance(raw, dict)
+            or str(raw.get("daily_date") or "")[:10] != state["daily_date"]
+            or str(raw.get("social_date") or "")[:10] != state["social_date"]):
         state["updated_at"] = _utc_now()
         write_json(path, state)
     return state
@@ -1429,7 +1455,8 @@ def read_user_heartbeat_state(user_id):
 def write_user_heartbeat_state(user_id, patch):
     current = read_user_heartbeat_state(user_id)
     update = patch if isinstance(patch, dict) else {}
-    for key in ("cooldown", "daily_count", "daily_date", "last_decay_at", "last_action_at"):
+    for key in ("cooldown", "daily_count", "daily_date", "last_decay_at", "last_action_at",
+                "social_count", "social_date", "last_social_at", "last_social_attempt_at"):
         if key in update:
             current[key] = update[key]
     if isinstance(update.get("config"), dict):

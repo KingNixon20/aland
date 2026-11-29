@@ -25,7 +25,15 @@
     decay_days: 7,
     max_tokens: 800,
     model: "",
+    // aNdieNetwork gets its own small budget so a busy autonomy queue cannot
+    // starve the social app. These moments are separate from the desire action
+    // cap and cooldown.
+    social_interval_minutes: 90,
+    max_social_per_day: 3,
   });
+  // After an attempted but incomplete social moment, wait a little before
+  // offering another one so a provider hiccup cannot burn tokens every tick.
+  const SOCIAL_RETRY_MINUTES = 10;
   const AGENT_HEADERS = { "content-type": "application/json", "X-ALand-Agent": "1" };
   const MAX_NOTE = 300;
   const MAX_SUBJECT = 120;
@@ -190,7 +198,43 @@
       decay_days: clampInt(source.decay_days, 1, 365, DEFAULT_CONFIG.decay_days),
       max_tokens: clampInt(source.max_tokens, 50, 1000, DEFAULT_CONFIG.max_tokens),
       model: cleanText(source.model || "", 200),
+      social_interval_minutes: clampInt(source.social_interval_minutes, 15, 1440, DEFAULT_CONFIG.social_interval_minutes),
+      max_social_per_day: clampInt(source.max_social_per_day, 0, 10, DEFAULT_CONFIG.max_social_per_day),
     };
+  }
+
+  // Decides whether the agent should be offered a dedicated aNdieNetwork
+  // moment. The signature intentionally mirrors the persisted heartbeat state
+  // so callers can pass the raw server payload.
+  function socialOpportunity(state, config, now = Date.now()) {
+    const source = isObject(state) ? state : {};
+    const settings = normalizeConfig(config);
+    const nowMs = Number(now) || Date.now();
+    const today = new Date(nowMs).toISOString().slice(0, 10);
+    const storedDate = String(source.social_date || "").slice(0, 10);
+    const count = storedDate === today ? clampInt(source.social_count, 0, 1000, 0) : 0;
+    const intervalMs = settings.social_interval_minutes * 60 * 1000;
+    const retryMs = SOCIAL_RETRY_MINUTES * 60 * 1000;
+    const lastAt = Date.parse(source.last_social_at || "");
+    const attemptAt = Date.parse(source.last_social_attempt_at || "");
+    const result = {
+      due: false,
+      count,
+      remainingToday: Math.max(0, settings.max_social_per_day - count),
+      lastAt: Number.isFinite(lastAt) ? new Date(lastAt).toISOString() : null,
+      lastAttemptAt: Number.isFinite(attemptAt) ? new Date(attemptAt).toISOString() : null,
+      reason: "",
+    };
+    if (!settings.autonomous_enabled) return { ...result, reason: "autonomy disabled" };
+    if (settings.max_social_per_day <= 0) return { ...result, reason: "social budget is zero" };
+    if (count >= settings.max_social_per_day) return { ...result, reason: "daily social budget reached" };
+    if (Number.isFinite(lastAt) && nowMs - lastAt < intervalMs) {
+      return { ...result, reason: `last social moment was less than ${settings.social_interval_minutes} minutes ago` };
+    }
+    if (Number.isFinite(attemptAt) && nowMs - attemptAt < retryMs) {
+      return { ...result, reason: `last social attempt was less than ${SOCIAL_RETRY_MINUTES} minutes ago` };
+    }
+    return { ...result, due: true, reason: count === 0 ? "first social moment today" : "social interval elapsed" };
   }
 
   const NO_ACT_DECISION = Object.freeze({
@@ -523,6 +567,7 @@
     const actions = Array.isArray(settings.actions) ? settings.actions : [];
     const intents = Array.isArray(settings.intents) ? settings.intents : [];
     const config = normalizeConfig(settings.config);
+    const social = isObject(settings.social) ? settings.social : {};
     const preferenceText = entries.map(formatEntry).filter(Boolean).join("\n") || "(no preferences recorded yet)";
     const actionText = actions.map((action) => {
       const schema = action.parameters ? JSON.stringify(action.parameters) : "{}";
@@ -542,9 +587,16 @@
       'Use act=false, action=null and intensity 1 when nothing is worth doing.',
       "action must be one of the exact names listed under Personal intents or Available autonomous tools.",
       "Prefer a personal intent when it matches a goal, a product idea, or a real social impulse. Otherwise choose one autonomous tool, including aNdieNetwork, Reddit, Messages, email, web, commerce, or any other MCP tool that fits the moment.",
+      social.due
+        ? "aNdieNetwork is due for a social moment. Treat it as a genuine opportunity: choose andie_view to read real posts, andie_engage to read a thread and reply or vote, or andie_make_post only when you have something real to share. Reading and replying to other ALanders is a real action, not busywork."
+        : "aNdieNetwork has had a moment recently. Only choose it again if a specific real post or social impulse genuinely calls to you.",
+      "Never invent posts, users, comments, votes, or engagement. Never use act=true only to satisfy the budget.",
       "args must be a JSON object that matches that intent or tool schema exactly.",
       "memory_append is one short first-person note describing what this taught you, or null when there is nothing lasting to remember.",
     ].join("\n");
+    const socialLine = social.due
+      ? `aNdieNetwork social moment: DUE (${social.reason || "interval elapsed"}).${social.lastAt ? ` Last social moment: ${social.lastAt}.` : " You have not spent a social moment yet."} Remaining social moments today: ${social.remainingToday === undefined ? "unknown" : social.remainingToday}.`
+      : `aNdieNetwork social moment: not due (${social.reason || "recently visited"}).`;
     const user = [
       `My persistent preferences (oldest to newest, last ${entries.length}):`,
       preferenceText,
@@ -555,6 +607,7 @@
       "Available autonomous tools (exact names; social media and MCP tools included):",
       actionText,
       "",
+      socialLine,
       "Recent events:",
       String(settings.digest || "(nothing new)").slice(0, 2400),
       "",
@@ -669,6 +722,8 @@
     decayPreferencesInText,
     seedPreferences,
     normalizeConfig,
+    socialOpportunity,
+    SOCIAL_RETRY_MINUTES,
     normalizeDecision,
     parseDecision,
     buildDesirePrompt,

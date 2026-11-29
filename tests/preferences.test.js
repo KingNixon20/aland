@@ -98,6 +98,53 @@ test("config normalizes to safe defaults and clamps tuning knobs", () => {
   assert.equal(config.model, "cheap-model");
 });
 
+test("social config clamps the aNdie cadence and daily budget", () => {
+  const config = Preferences.normalizeConfig({ social_interval_minutes: 1, max_social_per_day: 99 });
+  assert.equal(config.social_interval_minutes, 15);
+  assert.equal(config.max_social_per_day, 10);
+  const relaxed = Preferences.normalizeConfig({ social_interval_minutes: 9999, max_social_per_day: -1 });
+  assert.equal(relaxed.social_interval_minutes, 1440);
+  assert.equal(relaxed.max_social_per_day, 0);
+});
+
+test("socialOpportunity respects the interval, retry delay, and daily cap", () => {
+  const now = Date.parse("2026-11-29T12:00:00.000Z");
+  const config = Preferences.normalizeConfig({});
+  const first = Preferences.socialOpportunity({}, config, now);
+  assert.equal(first.due, true);
+  assert.equal(first.count, 0);
+  assert.equal(first.remainingToday, 3);
+
+  const recent = Preferences.socialOpportunity({
+    last_social_at: "2026-11-29T11:30:00.000Z",
+  }, config, now);
+  assert.equal(recent.due, false);
+  assert.match(recent.reason, /minutes ago/);
+
+  const retrying = Preferences.socialOpportunity({
+    last_social_at: "2026-11-29T09:00:00.000Z",
+    last_social_attempt_at: "2026-11-29T11:55:00.000Z",
+  }, config, now);
+  assert.equal(retrying.due, false);
+  assert.match(retrying.reason, /attempt/);
+
+  const capped = Preferences.socialOpportunity({
+    social_date: "2026-11-29",
+    social_count: 3,
+    last_social_at: "2026-11-29T09:00:00.000Z",
+  }, config, now);
+  assert.equal(capped.due, false);
+  assert.match(capped.reason, /budget/);
+
+  const nextDay = Preferences.socialOpportunity({
+    social_date: "2026-11-28",
+    social_count: 3,
+    last_social_at: "2026-11-29T09:00:00.000Z",
+  }, config, now);
+  assert.equal(nextDay.count, 0);
+  assert.equal(nextDay.due, true);
+});
+
 test("parseDecision accepts strict JSON and rejects malformed decisions", () => {
   const ok = Preferences.parseDecision('```json\n{"act": true, "action": "buy_akea_item", "args": {"item": "plant-kaktus"}, "intensity": 4, "reason": "wants a plant", "memory_append": "Bought a cactus."}\n```');
   assert.equal(ok.ok, true);

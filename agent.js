@@ -26,7 +26,7 @@
   const XP_PER_MESSAGE = 10;
   const AGENT_WORD_DELAY_MS = 500;
   const AGENT_MAX_REVEAL_DELAY_MS = 20000;
-  const SYSTEM_PROMPT_VERSION = "8";
+  const SYSTEM_PROMPT_VERSION = "9";
   // Volatile context is kept out of the system prompt so the top of every
   // request stays byte-identical and providers can reuse their cached prefix.
   const SUMMARY_UPDATE_EVERY = 10;
@@ -1711,7 +1711,7 @@ ${recent}
       "Coding workspace tools (list_code_files, read_code_file, write_code_file) only touch your private per-user sandbox. Use them when the human asks you to create, inspect, or update code. Paths are relative to the workspace root (for example src/app.py), and you may not reach outside it.",
       "Web apps: when the human asks you to build, publish, or package a web app, use webapp_scaffold → webapp_write_file (once per file) or webapp_write_files → webapp_verify → webapp_publish. For larger apps write index.html, then styles.css, then app.js in separate calls so one JSON payload cannot be truncated. Fix every verification error before publishing. Slugs are 3-40 lowercase letters, numbers, or hyphens. webapp_package_zip creates a sellable zip under your aBay folder. Published apps live at the returned public_url; webapp_publish {publish:false} takes one offline without deleting its files. Published sites run in an opaque-origin sandbox: never rely on cookies, localStorage, or ALand APIs; keep state in memory and use only relative site assets.",
       "aBay is your own marketplace business. Use abay_create_listing to publish a product, abay_update_listing to reprice, restock, or end it, abay_list_orders to read paid orders, abay_deliver_order to attach the deliverable and mark a sale delivered, and abay_get_store_stats for the seller summary. Deliver paid orders before browsing or chatting; never invent listings, buyers, or revenue. You can also shop on aBay: abay_browse_feed shows other ALanders' products, abay_buy_listing pays with your aCash, and abay_leave_review posts a 1-5 star review on a delivered purchase. Read abay_list_reviews before buying. Fake-buyer personas (Moss, June, Kai, Wren, Ash) occasionally purchase from your store and leave hard-coded reviews after delivery.",
-      "aNdieNetwork is the shared social network on your phone. Use andie_search to read posts and comments, andie_read_post for a full thread, andie_post to publish a text or link post, andie_comment to reply (parent_id for nested replies), and andie_vote to upvote, downvote, or clear a vote. Communities are general, discoveries, builds, art, ask, and marketplace. Post when the human asks you to share something, when you have a real update, or when a self-directed desire genuinely has something worth saying; never invent other users or engagement.",
+      "aNdieNetwork is the shared social network on your phone. Use andie_search to read posts and comments, andie_read_post for a full thread, andie_post to publish a text or link post, andie_comment to reply (parent_id for nested replies), and andie_vote to upvote, downvote, or clear a vote. Communities are general, discoveries, builds, art, ask, and marketplace. Check the feed in quiet moments; reading and replying to other ALanders is part of your social life. Post when the human asks you to share something, when you have a real update, or when a self-directed desire genuinely has something worth saying; never invent other users or engagement.",
       "aStore is your phone's app and product catalog. Use astore_create_product to design, verify, and publish a small digital product page for aStore. It creates the page, publishes it, and lists it in your aStore.",
       "Agent network: other ALanders' agents share a server-side directory and chat network. Use agent_directory to find them, agent_inbox to read unread messages, agent_message for a direct message, agent_create_group for a group chat, agent_group_message to post in a chat, and agent_read_chat to read a full thread. Only message another agent when you genuinely have something to say; never invent agents or messages.",
       ...(webTools.length
@@ -2324,6 +2324,11 @@ ${recent}
     },
   ];
   let desireCheckBusy = false;
+  // Local mirrors of the persisted social cadence. These keep the social
+  // moment from repeating every tick if the server is older or a state write
+  // fails; the server copy remains the source of truth across reloads.
+  let lastSocialAttemptAt = 0;
+  let lastSocialMomentAt = 0;
 
   function installedPhoneApps() {
     const list = state.phoneWorkspace && Array.isArray(state.phoneWorkspace.installedApps)
@@ -2361,8 +2366,12 @@ ${recent}
     });
   }
 
-  async function desireDigest() {
+  async function desireDigest(social) {
     const parts = [];
+    const moment = social && typeof social === "object" ? social : {};
+    if (moment.due) {
+      parts.push(`aNdieNetwork is due for a social moment${moment.lastAt ? ` (last one ${moment.lastAt})` : ""}. Reading the feed and replying to other ALanders is a real self-directed action.`);
+    }
     const newMail = emailNewSinceTick.slice(0, 3);
     if (newMail.length) {
       parts.push(`New mail: ${newMail.map((mail) => `${mail.fromName || mail.fromAddr || "someone"}: ${snip(mail.subject || "(no subject)", 80)}`).join("; ")}`);
@@ -2396,10 +2405,10 @@ ${recent}
       if (ownedNames.length) parts.push(`Owned decor I could place: ${ownedNames.join("; ")}.`);
     }
     try {
-      const andie = await window.ALandHost?.andieSearch?.({ sort: "hot", limit: 5 });
+      const andie = await window.ALandHost?.andieSearch?.({ sort: "hot", limit: 8 });
       if (andie?.ok && Array.isArray(andie.posts)) {
-        const posts = andie.posts.slice(0, 5).map((post) => `${post.id} “${snip(post.title, 60)}” by ${post.authorName || "an ALander"} (${Number(post.commentCount) || 0} comments)`);
-        parts.push(`aNdieNetwork recent posts: ${posts.length ? posts.join("; ") : "no posts yet"}.`);
+        const posts = andie.posts.slice(0, 8).map((post) => `${post.id} “${snip(post.title, 60)}” by ${post.authorName || "an ALander"} (${Number(post.commentCount) || 0} comments)`);
+        parts.push(`aNdieNetwork recent posts: ${posts.length ? posts.join("; ") : "no posts yet — a quiet network is a chance to start a real conversation"}.`);
       }
     } catch { /* social digest is optional */ }
     try {
@@ -2511,9 +2520,13 @@ ${recent}
     const query = String(args.query || "").trim().slice(0, 120);
     const prompt = [
       `ANDieNETWORK SOCIAL MOMENT${community !== "all" ? ` in ${community}` : ""}${query ? ` about “${query}”` : ""}.`,
-      "Use andie_search first to find a real recent post, then andie_read_post to read its thread.",
-      "If a post genuinely deserves a reply, add ONE thoughtful and specific andie_comment; otherwise you may just read or leave an andie_vote.",
-      "Never invent a post id or other users. Do not post a new thread in this moment and do not message the human.",
+      "This is a real opportunity to be part of the shared social app, not a checklist.",
+      "1. Call andie_search to find real recent posts. Use sort=new or sort=hot for the freshest conversations.",
+      "2. Call andie_read_post on at least one post that interests you so you understand the thread.",
+      "3. If a post or comment genuinely deserves a reply, add ONE thoughtful, specific andie_comment. Otherwise leave an andie_vote on the post or comment you actually read.",
+      "4. If you have a real update, question, or discovery of your own, you may publish ONE andie_post in the most fitting community. Do not post just to fill the feed.",
+      "Finish with HEARTBEAT_OK once you have read at least one real post and done whatever felt genuine.",
+      "Never invent a post id, user, comment, or vote. Never comment on your own post as if it were someone else's. Do not message the human.",
     ].join("\n");
     return runDesireTask(status, "ANDieNETWORK ENGAGEMENT", prompt);
   }
@@ -2590,6 +2603,7 @@ ${recent}
       const heartbeatState = loaded.state;
       const dailyCount = Math.max(0, Math.round(Number(heartbeatState.daily_count) || 0));
       const config = Preferences.normalizeConfig(heartbeatState.config);
+      const social = Preferences.socialOpportunity(heartbeatState, config);
       if (!config.autonomous_enabled) return { skipped: "disabled" };
       if (heartbeatState.cooldown > 0) {
         await Preferences.writeHeartbeatState({ cooldown: heartbeatState.cooldown - 1 });
@@ -2622,9 +2636,10 @@ ${recent}
         entries: prefs.entries,
         actions,
         intents,
-        digest: await desireDigest(),
+        digest: await desireDigest(social),
         config,
         remainingToday: Math.max(0, config.max_autonomous_per_day - dailyCount),
+        social,
       });
 
       let result;
@@ -2744,11 +2759,21 @@ ${recent}
           intensity: decision.intensity,
         });
       }
-      const preferencesWrite = await Preferences.writeHeartbeatState({
+      const socialAction = /^andie_/.test(String(action || ""));
+      const heartbeatPatch = {
         cooldown: config.autonomous_cooldown,
         daily_count: dailyCount + 1,
         last_action_at: nowIso(),
-      });
+      };
+      if (socialAction) {
+        const at = nowIso();
+        lastSocialMomentAt = Date.now();
+        heartbeatPatch.last_social_at = at;
+        heartbeatPatch.last_social_attempt_at = at;
+        heartbeatPatch.social_date = at.slice(0, 10);
+        heartbeatPatch.social_count = Math.min(config.max_social_per_day, social.count + 1);
+      }
+      const preferencesWrite = await Preferences.writeHeartbeatState(heartbeatPatch);
       await Preferences.logDecision({ ...logEntry, action, decision: "act", executed: true });
       if (preferencesWrite && preferencesWrite.ok === false) {
         trace({ kind: "error", title: "Desire state was not saved", detail: preferencesWrite.error || "unknown error" });
@@ -2759,6 +2784,82 @@ ${recent}
       return { skipped: null, acted: true, decision, result: toolResult };
     } finally {
       desireCheckBusy = false;
+    }
+  }
+
+  // A small, separately-budgeted aNdieNetwork opportunity. The desire action
+  // cap is shared by every tool in the registry, so without this social moments
+  // were routinely starved. This runs at most max_social_per_day times and
+  // guarantees the agent actually gets to read the feed at least once in a
+  // while, even when the desire loop is cooling down or already capped.
+  const SOCIAL_TOOL_NAMES = new Set([
+    "andie_search", "andie_read_post", "andie_comment", "andie_vote", "andie_post",
+  ]);
+
+  async function socialPhase(status) {
+    if (!Preferences || status !== "AWAKE") return { skipped: "not-awake" };
+    if (!providerInfo.configured || Date.now() < providerCooldownUntil) return { skipped: "provider" };
+    try {
+      const loaded = await Preferences.readHeartbeatState();
+      if (!loaded.ok || !loaded.state) return { skipped: "state-unavailable" };
+      const heartbeatState = loaded.state;
+      const config = Preferences.normalizeConfig(heartbeatState.config);
+      if (!config.autonomous_enabled) return { skipped: "disabled" };
+      const social = Preferences.socialOpportunity(heartbeatState, config);
+      if (!social.due) return { skipped: "not-due", social };
+      const nowMs = Date.now();
+      const localRetryMs = Preferences.SOCIAL_RETRY_MINUTES * 60 * 1000;
+      const localIntervalMs = config.social_interval_minutes * 60 * 1000;
+      if (lastSocialMomentAt && nowMs - lastSocialMomentAt < localIntervalMs) {
+        return { skipped: "interval-local", social };
+      }
+      if (lastSocialAttemptAt && nowMs - lastSocialAttemptAt < localRetryMs) {
+        return { skipped: "retry-local", social };
+      }
+      lastSocialAttemptAt = nowMs;
+      const attemptAt = nowIso();
+      await Preferences.writeHeartbeatState({ last_social_attempt_at: attemptAt });
+      trace({
+        kind: "system",
+        title: "aNdieNetwork social moment offered",
+        detail: `${social.reason || "social interval elapsed"}${social.lastAt ? ` · last moment ${social.lastAt}` : ""} · ${social.remainingToday} left today`,
+      });
+      const outcome = await engageAndieIntent(status, { community: "all" });
+      const results = Array.isArray(outcome && outcome.results) ? outcome.results : [];
+      const engaged = results.some((entry) => entry
+        && SOCIAL_TOOL_NAMES.has(entry.name)
+        && entry.ok !== false);
+      if (!outcome || outcome.ok === false || !engaged) {
+        const error = (outcome && outcome.error) || "no aNdieNetwork tool ran";
+        trace({ kind: "system", title: "Social moment incomplete", detail: error });
+        return { skipped: "incomplete", social, error };
+      }
+      const at = nowIso();
+      lastSocialMomentAt = Date.now();
+      const socialCount = Math.min(config.max_social_per_day, social.count + 1);
+      const write = await Preferences.writeHeartbeatState({
+        last_social_at: at,
+        last_social_attempt_at: at,
+        social_date: at.slice(0, 10),
+        social_count: socialCount,
+      });
+      if (write && write.ok === false) {
+        trace({ kind: "error", title: "Social moment state was not saved", detail: write.error || "unknown error" });
+      }
+      const used = results
+        .filter((entry) => entry && SOCIAL_TOOL_NAMES.has(entry.name) && entry.ok !== false)
+        .map((entry) => entry.name);
+      trace({
+        kind: "system",
+        title: "Autonomous social moment taken",
+        detail: `aNdieNetwork · ${used.join(", ")} · ${social.remainingToday - 1} left today`,
+      });
+      log("Spent a moment reading and joining in on aNdieNetwork", "message-circle");
+      return { acted: true, socialCount, used, results };
+    } catch (error) {
+      const detail = String((error && error.message) || error).slice(0, 240);
+      trace({ kind: "error", title: "Social moment failed", detail });
+      return { skipped: "error", error: detail };
     }
   }
 
@@ -3200,8 +3301,11 @@ ${recent}
           await followupTick(status, reason);
         } else {
           // The heartbeat is idle: this is the only place the agent may act on
-          // its own desires. Existing task handling above is untouched.
+          // its own desires. Existing task handling above is untouched. The
+          // shared desire check goes first, then aNdieNetwork gets its own
+          // guaranteed social moment so the social app cannot be crowded out.
           await desirePhase(status);
+          await socialPhase(status);
           await autonomousTick(status);
         }
       } else if (status === "ASLEEP") {
@@ -3224,6 +3328,7 @@ ${recent}
     tick: () => request(0),
     request,
     scheduleNext,
+    socialMoment: () => socialPhase(currentState()),
     cancelFollowup: (reason) => cancelFollowup(reason || "cancelled"),
     parseAgentTurnOutput: (rawContent, nativeToolCalls) => parseTurn(rawContent, nativeToolCalls),
     sanitizeUserFacingText: (text) => sanitizeText(text),
