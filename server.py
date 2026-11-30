@@ -4120,6 +4120,18 @@ def resolve_provider_config(body, existing=None):
     key = str(body.get("apiKey") or "").strip()
     if not key:
         key = saved_keys.get(slot, "")
+        if not key:
+            # A config saved before this endpoint became a preset kept its key
+            # under the old slot (for example "custom:<base>"). Only that same
+            # endpoint's slot may be borrowed — never another provider's key.
+            prior_base = str(prior.get("baseUrl") or "").strip().rstrip("/")
+            if prior_base == base:
+                try:
+                    prior_id = canonical_provider_id(prior.get("provider"), prior.get("kind"), prior.get("baseUrl"))
+                except ValueError:
+                    prior_id = ""
+                if prior_id and prior_id != provider_id:
+                    key = saved_keys.get(provider_key_slot(prior_id, prior.get("baseUrl")), "")
     if requires_key and not key:
         raise ValueError("API key is required for %s" % preset["label"])
     if not requires_key:
