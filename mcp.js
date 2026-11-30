@@ -89,6 +89,53 @@
       },
     },
     {
+      name: "add_goal",
+      group: "goals",
+      description: "Create a new goal the agent works toward. Use steps to split a big task into smaller pieces. Set kind to \"ongoing\" for a never-ending objective, or \"finishable\" (default) for one that completes when every step is done.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        required: ["title"],
+        properties: {
+          title: { type: "string", maxLength: 120 },
+          description: { type: "string", maxLength: 400 },
+          steps: { type: "array", items: { type: "string", maxLength: 200 }, maxItems: 12 },
+          kind: { type: "string", enum: ["finishable", "ongoing"] },
+        },
+      },
+    },
+    {
+      name: "edit_goal",
+      group: "goals",
+      description: "Update an existing goal: rename it, change the description, replace the step list, mark steps done (by id or exact title), switch kind, or set complete:true to finish a finishable goal.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        required: ["id"],
+        properties: {
+          id: { type: "string", maxLength: 80 },
+          title: { type: "string", maxLength: 120 },
+          description: { type: "string", maxLength: 400 },
+          steps: { type: "array", items: { type: "string", maxLength: 200 }, maxItems: 12 },
+          completedSteps: { type: "array", items: { type: "string", maxLength: 200 }, maxItems: 12 },
+          kind: { type: "string", enum: ["finishable", "ongoing"] },
+          complete: { type: "boolean" },
+          summary: { type: "string", maxLength: 600 },
+        },
+      },
+    },
+    {
+      name: "remove_goal",
+      group: "goals",
+      description: "Remove a goal by id. A user-added, never-ending (ongoing) goal is protected and cannot be removed by the agent.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        required: ["id"],
+        properties: { id: { type: "string", maxLength: 80 } },
+      },
+    },
+    {
       name: "read_live_state",
       group: "workspace",
       description: "Read the agent's live-state workspace file.",
@@ -1168,6 +1215,26 @@
         return host.updateMemory({ id: textOf(args, "id", 80), text: args.text === undefined ? undefined : textOf(args, "text", 300), importance: args.importance, tags: args.tags });
       case "forget_memory":
         return host.forgetMemory({ id: textOf(args, "id", 80) });
+      case "add_goal":
+        return host.addGoal({
+          title: textOf(args, "title", 120),
+          description: args.description === undefined ? undefined : textOf(args, "description", 400),
+          steps: Array.isArray(args.steps) ? args.steps : undefined,
+          kind: args.kind === "ongoing" ? "ongoing" : undefined,
+        });
+      case "edit_goal":
+        return host.editGoal({
+          id: textOf(args, "id", 80),
+          title: args.title === undefined ? undefined : textOf(args, "title", 120),
+          description: args.description === undefined ? undefined : textOf(args, "description", 400),
+          steps: Array.isArray(args.steps) ? args.steps : undefined,
+          completedSteps: Array.isArray(args.completedSteps) ? args.completedSteps : undefined,
+          kind: args.kind === "ongoing" || args.kind === "finishable" ? args.kind : undefined,
+          complete: args.complete === true,
+          summary: args.summary === undefined ? undefined : textOf(args, "summary", 600),
+        });
+      case "remove_goal":
+        return host.removeGoal({ id: textOf(args, "id", 80) });
       case "read_live_state":
         return host.readLiveState();
       case "write_live_state":

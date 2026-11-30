@@ -11,6 +11,9 @@ function fakeHost(overrides = {}) {
     recallMemories(args) { this.calls.push(["recall_memories", args]); return { ok: true, memories: [] }; },
     updateMemory(args) { this.calls.push(["update_memory", args]); return { ok: true, memory: { id: args.id } }; },
     forgetMemory(args) { this.calls.push(["forget_memory", args]); return { ok: true, removed: { id: args.id } }; },
+    addGoal(args) { this.calls.push(["add_goal", args]); return { ok: true, goal: { id: "goal-1", title: args.title, kind: args.kind || "finishable" } }; },
+    editGoal(args) { this.calls.push(["edit_goal", args]); return { ok: true, goal: { id: args.id } }; },
+    removeGoal(args) { this.calls.push(["remove_goal", args]); return { ok: true, removed: { id: args.id } }; },
     readLiveState() { return { ok: true, content: "# live" }; },
     writeLiveState(args) { this.calls.push(["write_live_state", args]); return { ok: true, length: args.content.length }; },
     readAgentNotes(args) { this.calls.push(["read_agent_notes", args]); return { ok: true, notes: [{ id: "n1", text: "Browsed the web", kind: "browse" }], count: 1 }; },
@@ -67,7 +70,7 @@ test("the MCP registry exposes all lifecycle tool groups", () => {
   for (const name of [
     "move_decor_item", "remove_decor_item", "set_room_lighting", "paint_room_walls", "set_floor_texture",
     "log_activity", "remember", "recall_memories",
-    "update_memory", "forget_memory", "read_live_state", "write_live_state", "send_message",
+    "update_memory", "forget_memory", "add_goal", "edit_goal", "remove_goal", "read_live_state", "write_live_state", "send_message",
     "list_code_files", "read_code_file", "write_code_file",
     "webapp_scaffold", "webapp_write_files", "webapp_write_file", "webapp_read_file", "webapp_list_files",
     "webapp_verify", "webapp_publish", "webapp_package_zip",
@@ -87,7 +90,7 @@ test("the MCP registry exposes all lifecycle tool groups", () => {
     assert.ok(mcp.TOOL_NAMES.includes(name), name);
   }
   assert.deepEqual(mcp.toolsForState("ASLEEP").map((tool) => tool.name), [
-    "log_activity", "remember", "recall_memories", "update_memory", "forget_memory", "time_now", "list_calendar_events",
+    "log_activity", "remember", "recall_memories", "update_memory", "forget_memory", "add_goal", "edit_goal", "remove_goal", "time_now", "list_calendar_events",
   ]);
   assert.equal(mcp.toolsForState("AWAKE").length, mcp.TOOL_DEFINITIONS.length);
 });

@@ -76,6 +76,7 @@
     akea: ["browse_akea", "buy_akea_item", "decorate_room"],
     journal: ["log_activity"],
     memory: ["remember", "recall_memories", "update_memory", "forget_memory"],
+    goals: ["add_goal", "edit_goal", "remove_goal"],
     workspace: ["read_live_state", "write_live_state"],
     ledger: ["read_agent_notes", "write_agent_note"],
     code: ["list_code_files", "read_code_file", "write_code_file"],
@@ -108,7 +109,7 @@
       canUseWeb: true,
       canWriteLiveState: true,
       maxToolCalls: 3,
-      groups: Object.freeze(["room", "akea", "journal", "memory", "workspace", "ledger", "code", "webapps", "messaging", "followup", "phone", "chess", "reddit", "time", "calendar", "calendarWrite", "web", "email", "bounty", "abay", "andie", "agentnet", "astore", "messages"]),
+      groups: Object.freeze(["room", "akea", "journal", "memory", "goals", "workspace", "ledger", "code", "webapps", "messaging", "followup", "phone", "chess", "reddit", "time", "calendar", "calendarWrite", "web", "email", "bounty", "abay", "andie", "agentnet", "astore", "messages"]),
     }),
     ASLEEP: Object.freeze({
       allowLlm: true,
@@ -118,7 +119,7 @@
       canUseWeb: false,
       canWriteLiveState: false,
       maxToolCalls: 1,
-      groups: Object.freeze(["journal", "memory", "time", "calendar"]),
+      groups: Object.freeze(["journal", "memory", "goals", "time", "calendar"]),
     }),
     DEEP_SLEEP: Object.freeze({
       allowLlm: true,
@@ -128,7 +129,7 @@
       canUseWeb: false,
       canWriteLiveState: true,
       maxToolCalls: 2,
-      groups: Object.freeze(["journal", "memory", "workspace", "time", "calendar"]),
+      groups: Object.freeze(["journal", "memory", "goals", "workspace", "time", "calendar"]),
     }),
   });
 
@@ -545,12 +546,19 @@
       kind,
       status,
       progress: goalProgress({ steps }),
-      source: ["chat", "desire", "heartbeat"].includes(source.source) ? source.source : "chat",
+      source: ["chat", "desire", "heartbeat", "user", "agent"].includes(source.source) ? source.source : "chat",
       createdAt,
       updatedAt,
       completedAt: typeof source.completedAt === "string" && !Number.isNaN(Date.parse(source.completedAt)) ? source.completedAt : null,
       summary: cleanText(source.summary || "", 600),
     };
+  }
+
+  // A goal is protected when the human created it AND marked it ongoing (never
+  // ending). The agent may add, edit, and remove its own goals, but it must
+  // never delete a user-owned never-ending goal.
+  function isProtectedGoal(goal) {
+    return Boolean(goal && goal.source === "user" && goal.kind === "ongoing");
   }
 
   function normalizeGoalList(raw) {
@@ -915,6 +923,7 @@
     activeGoals,
     goalLine,
     goalsLine,
+    isProtectedGoal,
     buildTickContext,
     buildHeartbeatPrompt,
     formatHeartbeatTime,

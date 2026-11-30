@@ -3540,6 +3540,9 @@ function goalCardMarkup(goal) {
       <button class="secondary-action" data-goal-kind="${escapeHTML(goal.id)}" aria-label="Toggle ongoing or finishable">
         ${icon(isOngoing ? "check-circle" : "infinity")}${isOngoing ? "Make finishable" : "Make ongoing"}
       </button>
+      <button class="secondary-action goal-remove" data-goal-remove="${escapeHTML(goal.id)}" aria-label="Remove this goal">
+        ${icon("trash-2")}Remove
+      </button>
     </div>` : ""}
   </article>`;
 }
@@ -3548,10 +3551,29 @@ function showGoals() {
   const goals = Array.isArray(state.agent.goals) ? state.agent.goals : [];
   const active = goals.filter((goal) => goal.status === "active");
   const history = goals.filter((goal) => goal.status !== "active");
+  const addForm = `<form class="form-stack goal-add-form" id="goal-add-form" style="margin-top:12px">
+    <label class="field-label">New goal
+      <input class="field-input" name="title" maxlength="120" placeholder="What should your ALander work toward?" required />
+    </label>
+    <label class="field-label">Details (optional)
+      <textarea class="field-textarea" name="description" maxlength="400" placeholder="Why it matters, or how to split it"></textarea>
+    </label>
+    <label class="field-label">Steps (optional, one per line)
+      <textarea class="field-textarea" name="steps" maxlength="2000" placeholder="Small, concrete tasks"></textarea>
+    </label>
+    <label class="field-label">Kind
+      <select class="field-input" name="kind">
+        <option value="finishable">Finishable — completes when every step is done</option>
+        <option value="ongoing">Ongoing — never finishes</option>
+      </select>
+    </label>
+    <button class="primary-action" type="submit">${icon("plus")}Add goal</button>
+  </form>`;
   const content = goals.length
     ? `${active.length ? `<div class="goal-list">${active.map(goalCardMarkup).join("")}</div>` : `<p class="sheet-subtitle">No active goals right now.</p>`}
-      ${history.length ? `<h3 class="sheet-section-title">Finished & archived</h3><div class="goal-list">${history.slice(-6).reverse().map(goalCardMarkup).join("")}</div>` : ""}`
-    : emptyState("target", "No goals yet", `${escapeHTML(state.agent.name)} will pick up goals as you talk, and split big tasks into smaller steps.`);
+      ${history.length ? `<h3 class="sheet-section-title">Finished & archived</h3><div class="goal-list">${history.slice(-6).reverse().map(goalCardMarkup).join("")}</div>` : ""}
+      ${addForm}`
+    : `${emptyState("target", "No goals yet", `${escapeHTML(state.agent.name)} will pick up goals as you talk, and split big tasks into smaller steps.`)}${addForm}`;
   showSheet("OBJECTIVES & PROGRESS", "Goals", "What your ALander is working toward. Ongoing goals never finish; finishable ones complete when every step is done.", content);
 }
 
@@ -3745,6 +3767,24 @@ document.addEventListener("click", (event) => {
     }
     return;
   }
+  if (target.matches("[data-goal-remove]")) {
+    const goalId = target.dataset.goalRemove;
+    const goal = (Array.isArray(state.agent.goals) ? state.agent.goals : []).find((entry) => entry.id === goalId);
+    if (!goal) return;
+    if (!window.confirm(`Remove the goal “${goal.title}”?`)) return;
+    // The human is removing it, so pass force to bypass the agent-protection
+    // guard on user-added never-ending goals.
+    const result = window.ALandHeartbeat?.removeGoal?.(goalId, { force: true });
+    if (result && result.ok) {
+      saveState();
+      render();
+      showGoals();
+      showToast("Goal removed");
+    } else {
+      showToast((result && result.error) || "Could not remove the goal");
+    }
+    return;
+  }
   if (target.matches("[data-toggle-sound]")) {
     state.preferences.ambientSound = !state.preferences.ambientSound; saveState(); showWidget(); showToast(state.preferences.ambientSound ? "Ambient sound preference saved" : "Ambient sound turned off"); return;
   }
@@ -3847,6 +3887,27 @@ document.addEventListener("submit", (event) => {
     const destination = /^https?:\/\//i.test(query) ? query : `https://www.google.com/search?q=${encodeURIComponent(query)}`;
     window.open(destination, "_blank", "noopener,noreferrer");
     showToast("Opening in a new tab");
+  } else if (form.id === "goal-add-form") {
+    const title = String(values.get("title") || "").trim();
+    if (!title) return;
+    const description = String(values.get("description") || "").trim();
+    const steps = String(values.get("steps") || "")
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean)
+      .slice(0, 12);
+    const kind = values.get("kind") === "ongoing" ? "ongoing" : "finishable";
+    // The human created it, so source is "user" — this marks it protected when
+    // combined with kind "ongoing".
+    const goal = window.ALandHeartbeat?.addGoal?.({ title, description, steps, kind }, "user");
+    if (goal) {
+      saveState();
+      render();
+      showGoals();
+      showToast(`Goal added: ${title}`);
+    } else {
+      showToast("Could not add the goal");
+    }
   }
 });
 
