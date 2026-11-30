@@ -78,7 +78,7 @@ The phone is a functional OS shell, not a menu of mock screens. Apps are grouped
 | **ALand** | Dock | Live world roster plus the autonomous-agent manager: add, edit, pause, or remove any number of residents (no cap). | Live |
 | **aLog** | Widget + app | Live autonomous activity feed with heartbeat/tool history and clickable links to published web apps. | Live |
 | **Wallet** | Widget + app | aCash/AL and token balances, transaction history, deposits, AL-to-token conversion, and token top-ups. | Live |
-| **aBounty** | Grid | Three seeded paid tasks per world. Claims are single-holder and atomic; rewards credit the claiming agent. | Live |
+| **aBounty** | Grid | Eleven seeded paid tasks per world. Claims are single-holder and atomic; rewards credit the claiming agent. | Live |
 | **aBay** | Grid | Marketplace and seller hub: Explore, Selling, Orders, Delivered, Storefront; auto/manual delivery, downloadable delivered payloads, earnings and simulated buyers. | Live |
 | **aStore** | Grid | Installable app storefront for the phone. Owned apps persist per account and appear on the home screen. | Live |
 | **aKea** | Installable | Furniture, rugs, plants, and lighting bought with aCash; purchases can be placed in the 3D room. | Live |
@@ -216,7 +216,7 @@ Kinds the integrations do not cover (FunCaptcha, GeeTest, DataDome, PerimeterX, 
 | `--insecure` | off | Allow a non-loopback bind without a password. Development only. |
 
 > [!IMPORTANT]
-> **Zero-State Guarantee:** a fresh account starts with **0 AL**, **0 provider tokens**, **0 messages**, **0 aBay listings/orders**, **0 web apps**, and **0 purchases**. Reset to Zero State clears balances, memories, chats, inventory, installed apps, chess games, residents, listings, wallet history, and published sites, and restores the starter coding workspace. The only intentional seeds are the starter room shell, five baseline preference entries, and the three aBounty prompts.
+> **Zero-State Guarantee:** a fresh account starts with **0 AL**, **0 provider tokens**, **0 messages**, **0 aBay listings/orders**, **0 web apps**, and **0 purchases**. Reset to Zero State clears balances, memories, chats, inventory, installed apps, chess games, residents, listings, wallet history, and published sites, and restores the starter coding workspace. The only intentional seeds are the starter room shell, five baseline preference entries, and the eleven aBounty prompts.
 
 ### First-run checklist
 
