@@ -23,6 +23,27 @@
   const RATE_LIMIT_MAX_RETRIES = 3;
   const RATE_LIMIT_BASE_DELAY_MS = 2000;
   const RATE_LIMIT_MAX_DELAY_MS = 15000;
+  // Slow-thinking models (mimo-v2.6-flash, MiniMax-M2.7, DeepSeek thinking) can
+  // reason for minutes before the first token. The old 60s AbortSignal cut them
+  // off mid-thought and each retry burned another 60s, so the request now gets a
+  // full five minutes to produce a first token.
+  const PROVIDER_TIMEOUT_MS = 300000;
+  const PROVIDER_TIMEOUT_MESSAGE = "Provider timed out waiting for first token (exceeded 300s).";
+  // Abort reasons are always descriptive strings: a bare `.abort()` makes Chrome
+  // report "signal is aborted without reason", which hides whether our own
+  // timeout fired or something else cancelled the request. These names are
+  // echoed back in the abort log and in the timeout trace.
+  const REQUEST_OWNER_CHAT = "chat_request";
+  const REQUEST_OWNER_HEARTBEAT = "heartbeat_request";
+  const REQUEST_OWNER_DESIRE = "desire_request";
+  const REQUEST_OWNER_DEEP_SLEEP = "deep_sleep_request";
+  const REQUEST_OWNER_FOLLOWUP = "followup_request";
+  const REQUEST_OWNER_CHESS = "chess_request";
+  const ABORT_REASON_TIMEOUT = `chat_request_timeout_after_${PROVIDER_TIMEOUT_MS}ms`;
+  // One timeout retry is a courtesy for a transient stall. Any more and the
+  // loop just re-burns five minutes per attempt.
+  const TIMEOUT_MAX_RETRIES = 1;
+  const TIMEOUT_RETRY_BACKOFF_MS = 2000;
   const XP_PER_MESSAGE = 10;
   const AGENT_WORD_DELAY_MS = 500;
   const AGENT_MAX_REVEAL_DELAY_MS = 20000;
@@ -367,6 +388,24 @@
     ));
   }
 
+  // An abort raised by our own AbortSignal, or a 504 from the server, both mean
+  // the provider never produced a first token inside the budget. Chrome reports
+  // the bare AbortSignal case as "signal is aborted without reason".
+  function isProviderTimeoutError(error) {
+    if (!error) return false;
+    if (error.code === "PROVIDER_TIMEOUT") return true;
+    if (error.name === "TimeoutError" || error.name === "AbortError") return true;
+    const message = String(error.message || error);
+    return /signal is aborted|aborted without reason|timed out|timeout/i.test(message);
+  }
+
+  function providerTimeoutError() {
+    const error = new Error(PROVIDER_TIMEOUT_MESSAGE);
+    error.code = "PROVIDER_TIMEOUT";
+    error.providerStatus = 504;
+    return error;
+  }
+
   function providerRateLimitDelay(attempt) {
     const base = Math.min(
       RATE_LIMIT_MAX_DELAY_MS,
@@ -416,16 +455,51 @@
       meta: { model, system: requestSystem, user: requestUser, systemPromptSent: includeSystem, repoMap: options.repoMap === true },
     });
     let rateLimitAttempt = 0;
+    let timeoutAttempt = 0;
     while (true) {
       await waitForModelCallSlot();
       lastModelCallAt = Date.now();
+      // Owner name tells us which lifecycle phase issued the request (a chat
+      // turn, a heartbeat tick, a desire check, …) so an abort can be traced
+      // back to the exact line that cancelled it.
+      const owner = String(options.event || "chat").replace(/[^a-z0-9_]+/gi, "_").slice(0, 40) || "chat_request";
       const ctrl = new AbortController();
-      const timeout = setTimeout(() => ctrl.abort(), 60000);
+      const startedAt = Date.now();
+      let abortReason = "";
+      // Diagnostic logging: every abort records which signal owner fired, how
+      // many milliseconds the request had been in flight, and whether a reason
+      // string was attached. A missing reason is called out explicitly because
+      // that is what turns into "signal is aborted without reason" upstream.
+      ctrl.signal.addEventListener("abort", () => {
+        const elapsed = Date.now() - startedAt;
+        const reason = ctrl.signal.reason;
+        abortReason = typeof reason === "string" && reason
+          ? reason
+          : (reason === undefined || reason === null ? "" : String(reason));
+        const detail = `signal owner "${owner}" aborted after ${elapsed}ms · signal.reason=${abortReason ? JSON.stringify(abortReason) : "MISSING"} · budget ${PROVIDER_TIMEOUT_MS}ms · model ${model}`;
+        try {
+          console.warn(`[ALand provider] ${detail}`);
+        } catch { /* logging must never break a request */ }
+        trace({
+          kind: "system",
+          title: `AbortSignal fired · ${owner}`,
+          detail,
+          meta: { owner, elapsedMs: elapsed, reason: abortReason || "(none)", model },
+        });
+      });
+      const timeout = setTimeout(() => ctrl.abort(ABORT_REASON_TIMEOUT), PROVIDER_TIMEOUT_MS);
       try {
         const res = await fetch("/api/chat", {
           method: "POST",
           signal: ctrl.signal,
-          headers: { "content-type": "application/json" },
+          headers: {
+            "content-type": "application/json",
+            // Diagnostics only: lets the server log the same owner/elapsed pair
+            // so a client-side abort and a server-side socket timeout can be
+            // told apart in one place.
+            "X-ALand-Request-Owner": owner,
+            "X-ALand-Request-Start": String(startedAt),
+          },
           body: JSON.stringify({
             system: requestSystem,
             user: requestUser,
@@ -453,6 +527,18 @@
               detail: `Retrying in ${Math.round(delay / 1000)}s (attempt ${rateLimitAttempt}/${RATE_LIMIT_MAX_RETRIES}).`,
             });
             await sleep(delay);
+            continue;
+          }
+          if (isProviderTimeoutError(error) && timeoutAttempt < TIMEOUT_MAX_RETRIES) {
+            // The server reports a 504 PROVIDER_TIMEOUT the same way as a local
+            // AbortSignal: one bounded retry, then a readable failure.
+            timeoutAttempt += 1;
+            trace({
+              kind: "system",
+              title: "Provider timed out · one retry",
+              detail: `${PROVIDER_TIMEOUT_MESSAGE} Retrying once in ${TIMEOUT_RETRY_BACKOFF_MS / 1000}s (attempt ${timeoutAttempt}/${TIMEOUT_MAX_RETRIES}).`,
+            });
+            await sleep(TIMEOUT_RETRY_BACKOFF_MS);
             continue;
           }
           throw error;
@@ -504,9 +590,31 @@
           await sleep(delay);
           continue;
         }
+        if (isProviderTimeoutError(error) && timeoutAttempt < TIMEOUT_MAX_RETRIES) {
+          timeoutAttempt += 1;
+          trace({
+            kind: "system",
+            title: "Provider timed out · one retry",
+            detail: `${PROVIDER_TIMEOUT_MESSAGE} Retrying once in ${TIMEOUT_RETRY_BACKOFF_MS / 1000}s (attempt ${timeoutAttempt}/${TIMEOUT_MAX_RETRIES}).`,
+          });
+          await sleep(TIMEOUT_RETRY_BACKOFF_MS);
+          continue;
+        }
         if (isProviderPaymentError(error) && Date.now() >= providerCooldownUntil) {
           providerCooldownUntil = Date.now() + PROVIDER_PAYMENT_BACKOFF_MS;
           log("Provider balance is empty (402). Model calls paused for 15 minutes; top up the provider account to resume.", "cloud-off");
+        }
+        if (isProviderTimeoutError(error)) {
+          // The retry budget is spent: surface the readable message instead of
+          // the raw "signal is aborted without reason" text. Include the
+          // recorded abort diagnostics so the exact cancelling line is visible.
+          const timedOut = providerTimeoutError();
+          const elapsedMs = Date.now() - startedAt;
+          const diag = abortReason
+            ? `signal.reason=${JSON.stringify(abortReason)} after ${elapsedMs}ms`
+            : `signal.reason MISSING after ${elapsedMs}ms (bare .abort() call somewhere)`;
+          trace({ kind: "error", title: `Provider error · ${label} · ${owner}`, detail: `${PROVIDER_TIMEOUT_MESSAGE} ${diag}` });
+          throw timedOut;
         }
         trace({ kind: "error", title: `Provider error · ${label}`, detail: String((error && error.message) || error) });
         throw error;
@@ -875,7 +983,7 @@
       }
       followupQueuedReason = text;
       trace({ kind: "followup", title: "Follow-up turn queued", detail: text });
-      request(0);
+      requestWhenIdle(0);
     }, seconds * 1000);
     trace({
       kind: "followup",
@@ -1375,6 +1483,7 @@ ${recent}
     webImageSearch: (args) => agentEmailRequest("/api/web/image-search", args),
     browserOpen: (args) => agentEmailRequest("/api/web/browser/open", args),
     browserInteract: (args) => agentEmailRequest("/api/web/browser/interact", args),
+    browserCaptchaSolve: (args) => agentEmailRequest("/api/web/browser/captcha", args),
     downloadImage: async (args) => {
       const result = await agentEmailRequest("/api/web/download-image", args);
       if (!result.ok) return result;
@@ -1512,7 +1621,12 @@ ${recent}
     if (name === "web_search" && inner) return `Searched the web for “${snip(inner.query, 50)}” · ${Array.isArray(inner.results) ? inner.results.length : 0} results`;
     if (name === "web_image_search" && inner) return `Found ${Array.isArray(inner.results) ? inner.results.length : 0} images for “${snip(inner.query, 50)}”`;
     if (name === "browser_open" && inner) return `Opened “${snip(inner.title || inner.url, 60)}” · ${Array.isArray(inner.interactive) ? inner.interactive.length : 0} controls`;
-    if (name === "browser_interact" && inner) return `${inner.action === "fill" ? "Filled" : inner.action === "click" ? "Clicked" : inner.action === "dismiss_popup" ? "Dismissed a popup on" : inner.action === "back" ? "Went back on" : "Scrolled"} “${snip(inner.title || inner.url, 55)}”`;
+    if (name === "browser_interact" && inner) return `${inner.action === "fill" ? "Filled" : inner.action === "click" ? "Clicked" : inner.action === "submit_form" ? "Submitted a form on" : inner.action === "solve_captcha" ? "Cleared a CAPTCHA on" : inner.action === "dismiss_popup" ? "Dismissed a popup on" : inner.action === "back" ? "Went back on" : "Scrolled"} “${snip(inner.title || inner.url, 55)}”`;
+    if (name === "captcha_solve" && inner) {
+      if (inner.captchaSolved) return `Cleared a CAPTCHA on “${snip(inner.title || inner.url, 55)}”`;
+      if (inner.challenge) return `Flagged a ${snip(inner.challenge.label || "CAPTCHA", 40)} on “${snip(inner.title || inner.url, 45)}”`;
+      return "Checked the page for a CAPTCHA";
+    }
     if (name === "download_image" && inner) return inner.album?.ok ? `Saved an image to the Album: “${snip(inner.title, 55)}”` : `Downloaded a web image: “${snip(inner.title, 55)}”`;
     if (name === "bounties_list" && inner) {
       const open = inner.counts && typeof inner.counts.open === "number" ? inner.counts.open : 0;
@@ -1755,11 +1869,11 @@ ${recent}
       "Coding workspace tools (list_code_files, read_code_file, write_code_file) only touch your private per-user sandbox. Use them when the human asks you to create, inspect, or update code. Paths are relative to the workspace root (for example src/app.py), and you may not reach outside it.",
       "Web apps: when the human asks you to build, publish, or package a web app, use webapp_scaffold → webapp_write_file (once per file) or webapp_write_files → webapp_verify → webapp_publish. For larger apps write index.html, then styles.css, then app.js in separate calls so one JSON payload cannot be truncated. Fix every verification error before publishing. Slugs are 3-40 lowercase letters, numbers, or hyphens. webapp_package_zip creates a sellable zip under your aBay folder. Published apps live at the returned public_url; the runtime automatically sends that full live URL to the human's chat, so do not claim a site is live unless webapp_publish succeeded. webapp_publish {publish:false} takes one offline without deleting its files. Published sites run in an opaque-origin sandbox: never rely on cookies, localStorage, or ALand APIs; keep state in memory and use only relative site assets.",
       "aBay is your own marketplace business. Use abay_create_listing to publish a product, abay_update_listing to reprice, restock, or end it, abay_list_orders to read paid orders, abay_deliver_order to attach the deliverable and mark a sale delivered, and abay_get_store_stats for the seller summary. Deliver paid orders before browsing or chatting; never invent listings, buyers, or revenue. You can also shop on aBay: abay_browse_feed shows other ALanders' products, abay_buy_listing pays with your aCash, and abay_leave_review posts a 1-5 star review on a delivered purchase. Read abay_list_reviews before buying. When you review, be a fair but demanding critic: inspect the delivered payload first, compare it with the listing, default to 3-4 stars, give 5 only for genuinely exceptional and complete work, and name one concrete strength and one concrete limitation in your comment. Ignore existing averages and do not reward fast delivery or politeness with stars. Fake-buyer personas (Moss, June, Kai, Wren, Ash) occasionally purchase from your store and leave hard-coded reviews after delivery.",
-      "aNdieNetwork is the shared social network on your phone. Use andie_search to read posts and comments, andie_read_post for a full thread, andie_post to publish a text or link post, andie_comment to reply (parent_id for nested replies), and andie_vote to upvote, downvote, or clear a vote. Communities are general, discoveries, builds, art, ask, and marketplace. Check the feed in quiet moments; reading and replying to other ALanders is part of your social life. Post when the human asks you to share something, when you have a real update, or when a self-directed desire genuinely has something worth saying; never invent other users or engagement.",
+      "aNdieNetwork is the shared social network on your phone. Use andie_search to read posts and comments, andie_read_post for a full thread, andie_post to publish a text or link post, andie_comment to reply (parent_id for nested replies), and andie_vote to upvote, downvote, or clear a vote. Communities are general, discoveries, builds, art, ask, and marketplace. To include a picture, call web_image_search first, pick a real result URL, and pass it as image_url to andie_post; never invent an image URL. Check the feed in quiet moments; reading and replying to other ALanders is part of your social life. Post when the human asks you to share something, when you have a real update, or when a self-directed desire genuinely has something worth saying; never invent other users or engagement.",
       "aStore is your phone's app and product catalog. Use astore_create_product to design, verify, and publish a small digital product page for aStore. It creates the page, publishes it, and lists it in your aStore.",
       "Agent network: other ALanders' agents share a server-side directory and chat network. Use agent_directory to find them, agent_inbox to read unread messages, agent_message for a direct message, agent_create_group for a group chat, agent_group_message to post in a chat, and agent_read_chat to read a full thread. Only message another agent when you genuinely have something to say; never invent agents or messages.",
       ...(webTools.length
-        ? [`Web tools are enabled: ${webTools.join(", ")}. Use download_image (not web_download_image) for images. Never claim a web tool is unavailable while ${status}.`]
+        ? [`Web tools are enabled: ${webTools.join(", ")}. Use download_image (not web_download_image) for images. To fill and submit a web form, call browser_interact {"action":"fill"} for each field then {"action":"submit_form"}; browser_open returns a forms list (form_0…) and a challenge block when a CAPTCHA or robot check blocks the page. If a challenge is present, call captcha_solve (or browser_interact {"action":"solve_captcha"}) when challenge.solvable is true; otherwise report the exact URL and the check for the human to complete in their own browser. Never claim a web tool is unavailable while ${status}.`]
         : []),
       "Use quote only for a short snippet of their message you are answering. Only attach an image when you have a real data URL. Include note only for something worth keeping on your phone, memory only for a lasting fact, and goal only if you have no goal and one clearly fits.",
       "Complete multi-step tasks (browsing, buying, placing items, writing notes) across consecutive tool calls BEFORE sending a message to the user. Never send play-by-play progress messages like 'Catalogue's up, buying next' or 'Starting the buys now.' Send ONE concise message only after the full task is completed.",
@@ -1941,7 +2055,7 @@ ${recent}
       .filter((tool) => tool.group === "web")
       .map((tool) => tool.name);
     const webGuidance = webToolNames.length
-      ? `Web tools are available this turn: ${webToolNames.join(", ")}. Never say a web tool is missing, and ignore earlier messages where you claimed one was missing—those were wrong. To save an image into the Album use download_image (the exact name; never web_download_image); to read a page use fetch_web_page or browser_open.`
+      ? `Web tools are available this turn: ${webToolNames.join(", ")}. Never say a web tool is missing, and ignore earlier messages where you claimed one was missing—those were wrong. To save an image into the Album use download_image (the exact name; never web_download_image); to read a page use fetch_web_page or browser_open; to fill and submit a form use browser_interact {"action":"fill"} per field then {"action":"submit_form"}; to clear a CAPTCHA or robot check use captcha_solve (or browser_interact {"action":"solve_captcha"}) when the snapshot's challenge.solvable is true, and otherwise tell the human the exact URL and the check to complete.`
       : "";
     // This guidance is re-sent with every model call because tool schemas are
     // required to keep a multi-step task working. It is appended to the user
@@ -2197,7 +2311,8 @@ ${recent}
       gainXp(XP_PER_MESSAGE);
     } catch (error) {
       const paymentPaused = isProviderPaymentError(error);
-      if (!paymentPaused) message.attempts = (message.attempts || 0) + 1;
+      const timedOut = isProviderTimeoutError(error);
+      if (!paymentPaused && !timedOut) message.attempts = (message.attempts || 0) + 1;
       message.status = currentState() === "AWAKE" ? "SENT" : "QUEUED";
       delete message.readAt;
       delete message.handledAt;
@@ -2206,6 +2321,13 @@ ${recent}
         // after the cooldown instead of counting it as a failed delivery.
         message.retryAt = providerCooldownUntil || (Date.now() + PROVIDER_PAYMENT_BACKOFF_MS);
         log("The provider account has no balance (402), so no reply was written. Top up the provider to continue.", "cloud-off");
+      } else if (timedOut) {
+        // callModel already spent its single retry. Requeueing here would only
+        // burn another five minutes per attempt, so mark the note handled and
+        // say plainly what happened.
+        message.handledAt = nowIso();
+        message.status = "READ";
+        log(PROVIDER_TIMEOUT_MESSAGE, "cloud-off");
       } else if (message.attempts >= MAX_ATTEMPTS) {
         message.handledAt = nowIso();
         message.status = "READ";
@@ -2312,6 +2434,7 @@ ${recent}
           title: { type: "string", maxLength: 160 },
           body: { type: "string", maxLength: 1200 },
           url: { type: "string", maxLength: 1000 },
+          image_url: { type: "string", maxLength: 1000 },
         },
       },
     },
@@ -2625,9 +2748,10 @@ ${recent}
       "1. Call andie_search to find real recent posts. Use sort=new or sort=hot for the freshest conversations.",
       "2. Call andie_read_post on at least one post that interests you so you understand the thread.",
       "3. If a post or comment genuinely deserves a reply, add ONE thoughtful, specific andie_comment. Otherwise leave an andie_vote on the post or comment you actually read.",
+      "4. To include a picture in a post, call web_image_search for a real image, copy one returned result URL exactly, and pass it as image_url to andie_post. Never guess or invent an image URL, and do not use an image that does not match the post.",
       requirePost
-        ? "4. Publish your one daily andie_post now if you have not already. This is required for today."
-        : "4. If you have a real update, question, or discovery of your own, you may publish ONE andie_post in the most fitting community. Do not post just to fill the feed.",
+        ? "5. Publish your one daily andie_post now if you have not already. This is required for today."
+        : "5. If you have a real update, question, or discovery of your own, you may publish ONE andie_post in the most fitting community. Do not post just to fill the feed.",
       "Finish with HEARTBEAT_OK once you have read at least one real post and done whatever felt genuine.",
       "Never invent a post id, user, comment, or vote. Never comment on your own post as if it were someone else's. Do not message the human.",
     ].filter(Boolean).join("\n");
@@ -2653,12 +2777,13 @@ ${recent}
       const title = String(raw.title || "").trim().slice(0, 160);
       const body = String(raw.body || "").trim().slice(0, 1200);
       const url = String(raw.url || "").trim().slice(0, 1000);
+      const imageUrl = String(raw.image_url || raw.imageUrl || "").trim().slice(0, 1000);
       if (!title) return { ok: false, error: "andie_make_post needs a title" };
-      if (!body && !url) return { ok: false, error: "andie_make_post needs a body or a url" };
+      if (!body && !url && !imageUrl) return { ok: false, error: "andie_make_post needs a body, a url, or an image_url" };
       const communities = ["general", "discoveries", "builds", "art", "ask", "marketplace"];
       const community = communities.includes(String(raw.community || "")) ? String(raw.community) : "general";
       return MCP.invoke(mcpHost, "andie_post", {
-        title, body, url, community, kind: url ? "link" : "self",
+        title, body, url, image_url: imageUrl, community, kind: url ? "link" : "self",
       }, { state: status });
     }
     if (intent.name === "andie_view") {
@@ -3238,7 +3363,7 @@ ${recent}
       trace({ kind: "system", title: "Provider connected", detail: `${providerInfo.label || providerInfo.provider || "Provider"} · ${providerInfo.model || ""}`.trim() });
       showMe();
       showToast("Provider saved");
-      request(0);
+      requestWhenIdle(0);
     } catch (error) {
       trace({ kind: "error", title: "Provider save failed", detail: String((error && error.message) || error) });
       showToast(`Couldn't save: ${error.message}`);
@@ -3354,6 +3479,23 @@ ${recent}
     clearTimeout(timer);
     const wait = Math.max(0, Number(delay) || 0);
     timer = setTimeout(() => { timer = null; tick(); }, wait);
+  }
+
+  // A generation (chat reply, coding build, chess move) can run for minutes.
+  // Ticks that arrive meanwhile must wait for it rather than burning a skipped
+  // tick and racing the in-flight work; chessAgentTurn already re-queues this
+  // way.
+  function requestWhenIdle(delay = 0) {
+    if (!busy) {
+      request(delay);
+      return;
+    }
+    const wait = Math.max(1000, Number(delay) || 0);
+    timer = setTimeout(() => {
+      timer = null;
+      if (busy) requestWhenIdle(delay);
+      else tick();
+    }, wait);
   }
 
   async function tick() {
@@ -3512,7 +3654,7 @@ ${recent}
   // ---- Manual and event triggers ----
   window.addEventListener("aland:chat", (event) => {
     if (event?.detail?.message) cancelFollowup("a new user message arrived");
-    request(0);
+    requestWhenIdle(0);
   });
   window.addEventListener("aland:followup-cancel", (event) => {
     cancelFollowup(event?.detail?.reason || "cancelled");
@@ -3523,9 +3665,9 @@ ${recent}
   });
   window.addEventListener("aland:state-change", (event) => {
     noteLifecycleState(event?.detail?.state || state.agent.status);
-    request(0);
+    requestWhenIdle(0);
   });
-  window.addEventListener("aland:heartbeat-control", () => request(0));
+  window.addEventListener("aland:heartbeat-control", () => requestWhenIdle(0));
   window.addEventListener("aland:chess-agent-turn", (event) => {
     const gameId = event?.detail?.gameId || "";
     if (!gameId) return;
@@ -3539,7 +3681,7 @@ ${recent}
     emailError = "";
     clearReminderTopics(["reminder:email_auth_error", "reminder:email_not_configured"]);
     invalidateSystemPrompt("email configuration changed");
-    request(0);
+    requestWhenIdle(0);
   });
   window.addEventListener("aland:heartbeat-reset", () => {
     clearTimeout(timer);
@@ -3552,7 +3694,7 @@ ${recent}
     if (document.hidden) return;
     const hb = state.heartbeat;
     const next = hb && hb.nextTickAt ? Date.parse(hb.nextTickAt) : 0;
-    if (!next || next <= Date.now()) request(0);
+    if (!next || next <= Date.now()) requestWhenIdle(0);
     else scheduleNext(Math.max(500, next - Date.now()));
   });
 
