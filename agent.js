@@ -648,6 +648,9 @@
   // Set while autonomous phases run so a message that lands mid-phase can
   // interrupt them instead of waiting for every self-directed action to end.
   let chatWorkPending = false;
+  // Deferred until after the current tick's own scheduleNext() call: a tick
+  // ends by clearing the timer, so a request queued mid-tick would be wiped.
+  let chatRequeueAfterTick = false;
 
   function unreadNotes() {
     return state.messages.filter((message) => message.role === "user" && !message.handledAt);
@@ -3722,7 +3725,7 @@ ${recent}
           await desirePhase(status);
           if (chatWorkPending || pendingMessage()) {
             chatWorkPending = false;
-            requestWhenIdle(0);
+            chatRequeueAfterTick = true;
             trace({
               kind: "chat",
               title: "Replying to you before more background work",
@@ -3732,7 +3735,7 @@ ${recent}
             await socialPhase(status);
             if (chatWorkPending || pendingMessage()) {
               chatWorkPending = false;
-              requestWhenIdle(0);
+              chatRequeueAfterTick = true;
               trace({
                 kind: "chat",
                 title: "Replying to you before more background work",
@@ -3756,6 +3759,12 @@ ${recent}
       busy = false;
       commit();
       scheduleNext();
+      // Answer a message that interrupted autonomous work on the very next
+      // beat instead of waiting out the normal heartbeat cadence.
+      if (chatRequeueAfterTick) {
+        chatRequeueAfterTick = false;
+        requestWhenIdle(0);
+      }
     }
   }
 
