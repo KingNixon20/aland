@@ -229,9 +229,10 @@ DESIRE_DEFAULT_CONFIG = {
     "max_tokens": 800,
     "model": "",
     # aNdieNetwork is offered its own social moments so the shared action budget
-    # cannot starve the social app.
+    # cannot starve the social app. Kept low so social stays occasional: 8 per
+    # UTC day.
     "social_interval_minutes": 90,
-    "max_social_per_day": 3,
+    "max_social_per_day": 8,
 }
 # Baseline self for a brand-new agent. Seeded once into preferences.md.
 DESIRE_SEED_ENTRIES = (
