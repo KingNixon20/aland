@@ -421,6 +421,90 @@ button { -webkit-tap-highlight-color: transparent; }
 .chat-chip { display: inline-flex; max-width: 100%; align-items: center; gap: 5px; margin-top: 7px; padding: 4px 9px; border: 1px solid #c99a6433; border-radius: 999px; background: #c99a6412; color: #9a6a37; font-size: 9px; }
 .chat-msg.user .chat-chip { border-color: #ffffff24; background: #ffffff0d; color: #e8d2b6; }
 .chat-chip svg { width: 11px; height: 11px; }
+
+/* ---- CAPTCHA / robot-check intervention card -----------------------------
+   A deliberately different "material" from ordinary chat bubbles: layered
+   glass, an amber→rose gradient, a soft inner highlight, and a pulsing
+   shield so a human check is impossible to miss. */
+.chat-msg.intervention { max-width: 92%; }
+.chat-bubble-intervention {
+  position: relative;
+  padding: 0;
+  border: 1px solid #f0b97855;
+  background:
+    linear-gradient(150deg, #fffaf3 0%, #fdf3e6 55%, #fbeadf 100%);
+  box-shadow:
+    0 10px 30px #b972261f,
+    0 1px 0 #ffffffcc inset,
+    0 0 0 1px #ffffff66 inset;
+  overflow: hidden;
+}
+.chat-bubble-intervention::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background:
+    radial-gradient(120% 80% at 0% 0%, #ffd9a855 0%, transparent 55%),
+    radial-gradient(120% 80% at 100% 100%, #f3b7c444 0%, transparent 55%);
+  pointer-events: none;
+}
+.chat-bubble-intervention::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 3px;
+  background: linear-gradient(90deg, #e9a13c, #e2703f 45%, #c9506f);
+}
+.chat-captcha { position: relative; display: flex; flex-direction: column; gap: 8px; padding: 12px 13px 11px; white-space: normal; }
+.chat-captcha-head { display: flex; align-items: center; gap: 7px; }
+.chat-captcha-icon {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 24px; height: 24px; flex: 0 0 24px; border-radius: 8px;
+  background: linear-gradient(150deg, #f6b45a, #e2703f);
+  color: #fff; box-shadow: 0 3px 10px #e2703f55, 0 0 0 3px #f6b45a22;
+  animation: captchaPulse 2.4s ease-in-out infinite;
+}
+.chat-captcha-icon svg { width: 14px; height: 14px; }
+@keyframes captchaPulse {
+  0%, 100% { box-shadow: 0 3px 10px #e2703f55, 0 0 0 3px #f6b45a22; }
+  50% { box-shadow: 0 3px 14px #e2703f77, 0 0 0 6px #f6b45a14; }
+}
+@media (prefers-reduced-motion: reduce) { .chat-captcha-icon { animation: none; } }
+.chat-captcha-eyebrow {
+  color: #a85a22; font-size: 8.5px; font-weight: 800;
+  letter-spacing: .8px; text-transform: uppercase;
+}
+.chat-captcha-status {
+  margin-left: auto; padding: 3px 8px; border-radius: 999px;
+  background: #e2703f1f; color: #b4552a;
+  font-size: 8px; font-weight: 700; letter-spacing: .4px; text-transform: uppercase;
+}
+.chat-captcha-status[data-state="cleared"] { background: #2f9e631f; color: #1f7a4a; }
+.chat-captcha-title { color: #4a3524; font-size: 12.5px; font-weight: 700; line-height: 1.35; }
+.chat-captcha-kind {
+  align-self: flex-start; padding: 3px 8px; border-radius: 999px;
+  background: #ffffffa6; border: 1px solid #e6c9a4;
+  color: #8a6337; font-size: 8.5px; font-weight: 600; letter-spacing: .3px;
+}
+.chat-captcha-url {
+  display: block; padding: 8px 10px; border-radius: 10px;
+  background: #ffffffb8; border: 1px dashed #dfb98a;
+  color: #8a5a2b; text-decoration: none;
+}
+.chat-captcha-url strong, .chat-captcha-url { font-size: 10.5px; }
+.chat-captcha-url > span:first-child { display: block; font-weight: 700; }
+.chat-captcha-url > span:last-child { display: block; margin-top: 2px; color: #a08261; font-size: 8.5px; overflow-wrap: anywhere; }
+.chat-captcha-url:hover { background: #ffffffe0; border-color: #cf9d64; }
+.chat-captcha-steps { margin: 0; padding: 0 0 0 16px; color: #6b5540; font-size: 10px; line-height: 1.5; }
+.chat-captcha-steps li { margin: 3px 0; }
+.chat-captcha-foot {
+  display: flex; align-items: center; gap: 6px; margin-top: 2px;
+  padding-top: 8px; border-top: 1px solid #e9cfae;
+  color: #9a6a37; font-size: 9px; font-weight: 600;
+}
+.chat-captcha-foot svg { width: 12px; height: 12px; flex: 0 0 12px; }
 .chat-meta { display: flex; align-items: center; gap: 5px; padding: 0 3px; color: #98938b; font-size: 8.5px; }
 .chat-msg.user .chat-meta { justify-content: flex-end; }
 .chat-tick { display: inline-flex; align-items: center; gap: 2px; color: #9b968e; font-size: 10px; line-height: 1; }
@@ -3063,6 +3147,9 @@ html[data-theme="light"] .code-dialog-card input { border-color: #6c625930; back
 .andie-post-full { margin: 8px 0 0; color: #4a4565; font-size: 9.5px; line-height: 1.55; white-space: pre-line; }
 .andie-post-link { display: inline-flex; max-width: 100%; align-items: center; gap: 4px; margin-top: 6px; padding: 5px 7px; overflow: hidden; border: 1px solid #e2dcf5; border-radius: 7px; background: #f8f6ff; color: #5b3fd0; font-size: 7.5px; font-weight: 650; text-decoration: none; text-overflow: ellipsis; white-space: nowrap; }
 .andie-post-link svg { width: 10px; height: 10px; flex: 0 0 auto; }
+.andie-post-image-link { display: block; margin-top: 7px; overflow: hidden; border-radius: 10px; background: #f3efff; }
+.andie-post-image { display: block; width: 100%; max-height: 160px; border-radius: 10px; object-fit: cover; }
+.andie-post-image.is-detail { max-height: 240px; object-fit: contain; }
 .andie-post-foot { display: flex; align-items: center; gap: 10px; margin-top: 7px; }
 .andie-post-action { display: inline-flex; align-items: center; gap: 3px; padding: 0; border: 0; background: transparent; color: #6b6684; font: inherit; font-size: 7px; font-weight: 650; cursor: pointer; }
 .andie-post-action svg { width: 10px; height: 10px; }

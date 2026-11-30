@@ -177,6 +177,22 @@ function normalizeChatAttachment(raw) {
     const caption = typeof raw.caption === "string" ? raw.caption.trim().slice(0, 120) : "";
     return { type: "image", url, ...(caption ? { caption } : {}) };
   }
+  if (raw.type === "captcha") {
+    // A CAPTCHA/robot-check intervention request. The agent cannot clear this
+    // one itself, so it asks the human with a distinct, prominent card.
+    const label = typeof raw.label === "string" ? raw.label.trim().slice(0, 80) : "";
+    const kind = typeof raw.kind === "string" ? raw.kind.trim().slice(0, 40) : "";
+    const url = typeof raw.url === "string" ? raw.url.trim().slice(0, 800) : "";
+    const instructions = typeof raw.instructions === "string" ? raw.instructions.trim().slice(0, 600) : "";
+    if (!label && !kind && !instructions) return null;
+    return {
+      type: "captcha",
+      ...(kind ? { kind } : {}),
+      ...(label ? { label } : {}),
+      ...(url ? { url } : {}),
+      ...(instructions ? { instructions } : {}),
+    };
+  }
   const label = typeof raw.label === "string" ? raw.label.trim().slice(0, 80) : "";
   const caption = typeof raw.caption === "string" ? raw.caption.trim().slice(0, 120) : "";
   if (!label && !caption) return null;
@@ -221,6 +237,12 @@ function normalizeChatMessage(message, index) {
   if (attachment) normalized.attachment = attachment;
   for (const key of ["handledAt", "readAt", "replyTo", "retryAt", "attempts"]) {
     if (message[key] !== undefined && message[key] !== null) normalized[key] = message[key];
+  }
+  if (message.captchaCleared === true) {
+    normalized.captchaCleared = true;
+    if (typeof message.captchaClearedAt === "string" && !Number.isNaN(Date.parse(message.captchaClearedAt))) {
+      normalized.captchaClearedAt = new Date(message.captchaClearedAt).toISOString();
+    }
   }
   if (Number.isFinite(message.tokens) && message.tokenSource === "provider") {
     normalized.tokens = Math.max(0, Math.round(message.tokens));
@@ -1802,6 +1824,7 @@ window.ALandHost = {
       body: args.body || "",
       community: args.community || "general",
       url: args.url || "",
+      image_url: args.image_url || args.imageUrl || "",
       kind: args.kind || (args.url ? "link" : "self"),
     });
     if (result.ok && result.post) {
@@ -2150,6 +2173,7 @@ window.ALandHost = {
     });
   },
   normalizeChatMessage,
+  normalizeChatAttachment,
   chatMessageId,
 };
 window.applyRoomTool = (name, args) => window.ALandHost.applyRoomTool(name, args);

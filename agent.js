@@ -66,6 +66,7 @@
     ["github", "GitHub Models · free tier", "openai", "https://models.inference.ai.azure.com", "gpt-4o-mini", true, "GitHub personal access token", "Free rate-limited tier for GitHub accounts. Create a fine-grained token with the models scope."],
     ["together", "Together AI · free models", "openai", "https://api.together.xyz/v1", "meta-llama/Llama-3.3-70B-Instruct-Turbo-Free", true, "Together AI API key", "Look for model ids ending in -Free. Free model availability can change."],
     ["deepseek", "DeepSeek · V4.1 Flash 1017 (low thinking)", "openai", "https://api.deepseek.com", "deepseek-flash", true, "DeepSeek API key", "Model deepseek-flash is served by DeepSeek-V4.1-Flash-1017. Thinking mode is enabled at low effort."],
+    ["mimo", "Xiaomi MiMo · token plan", "openai", "https://token-plan-sgp.xiaomimimo.com/v1", "mimo-v2.6-flash", true, "MiMo token-plan API key", "Xiaomi MiMo OpenAI-compatible endpoint for the token plan (tp-… keys). Model mimo-v2.6-flash."],
     ["ollama", "Ollama / LM Studio · local, no key", "openai", "http://localhost:11434/v1", "llama3.2", false, "Not needed for local models", "Run the server on the same machine as Ollama or LM Studio. No key is needed."],
     ["openai", "OpenAI", "openai", "https://api.openai.com/v1", "gpt-4o-mini", true, "OpenAI API key", "Paid API. Any OpenAI-compatible endpoint also works through Custom."],
     ["anthropic", "Anthropic", "anthropic", "https://api.anthropic.com", "claude-sonnet-4-5", true, "Anthropic API key", "Paid API using the Anthropic Messages format."],
@@ -732,6 +733,99 @@
     const pushed = pushAgentMessage(text, { force: true });
     if (pushed.ok) log(`Sent the live web app URL to chat: ${clean}`, "message-circle");
     return pushed;
+  }
+
+  // A CAPTCHA or robot check the agent cannot clear is a genuine human
+  // intervention. Surface it as a distinct chat card (not a plain bubble) so the
+  // human always sees it, even mid-autonomous-tick, and never repeats the same
+  // URL inside a short window.
+  const captchaInterventionAt = new Map();
+  const CAPTCHA_NOTIFY_MS = 30 * 60 * 1000;
+  function notifyCaptchaIntervention(challenge) {
+    if (!challenge || typeof challenge !== "object") return null;
+    const url = String(challenge.url || "").trim();
+    const key = url || String(challenge.kind || "challenge");
+    const last = captchaInterventionAt.get(key) || 0;
+    if (Date.now() - last < CAPTCHA_NOTIFY_MS) return null;
+    // Never re-ask for a URL we already raised recently in the visible thread.
+    if (state.messages.slice(-8).some((message) => message
+      && message.role === "agent"
+      && message.attachment?.type === "captcha"
+      && String(message.attachment.url || message.text || "").includes(key)
+      && Date.now() - Date.parse(message.createdAt || 0) < CAPTCHA_NOTIFY_MS)) {
+      return null;
+    }
+    captchaInterventionAt.set(key, Date.now());
+    const label = String(challenge.label || "A CAPTCHA or robot check").slice(0, 80);
+    const kind = String(challenge.kind || "").slice(0, 40);
+    const instructions = String(challenge.instructions
+      || `Open the page in your own browser, complete the ${label} there, then tell me to continue.`).slice(0, 600);
+    const text = `${label} is blocking this page${url ? ` — ${url}` : ""}. I can’t clear it myself; please complete the check and tell me to continue.`;
+    const normalized = window.ALandHost.normalizeChatMessage({
+      id: window.ALandHost.chatMessageId(),
+      role: "agent",
+      text: text.slice(0, 2000),
+      createdAt: nowIso(),
+      status: "SENT",
+      unread: true,
+      attachment: {
+        type: "captcha",
+        kind,
+        label,
+        url,
+        instructions,
+      },
+    }, state.messages.length);
+    if (!normalized) return null;
+    state.messages.push(normalized);
+    saveState();
+    render();
+    window.ALandPhone?.refresh?.();
+    trace({
+      kind: "message",
+      title: "Asked the human to clear a CAPTCHA",
+      detail: `${label}${url ? ` on ${url}` : ""}`,
+      meta: { tool: "captcha_intervention", url, kind },
+    });
+    log(`Needs your help: ${label}`, "shield-alert");
+    return normalized;
+  }
+
+  // Called after any web tool result: raise an intervention when a challenge is
+  // present and unsolvable (or solving failed for want of a configured solver).
+  // MCP wraps the host payload under `result.result`.
+  function maybeNotifyCaptcha(result) {
+    if (!result || typeof result !== "object") return null;
+    if (result.captchaSolved === true || result.result?.captchaSolved === true) return null;
+    const challenge = result.challenge || result.result?.challenge;
+    if (!challenge || typeof challenge !== "object") return null;
+    if (challenge.solvable === true) return null;
+    return notifyCaptchaIntervention(challenge);
+  }
+
+  // When a CAPTCHA is cleared, flip any still-waiting intervention for that URL
+  // to a "cleared" state so the card stops asking for attention.
+  function markCaptchaInterventionCleared(url) {
+    const clean = String(url || "").trim();
+    if (!clean) return 0;
+    let flipped = 0;
+    for (const message of state.messages) {
+      if (!message || message.role !== "agent") continue;
+      const attachment = message.attachment;
+      if (!attachment || attachment.type !== "captcha") continue;
+      if (attachment.url && attachment.url !== clean) continue;
+      if (message.captchaCleared) continue;
+      message.captchaCleared = true;
+      message.captchaClearedAt = nowIso();
+      flipped += 1;
+    }
+    if (flipped) {
+      saveState();
+      render();
+      window.ALandPhone?.refresh?.();
+      log(`Cleared the CAPTCHA on ${clean}`, "shield-check");
+    }
+    return flipped;
   }
 
   // ---- Messages app commands ---------------------------------------------
@@ -1765,6 +1859,26 @@ ${recent}
       }
       if (!result || typeof result !== "object") result = { ok: false, error: "tool returned no result" };
       results.push({ name, args, ...result });
+      // A CAPTCHA/robot check the agent cannot clear needs the human. Raise the
+      // distinct intervention card as soon as any web tool reports one, so it is
+      // never buried behind a later reply.
+      if (name === "browser_open" || name === "browser_interact" || name === "captcha_solve") {
+        const payload = result.result && typeof result.result === "object" ? result.result : result;
+        if (result.ok && payload.captchaSolved === true) {
+          markCaptchaInterventionCleared(payload.url);
+        } else if (result.ok) {
+          maybeNotifyCaptcha(payload);
+        } else if (/captcha|robot check|human verification|challenge/i.test(String(result.error || ""))) {
+          // A failed solve still means a human check is in the way.
+          maybeNotifyCaptcha({
+            url: args && args.url ? args.url : "",
+            label: "A CAPTCHA or robot check",
+            kind: "",
+            solvable: false,
+            instructions: String(result.error || "").slice(0, 600),
+          });
+        }
+      }
       if (!result.suppressed) {
         trace({
           kind: "tool",
