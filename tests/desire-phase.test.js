@@ -227,7 +227,8 @@ test("the desire prompt offers the new goal, aStore, and aNdie intents", async (
   for (const name of ["continue_goal", "astore_create_product", "andie_make_post", "andie_view", "andie_engage"]) {
     assert.ok(desire.user.includes(`- ${name} `), `${name} missing from desire prompt`);
   }
-  assert.match(desire.user, /Current goal: “Grow aBay shop”/);
+  assert.match(desire.user, /Active goals \(1\):/);
+  assert.match(desire.user, /“Grow aBay shop”/);
   assert.match(desire.user, /aNdieNetwork recent posts/);
 });
 
@@ -236,7 +237,7 @@ test("continue_goal is only offered when a goal exists", async () => {
   const desire = chatPrompts.find((prompt) => prompt.purpose === "desire");
   assert.ok(desire);
   assert.doesNotMatch(desire.user, /- continue_goal /);
-  assert.match(desire.user, /No current goal is set/);
+  assert.match(desire.user, /No active goal is set/);
 });
 
 test("an aStore product intent publishes through the host", async () => {

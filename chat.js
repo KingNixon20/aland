@@ -165,14 +165,21 @@
   function tickMarkup(message) {
     if (message.role !== "user") return "";
     const name = state.agent.name;
+    // A note with no reply yet is "awaiting", never shown as read.
+    const awaiting = !message.handledAt && !state.messages.some(
+      (entry) => entry && entry.role === "agent" && entry.replyTo === message.id,
+    );
     const states = {
       QUEUED: ["○", "Queued for the next heartbeat"],
       SENT: ["✓", "Sent"],
       READ: ["✓✓", `Read by ${name}`],
       REPLIED: ["✓✓", "Replied"],
     };
-    const [glyph, label] = states[message.status] || states.SENT;
-    return `<span class="chat-tick" data-state="${escapeHTML(message.status)}" title="${escapeHTML(label)}" aria-label="${escapeHTML(label)}">${glyph}</span>`;
+    const [glyph, label] = awaiting
+      ? ["◔", `Waiting for ${name} to reply`]
+      : (states[message.status] || states.SENT);
+    const stateName = awaiting ? "PENDING" : message.status;
+    return `<span class="chat-tick" data-state="${escapeHTML(stateName)}" title="${escapeHTML(label)}" aria-label="${escapeHTML(label)}">${glyph}</span>`;
   }
 
   function messageMarkup(message, fresh) {
@@ -400,6 +407,8 @@
       text: clean,
       createdAt: new Date().toISOString(),
       status: queued ? "QUEUED" : "SENT",
+      // A note stays unread until the agent actually replies to it.
+      unread: true,
       roomStateAtSend: roomState,
       ...(att ? { attachment: att } : {}),
     }, state.messages.length);
@@ -414,6 +423,7 @@
     scrollToBottomSoon();
     if (!window.providerConnected?.()) showToast("Saved. Connect a model in Me for replies.");
     window.dispatchEvent(new CustomEvent("aland:chat", { detail: { message } }));
+    window.ALandHost?.refreshUnread?.();
     el.input.focus({ preventScroll: true });
     return true;
   }

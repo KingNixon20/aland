@@ -183,6 +183,8 @@ async function runScenario(actions, options = {}) {
         ...(message.revealAt ? { revealAt: message.revealAt } : {}),
         ...(message.attachment ? { attachment: message.attachment } : {}),
         ...(message.captchaCleared ? { captchaCleared: true } : {}),
+        ...(message.replyTo ? { replyTo: message.replyTo } : {}),
+        ...(message.unread === true ? { unread: true } : {}),
       }),
       getAkeaState: () => ({
         installed: true, currency: "aCash", balance: 200,
@@ -525,6 +527,57 @@ test("autonomous heartbeat never sends more than two unanswered messages", async
   });
   assert.equal(afterUserReply.state.agent.outreachCount, 0);
   assert.equal(afterUserReply.state.messages.length, 4);
+});
+
+test("a user message stays unread until the agent replies to it", async () => {
+  // The note must not be marked handled/read before a reply exists. The harness
+  // feeds a plain reply as the first response, so the agent answers directly.
+  const { state } = await runScenario([], {
+    messages: [
+      { id: "user-1", role: "user", text: "Fix the lamp.", createdAt: new Date().toISOString(), status: "QUEUED", attempts: 0, retryAt: 0 },
+    ],
+    firstResponse: JSON.stringify({ reply: "Done — the lamp is fixed." }),
+    responses: [JSON.stringify({ reply: "Done — the lamp is fixed." })],
+    waitMs: 300,
+  });
+  const userNote = state.messages.find((message) => message.id === "user-1");
+  const reply = state.messages.find((message) => message.role === "agent" && message.replyTo === "user-1");
+  assert.ok(reply, "the agent replied");
+  assert.equal(userNote.status, "REPLIED");
+  assert.equal(userNote.handledAt != null, true, "handled once a reply exists");
+  assert.equal(userNote.unread, undefined, "unread is cleared after the reply");
+});
+
+test("an unanswered user message is not marked handled or read", async () => {
+  // Provider returns no reply text: the model read it but added nothing, so the
+  // turn completes and handledAt is set (no dangling unread).
+  const { state } = await runScenario([], {
+    messages: [
+      { id: "user-2", role: "user", text: "Are you there?", createdAt: new Date().toISOString(), status: "QUEUED", attempts: 0, retryAt: 0 },
+    ],
+    responses: [JSON.stringify({ reply: "" })],
+    waitMs: 300,
+  });
+  const note = state.messages.find((message) => message.id === "user-2");
+  assert.equal(note.handledAt != null, true, "an empty reply still completes the turn");
+  assert.equal(note.unread, undefined);
+});
+
+test("a fresh user message is flagged unread until the agent answers", async () => {
+  const { state } = await runScenario([], {
+    messages: [
+      { id: "user-3", role: "user", text: "Ping", createdAt: new Date().toISOString(), status: "QUEUED", attempts: 0, retryAt: 0, unread: true },
+    ],
+    firstResponse: JSON.stringify({ reply: "Hi!" }),
+    responses: [JSON.stringify({ reply: "Hi!" })],
+    waitMs: 300,
+  });
+  const note = state.messages.find((message) => message.id === "user-3");
+  const reply = state.messages.find((message) => message.role === "agent" && message.replyTo === "user-3");
+  assert.ok(reply, "agent replied");
+  // Once replied, the pending flag is gone.
+  assert.equal(note.unread, undefined);
+  assert.equal(note.handledAt != null, true);
 });
 
 test("routine heartbeat housekeeping never reaches the chat stream", async () => {

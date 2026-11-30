@@ -181,7 +181,7 @@ test("heartbeat prompt is the compact status board", () => {
   assert.match(prompt, /- Pending aBay orders: 1 \(Order #102 - "Geom Gradient Pack", paid\)/);
   assert.match(prompt, /- Unread emails: 0/);
   assert.match(prompt, /\[ACTIVE GOALS & RELATIONSHIPS\]/);
-  assert.match(prompt, /- Goals: Grow aBay shop revenue to 100 AL/);
+  assert.match(prompt, /- Goal: .*Grow aBay shop revenue to 100 AL/);
   assert.match(prompt, /- Relationship tree: User \(Partner\/Creator — close, casual tone\)/);
   assert.match(prompt, /\[RECENT USER CONVERSATION \(LAST 3\)\]/);
   assert.match(prompt, /1\. User \(.+\): "Time to redecorate\.\.\."/);

@@ -28,6 +28,8 @@ const ALBUM_DATA_LIMIT = 1200000;
  * @property {string} [replyTo] id of the visit note an agent reply answers
  * @property {number} [retryAt] next retry after a provider error
  * @property {number} [attempts] provider attempts so far
+ * @property {boolean} [unread] true while an agent message is unseen, or while a
+ *   user message is still waiting for the agent's reply
  */
 
 // Room states shared by the visit interface and the autonomy loop.
@@ -59,6 +61,7 @@ const DEFAULT_STATE = {
     walletBalance: 0,
     cashBalance: 0,
     currentGoal: null,
+    goals: [],
     talents: [],
     collections: [],
     traits: [],
@@ -647,6 +650,19 @@ function loadState() {
     }
     if (typeof next.agent.lastProactiveAt !== "string" || Number.isNaN(Date.parse(next.agent.lastProactiveAt))) {
       next.agent.lastProactiveAt = null;
+    }
+    // Goals: a list of durable objectives the agent works toward. Migrate a
+    // legacy single currentGoal into the list so older state keeps working.
+    const lifecycleMod = window.ALandLifecycle;
+    if (lifecycleMod && typeof lifecycleMod.normalizeGoalList === "function") {
+      const migrated = Array.isArray(saved.agent?.goals) && saved.agent.goals.length
+        ? saved.agent.goals
+        : (saved.agent?.currentGoal && saved.agent.currentGoal.title ? [saved.agent.currentGoal] : []);
+      next.agent.goals = lifecycleMod.normalizeGoalList(migrated);
+      const active = next.agent.goals.filter((goal) => goal.status === "active");
+      next.agent.currentGoal = active.length ? active[active.length - 1] : null;
+    } else if (!Array.isArray(next.agent.goals)) {
+      next.agent.goals = [];
     }
     if (!Array.isArray(saved.visitMessages)) migrateLegacyInbox(next);
     next.visitMessages = (Array.isArray(next.visitMessages) ? next.visitMessages : [])
@@ -2559,6 +2575,33 @@ function unreadAgentMessages() {
   return state.messages.filter((message) => message.role === "agent" && message.unread === true && isMessageRevealed(message));
 }
 
+// A user message stays "unread" (awaiting the agent) until the agent has
+// actually replied to it or definitively handled it. This is what the badge and
+// the message ticks key off, so an unanswered note never looks processed.
+function agentHasRepliedTo(message) {
+  if (!message || !message.id) return false;
+  return state.messages.some((entry) => entry
+    && entry.role === "agent"
+    && entry.replyTo === message.id);
+}
+
+function isUserMessageAwaitingReply(message) {
+  if (!message || message.role !== "user") return false;
+  if (message.handledAt) return false;
+  if (agentHasRepliedTo(message)) return false;
+  return true;
+}
+
+function unreadUserMessages() {
+  return state.messages.filter(isUserMessageAwaitingReply);
+}
+
+// Total things the human still needs to notice: their own unanswered notes plus
+// the agent's unseen replies.
+function unreadChatCount() {
+  return unreadUserMessages().length + unreadAgentMessages().length;
+}
+
 let messageRevealTimer = null;
 
 function scheduleMessageReveals() {
@@ -2586,13 +2629,18 @@ function updateChatUnreadBadge() {
   scheduleMessageReveals();
   const badge = document.querySelector("#chat-unread-badge");
   if (!badge) return;
-  const count = unreadAgentMessages().length;
+  const pending = unreadUserMessages().length;
+  const unseen = unreadAgentMessages().length;
+  const count = pending + unseen;
   badge.hidden = count === 0;
   badge.textContent = count > 9 ? "9+" : String(count);
   const name = state.agent?.name || "your agent";
-  badge.setAttribute("aria-label", count
-    ? `${count} unread ${count === 1 ? "message" : "messages"} from ${name}`
-    : `No unread messages from ${name}`);
+  const label = count === 0
+    ? "No unread messages"
+    : [pending ? `${pending} message${pending === 1 ? "" : "s"} awaiting ${name}` : "",
+       unseen ? `${unseen} unread repl${unseen === 1 ? "y" : "ies"} from ${name}` : ""]
+      .filter(Boolean).join(", ");
+  badge.setAttribute("aria-label", label);
 }
 
 function refreshVisitSurfaces() {
@@ -2626,6 +2674,30 @@ function render() {
   document.querySelector("#activity-label").textContent = latestActivity || "No activity logs yet";
   document.querySelector("#talent-count").textContent = `${agent.talents.length} unlocked`;
   document.querySelector("#collection-count").textContent = `${agent.collections.length} items`;
+  const activeGoals = (Array.isArray(agent.goals) ? agent.goals : []).filter((goal) => goal.status === "active");
+  const goalsTitle = document.querySelector("#goals-title");
+  const goalsProgress = document.querySelector("#goals-progress");
+  if (goalsTitle && goalsProgress) {
+    if (activeGoals.length) {
+      const top = activeGoals[activeGoals.length - 1];
+      const steps = Array.isArray(top.steps) ? top.steps : [];
+      const done = steps.filter((step) => step.done).length;
+      const progress = typeof top.progress === "number"
+        ? top.progress
+        : (steps.length ? Math.round((done / steps.length) * 100) : 0);
+      goalsTitle.textContent = top.title;
+      goalsProgress.textContent = `${activeGoals.length} active · ${progress}% · ${done}/${steps.length} steps`;
+    } else {
+      goalsTitle.textContent = "No active goals";
+      goalsProgress.textContent = "—";
+    }
+    const goalsCard = document.querySelector(".goals-card");
+    if (goalsCard) {
+      goalsCard.setAttribute("aria-label", activeGoals.length
+        ? `Open goals, ${activeGoals.length} active, top goal ${activeGoals[activeGoals.length - 1].title}`
+        : "Open goals, none active");
+    }
+  }
   updateLogCard();
   document.querySelector("#inbox-badge").hidden = state.inbox.length === 0;
   document.querySelector("#inbox-badge").textContent = String(state.inbox.length);
@@ -3437,6 +3509,59 @@ function showCollections() {
   showSheet("THINGS TO KEEP", "Collections", "Little discoveries, saved along the way.", content);
 }
 
+function goalKindLabel(kind) {
+  return kind === "ongoing" ? "Ongoing" : "Finishable";
+}
+
+function goalCardMarkup(goal) {
+  const steps = Array.isArray(goal.steps) ? goal.steps : [];
+  const done = steps.filter((step) => step.done).length;
+  const progress = typeof goal.progress === "number"
+    ? goal.progress
+    : (steps.length ? Math.round((done / steps.length) * 100) : 0);
+  const isOngoing = goal.kind === "ongoing";
+  const stepRows = steps.length
+    ? steps.map((step) => `<div class="goal-step ${step.done ? "is-done" : ""}">
+        <span class="goal-step-check" aria-hidden="true">${step.done ? "✓" : "○"}</span>
+        <span class="goal-step-title">${escapeHTML(step.title)}</span>
+      </div>`).join("")
+    : `<p class="sheet-subtitle">No steps yet — the agent will split this into smaller tasks.</p>`;
+  const statusBadge = goal.status === "completed"
+    ? `<span class="goal-kind-badge is-done">Completed</span>`
+    : goal.status === "archived"
+      ? `<span class="goal-kind-badge is-archived">Archived</span>`
+      : "";
+  return `<article class="goal-card ${goal.status !== "active" ? "is-inactive" : ""}">
+    <header class="goal-card-head">
+      <strong class="goal-card-title">${escapeHTML(goal.title)}</strong>
+      <span class="goal-kind-badge ${isOngoing ? "is-ongoing" : "is-finishable"}">${goalKindLabel(goal.kind)}</span>
+      ${statusBadge}
+    </header>
+    ${goal.description ? `<p class="goal-card-desc">${escapeHTML(goal.description)}</p>` : ""}
+    <div class="goal-progress" role="progressbar" aria-valuenow="${progress}" aria-valuemin="0" aria-valuemax="100" aria-label="Goal progress">
+      <span class="goal-progress-fill" style="width:${progress}%"></span>
+    </div>
+    <div class="goal-progress-meta"><span>${done}/${steps.length} steps</span><span>${progress}%</span></div>
+    <div class="goal-steps">${stepRows}</div>
+    ${goal.status === "active" ? `<div class="action-row">
+      <button class="secondary-action" data-goal-kind="${escapeHTML(goal.id)}" aria-label="Toggle ongoing or finishable">
+        ${icon(isOngoing ? "check-circle" : "infinity")}${isOngoing ? "Make finishable" : "Make ongoing"}
+      </button>
+    </div>` : ""}
+  </article>`;
+}
+
+function showGoals() {
+  const goals = Array.isArray(state.agent.goals) ? state.agent.goals : [];
+  const active = goals.filter((goal) => goal.status === "active");
+  const history = goals.filter((goal) => goal.status !== "active");
+  const content = goals.length
+    ? `${active.length ? `<div class="goal-list">${active.map(goalCardMarkup).join("")}</div>` : `<p class="sheet-subtitle">No active goals right now.</p>`}
+      ${history.length ? `<h3 class="sheet-section-title">Finished & archived</h3><div class="goal-list">${history.slice(-6).reverse().map(goalCardMarkup).join("")}</div>` : ""}`
+    : emptyState("target", "No goals yet", `${escapeHTML(state.agent.name)} will pick up goals as you talk, and split big tasks into smaller steps.`);
+  showSheet("OBJECTIVES & PROGRESS", "Goals", "What your ALander is working toward. Ongoing goals never finish; finishable ones complete when every step is done.", content);
+}
+
 function showWidget() {
   const content = `<div class="setting-row"><span class="setting-label"><strong>Room widget</strong><small>Show the floating widget shortcut.</small></span><button class="toggle" role="switch" aria-checked="${state.preferences.widgetVisible}" data-toggle-widget aria-label="Toggle room widget"><span></span></button></div><div class="setting-row"><span class="setting-label"><strong>Ambient sound</strong><small>Soundscapes are not set up yet.</small></span><button class="toggle" role="switch" aria-checked="${state.preferences.ambientSound}" data-toggle-sound aria-label="Toggle ambient sound"><span></span></button></div>`;
   showSheet("ROOM SETTINGS", "Your widgets", "A few quiet preferences.", content);
@@ -3602,7 +3727,7 @@ document.addEventListener("click", (event) => {
   }
   if (target.matches("[data-view]")) { setView(target.dataset.view); return; }
   if (target.matches("[data-open]")) {
-    const actions = { alog: showActivity, log: showLog, notes: showAgentNotes, wallet: showWallet, decor: showDecor, phone: showPhone, talent: showTalent, collections: showCollections, widget: showWidget, call: showCall };
+    const actions = { alog: showActivity, log: showLog, notes: showAgentNotes, wallet: showWallet, decor: showDecor, phone: showPhone, talent: showTalent, collections: showCollections, goals: showGoals, widget: showWidget, call: showCall };
     actions[target.dataset.open]?.();
     return;
   }
@@ -3613,6 +3738,19 @@ document.addEventListener("click", (event) => {
   if (target.matches("[data-phone-tab]")) { phoneTab = target.dataset.phoneTab; renderPhoneSheet(); return; }
   if (target.matches("[data-toggle-widget]")) {
     state.preferences.widgetVisible = !state.preferences.widgetVisible; saveState(); render(); showWidget(); return;
+  }
+  if (target.matches("[data-goal-kind]")) {
+    const goalId = target.dataset.goalKind;
+    const goal = (Array.isArray(state.agent.goals) ? state.agent.goals : []).find((entry) => entry.id === goalId);
+    if (goal && goal.status === "active") {
+      goal.kind = goal.kind === "ongoing" ? "finishable" : "ongoing";
+      goal.updatedAt = new Date().toISOString();
+      saveState();
+      render();
+      showGoals();
+      showToast(goal.kind === "ongoing" ? "Goal marked ongoing — it will never finish" : "Goal marked finishable — it can complete");
+    }
+    return;
   }
   if (target.matches("[data-toggle-sound]")) {
     state.preferences.ambientSound = !state.preferences.ambientSound; saveState(); showWidget(); showToast(state.preferences.ambientSound ? "Ambient sound preference saved" : "Ambient sound turned off"); return;

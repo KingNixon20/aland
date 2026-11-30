@@ -493,16 +493,110 @@
     }).map(orderLine).filter(Boolean);
   }
 
+  // ---- Goals ------------------------------------------------------------
+  // A goal is a durable objective the agent keeps working toward. A task the
+  // model deems too big is split into smaller steps under one end goal. Goals
+  // are either "finishable" (they complete when every step is done, then get
+  // summarised into memory during a dream cycle) or "ongoing" (never finish,
+  // never archived — they stay in every heartbeat).
+
+  const GOAL_ID_PREFIX = "goal-";
+
+  function goalId() {
+    const rand = Math.random().toString(36).slice(2, 10);
+    return `${GOAL_ID_PREFIX}${Date.now().toString(36)}-${rand}`;
+  }
+
+  function goalStepId() {
+    return `step-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+  }
+
+  function normalizeGoalStep(raw, index) {
+    const source = typeof raw === "string" ? { title: raw } : (raw && typeof raw === "object" ? raw : {});
+    const title = cleanText(source.title || source.text || source.name || "", 200);
+    if (!title) return null;
+    const done = source.done === true || source.completed === true;
+    return {
+      id: typeof source.id === "string" && source.id.trim() ? source.id.trim().slice(0, 80) : `${goalStepId()}-${index || 0}`,
+      title,
+      done,
+      completedAt: done && typeof source.completedAt === "string" ? source.completedAt : null,
+    };
+  }
+
+  function normalizeGoal(raw, index) {
+    // A bare string is a legacy title-only goal.
+    const source = typeof raw === "string" ? { title: raw } : (raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {});
+    const title = cleanText(source.title || source.text || source.name || "", 120);
+    if (!title) return null;
+    const rawSteps = Array.isArray(source.steps) ? source.steps : [];
+    const steps = rawSteps.map(normalizeGoalStep).filter(Boolean);
+    const kind = source.kind === "ongoing" ? "ongoing" : "finishable";
+    const status = ["active", "completed", "archived"].includes(source.status) ? source.status : "active";
+    const createdAt = typeof source.createdAt === "string" && !Number.isNaN(Date.parse(source.createdAt))
+      ? source.createdAt : iso();
+    const updatedAt = typeof source.updatedAt === "string" && !Number.isNaN(Date.parse(source.updatedAt))
+      ? source.updatedAt : createdAt;
+    return {
+      id: typeof source.id === "string" && source.id.trim() ? source.id.trim().slice(0, 80) : `${goalId()}-${index || 0}`,
+      title,
+      description: cleanText(source.description || source.detail || "", 400),
+      steps,
+      kind,
+      status,
+      progress: goalProgress({ steps }),
+      source: ["chat", "desire", "heartbeat"].includes(source.source) ? source.source : "chat",
+      createdAt,
+      updatedAt,
+      completedAt: typeof source.completedAt === "string" && !Number.isNaN(Date.parse(source.completedAt)) ? source.completedAt : null,
+      summary: cleanText(source.summary || "", 600),
+    };
+  }
+
+  function normalizeGoalList(raw) {
+    const list = Array.isArray(raw) ? raw : [];
+    const seen = new Set();
+    const goals = [];
+    list.forEach((entry, index) => {
+      const goal = normalizeGoal(entry, index);
+      if (!goal || seen.has(goal.id)) return;
+      seen.add(goal.id);
+      goals.push(goal);
+    });
+    return goals.slice(0, 20);
+  }
+
+  function goalProgress(goal) {
+    const steps = Array.isArray(goal && goal.steps) ? goal.steps : [];
+    if (!steps.length) return 0;
+    const done = steps.filter((step) => step && step.done).length;
+    return Math.min(100, Math.round((done / steps.length) * 100));
+  }
+
+  function activeGoals(goals) {
+    const list = Array.isArray(goals) ? goals : [];
+    return list.filter((goal) => goal && goal.status === "active");
+  }
+
+  function goalLine(goal) {
+    if (!goal || typeof goal !== "object") return "";
+    const title = cleanText(goal.title || "", 100);
+    if (!title) return "";
+    const steps = Array.isArray(goal.steps) ? goal.steps : [];
+    const done = steps.filter((step) => step && step.done).length;
+    const progress = goalProgress(goal);
+    const kind = goal.kind === "ongoing" ? "ongoing" : "finishable";
+    const stepList = steps.length
+      ? ` · [${steps.map((step) => (step && step.done ? "x" : " ")).join("")}] ${steps.slice(0, 6).map((step) => cleanText(step && step.title, 40)).join(" · ")}${steps.length > 6 ? ` (+${steps.length - 6} more)` : ""}`
+      : " · no steps yet";
+    const detail = goal.description ? ` — ${cleanText(goal.description, 120)}` : "";
+    return `“${title}”${detail} (${done}/${steps.length} steps, ${progress}%, ${kind})${stepList}`;
+  }
+
   function goalsLine(value) {
     const list = Array.isArray(value) ? value : (value ? [value] : []);
-    const goals = list.map((goal) => {
-      if (typeof goal === "string") return cleanText(goal, 160);
-      if (!goal || typeof goal !== "object") return "";
-      const title = cleanText(goal.title || goal.text || goal.name || "", 120);
-      if (!title) return "";
-      const detail = cleanText(goal.description || goal.detail || "", 160);
-      return detail ? `${title} - ${detail}` : title;
-    }).filter(Boolean);
+    const active = activeGoals(list);
+    const goals = active.map(goalLine).filter(Boolean);
     return goals.slice(0, 4).join("; ") || "none";
   }
 
@@ -637,7 +731,9 @@
       outreachDue ? "OUTREACH QUESTION: Would you like to send your human a message? It is optional. Use \"message\" or send_message if yes; otherwise leave it out." : "",
       outreachHint,
       `ROOM: ${roomLine}`,
-      goal && goal.title ? `GOAL: ${cleanText(goal.title, 80)}${goal.description ? ` - ${cleanText(goal.description, 160)}` : ""}` : "GOAL: none",
+      goalsLine(options.goals !== undefined ? options.goals : goal) !== "none"
+        ? `GOALS:\n${activeGoals(options.goals !== undefined ? options.goals : (goal ? [goal] : [])).map((entry) => `- ${goalLine(entry)}`).join("\n")}`
+        : "GOALS: none",
       `AGENT LEDGER (${agentNotes.length} entries, newest last):\n${noteLines}`,
       `UNREAD VISIT NOTES (${unread.length}):\n${unreadLines}`,
       status === AWAKE
@@ -689,7 +785,13 @@
     const orders = pendingOrders(ordersValue);
     const goalsValue = options.goals !== undefined
       ? options.goals
-      : (agent.goals !== undefined ? agent.goals : agent.currentGoal);
+      : (Array.isArray(agent.goals) && agent.goals.length
+          ? agent.goals
+          : (agent.currentGoal ? [agent.currentGoal] : []));
+    // Normalize so a legacy string/object currentGoal still renders.
+    const activeGoalEntries = activeGoals(
+      Array.isArray(goalsValue) ? normalizeGoalList(goalsValue) : normalizeGoalList([goalsValue]),
+    );
     const relationshipsValue = options.relationships !== undefined
       ? options.relationships
       : (agent.relationships !== undefined ? agent.relationships : options.relationshipTree);
@@ -710,7 +812,8 @@
       `- Unread emails: ${emailUnread.length}`,
       "",
       "[ACTIVE GOALS & RELATIONSHIPS]",
-      `- Goals: ${goalsLine(goalsValue)}`,
+      ...activeGoalEntries.map((entry) => `- Goal: ${goalLine(entry)}`),
+      activeGoalEntries.length ? "" : "- Goals: none",
       `- Relationship tree: ${relationshipsLine(relationshipsValue)}`,
       "",
       "[RECENT USER CONVERSATION (LAST 3)]",
@@ -736,7 +839,10 @@
     const items = (Array.isArray(room.items) ? room.items : [])
       .map((item) => `${cleanText(item.name, 40)} (${item.type})`)
       .join(", ") || "none";
-    const goal = agent.currentGoal?.title ? cleanText(agent.currentGoal.title, 80) : "none";
+    const goalList = activeGoals(agent.goals !== undefined ? agent.goals : (agent.currentGoal ? [agent.currentGoal] : []));
+    const goalLines = goalList.length
+      ? goalList.map((entry) => `- ${goalLine(entry)}`).join("\n")
+      : "- none";
     const recent = aLog.slice(-8).map((entry) => {
       const summary = typeof entry === "string" ? entry : entry && entry.summary;
       return summary ? `- ${cleanText(summary, 160)}` : "";
@@ -749,7 +855,7 @@
       `- state: ${status} (${meta.label})`,
       `- updated: ${updated}`,
       `- level: ${Math.round(finite(Number(agent.level), 0))} (xp ${Math.round(finite(Number(agent.xp), 0))}/${Math.round(finite(Number(agent.xpToNextLevel), 100))})`,
-      `- goal: ${goal}`,
+      `- goals:\n${goalLines}`,
       `- room: ${room.moodLighting || meta.mood}, lamp ${room.lampOn === false ? "off" : "on"}, walls ${room.wallColor || "#222227"}`,
       `- floor: ${room.floorTexture || "POLISHED"} (${room.floorColor || "#141417"})`,
       `- light: ${room.lightColor || "#ffd29d"}${room.ambientColor ? `, ambience ${room.ambientColor}` : ""}`,
@@ -801,6 +907,14 @@
     memorySignature,
     shouldConsolidate,
     consolidateMemories,
+    goalId,
+    goalStepId,
+    normalizeGoal,
+    normalizeGoalList,
+    goalProgress,
+    activeGoals,
+    goalLine,
+    goalsLine,
     buildTickContext,
     buildHeartbeatPrompt,
     formatHeartbeatTime,

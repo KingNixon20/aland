@@ -159,6 +159,28 @@ class StaticPageTests(unittest.TestCase):
                        "markCaptchaInterventionCleared", "Asked the human to clear a CAPTCHA"):
             self.assertIn(marker, agent)
 
+    def test_user_messages_stay_unread_until_the_agent_replies(self):
+        app = (ROOT / "app.js").read_text()
+        agent = (ROOT / "agent.js").read_text()
+        chat = (ROOT / "chat.js").read_text()
+        styles = (ROOT / "styles.css").read_text()
+        # The shared "awaiting a reply" predicate and badge maths live in app.js.
+        for marker in ("function agentHasRepliedTo", "function isUserMessageAwaitingReply",
+                       "function unreadUserMessages", "function unreadChatCount",
+                       "unreadUserMessages().length + unreadAgentMessages().length"):
+            self.assertIn(marker, app)
+        # The agent no longer marks a note READ up front; it waits for a reply.
+        self.assertNotIn("message.status = \"READ\";\n      message.readAt", agent)
+        self.assertIn("stays unread (awaiting a reply)", agent)
+        # Only a real reply (or an explicit empty turn) clears the pending flag.
+        self.assertIn("delete message.unread", agent)
+        # The chat sends the note flagged unread and shows an awaiting tick.
+        self.assertIn("unread: true", chat)
+        self.assertIn('stateName = awaiting ? "PENDING"', chat)
+        self.assertIn("Waiting for", chat)
+        # The pending tick has its own styling.
+        self.assertIn('chat-tick[data-state="PENDING"]', styles)
+
     def test_agent_ledger_is_wired(self):
         html = (ROOT / "index.html").read_text()
         app = (ROOT / "app.js").read_text()
