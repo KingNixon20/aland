@@ -136,6 +136,29 @@ class StaticPageTests(unittest.TestCase):
             self.assertIn(marker, mcp)
         self.assertIn("addAlbumPhoto", app)
 
+    def test_captcha_intervention_card_is_wired_into_chat(self):
+        chat = (ROOT / "chat.js").read_text()
+        styles = (ROOT / "styles.css").read_text()
+        app = (ROOT / "app.js").read_text()
+        agent = (ROOT / "agent.js").read_text()
+        # The attachment type and the distinct intervention markup.
+        for marker in ('type === "captcha"', "interventionMarkup", "chat-msg intervention",
+                       "chat-bubble-intervention", "chat-captcha", "Human check needed",
+                       "shield-alert", "Waiting for you"):
+            self.assertIn(marker, chat)
+        # Distinct "materials and graphics" so it never looks like a plain bubble.
+        for marker in (".chat-bubble-intervention", ".chat-captcha", ".chat-captcha-icon",
+                       "captchaPulse", ".chat-captcha-status", ".chat-captcha-steps"):
+            self.assertIn(marker, styles)
+        # Normalisation accepts the captcha attachment and keeps the cleared flag.
+        for marker in ('raw.type === "captcha"', "normalizeChatAttachment",
+                       "message.captchaCleared"):
+            self.assertIn(marker, app)
+        # The agent raises the intervention and flips it to cleared after a solve.
+        for marker in ("notifyCaptchaIntervention", "maybeNotifyCaptcha",
+                       "markCaptchaInterventionCleared", "Asked the human to clear a CAPTCHA"):
+            self.assertIn(marker, agent)
+
     def test_agent_ledger_is_wired(self):
         html = (ROOT / "index.html").read_text()
         app = (ROOT / "app.js").read_text()

@@ -87,6 +87,35 @@ async function runScenario(actions, options = {}) {
         let body = {};
         try { body = JSON.parse(init.body || "{}"); } catch { body = {}; }
         apiCalls.push({ path: value, body });
+        if (value.endsWith("/browser/open") && options.captchaChallenge) {
+          return jsonResponse({
+            ok: true,
+            url: options.captchaChallenge.url || "https://example.com/blocked",
+            title: options.captchaChallenge.label || "Just a moment...",
+            text: "Please verify you are human",
+            interactive: [], images: [], popups: [], forms: [],
+            challenge: {
+              kind: options.captchaChallenge.kind || "recaptcha_v2",
+              label: options.captchaChallenge.label || "Google reCAPTCHA (image/checkbox)",
+              url: options.captchaChallenge.url || "https://example.com/blocked",
+              solvable: options.captchaChallenge.solvable === true,
+              siteKey: "sitekey-1",
+              instructions: options.captchaChallenge.instructions
+                || "Open the page in your own browser, complete the check there, then tell me to continue.",
+              solver: null,
+            },
+          });
+        }
+        if (value.endsWith("/browser/captcha") && options.captchaSolved) {
+          return jsonResponse({
+            ok: true,
+            url: options.captchaSolved.url || "https://example.com/blocked",
+            title: "Welcome",
+            captchaSolved: true,
+            challenge: null,
+            interactive: [], images: [], popups: [],
+          });
+        }
         return jsonResponse({
           ok: true, title: "A photo", url: "https://example.com/a.jpg", mime: "image/png",
           width: 1, height: 1, dataUrl: "data:image/png;base64,eA==",
@@ -152,6 +181,8 @@ async function runScenario(actions, options = {}) {
         createdAt: message.createdAt,
         status: message.status,
         ...(message.revealAt ? { revealAt: message.revealAt } : {}),
+        ...(message.attachment ? { attachment: message.attachment } : {}),
+        ...(message.captchaCleared ? { captchaCleared: true } : {}),
       }),
       getAkeaState: () => ({
         installed: true, currency: "aCash", balance: 200,
@@ -349,6 +380,83 @@ test("a fresh conversation receives every web tool schema", async () => {
   assert.match(prompt, /submit_form/);
   assert.match(prompt, /captcha_solve/);
   assert.match(prompt, /challenge/);
+});
+
+test("an unsolvable CAPTCHA raises a distinct intervention card for the human", async () => {
+  const { state, traces } = await runScenario(
+    [{ name: "browser_open", args: { url: "https://shop.example.com/blocked" } }],
+    {
+      reply: "It is blocked.",
+      responses: [JSON.stringify({ reply: "It is blocked." })],
+      captchaChallenge: {
+        url: "https://shop.example.com/blocked",
+        kind: "recaptcha_v2",
+        label: "Google reCAPTCHA (image/checkbox)",
+        solvable: false,
+      },
+    },
+  );
+  const intervention = state.messages.find((message) => message.attachment?.type === "captcha");
+  assert.ok(intervention, "an intervention message was pushed");
+  assert.equal(intervention.role, "agent");
+  assert.equal(intervention.attachment.kind, "recaptcha_v2");
+  assert.equal(intervention.attachment.url, "https://shop.example.com/blocked");
+  assert.match(intervention.attachment.label, /reCAPTCHA/);
+  assert.match(intervention.attachment.instructions, /own browser/);
+  assert.match(intervention.text, /blocking this page/);
+  assert.ok(traces.some((entry) => entry.title === "Asked the human to clear a CAPTCHA"));
+});
+
+test("a solvable CAPTCHA does not interrupt the human", async () => {
+  const { state } = await runScenario(
+    [{ name: "browser_open", args: { url: "https://shop.example.com/login" } }],
+    {
+      reply: "Solving it myself.",
+      responses: [JSON.stringify({ reply: "Solving it myself." })],
+      captchaChallenge: {
+        url: "https://shop.example.com/login",
+        kind: "hcaptcha",
+        solvable: true,
+      },
+    },
+  );
+  const interventions = state.messages.filter((message) => message.attachment?.type === "captcha");
+  assert.equal(interventions.length, 0, "a solvable challenge must not ping the human");
+});
+
+test("clearing a CAPTCHA marks the earlier intervention as cleared", async () => {
+  const { state } = await runScenario(
+    [
+      { name: "browser_open", args: { url: "https://shop.example.com/blocked" } },
+      { name: "captcha_solve", args: {} },
+    ],
+    {
+      reply: "Cleared.",
+      responses: [JSON.stringify({ reply: "Cleared." })],
+      captchaChallenge: {
+        url: "https://shop.example.com/blocked",
+        kind: "recaptcha_v2",
+        solvable: false,
+      },
+      captchaSolved: { url: "https://shop.example.com/blocked" },
+    },
+  );
+  const intervention = state.messages.find((message) => message.attachment?.type === "captcha");
+  assert.ok(intervention, "the intervention was raised first");
+  assert.equal(intervention.captchaCleared, true, "a later solve flips the card to cleared");
+});
+
+test("the same CAPTCHA URL is not re-announced within the cooldown", async () => {
+  const first = await runScenario(
+    [{ name: "browser_open", args: { url: "https://shop.example.com/blocked" } }],
+    {
+      reply: "Blocked.",
+      responses: [JSON.stringify({ reply: "Blocked." })],
+      captchaChallenge: { url: "https://shop.example.com/blocked", solvable: false },
+    },
+  );
+  const count = first.state.messages.filter((message) => message.attachment?.type === "captcha").length;
+  assert.equal(count, 1);
 });
 
 test("decorated web tool names resolve to the real MCP tool", async () => {

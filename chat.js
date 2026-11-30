@@ -108,6 +108,55 @@
     return "";
   }
 
+  // A CAPTCHA / robot-check intervention is a first-class, visually distinct
+  // card: the agent cannot clear it, so it asks the human with a prominent
+  // "human check" panel instead of an ordinary chat bubble.
+  function safeHttpUrl(value) {
+    const raw = String(value || "").trim();
+    // Prefer the platform URL parser; fall back to a strict regex so the link
+    // still renders in constrained contexts without a global URL.
+    try {
+      const parsed = new URL(raw);
+      return parsed.protocol === "http:" || parsed.protocol === "https:" ? parsed.href : "";
+    } catch {
+      return /^https?:\/\/[^\s<>"']+$/i.test(raw) ? raw : "";
+    }
+  }
+
+  function interventionMarkup(attachment, message) {
+    const label = attachment.label || "Human check needed";
+    const kind = attachment.kind || "";
+    const url = safeHttpUrl(attachment.url);
+    const instructions = attachment.instructions || "";
+    const cleared = message && message.captchaCleared === true;
+    let host = "";
+    if (url) {
+      try {
+        host = new URL(url).host;
+      } catch {
+        host = url.replace(/^https?:\/\//, "").split("/")[0];
+      }
+    }
+    const steps = instructions
+      ? instructions.split(/(?<=[.!?])\s+/).map((line) => line.trim()).filter(Boolean).slice(0, 3)
+      : [];
+    const stepList = cleared ? "" : (steps.length
+      ? `<ol class="chat-captcha-steps">${steps.map((step) => `<li>${escapeHTML(step)}</li>`).join("")}</ol>`
+      : "");
+    return `<div class="chat-captcha" data-state="${cleared ? "cleared" : "waiting"}">
+      <div class="chat-captcha-head">
+        <span class="chat-captcha-icon" aria-hidden="true">${icon(cleared ? "shield-check" : "shield-alert")}</span>
+        <span class="chat-captcha-eyebrow">${cleared ? "Check cleared" : "Human check needed"}</span>
+        <span class="chat-captcha-status" data-state="${cleared ? "cleared" : "waiting"}">${cleared ? "Cleared" : "Waiting for you"}</span>
+      </div>
+      <strong class="chat-captcha-title">${escapeHTML(label)}</strong>
+      ${kind ? `<span class="chat-captcha-kind">${escapeHTML(kind)}</span>` : ""}
+      ${url ? `<a class="chat-captcha-url" href="${escapeHTML(url)}" target="_blank" rel="noopener noreferrer">${escapeHTML(host || url)}<span>${escapeHTML(url)}</span></a>` : ""}
+      ${stepList}
+      <div class="chat-captcha-foot">${icon(cleared ? "check-circle-2" : "mouse-pointer-click")}<span>${cleared ? "Thanks — I can carry on from here." : "Complete the check in your browser, then tell me to continue."}</span></div>
+    </div>`;
+  }
+
   function quoteMarkup(quote) {
     if (!quote || !quote.text) return "";
     return `<blockquote class="chat-quote">${escapeHTML(quote.text)}</blockquote>`;
@@ -133,10 +182,17 @@
       return `<div class="chat-msg system"${safeFresh}><div class="chat-bubble">${escapeHTML(agentText)}</div></div>`;
     }
     const isAgent = message.role === "agent";
+    const isIntervention = isAgent && message.attachment?.type === "captcha";
     const time = formatTime(message.createdAt);
     const meta = isAgent
       ? `<div class="chat-meta"><span>${escapeHTML(state.agent.name)}</span><span>·</span><time datetime="${escapeHTML(message.createdAt)}">${escapeHTML(time)}</time>${message.tokens ? `<span>·</span><span>${message.tokens} tok</span>` : ""}</div>`
       : `<div class="chat-meta"><time datetime="${escapeHTML(message.createdAt)}">${escapeHTML(time)}</time>${tickMarkup(message)}</div>`;
+    if (isIntervention) {
+      return `<article class="chat-msg intervention"${safeFresh}>
+        <div class="chat-bubble chat-bubble-intervention">${interventionMarkup(message.attachment, message)}</div>
+        ${meta}
+      </article>`;
+    }
     const body = isAgent ? agentText : (typeof message.text === "string" ? message.text : "");
     const text = body ? `<span class="chat-text">${escapeHTML(body)}</span>` : "";
     return `<article class="chat-msg ${isAgent ? "agent" : "user"}"${safeFresh}>
