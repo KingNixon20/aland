@@ -237,6 +237,26 @@ class StaticPageTests(unittest.TestCase):
         self.assertIn('rel="stylesheet" href="styles.css"', html)
         self.assertIn('src="script.js"', html)
 
+    def test_marketing_site_css_is_structurally_sound(self):
+        css = (server.SITE_DIR / "styles.css").read_text()
+        # Balanced braces and no rules stranded at the top level: every opening
+        # brace must be closed before the file ends (a past edit left .mobile-menu
+        # open for 600 lines, silently nesting the whole site inside it).
+        self.assertEqual(css.count("{"), css.count("}"), "unbalanced braces in styles.css")
+        depth = 0
+        for line_no, line in enumerate(css.splitlines(), 1):
+            depth += line.count("{") - line.count("}")
+            self.assertGreaterEqual(depth, 0, f"extra closing brace at line {line_no}")
+        self.assertEqual(depth, 0, "unclosed rule block in styles.css")
+        # Every class the HTML uses must be styled, so sections cannot silently
+        # lose their rules again.
+        html = (server.SITE_DIR / "index.html").read_text()
+        classes = set()
+        for match in re.finditer(r'class="([^"]+)"', html):
+            classes.update(match.group(1).split())
+        missing = sorted(name for name in classes if "." + name not in css)
+        self.assertEqual(missing, [], f"HTML classes with no CSS rules: {missing}")
+
 
 if __name__ == "__main__":
     unittest.main()
