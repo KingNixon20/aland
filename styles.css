@@ -450,6 +450,25 @@ button { -webkit-tap-highlight-color: transparent; }
 .chat-msg.user .chat-chip { border-color: #ffffff24; background: #ffffff0d; color: #e8d2b6; }
 .chat-chip svg { width: 11px; height: 11px; }
 
+/* Small tool indicator chip: a quiet, grey pill shown while the agent runs
+   tools. No full bubble, no meta line — just a subtle status hint. */
+.chat-tool-chip-msg { max-width: 100%; }
+.chat-chip-tool {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border: 1px solid #d8d4cc66;
+  border-radius: 999px;
+  background: #f0ede7;
+  color: #8a867f;
+  font-size: 9px;
+  font-style: italic;
+  letter-spacing: .2px;
+  opacity: .85;
+}
+.chat-chip-tool svg { width: 10px; height: 10px; opacity: .7; }
+
 /* ---- CAPTCHA / robot-check intervention card -----------------------------
    A deliberately different "material" from ordinary chat bubbles: layered
    glass, an amber→rose gradient, a soft inner highlight, and a pulsing

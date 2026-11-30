@@ -2388,6 +2388,29 @@ ${recent}
   // bubble is injected — the tool runs quietly and the model's final reply is
   // sent once the tool loop finishes. Never generate hardcoded roleplay text.
 
+  // A small, quiet indicator chip that tells the human the agent is running
+  // tools. Emitted once per user turn on the first tool batch, rendered as a
+  // subtle "⚙ Using tools" pill below the last message — never a full bubble.
+  function emitToolIndicator(toolActions) {
+    const names = (Array.isArray(toolActions) ? toolActions : [])
+      .map((action) => String(action && action.name || "").trim().replace(/_/g, " "))
+      .filter(Boolean);
+    if (!names.length) return null;
+    const label = names.length === 1 ? names[0] : `${names.length} tools`;
+    const normalized = window.ALandHost.normalizeChatMessage({
+      id: window.ALandHost.chatMessageId(),
+      role: "agent",
+      text: "",
+      createdAt: nowIso(),
+      status: "SENT",
+      unread: false,
+      attachment: { type: "tool", label },
+    }, state.messages.length);
+    if (!normalized) return null;
+    state.messages.push(normalized);
+    return normalized;
+  }
+
   // One last completion call with tool_choice="none" when a user-initiated chat
   // turn ran tools but the model returned empty content. Forces a natural
   // final summary (including any published URL or aBay listing) so the turn
@@ -2475,6 +2498,8 @@ ${recent}
     // Only the first user-initiated tool step gets a pre-tool bubble; later
     // steps in the same turn stay silent so the model can chain tools quietly.
     let preToolAckEmitted = false;
+    // One small tool indicator chip per user turn, on the first tool batch.
+    let toolIndicatorEmitted = false;
     // One forced tool_choice="none" completion is allowed per user turn when the
     // model returned empty content after running tools.
     let finalCompletionForced = false;
@@ -2527,9 +2552,9 @@ ${recent}
       // before the tools run, but ONLY when the model actually wrote one. If
       // content is empty alongside tool calls, run the tool quietly — never
       // inject a hardcoded placeholder bubble.
-      if (trigger === "user_message" && toolActions.length && !preToolAckEmitted) {
+      if (trigger === "user_message" && toolActions.length) {
         const headsUp = sanitizeText(String(turn.text || out.reply || out.message || "")).trim();
-        if (headsUp) {
+        if (headsUp && !preToolAckEmitted) {
           preToolAckEmitted = true;
           const ack = emitPreToolAck(headsUp);
           if (ack) {
@@ -2537,6 +2562,19 @@ ${recent}
               kind: "message",
               title: "Pre-tool acknowledgement sent",
               detail: snip(headsUp, 200),
+              meta: { tools: toolActions.map((action) => action.name) },
+            });
+          }
+        }
+        // Small tool indicator chip: one per turn, on the first tool batch.
+        if (!toolIndicatorEmitted) {
+          toolIndicatorEmitted = true;
+          const chip = emitToolIndicator(toolActions);
+          if (chip) {
+            trace({
+              kind: "tool",
+              title: "Tool indicator shown",
+              detail: snip(chip.attachment?.label || "tools", 80),
               meta: { tools: toolActions.map((action) => action.name) },
             });
           }

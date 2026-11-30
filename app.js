@@ -196,6 +196,13 @@ function normalizeChatAttachment(raw) {
       ...(instructions ? { instructions } : {}),
     };
   }
+  if (raw.type === "tool") {
+    // A small, quiet indicator that the agent is running tools. Not a full
+    // bubble — rendered as a subtle chip in chat.
+    const label = typeof raw.label === "string" ? raw.label.trim().slice(0, 80) : "";
+    if (!label) return null;
+    return { type: "tool", label };
+  }
   const label = typeof raw.label === "string" ? raw.label.trim().slice(0, 80) : "";
   const caption = typeof raw.caption === "string" ? raw.caption.trim().slice(0, 120) : "";
   if (!label && !caption) return null;

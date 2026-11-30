@@ -105,6 +105,9 @@
     if (attachment.type === "card" && attachment.label) {
       return `<span class="chat-chip">${icon("tag")}<span>${escapeHTML(attachment.label)}</span></span>`;
     }
+    if (attachment.type === "tool" && attachment.label) {
+      return `<span class="chat-chip chat-chip-tool">${icon("wrench")}<span>${escapeHTML(attachment.label)}</span></span>`;
+    }
     return "";
   }
 
@@ -190,6 +193,7 @@
     }
     const isAgent = message.role === "agent";
     const isIntervention = isAgent && message.attachment?.type === "captcha";
+    const isToolChip = isAgent && message.attachment?.type === "tool" && !agentText;
     const time = formatTime(message.createdAt);
     const meta = isAgent
       ? `<div class="chat-meta"><span>${escapeHTML(state.agent.name)}</span><span>·</span><time datetime="${escapeHTML(message.createdAt)}">${escapeHTML(time)}</time>${message.tokens ? `<span>·</span><span>${message.tokens} tok</span>` : ""}</div>`
@@ -199,6 +203,11 @@
         <div class="chat-bubble chat-bubble-intervention">${interventionMarkup(message.attachment, message)}</div>
         ${meta}
       </article>`;
+    }
+    if (isToolChip) {
+      // Small, quiet tool indicator: a subtle chip with no full bubble, no
+      // meta line — just enough to tell the human the agent is using tools.
+      return `<article class="chat-msg agent chat-tool-chip-msg"${safeFresh}>${attachmentMarkup(message.attachment)}</article>`;
     }
     const body = isAgent ? agentText : (typeof message.text === "string" ? message.text : "");
     const text = body ? `<span class="chat-text">${escapeHTML(body)}</span>` : "";
