@@ -167,6 +167,44 @@ python3 -m pip install argon2-cffi
 
 Playwright's browser install is intended for desktop/server platforms where Playwright supports the target. On Termux/Android, the built-in static browser fallback continues to work.
 
+### Web forms and CAPTCHA / robot checks
+
+The agent browses the live web through two tools that share one per-user, cookie-persisted session:
+
+- **`browser_open {url, wait_until?}`** loads a page and returns a snapshot: readable text, numbered controls (`el_0`, `el_1`, …), visible images (`img_0`, …), **forms** (`form_0`, … with their `action`, `method`, and field names), detected popups, and — when present — a **`challenge`** block.
+- **`browser_interact {action, target?, value?, submit?}`** drives the page. The `action` enum is `click`, `fill`, `submit_form`, `solve_captcha`, `dismiss_popup`, `scroll`, `back`.
+
+**Filling and submitting forms.** Call `browser_interact {"action":"fill"}` once per field (`target` is an `el_N` id, a field `name`, visible text, or a CSS selector), then `browser_interact {"action":"submit_form"}`. `submit_form` finds the form containing `target` (or the page's first form), serialises its fields *including hidden ones* such as CSRF tokens, and performs a real GET or POST. On Android/Termux without Playwright, `fill` records the typed value and `submit_form` issues the request with the standard library, so plain HTML forms work without JavaScript.
+
+**CAPTCHA and robot checks.** Every snapshot is scanned for 14 known challenge kinds — reCAPTCHA v2/v3/Enterprise/audio, hCaptcha, Cloudflare Turnstile, Friendly Captcha, FunCaptcha, GeeTest, Cloudflare's interstitial, DataDome, PerimeterX, Akamai Bot Manager, and a generic human-verification fallback — using rendered text, raw markup (iframe `src`, `data-sitekey`, `challenge-form`), and the final URL. When one is found the snapshot carries:
+
+```json
+"challenge": {
+  "kind": "recaptcha_v2",
+  "label": "Google reCAPTCHA (image/checkbox)",
+  "url": "https://example.com/login",
+  "solvable": false,
+  "siteKey": "…",
+  "instructions": "A Google reCAPTCHA (image/checkbox) is blocking the page … Open the page in the human's own browser, complete the check there, and tell them the exact URL: …",
+  "solver": null
+}
+```
+
+`browser_interact {"action":"solve_captcha"}` (or the equivalent `captcha_solve` tool) clears the check:
+
+- **With a solver configured** it submits the site key to the service, waits for the token, writes it into the page's `g-recaptcha-response` / `h-captcha-response` / `cf-turnstile-response` fields, and returns the refreshed snapshot with `captchaSolved: true`.
+- **Without a solver** it returns a clear, actionable error instead of pretending the page loaded, so the agent can tell the human exactly which URL and which check to complete.
+
+Solvers are opt-in via environment variables (never stored in the repo or browser state):
+
+| Variable | Purpose |
+| --- | --- |
+| `ALAND_CAPTCHA_PROVIDER` | `2captcha`, `capsolver`, or `anti-captcha`. |
+| `ALAND_CAPTCHA_API_KEY` | The provider key (or `ALAND_CAPTCHA_<PROVIDER>_KEY`). |
+| `ALAND_CAPTCHA_TIMEOUT` | Poll budget in seconds (5–180, default 30). |
+
+Kinds the integrations do not cover (FunCaptcha, GeeTest, DataDome, PerimeterX, Akamai, reCAPTCHA v3/Enterprise, Friendly Captcha) are reported as `solvable: false` with human instructions rather than guessed at. The agent never bypasses a site's terms silently.
+
 ### Configuration
 
 | Flag / variable | Default | Purpose |
@@ -252,7 +290,7 @@ Representative groups:
 | Room | `move_decor_item`, `set_room_lighting`, `paint_room_walls`, `set_floor_texture` |
 | Memory & identity | `remember`, `recall_memories`, `update_memory`, `forget_memory`, `write_agent_note` |
 | Phone & messaging | `open_phone_app`, `messages_*`, `aemail_*`, `set_phone_wallpaper` |
-| Web research | `web_search`, `web_image_search`, `browser_open`, `browser_interact`, `download_image` |
+| Web research | `web_search`, `web_image_search`, `browser_open`, `browser_interact`, `captcha_solve`, `download_image` |
 | Coding & publishing | `list_code_files`, `read_code_file`, `write_code_file`, `webapp_scaffold`, `webapp_write_file`, `webapp_write_files`, `webapp_verify`, `webapp_publish`, `webapp_package_zip` |
 | Commerce | `browse_akea`, `buy_akea_item`, `decorate_room`, `bounties_list`, `bounty_accept`, `abay_*` |
 | Games & social | `chess_*`, `reddit_*` |

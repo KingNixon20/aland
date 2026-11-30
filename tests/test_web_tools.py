@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import web_tools_service as web
@@ -215,6 +215,226 @@ class WebToolsTests(unittest.TestCase):
         self.assertIn("playwright", found)
         self.assertIsInstance(found["ddgs"], bool)
         self.assertIsInstance(found["playwright"], bool)
+        self.assertIn("captchaSolver", found)
+        self.assertIn("captchaKinds", found)
+        self.assertIn("recaptcha_v2", found["captchaKinds"])
+
+
+class ChallengeDetectionTests(unittest.TestCase):
+    """CAPTCHA / robot-check classification and solver configuration."""
+
+    def test_detects_specific_providers_before_generic_copy(self):
+        cases = [
+            ({"html": '<div class="g-recaptcha" data-sitekey="k1"></div>'}, "recaptcha_v2"),
+            ({"html": '<iframe src="https://hcaptcha.com/1/anchor"></iframe>'}, "hcaptcha"),
+            ({"html": '<div class="cf-turnstile"></div>'}, "turnstile"),
+            ({"html": "<script>datadome</script>"}, "datadome"),
+            ({"url": "https://example.com/cdn-cgi/challenge-platform/x"}, "cloudflare_challenge"),
+            ({"text": "Please verify you are human"}, "cloudflare_challenge"),
+            ({"text": "I'm not a robot"}, "generic_verify"),
+            ({"text": "Welcome to our tea shop"}, None),
+            ({"text": "", "html": "", "url": ""}, None),
+        ]
+        for payload, expected in cases:
+            self.assertEqual(web.detect_challenge(**payload), expected, payload)
+
+    def test_challenge_summary_reports_provider_and_next_step(self):
+        summary = web.challenge_summary(
+            "recaptcha_v2", url="https://example.com/login", solvable=False,
+            page_html='data-sitekey="sitekey-123"',
+        )
+        self.assertEqual(summary["kind"], "recaptcha_v2")
+        self.assertIn("reCAPTCHA", summary["label"])
+        self.assertFalse(summary["solvable"])
+        self.assertEqual(summary["siteKey"], "sitekey-123")
+        self.assertIn("cannot be solved automatically", summary["instructions"])
+        self.assertIn("https://example.com/login", summary["instructions"])
+
+    def test_solver_credentials_read_the_environment(self):
+        with mock.patch.dict(web.os.environ, {}, clear=True):
+            self.assertIsNone(web.solver_credentials())
+        with mock.patch.dict(web.os.environ, {
+            "ALAND_CAPTCHA_PROVIDER": "2captcha",
+            "ALAND_CAPTCHA_API_KEY": "secret",
+        }, clear=True):
+            creds = web.solver_credentials()
+            self.assertEqual(creds["provider"], "2captcha")
+            self.assertEqual(creds["client_key"], "secret")
+            self.assertIn("2captcha.com", creds["in_url"])
+        with mock.patch.dict(web.os.environ, {
+            "ALAND_CAPTCHA_PROVIDER": "unknown-vendor",
+            "ALAND_CAPTCHA_API_KEY": "secret",
+        }, clear=True):
+            self.assertIsNone(web.solver_credentials())
+
+    def test_solving_without_a_solver_returns_clear_instructions(self):
+        with mock.patch.dict(web.os.environ, {}, clear=True):
+            with self.assertRaises(web.WebToolsError) as context:
+                web.solve_captcha_token("https://example.com", "recaptcha_v2",
+                                        page_html='data-sitekey="k"')
+        self.assertIn("no CAPTCHA solver is configured", str(context.exception))
+        self.assertIn("ALAND_CAPTCHA_PROVIDER", str(context.exception))
+
+    def test_unsupported_challenge_kinds_are_reported_not_guessed(self):
+        creds = {"provider": "2captcha", "client_key": "k", "in_url": "https://x/in",
+                 "res_url": "https://x/res", "key_param": "key", "timeout": 5}
+        for kind in ("funcaptcha", "datadome", "perimeterx", "akamai", "recaptcha_v3"):
+            with self.assertRaises(web.WebToolsError) as context:
+                web.solve_captcha_token("https://example.com", kind,
+                                        page_html='data-sitekey="k"', credentials=creds)
+            self.assertIn("cannot be solved", str(context.exception), kind)
+
+    def test_missing_site_key_is_reported(self):
+        creds = {"provider": "2captcha", "client_key": "k", "in_url": "https://x/in",
+                 "res_url": "https://x/res", "key_param": "key", "timeout": 5}
+        with self.assertRaises(web.WebToolsError) as context:
+            web.solve_captcha_token("https://example.com", "recaptcha_v2",
+                                    page_html="<div>no key here</div>", credentials=creds)
+        self.assertIn("no CAPTCHA site key", str(context.exception))
+
+
+class StaticFormTests(unittest.TestCase):
+    """Forms are parsed, filled, and submitted without JavaScript."""
+
+    FORM_PAGE = b"""<html><head><title>Sign up</title></head><body>
+        <form action="/register" method="post" name="signup">
+          <input type="hidden" name="csrf" value="tok-1">
+          <input type="text" name="email" placeholder="Email">
+          <textarea name="bio">hello</textarea>
+          <select name="plan"><option>basic</option></select>
+          <button type="submit">Join</button>
+        </form>
+        </body></html>"""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        web.configure(self.temp.name)
+        self.user_id = "form-user"
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def _open(self, page, url="https://example.com/"):
+        with mock.patch.object(web, "async_playwright", None), \
+             mock.patch.object(web, "safe_public_url", return_value=urlsplit(url)), \
+             mock.patch.object(web, "_static_fetch_document",
+                               return_value=(url, page.decode(), "text/html")):
+            return web.browser_open(self.user_id, url)
+
+    def test_forms_and_hidden_fields_are_captured(self):
+        snapshot = self._open(self.FORM_PAGE)
+        self.assertEqual(len(snapshot["forms"]), 1)
+        form = snapshot["forms"][0]
+        self.assertEqual(form["id"], "form_0")
+        self.assertEqual(form["method"], "post")
+        self.assertEqual(form["fields"], ["csrf", "email", "bio", "plan"])
+        # Hidden fields are kept for submission but not offered as targets.
+        self.assertFalse(any("csrf" in line for line in snapshot["interactive"]))
+
+    def test_fill_then_submit_form_posts_fields_and_hidden_token(self):
+        self._open(self.FORM_PAGE)
+        filled = web.browser_interact(self.user_id, "fill", "email", "a@example.com")
+        self.assertEqual(filled["action"], "fill")
+        self.assertEqual(filled["filled"], "email")
+
+        captured = {}
+
+        def fake_post(user_id, url, payload, referer=None):
+            captured["url"] = url
+            captured["payload"] = payload
+            captured["referer"] = referer
+            return {"url": url, "title": "Done", "action": "submit_form",
+                    "text": "Welcome", "interactive": [], "images": [], "popups": []}
+
+        with mock.patch.object(web, "async_playwright", None), \
+             mock.patch.object(web, "_static_post_form", side_effect=fake_post):
+            result = web.browser_interact(self.user_id, "submit_form", "signup")
+        self.assertEqual(result["action"], "submit_form")
+        self.assertEqual(result["title"], "Done")
+        self.assertEqual(captured["url"], "https://example.com/register")
+        self.assertEqual(captured["payload"]["email"], "a@example.com")
+        self.assertEqual(captured["payload"]["csrf"], "tok-1")
+        self.assertEqual(captured["payload"]["plan"], "basic")
+
+    def test_get_form_serializes_values_into_the_query_string(self):
+        page = (b'<html><head><title>Search</title></head><body>'
+                b'<form action="/find" method="get">'
+                b'<input type="text" name="q"><button type="submit">Go</button>'
+                b'</form></body></html>')
+
+        def fake_safe(url):
+            # Resolve relative actions against the example origin.
+            return urlsplit(urljoin("https://example.com/", str(url)))
+
+        with mock.patch.object(web, "async_playwright", None), \
+             mock.patch.object(web, "safe_public_url", side_effect=fake_safe), \
+             mock.patch.object(web, "_static_fetch_document",
+                               return_value=("https://example.com/", page.decode(), "text/html")):
+            web.browser_open(self.user_id, "https://example.com/")
+            web.browser_interact(self.user_id, "fill", "q", "tea leaves")
+            opened = []
+            with mock.patch.object(web, "_static_open",
+                                   side_effect=lambda uid, u: opened.append(u) or {"url": u}):
+                result = web.browser_interact(self.user_id, "submit_form")
+        self.assertEqual(opened, ["https://example.com/find?q=tea+leaves"])
+        self.assertEqual(result["action"], "submit_form")
+
+    def test_submit_form_without_any_form_reports_a_useful_error(self):
+        page = b"<html><head><title>Bare</title></head><body><p>Nothing here</p></body></html>"
+        self._open(page)
+        with self.assertRaises(web.WebToolsError) as context:
+            web.browser_interact(self.user_id, "submit_form")
+        self.assertIn("no form was found", str(context.exception))
+
+
+class StaticChallengeTests(unittest.TestCase):
+    """Static mode surfaces the challenge and refuses to fake a solve."""
+
+    CHALLENGE_PAGE = b"""<html><head><title>Verify</title></head><body>
+        <p>Please verify you are human</p>
+        <div class="g-recaptcha" data-sitekey="sitekey-xyz"></div>
+        </body></html>"""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        web.configure(self.temp.name)
+        self.user_id = "challenge-user"
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def _open_challenge(self):
+        with mock.patch.object(web, "async_playwright", None), \
+             mock.patch.object(web, "safe_public_url", return_value=urlsplit("https://example.com/")), \
+             mock.patch.object(web, "_static_fetch_document",
+                               return_value=("https://example.com/", self.CHALLENGE_PAGE.decode(), "text/html")):
+            return web.browser_open(self.user_id, "https://example.com/")
+
+    def test_challenge_is_reported_on_the_snapshot(self):
+        snapshot = self._open_challenge()
+        challenge = snapshot["challenge"]
+        self.assertIsNotNone(challenge)
+        self.assertEqual(challenge["kind"], "recaptcha_v2")
+        self.assertEqual(challenge["siteKey"], "sitekey-xyz")
+        self.assertFalse(challenge["solvable"])
+
+    def test_solve_captcha_refuses_to_fake_a_token_in_static_mode(self):
+        self._open_challenge()
+        with self.assertRaises(web.WebToolsError) as context:
+            web.browser_interact(self.user_id, "solve_captcha")
+        self.assertIn("cannot inject a CAPTCHA token", str(context.exception))
+        self.assertIn("Playwright", str(context.exception))
+
+    def test_solve_captcha_reports_when_no_challenge_exists(self):
+        page = b"<html><head><title>Plain</title></head><body><p>Hi</p></body></html>"
+        with mock.patch.object(web, "async_playwright", None), \
+             mock.patch.object(web, "safe_public_url", return_value=urlsplit("https://example.com/")), \
+             mock.patch.object(web, "_static_fetch_document",
+                               return_value=("https://example.com/", page.decode(), "text/html")):
+            web.browser_open(self.user_id, "https://example.com/")
+        with self.assertRaises(web.WebToolsError) as context:
+            web.browser_interact(self.user_id, "solve_captcha")
+        self.assertIn("no CAPTCHA or robot check was detected", str(context.exception))
 
 
 if __name__ == "__main__":
