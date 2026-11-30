@@ -249,6 +249,27 @@ class ProviderRequestTests(unittest.TestCase):
         )
         self.assertEqual(clamped["max_tokens"], server.MAX_PROVIDER_OUTPUT_TOKENS)
 
+    def test_mimo_output_budget_is_110k_tokens(self):
+        # MiMo's token-plan endpoint is allowed a far larger output budget than
+        # the global 8K default.
+        self.assertEqual(server.max_output_tokens_for("mimo"), 110000)
+        self.assertEqual(server.MIMO_MAX_OUTPUT_TOKENS, 110000)
+        cfg = server.resolve_provider_config({"provider": "mimo", "apiKey": "tp-key"})
+        self.assertEqual(server.PROVIDERS["mimo"]["maxTokens"], 110000)
+        _url, _headers, payload = server.build_provider_request(cfg, "s", "u", max_tokens=110000)
+        self.assertEqual(payload["max_tokens"], 110000)
+        _url, _headers, clamped = server.build_provider_request(cfg, "s", "u", max_tokens=500000)
+        self.assertEqual(clamped["max_tokens"], 110000)
+        _url, _headers, small = server.build_provider_request(cfg, "s", "u", max_tokens=2000)
+        self.assertEqual(small["max_tokens"], 2000)
+        # No explicit request falls back to the preset ceiling, not 600.
+        _url, _headers, defaulted = server.build_provider_request(cfg, "s", "u")
+        self.assertEqual(defaulted["max_tokens"], 110000)
+        # Every other provider keeps the global 8K ceiling.
+        self.assertEqual(server.max_output_tokens_for("deepseek"), server.MAX_PROVIDER_OUTPUT_TOKENS)
+        self.assertEqual(server.max_output_tokens_for("openrouter"), server.MAX_PROVIDER_OUTPUT_TOKENS)
+        self.assertEqual(server.max_output_tokens_for(""), server.MAX_PROVIDER_OUTPUT_TOKENS)
+
     def test_openai_compatible_tool_payload_keeps_webapp_schemas(self):
         cfg = server.resolve_provider_config({"provider": "deepseek", "apiKey": "k"})
         schema = {

@@ -12,6 +12,13 @@
   // Tool turns may emit a whole HTML/CSS/JS payload. Ask for a generous output
   // budget so a single JSON argument string is not cut off mid-build.
   const CHAT_MAX_OUTPUT_TOKENS = 8192;
+  // Per-provider output ceilings mirrored from the server. MiMo's token-plan
+  // endpoint accepts far larger completions, so requests to it ask for 110K
+  // output tokens instead of the global 8K default.
+  const MAX_OUTPUT_TOKENS_BY_PROVIDER = { mimo: 110000 };
+  function maxOutputTokensFor(providerId) {
+    return MAX_OUTPUT_TOKENS_BY_PROVIDER[String(providerId || "").trim().toLowerCase()] || CHAT_MAX_OUTPUT_TOKENS;
+  }
   const TOOL_ARGUMENTS_TRUNCATED_ERROR = "Tool arguments were truncated or invalid JSON (likely hit max output tokens). Write fewer/smaller files per call or use single-file updates.";
   // A provider that reports 402 (payment required) cannot recover by retrying,
   // so pause model calls until the account is topped up instead of burning
@@ -2209,7 +2216,9 @@ ${recent}
         tools: toolDefinitions,
         toolChoice: "auto",
         messages: history,
-        maxTokens: Number(options.maxTokens) > 0 ? Number(options.maxTokens) : CHAT_MAX_OUTPUT_TOKENS,
+        maxTokens: Number(options.maxTokens) > 0
+          ? Number(options.maxTokens)
+          : maxOutputTokensFor(providerInfo?.provider),
         event: options.event || "chat",
         purpose: options.purpose,
         repoMap: true,
