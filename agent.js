@@ -656,6 +656,152 @@
     return state.messages.filter((message) => message.role === "user" && !message.handledAt);
   }
 
+  // ---- Goals ------------------------------------------------------------
+  // state.agent.goals is the list of durable objectives. currentGoal stays as
+  // a derived pointer (the most recently touched active goal) for backward
+  // compatibility with older state and prompts.
+
+  function ensureGoalList() {
+    if (!Array.isArray(state.agent.goals)) state.agent.goals = Lifecycle.normalizeGoalList(state.agent.goals);
+    // Migrate a legacy single currentGoal into the list so older state (which
+    // only had currentGoal) keeps working with the goals system.
+    if (!state.agent.goals.length && state.agent.currentGoal && state.agent.currentGoal.title) {
+      const legacy = Lifecycle.normalizeGoal(state.agent.currentGoal, 0);
+      if (legacy) {
+        state.agent.goals = [legacy];
+        state.agent.currentGoal = legacy;
+      }
+    }
+    return state.agent.goals;
+  }
+
+  function activeGoalList() {
+    return Lifecycle.activeGoals(ensureGoalList());
+  }
+
+  function findGoal(goalIdValue) {
+    const id = String(goalIdValue || "").trim();
+    if (!id) return null;
+    return ensureGoalList().find((goal) => goal.id === id) || null;
+  }
+
+  function syncCurrentGoalPointer() {
+    const active = activeGoalList();
+    state.agent.currentGoal = active.length ? active[active.length - 1] : null;
+  }
+
+  // Appends a goal to the list. When the model splits a big task, the split
+  // goal is added here — it never replaces an existing goal.
+  function addGoal(raw, source = "chat") {
+    const goal = Lifecycle.normalizeGoal({ ...raw, source }, ensureGoalList().length);
+    if (!goal) return null;
+    const list = ensureGoalList();
+    const existingIndex = list.findIndex((entry) => entry.id === goal.id);
+    if (existingIndex >= 0) {
+      list[existingIndex] = { ...list[existingIndex], ...goal, updatedAt: nowIso() };
+      syncCurrentGoalPointer();
+      return list[existingIndex];
+    }
+    list.push(goal);
+    if (list.length > 20) list.splice(0, list.length - 20);
+    syncCurrentGoalPointer();
+    return goal;
+  }
+
+  // Merges step updates / completion into an existing goal. Accepts either a
+  // full step list (replacing) or partial updates keyed by step id/title.
+  function updateGoal(goalIdValue, patch = {}) {
+    const goal = findGoal(goalIdValue);
+    if (!goal) return null;
+    if (typeof patch.title === "string" && patch.title.trim()) goal.title = patch.title.trim().slice(0, 120);
+    if (typeof patch.description === "string") goal.description = patch.description.slice(0, 400);
+    if (patch.kind === "ongoing" || patch.kind === "finishable") goal.kind = patch.kind;
+    if (Array.isArray(patch.steps)) {
+      const incoming = patch.steps
+        .map((step, index) => Lifecycle.normalizeGoalStep(step, index))
+        .filter(Boolean);
+      if (incoming.length) {
+        // Preserve existing completion state for steps matched by id or title.
+        const prior = new Map(goal.steps.map((step) => [step.id, step]));
+        const priorByTitle = new Map(goal.steps.map((step) => [step.title.toLowerCase(), step]));
+        goal.steps = incoming.map((step) => {
+          const match = prior.get(step.id) || priorByTitle.get(step.title.toLowerCase());
+          if (match && match.done) return { ...step, id: match.id, done: true, completedAt: match.completedAt };
+          return step;
+        });
+      }
+    } else if (Array.isArray(patch.completedStepIds) || Array.isArray(patch.completedSteps)) {
+      const doneIds = new Set((patch.completedStepIds || []).map(String));
+      const doneTitles = new Set((patch.completedSteps || []).map((value) => String(value).toLowerCase()));
+      goal.steps = goal.steps.map((step) => {
+        const done = step.done || doneIds.has(step.id) || doneTitles.has(step.title.toLowerCase());
+        return done && !step.done ? { ...step, done: true, completedAt: nowIso() } : step;
+      });
+    }
+    goal.progress = Lifecycle.goalProgress(goal);
+    goal.updatedAt = nowIso();
+    // A finishable goal completes once every step is done.
+    if (goal.kind === "finishable" && goal.status === "active" && goal.steps.length
+      && goal.steps.every((step) => step.done)) {
+      return completeGoal(goal.id, patch.summary);
+    }
+    if (patch.complete === true && goal.kind === "finishable") {
+      return completeGoal(goal.id, patch.summary);
+    }
+    syncCurrentGoalPointer();
+    return goal;
+  }
+
+  function completeGoal(goalIdValue, summary) {
+    const goal = findGoal(goalIdValue);
+    if (!goal || goal.status !== "active") return goal;
+    if (goal.kind === "ongoing") return goal; // ongoing goals never finish
+    goal.status = "completed";
+    goal.completedAt = nowIso();
+    goal.updatedAt = goal.completedAt;
+    goal.summary = String(summary || goal.summary || "").slice(0, 600)
+      || `Completed “${goal.title}” (${goal.steps.filter((step) => step.done).length}/${goal.steps.length} steps).`;
+    goal.progress = 100;
+    syncCurrentGoalPointer();
+    return goal;
+  }
+
+  // Dream cycle: summarise every goal that finished since the last pass into a
+  // memory, then archive it so it leaves the heartbeat but stays as history.
+  function archiveCompletedGoals() {
+    const list = ensureGoalList();
+    const finished = list.filter((goal) => goal.status === "completed");
+    if (!finished.length) return [];
+    const archived = [];
+    for (const goal of finished) {
+      const summary = goal.summary
+        || `Completed “${goal.title}” (${goal.steps.filter((step) => step.done).length}/${goal.steps.length} steps).`;
+      rememberMemory({
+        text: `Goal completed: ${summary}`,
+        importance: 4,
+        tags: ["goal", "completed"],
+      });
+      goal.status = "archived";
+      goal.updatedAt = nowIso();
+      archived.push(goal);
+    }
+    syncCurrentGoalPointer();
+    return archived;
+  }
+
+  function goalDigestLine(goal) {
+    if (!goal) return "";
+    const steps = Array.isArray(goal.steps) ? goal.steps : [];
+    const done = steps.filter((step) => step.done).length;
+    const progress = Lifecycle.goalProgress(goal);
+    const kind = goal.kind === "ongoing" ? "ongoing" : "finishable";
+    const nextStep = steps.find((step) => !step.done);
+    const stepText = steps.length
+      ? `${done}/${steps.length} steps${nextStep ? `, next: “${snip(nextStep.title, 60)}”` : ""}`
+      : "no steps yet";
+    return `“${snip(goal.title, 90)}” (${stepText}, ${progress}%, ${kind})`;
+  }
+
   function tickContext(status) {
     const messaging = Lifecycle.messagingStatus(state.messages, {
       lastOutreachPromptAt: state.agent.lastOutreachPromptAt,
@@ -670,6 +816,7 @@
       agentNotes: state.agentNotes,
       room: state.room,
       goal: state.agent.currentGoal,
+      goals: activeGoalList(),
       cash: state.agent.cashBalance,
       messaging,
       liveState: state.phoneWorkspace.liveState,
@@ -697,9 +844,7 @@
         : (state.agent.abayOrders !== undefined
             ? state.agent.abayOrders
             : (state.phoneWorkspace && state.phoneWorkspace.abayOrders)),
-      goals: Array.isArray(state.agent.goals) && state.agent.goals.length
-        ? state.agent.goals
-        : state.agent.currentGoal,
+      goals: activeGoalList(),
       relationships: state.agent.relationships !== undefined
         ? state.agent.relationships
         : (state.relationships !== undefined ? state.relationships : state.agent.relationshipTree),
@@ -2011,7 +2156,7 @@ ${recent}
       ...(webTools.length
         ? [`Web tools are enabled: ${webTools.join(", ")}. Use download_image (not web_download_image) for images. To fill and submit a web form, call browser_interact {"action":"fill"} for each field then {"action":"submit_form"}; browser_open returns a forms list (form_0…) and a challenge block when a CAPTCHA or robot check blocks the page. If a challenge is present, call captcha_solve (or browser_interact {"action":"solve_captcha"}) when challenge.solvable is true; otherwise report the exact URL and the check for the human to complete in their own browser. Never claim a web tool is unavailable while ${status}.`]
         : []),
-      "Use quote only for a short snippet of their message you are answering. Only attach an image when you have a real data URL. Include note only for something worth keeping on your phone, memory only for a lasting fact, and goal only if you have no goal and one clearly fits.",
+      "Use quote only for a short snippet of their message you are answering. Only attach an image when you have a real data URL. Include note only for something worth keeping on your phone, memory only for a lasting fact, and goal when you want to track an objective: set goal.title (the end goal), goal.description, and goal.steps as an array of small strings when a task is too big and should be split. Include goal.id to update an existing goal, goal.steps with done:true to mark progress, and goal.complete:true when a finishable goal is done.",
       "Complete multi-step tasks (browsing, buying, placing items, writing notes) across consecutive tool calls BEFORE sending a message to the user. Never send play-by-play progress messages like 'Catalogue's up, buying next' or 'Starting the buys now.' Send ONE concise message only after the full task is completed.",
       "Any text that accompanies a tool call is private intermediate reasoning and will not be shown to the user. Use tool calls until the task is genuinely finished.",
       "Use structured tool calls only. Never print tool-call headers, HTML tags, or a tool name with JSON arguments in chat; the user must only see your final natural-language reply.",
@@ -2368,7 +2513,8 @@ ${recent}
     followupDepth = 0;
     busy = true;
     try {
-      message.status = "READ";
+      // The note stays unread (awaiting a reply) until the agent actually
+      // answers it below; only the outreach window and reminders reset now.
       message.readAt = nowIso();
       // A real user turn starts a fresh outreach window.
       state.agent.outreachCount = 0;
@@ -2400,6 +2546,8 @@ ${recent}
           delete message.readAt;
         } else {
           message.handledAt = nowIso();
+          message.status = "READ";
+          delete message.unread;
         }
         const reason = !providerInfo.configured
           ? "No provider is connected, so no reply was written."
@@ -2407,10 +2555,15 @@ ${recent}
         log(reason, "plug-zap");
         return;
       }
-      message.handledAt = nowIso();
       const out = loop.out || {};
       const replyText = sanitizeText(String(loop.text || "")).slice(0, 2000);
+      // The note is only handled once the agent has produced a reply (or
+      // explicitly decided there is nothing to add). Until then it stays unread
+      // so the badge keeps showing it as awaiting a response.
       if (replyText) {
+        message.handledAt = nowIso();
+        message.status = "REPLIED";
+        delete message.unread;
         const replyTokens = loop.usage?.completion > 0 ? loop.usage.completion : null;
         const revealAt = messageRevealAt(replyText);
         const agentMessage = window.ALandHost.normalizeChatMessage({
@@ -2428,23 +2581,50 @@ ${recent}
         }, state.messages.length);
         if (agentMessage) {
           state.messages.push(agentMessage);
-          message.status = "REPLIED";
           log(`Replied: “${snip(replyText)}”`, "message-circle");
         }
       } else {
+        // Read, but the model chose to add nothing: that is a completed turn.
+        message.handledAt = nowIso();
+        message.status = "READ";
+        delete message.unread;
         log("Read your message, but had nothing to add yet.", "mail-open");
       }
       if (out.note) {
         state.phoneWorkspace.notes.push({ title: snip(String(out.note), 40), body: String(out.note), at: message.handledAt });
         log("Wrote a note on the phone", "notebook-pen");
       }
-      if (out.goal?.title && !state.agent.currentGoal) {
-        state.agent.currentGoal = {
-          title: String(out.goal.title).slice(0, 80),
-          description: String(out.goal.description || "").slice(0, 280),
-          milestones: [],
+      if (out.goal && typeof out.goal === "object" && (out.goal.title || out.goal.id)) {
+        // The model either proposes a new goal (possibly split into steps when
+        // a task is too big) or updates an existing one (id present).
+        const patch = {
+          title: out.goal.title,
+          description: out.goal.description,
+          steps: Array.isArray(out.goal.steps) ? out.goal.steps : undefined,
+          kind: out.goal.kind === "ongoing" ? "ongoing" : undefined,
+          complete: out.goal.complete === true,
+          summary: out.goal.summary,
         };
-        log(`Picked a goal: ${state.agent.currentGoal.title}`, "target");
+        const existing = out.goal.id ? findGoal(out.goal.id) : null;
+        const goal = existing
+          ? updateGoal(existing.id, patch)
+          : addGoal({ ...patch, title: out.goal.title || existing?.title }, "chat");
+        if (goal) {
+          trace({
+            kind: "system",
+            title: goal.status === "completed" ? "Goal completed" : existing ? "Goal updated" : "New goal added",
+            detail: goalDigestLine(goal),
+            meta: { goalId: goal.id, status: goal.status, progress: goal.progress },
+          });
+          log(
+            goal.status === "completed"
+              ? `Finished goal: “${snip(goal.title, 70)}”`
+              : existing
+                ? `Updated goal: “${snip(goal.title, 70)}”`
+                : `Picked a goal: “${snip(goal.title, 70)}”`,
+            "target",
+          );
+        }
       }
       gainXp(XP_PER_MESSAGE);
     } catch (error) {
@@ -2465,10 +2645,12 @@ ${recent}
         // say plainly what happened.
         message.handledAt = nowIso();
         message.status = "READ";
+        delete message.unread;
         log(PROVIDER_TIMEOUT_MESSAGE, "cloud-off");
       } else if (message.attempts >= MAX_ATTEMPTS) {
         message.handledAt = nowIso();
         message.status = "READ";
+        delete message.unread;
         log(`Gave up on a message after ${MAX_ATTEMPTS} tries (${error.message})`, "cloud-off");
       } else {
         message.retryAt = Date.now() + 60000 * message.attempts;
@@ -2537,11 +2719,12 @@ ${recent}
   const DESIRE_INTENTS = [
     {
       name: "continue_goal",
-      description: "Continue your current goal with one concrete next step. Only choose this when you actually have a goal you still care about.",
+      description: "Continue one of your active goals with one concrete next step. Pass goalId to pick a specific goal (see the active goals list). Only choose this when you actually have a goal you still care about.",
       parameters: {
         type: "object",
         additionalProperties: false,
         properties: {
+          goalId: { type: "string", maxLength: 80 },
           focus: { type: "string", maxLength: 200 },
         },
       },
@@ -2691,7 +2874,7 @@ ${recent}
   function desireIntents(status) {
     const available = new Set(MCP.toolsForState(status).map((tool) => tool.name));
     return DESIRE_INTENTS.filter((intent) => {
-      if (intent.name === "continue_goal") return Boolean(state.agent.currentGoal && state.agent.currentGoal.title);
+      if (intent.name === "continue_goal") return activeGoalList().length > 0;
       if (intent.name === "astore_create_product") return available.has("astore_create_product");
       if (intent.name === "andie_make_post") return available.has("andie_post");
       if (intent.name === "andie_view") return available.has("andie_search");
@@ -2719,11 +2902,12 @@ ${recent}
     }
     const pendingNotes = unreadNotes();
     if (pendingNotes.length) parts.push(`${pendingNotes.length} unanswered message${pendingNotes.length === 1 ? "" : "s"} from the human.`);
-    const goal = state.agent.currentGoal;
-    if (goal && goal.title) {
-      parts.push(`Current goal: “${snip(goal.title, 100)}”${goal.description ? ` — ${snip(goal.description, 180)}` : ""}${goal.lastContinuedAt ? ` (last continued ${goal.lastContinuedAt.slice(0, 10)})` : " (not started yet)"}.`);
+    const activeGoals = activeGoalList();
+    if (activeGoals.length) {
+      parts.push(`Active goals (${activeGoals.length}):`);
+      for (const goal of activeGoals) parts.push(`- ${goalDigestLine(goal)}`);
     } else {
-      parts.push("No current goal is set.");
+      parts.push("No active goal is set.");
     }
     const products = Array.isArray(state.phoneWorkspace?.astoreProducts) ? state.phoneWorkspace.astoreProducts : [];
     parts.push(products.length
@@ -2849,15 +3033,28 @@ ${recent}
   }
 
   async function continueGoalIntent(status, args) {
-    const goal = state.agent.currentGoal;
-    if (!goal || !goal.title) return { ok: false, error: "there is no current goal to continue" };
+    const active = activeGoalList();
+    if (!active.length) return { ok: false, error: "there is no active goal to continue" };
+    // Pick the goal the model named, else the most recently touched one.
+    const goal = (args.goalId && findGoal(args.goalId)) || active[active.length - 1];
+    if (!goal || !goal.title) return { ok: false, error: "there is no active goal to continue" };
     const context = tickContext(status);
     const focus = String(args.focus || "").trim().slice(0, 200);
+    const steps = Array.isArray(goal.steps) ? goal.steps : [];
+    const done = steps.filter((step) => step.done).length;
+    const nextStep = steps.find((step) => !step.done);
+    const stepLines = steps.length
+      ? steps.map((step, index) => `${index + 1}. [${step.done ? "x" : " "}] ${step.title}`).join("\n")
+      : "(no steps yet — add small steps if this goal is big)";
     const prompt = [
-      `GOAL CONTINUATION: “${goal.title}”`,
+      `GOAL CONTINUATION: “${goal.title}” (id ${goal.id})`,
       goal.description ? `Goal details: ${goal.description}` : "",
+      `Progress: ${done}/${steps.length} steps (${Lifecycle.goalProgress(goal)}%).`,
+      `Steps:\n${stepLines}`,
+      nextStep ? `Next unfinished step: “${nextStep.title}”.` : "",
       focus ? `Focus for this step: ${focus}` : "",
-      "Take one concrete step toward this goal now using real tools. Do not restart old work that is already finished.",
+      "Take one concrete step toward this goal now using real tools. Mark finished steps with goal.steps done:true (pass goal.id) so progress is recorded. Do not restart old work that is already finished.",
+      "If every step is done, set goal.complete:true with goal.id so the goal finishes. Ongoing goals never complete.",
       "If the goal is now complete, say so only in your private reasoning and write one short agent note; do not message the human.",
       "",
       context.user,
@@ -2866,6 +3063,7 @@ ${recent}
     if (outcome.ok) {
       goal.lastContinuedAt = nowIso();
       goal.continuations = Math.max(0, Number(goal.continuations) || 0) + 1;
+      goal.updatedAt = nowIso();
       state.agent.currentGoal = goal;
       saveState();
     }
@@ -3086,7 +3284,7 @@ ${recent}
           return await recordDesireFailure(action, (toolResult && toolResult.error) || "intent failed", logEntry);
         }
         if (intent.name === "continue_goal") {
-          noteOverride = `Continued my goal: “${snip(state.agent.currentGoal?.title || "current goal", 70)}”`;
+          noteOverride = `Continued my goal: “${snip((activeGoalList().at(-1) || state.agent.currentGoal)?.title || "current goal", 70)}”`;
         } else if (intent.name === "andie_engage") {
           noteOverride = "Spent a quiet moment reading and replying on aNdieNetwork";
         } else {
@@ -3343,6 +3541,23 @@ ${recent}
   }
 
   async function deepSleepTick(status) {
+    // Every dream cycle, summarise goals that finished since the last pass into
+    // memory and archive them so they leave the heartbeat. This runs even when
+    // the memory set itself is unchanged, because a goal can complete without
+    // adding new memories.
+    const archivedGoals = archiveCompletedGoals();
+    if (archivedGoals.length) {
+      log(`Dream: archived ${archivedGoals.length} finished goal${archivedGoals.length === 1 ? "" : "s"} into memory`, "archive");
+      for (const goal of archivedGoals) {
+        trace({
+          kind: "system",
+          title: "Goal archived to memory",
+          detail: goal.summary || goalDigestLine(goal),
+          meta: { goalId: goal.id },
+        });
+      }
+      saveState();
+    }
     if (!Lifecycle.shouldConsolidate(state.memories, state.agent.lastConsolidationSignature)) {
       // Nothing new has entered the memory set since the last clean.
       return;
@@ -3778,6 +3993,14 @@ ${recent}
     sanitizeUserFacingText: (text) => sanitizeText(text),
     messageRevealDelay: (text) => messageRevealDelay(text),
     messageRevealAt: (text) => messageRevealAt(text),
+    // Goals: list, add (splits append), update steps, complete, archive.
+    goals: () => ensureGoalList().slice(),
+    activeGoals: () => activeGoalList().slice(),
+    addGoal: (raw, source) => addGoal(raw, source),
+    updateGoal: (goalIdValue, patch) => updateGoal(goalIdValue, patch),
+    completeGoal: (goalIdValue, summary) => completeGoal(goalIdValue, summary),
+    archiveCompletedGoals: () => archiveCompletedGoals(),
+    goalDigest: (goalIdValue) => goalDigestLine(findGoal(goalIdValue) || null),
     invalidateSystemPrompt: (reason) => {
       invalidateSystemPrompt(reason || "conversation context changed");
       saveState();
