@@ -124,6 +124,52 @@ class ProviderRequestTests(unittest.TestCase):
         self.assertGreaterEqual(payload["max_tokens"], 2000)
         self.assertEqual(server.canonical_provider_id("deep-seek"), "deepseek")
 
+    def test_mimo_token_plan_preset_is_offered(self):
+        ids = [preset["id"] for preset in server.provider_options()]
+        self.assertIn("mimo", ids)
+        self.assertIn("mimo", server.PROVIDER_ORDER)
+        cfg = server.resolve_provider_config({"provider": "mimo", "apiKey": "tp-key"})
+        self.assertEqual(cfg["protocol"], "openai")
+        self.assertEqual(cfg["baseUrl"], "https://token-plan-sgp.xiaomimimo.com/v1")
+        self.assertEqual(cfg["model"], "mimo-v2.6-flash")
+        self.assertTrue(cfg["requiresKey"])
+        url, headers, payload = server.build_provider_request(cfg, "sys", "hello")
+        self.assertEqual(url, "https://token-plan-sgp.xiaomimimo.com/v1/chat/completions")
+        self.assertEqual(headers["authorization"], "Bearer tp-key")
+        self.assertEqual(payload["model"], "mimo-v2.6-flash")
+
+    def test_mimo_token_plan_base_url_maps_to_the_preset(self):
+        # Any empty/unknown provider id with a MiMo host resolves to the preset;
+        # an explicit "custom" id stays custom (the user chose it deliberately).
+        self.assertEqual(
+            server.canonical_provider_id("", base_url="https://token-plan-sgp.xiaomimimo.com/v1"),
+            "mimo",
+        )
+        self.assertEqual(
+            server.canonical_provider_id("", base_url="https://token-plan-eu.xiaomimimo.com/v1"),
+            "mimo",
+        )
+        self.assertEqual(server.canonical_provider_id("xiaomi"), "mimo")
+        self.assertEqual(
+            server.canonical_provider_id("custom", base_url="https://token-plan-sgp.xiaomimimo.com/v1"),
+            "custom",
+        )
+
+    def test_mimo_legacy_custom_config_resolves_with_saved_key(self):
+        legacy = {
+            "provider": "custom",
+            "protocol": "openai",
+            "kind": "openai",
+            "baseUrl": "https://token-plan-sgp.xiaomimimo.com/v1",
+            "model": "mimo-v2.6-flash",
+            "apiKey": "tp-legacy",
+            "requiresKey": True,
+        }
+        cfg = server.resolve_provider_config({"provider": "mimo"}, legacy)
+        self.assertEqual(cfg["provider"], "mimo")
+        self.assertEqual(cfg["apiKey"], "tp-legacy")
+        self.assertIn("mimo", cfg["apiKeys"])
+
     def test_thinking_mode_replays_reasoning_content_on_tool_turns(self):
         cfg = server.resolve_provider_config({"provider": "deepseek", "apiKey": "k"})
         messages = [
