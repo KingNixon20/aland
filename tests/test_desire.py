@@ -96,6 +96,7 @@ class DesireStoreTests(unittest.TestCase):
         self.assertEqual(state["daily_count"], 0)
         self.assertEqual(state["social_count"], 0)
         self.assertIsNone(state["last_social_at"])
+        self.assertIsNone(state["last_andie_post_at"])
         self.assertEqual(state["config"], server.DESIRE_DEFAULT_CONFIG)
         updated = server.write_user_heartbeat_state(self.user_id, {
             "cooldown": 3, "daily_count": 2,
@@ -119,11 +120,13 @@ class DesireStoreTests(unittest.TestCase):
             "social_date": server._utc_today(),
             "last_social_at": "2026-11-29T10:00:00.000Z",
             "last_social_attempt_at": "2026-11-29T11:00:00.000Z",
+            "last_andie_post_at": "2026-11-29T09:30:00.000Z",
             "config": {"social_interval_minutes": 45, "max_social_per_day": 4},
         })
         self.assertEqual(state["social_count"], 2)
         self.assertEqual(state["last_social_at"], "2026-11-29T10:00:00.000Z")
         self.assertEqual(state["last_social_attempt_at"], "2026-11-29T11:00:00.000Z")
+        self.assertEqual(state["last_andie_post_at"], "2026-11-29T09:30:00.000Z")
         self.assertEqual(state["config"]["social_interval_minutes"], 45)
         self.assertEqual(state["config"]["max_social_per_day"], 4)
         reloaded = server.read_user_heartbeat_state(self.user_id)

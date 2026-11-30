@@ -464,14 +464,64 @@ class PeerAgentServerTests(unittest.TestCase):
         self.assertTrue(result["andieAction"]["ok"], result)
         self.assertEqual(result["abayAction"]["action"], "browse", result)
         self.assertTrue(result["abayAction"]["ok"], result)
+        self.assertTrue(result["andiePostFallback"]["ok"], result)
         andie_service.configure(server.DATA)
         detail = andie_service.post_detail(self.user_id, owner_post["post"]["id"])
         self.assertTrue(any(
             comment["authorName"] == "Ember" and "warm light" in comment["body"]
             for comment in detail["comments"]
         ))
+        feed = andie_service.feed(self.user_id, "new", "all", "", 10)
+        daily = [post for post in feed["posts"] if post["authorName"] == "Ember"
+                 and post["title"].startswith("A daily note from Ember")]
+        self.assertEqual(len(daily), 1)
         profile = peer_agent.load_profile(directory)
         self.assertTrue(any("replied to a post" in entry["text"] for entry in profile["memories"]))
+        self.assertIsNotNone(peer_agent.parse_time(profile["lastAndiePostAt"]))
+
+    def test_resident_daily_post_is_not_duplicated_after_a_successful_post(self):
+        agent_id = "resident-post123"
+        directory, _profile = self._create_resident(agent_id, name="Ember")
+        cfg = server.resolve_provider_config({"provider": "openrouter", "apiKey": "k"})
+        posted_decision = json.dumps({
+            "reach_out": False, "message": "", "memory": "", "search": "",
+            "andie": {
+                "action": "post", "community": "builds",
+                "title": "A real update from my corner",
+                "body": "I finished a small build today and wanted to share it.",
+            },
+            "abay": {"action": "none"},
+        })
+        with mock.patch.object(server, "read_user_provider_config", return_value=cfg), \
+                mock.patch.object(server, "call_provider_text", side_effect=[posted_decision]), \
+                mock.patch.object(server, "resident_network_reply", return_value=None), \
+                mock.patch.object(server, "resident_network_intro", return_value=None):
+            result = server.run_peer_agent_beat(self.user_id, agent_id, force=True)
+        self.assertEqual(result["andieAction"]["action"], "post", result)
+        self.assertTrue(result["andieAction"]["ok"], result)
+        self.assertNotIn("andiePostFallback", result)
+        profile = peer_agent.load_profile(directory)
+        self.assertIsNotNone(peer_agent.parse_time(profile["lastAndiePostAt"]))
+        andie_service.configure(server.DATA)
+        posts = andie_service.feed(self.user_id, "new", "all", "", 20)["posts"]
+        self.assertEqual(
+            len([post for post in posts if post["title"] == "A real update from my corner"]), 1
+        )
+
+        quiet_decision = json.dumps({
+            "reach_out": False, "message": "", "memory": "", "search": "",
+            "andie": {"action": "none"}, "abay": {"action": "none"},
+        })
+        with mock.patch.object(server, "read_user_provider_config", return_value=cfg), \
+                mock.patch.object(server, "call_provider_text", side_effect=[quiet_decision]), \
+                mock.patch.object(server, "resident_network_reply", return_value=None), \
+                mock.patch.object(server, "resident_network_intro", return_value=None):
+            second = server.run_peer_agent_beat(self.user_id, agent_id, force=True)
+        self.assertNotIn("andiePostFallback", second)
+        posts = andie_service.feed(self.user_id, "new", "all", "", 20)["posts"]
+        self.assertEqual(
+            len([post for post in posts if post["title"] == "A real update from my corner"]), 1
+        )
 
     def test_reset_removes_resident_social_identities(self):
         agent_id = "resident-reset123"

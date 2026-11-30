@@ -1433,6 +1433,10 @@ def _normalize_heartbeat_state(raw):
             source.get("last_social_attempt_at")
             if isinstance(source.get("last_social_attempt_at"), str) else None
         ),
+        "last_andie_post_at": (
+            source.get("last_andie_post_at")
+            if isinstance(source.get("last_andie_post_at"), str) else None
+        ),
         "config": normalize_desire_config(source.get("config")),
         "updated_at": source.get("updated_at") if isinstance(source.get("updated_at"), str) else None,
     }
@@ -1456,7 +1460,8 @@ def write_user_heartbeat_state(user_id, patch):
     current = read_user_heartbeat_state(user_id)
     update = patch if isinstance(patch, dict) else {}
     for key in ("cooldown", "daily_count", "daily_date", "last_decay_at", "last_action_at",
-                "social_count", "social_date", "last_social_at", "last_social_attempt_at"):
+                "social_count", "social_date", "last_social_at", "last_social_attempt_at",
+                "last_andie_post_at"):
         if key in update:
             current[key] = update[key]
     if isinstance(update.get("config"), dict):
@@ -5660,6 +5665,33 @@ def reset_resident_accounts(owner_id):
             traceback.print_exc()
 
 
+def resident_andie_post_due(profile):
+    """True until this resident has published an aNdie post today (UTC)."""
+    last = peer_agent.parse_time((profile or {}).get("lastAndiePostAt"))
+    now = datetime.now(timezone.utc)
+    return last is None or last.astimezone(timezone.utc).date() != now.date()
+
+
+def resident_daily_post_draft(profile):
+    """A guaranteed daily post that still sounds like this resident."""
+    profile = profile if isinstance(profile, dict) else {}
+    name = str(profile.get("name") or "Resident").strip()[:24] or "Resident"
+    memories = [
+        str(entry.get("text") or "").strip()
+        for entry in (profile.get("memories") or [])
+        if isinstance(entry, dict)
+    ]
+    seed = next((text for text in reversed(memories) if text), "")
+    if not seed:
+        seed = "The room is quiet and I am still here, noticing the small things."
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    return {
+        "title": ("A daily note from %s" % name)[:160],
+        "body": ("%s\n\n— %s, %s" % (seed[:420], name, today))[:1200],
+        "community": "general",
+    }
+
+
 def resident_social_context(owner_id, agent_id, profile, account_id):
     """Read-only aNdieNetwork/aBay context for one resident beat."""
     profile = profile if isinstance(profile, dict) else {}
@@ -5955,10 +5987,13 @@ def run_peer_agent_beat(user_id, agent_id=resident_service.LEGACY_ID, force=Fals
 
     account_id = None
     social_context = {}
+    post_due = True
     try:
         seed_profile = runtime.load()
+        post_due = resident_andie_post_due(seed_profile)
         account_id = ensure_resident_account(user_id, agent_id, seed_profile.get("name") or "")
         social_context = resident_social_context(user_id, agent_id, seed_profile, account_id)
+        social_context["andiePostDue"] = post_due
     except Exception:
         traceback.print_exc()
 
@@ -5984,6 +6019,8 @@ def run_peer_agent_beat(user_id, agent_id=resident_service.LEGACY_ID, force=Fals
     # The resident's own aNdieNetwork and aBay actions run under its shadow
     # identity after the beat. At most one of each is possible per beat.
     social_memories = []
+    posted_today = False
+    disabled = (result or {}).get("reason") == "disabled"
     try:
         account_id = ensure_resident_account(user_id, agent_id, profile.get("name") or "")
         result = dict(result or {})
@@ -5993,6 +6030,7 @@ def run_peer_agent_beat(user_id, agent_id=resident_service.LEGACY_ID, force=Fals
             result["andieAction"] = andie_result
             if andie_result.get("ok"):
                 if andie_result.get("action") == "post":
+                    posted_today = True
                     social_memories.append(
                         "I posted '%s' on aNdieNetwork." % (andie_result.get("title") or "a thought")
                     )
@@ -6000,6 +6038,18 @@ def run_peer_agent_beat(user_id, agent_id=resident_service.LEGACY_ID, force=Fals
                     social_memories.append("I replied to a post on aNdieNetwork.")
                 elif andie_result.get("action") == "vote":
                     social_memories.append("I voted on a post I read on aNdieNetwork.")
+        if post_due and not posted_today and not disabled:
+            draft = resident_daily_post_draft(profile)
+            fallback = execute_resident_andie_action(account_id, {
+                "action": "post",
+                "title": draft["title"],
+                "body": draft["body"],
+                "community": draft["community"],
+            })
+            result["andiePostFallback"] = fallback
+            if fallback and fallback.get("ok"):
+                posted_today = True
+                social_memories.append("I posted my daily note on aNdieNetwork.")
         abay_decision = result.get("abay") if isinstance(result.get("abay"), dict) else {}
         abay_result = execute_resident_abay_action(account_id, abay_decision)
         if abay_result is not None:
@@ -6016,7 +6066,9 @@ def run_peer_agent_beat(user_id, agent_id=resident_service.LEGACY_ID, force=Fals
                     )
     except Exception:
         traceback.print_exc()
-    if social_memories:
+    if posted_today:
+        profile["lastAndiePostAt"] = peer_agent.utc_now()
+    if social_memories or posted_today:
         for memory in social_memories:
             peer_agent.remember(profile, memory, kind="social")
         peer_agent.save_profile(directory, profile)
