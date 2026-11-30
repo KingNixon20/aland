@@ -230,6 +230,13 @@ async function runScenario(actions, options = {}) {
   await wait(options.waitMs || 200);
   return { state, traces, chatPrompts, hostCalls, apiCalls, chatCalls, billingCalls, context, getChatCalls: () => chatCalls };
 }
+// Agent messages that are tool indicator chips (empty text + tool attachment)
+// are not conversational replies — filter them out of text assertions.
+function agentTexts(state) {
+  return state.messages
+    .filter((message) => message.role === "agent" && message.text)
+    .map((message) => message.text);
+}
 test("multi-step chat keeps intermediate steps silent and sends one final message", async () => {
   const { state, chatPrompts, chatCalls } = await runScenario(
     [{ name: "browse_akea", args: {} }],
@@ -241,7 +248,7 @@ test("multi-step chat keeps intermediate steps silent and sends one final messag
       ],
     },
   );
-  const texts = state.messages.filter((message) => message.role === "agent").map((message) => message.text);
+  const texts = agentTexts(state);
   // The model's own acknowledgement text is surfaced before the tools run, then
   // one final summary after they finish.
   assert.deepEqual(texts, ["Catalogue's up — buying next.", "All done — I found the shop and saved a note."]);
@@ -260,7 +267,7 @@ test("tool errors are fed back into the next silent step for self-correction", a
       ],
     },
   );
-  const texts = state.messages.filter((message) => message.role === "agent").map((message) => message.text);
+  const texts = agentTexts(state);
   // No pre-tool bubble is emitted when the model returns empty content with
   // its tool call — the tool runs quietly and the final reply follows.
   assert.deepEqual(texts, ["Fixed it and finished."]);
@@ -278,7 +285,7 @@ test("schedule_followup_turn is rejected inside a multi-step task", async () => 
       waitMs: 300,
     },
   );
-  const texts = state.messages.filter((message) => message.role === "agent").map((message) => message.text);
+  const texts = agentTexts(state);
   assert.deepEqual(texts, ["Give me a minute to look through it.", "All done without waiting."]);
   assert.equal(getChatCalls(), 2);
   assert.equal(context.ALandHeartbeat.status().followupPending, false);
@@ -291,7 +298,7 @@ test("the silent tool loop stops at twelve steps and sends one fallback message"
     [{ name: "log_activity", args: { summary: "silent step" } }],
     { responses: Array.from({ length: 12 }, () => loopAction), waitMs: 300 },
   );
-  const texts = state.messages.filter((message) => message.role === "agent").map((message) => message.text);
+  const texts = agentTexts(state);
   // No pre-tool bubble when the model returns empty content; only the fallback
   // summary at the step limit reaches chat.
   assert.equal(texts.length, 1);
@@ -305,7 +312,7 @@ test("the agent can set a wallpaper preset through the silent loop", async () =>
     [{ name: "set_phone_wallpaper", args: { preset: "meadow" } }],
     { responses: [JSON.stringify({ reply: "Wallpaper changed to Meadow." })] },
   );
-  const texts = state.messages.filter((message) => message.role === "agent").map((message) => message.text);
+  const texts = agentTexts(state);
   assert.deepEqual(texts, ["Wallpaper changed to Meadow."]);
   assert.deepEqual(hostCalls, [{ preset: "meadow", imageUrl: "", searchQuery: "", title: "", caption: "" }]);
   assert.equal(state.phoneWorkspace.wallpaper.preset, "meadow");
@@ -471,7 +478,7 @@ test("decorated web tool names resolve to the real MCP tool", async () => {
     [{ name: "web_download_image", args: { image_url: "https://example.com/a.jpg" } }],
     { responses: [JSON.stringify({ reply: "Saved the photo." })] },
   );
-  const texts = state.messages.filter((message) => message.role === "agent").map((message) => message.text);
+  const texts = agentTexts(state);
   assert.deepEqual(texts, ["Saved the photo."]);
   assert.equal(apiCalls.length, 1);
   assert.match(apiCalls[0].path, /\/api\/web\/download-image$/);
@@ -487,7 +494,7 @@ test("an action-only JSON turn never becomes a chat message", async () => {
     firstResponse: JSON.stringify({ actions: [{ name: "log_activity", args: { summary: "silent step" } }] }),
     responses: [JSON.stringify({ reply: "Done quietly." })],
   });
-  const texts = state.messages.filter((message) => message.role === "agent").map((message) => message.text);
+  const texts = agentTexts(state);
   // The action payload itself never reaches chat: only the final reply does.
   assert.deepEqual(texts, ["Done quietly."]);
   assert.equal(chatCalls, 2);
@@ -592,7 +599,7 @@ test("routine heartbeat housekeeping never reaches the chat stream", async () =>
     firstResponse: JSON.stringify({ reply: "Quiet hours sorted — room's dimmed, nothing pending." }),
     waitMs: 300,
   });
-  const texts = state.messages.filter((message) => message.role === "agent").map((message) => message.text);
+  const texts = agentTexts(state);
   assert.deepEqual(texts, []);
   assert.ok(traces.some((entry) => entry.title === "Heartbeat message suppressed"));
   const prompt = `${chatPrompts[0].system || ""}\n${chatPrompts[0].user || ""}`;
@@ -610,7 +617,7 @@ test("a reminder topic already sent is not repeated", async () => {
     }),
     waitMs: 300,
   });
-  const texts = state.messages.filter((message) => message.role === "agent").map((message) => message.text);
+  const texts = agentTexts(state);
   assert.deepEqual(texts, []);
   assert.ok(traces.some((entry) => entry.title === "Heartbeat message suppressed"));
 });
@@ -621,7 +628,7 @@ test("HEARTBEAT_OK is silent and never reaches the chat stream", async () => {
     firstResponse: "HEARTBEAT_OK",
     waitMs: 300,
   });
-  const texts = state.messages.filter((message) => message.role === "agent").map((message) => message.text);
+  const texts = agentTexts(state);
   assert.deepEqual(texts, []);
   assert.ok(traces.some((entry) => entry.title === "Heartbeat OK"));
   const prompt = `${chatPrompts[0].system || ""}\n${chatPrompts[0].user || ""}`;
@@ -641,7 +648,7 @@ test("a proactive check-in is allowed after the thirty-minute cooldown", async (
     firstResponse: JSON.stringify({ reply: "A quick useful check-in." }),
     waitMs: 300,
   });
-  const texts = state.messages.filter((message) => message.role === "agent").map((message) => message.text);
+  const texts = agentTexts(state);
   assert.deepEqual(texts, ["A quick useful check-in."]);
 });
 
@@ -652,7 +659,7 @@ test("proactive chat respects the thirty-minute cooldown", async () => {
     firstResponse: JSON.stringify({ reply: "I hope your afternoon is going gently." }),
     waitMs: 300,
   });
-  const texts = state.messages.filter((message) => message.role === "agent").map((message) => message.text);
+  const texts = agentTexts(state);
   assert.deepEqual(texts, []);
   assert.ok(traces.some((entry) => entry.title === "Heartbeat message suppressed"));
 });
@@ -661,7 +668,7 @@ test("a JSON reply wrapper is unwrapped before it reaches the chat stream", asyn
   const { state, traces } = await runScenario([], {
     firstResponse: JSON.stringify({ reply: JSON.stringify({ reply: "Yeah, that was getting cave-like..." }) }),
   });
-  const texts = state.messages.filter((message) => message.role === "agent").map((message) => message.text);
+  const texts = agentTexts(state);
   assert.deepEqual(texts, ["Yeah, that was getting cave-like..."]);
   assert.ok(!texts.some((text) => /\{"reply"|\\"/.test(text)));
 });
@@ -674,7 +681,7 @@ test("native tool calls keep clean accompanying text and discard raw payloads", 
     },
     responses: [JSON.stringify({ reply: "The phone wallpaper is meadow now." })],
   });
-  const texts = state.messages.filter((message) => message.role === "agent").map((message) => message.text);
+  const texts = agentTexts(state);
   // The clean sentence is preserved as the pre-tool acknowledgement; the raw
   // JSON action payload is still discarded.
   assert.deepEqual(texts, ["I will change the wallpaper.", "The phone wallpaper is meadow now."]);
@@ -709,7 +716,7 @@ test("chat turns send structured tools and feed tool role results back", async (
   assert.equal(toolMessage.name, "set_phone_wallpaper");
   assert.deepEqual(hostCalls, [{ preset: "meadow", imageUrl: "", searchQuery: "", title: "", caption: "" }]);
   assert.equal(chatCalls, 2);
-  const texts = state.messages.filter((message) => message.role === "agent").map((message) => message.text);
+  const texts = agentTexts(state);
   assert.deepEqual(texts, ["Wallpaper changed to Meadow."]);
 });
 
@@ -748,7 +755,7 @@ test("buying and placing items in one prompt runs both structured tools", async 
   const second = chatPrompts[1];
   const toolMessages = second.messages.filter((message) => message.role === "tool");
   assert.deepEqual(toolMessages.map((message) => message.tool_call_id), ["call_buy", "call_place"]);
-  const texts = state.messages.filter((message) => message.role === "agent").map((message) => message.text);
+  const texts = agentTexts(state);
   assert.deepEqual(texts, ["Bought the cactus and placed it by the window."]);
   assert.equal(chatCalls, 2);
   assert.ok(!texts.some((text) => /tool calls|<b>|buy_akea_item|decorate_room|\{/.test(text)));
@@ -759,7 +766,7 @@ test("pseudo-tool text is executed through the real tool instead of reaching cha
     firstResponse: '<b>tool calls:</b>\n- set_phone_wallpaper {preset:"meadow"}',
     responses: [JSON.stringify({ reply: "The wallpaper is meadow now." })],
   });
-  const texts = state.messages.filter((message) => message.role === "agent").map((message) => message.text);
+  const texts = agentTexts(state);
   assert.deepEqual(texts, ["The wallpaper is meadow now."]);
   assert.deepEqual(hostCalls, [{ preset: "meadow", imageUrl: "", searchQuery: "", title: "", caption: "" }]);
   assert.equal(chatCalls, 2);
@@ -936,7 +943,7 @@ test("the agent can browse, read, and write coding workspace files", async () =>
   assert.deepEqual(codeCalls[2].body, { path: "src/app.py", content: "print('hi')\n" });
   assert.ok(state.aLog.some((entry) => entry.summary.includes("src/app.py")));
   assert.equal(chatCalls, 2);
-  const texts = state.messages.filter((message) => message.role === "agent").map((message) => message.text);
+  const texts = agentTexts(state);
   assert.deepEqual(texts, ["Saved src/app.py in the coding workspace."]);
 });
 
@@ -951,7 +958,7 @@ test("the agent can check its Messages app and text the human", async () => {
   );
   assert.match(chatPrompts[1].user, /TOOL messages_list_threads SUCCEEDED/);
   assert.match(chatPrompts[1].user, /TOOL messages_send SUCCEEDED/);
-  const texts = state.messages.filter((message) => message.role === "agent").map((message) => message.text);
+  const texts = agentTexts(state);
   assert.ok(texts.includes("I read my messages."), texts.join(" | "));
   assert.ok(texts.includes("Checked my messages and replied."));
 });
@@ -1162,7 +1169,7 @@ test("a user chat turn surfaces the model's acknowledgement before the tools run
     responses: [JSON.stringify({ reply: "Done — your tip calculator is ready." })],
     waitMs: 350,
   });
-  const texts = state.messages.filter((message) => message.role === "agent").map((message) => message.text);
+  const texts = agentTexts(state);
   // The pre-tool bubble is emitted before the tool executes, then the final
   // follow-up after the tools finish.
   assert.deepEqual(texts, ["Building you a tip calculator now.", "Done — your tip calculator is ready."]);
@@ -1185,7 +1192,7 @@ test("a user chat turn with empty tool-call content runs quietly and sends only 
     responses: [JSON.stringify({ reply: "Wallpaper is meadow now." })],
     waitMs: 350,
   });
-  const texts = state.messages.filter((message) => message.role === "agent").map((message) => message.text);
+  const texts = agentTexts(state);
   // Empty content → no fake pre-tool bubble; the tool runs quietly and only
   // the model's actual final reply reaches chat.
   assert.deepEqual(texts, ["Wallpaper is meadow now."]);
@@ -1208,7 +1215,7 @@ test("a user chat turn never ends silently after tools: empty content forces a f
     responses: ["", JSON.stringify({ reply: "Your wallet is all checked." })],
     waitMs: 400,
   });
-  const texts = state.messages.filter((message) => message.role === "agent").map((message) => message.text);
+  const texts = agentTexts(state);
   // Pre-tool ack, then a forced tool_choice="none" completion summarising the
   // result — never silence.
   assert.equal(texts.length >= 2, true, `expected an ack plus a final reply, got ${JSON.stringify(texts)}`);
@@ -1237,7 +1244,7 @@ test("a background heartbeat turn stays silent even when it runs tools", async (
     responses: [JSON.stringify({ reply: "HEARTBEAT_OK" })],
     waitMs: 400,
   });
-  const texts = state.messages.filter((message) => message.role === "agent").map((message) => message.text);
+  const texts = agentTexts(state);
   // Background heartbeat: no chat bubble at all (silent HEARTBEAT_OK).
   assert.deepEqual(texts, []);
   assert.ok(!traces.some((entry) => entry.title === "Pre-tool acknowledgement sent"),
@@ -1258,7 +1265,7 @@ test("a user chat turn never surfaces HEARTBEAT_OK as its reply", async () => {
     responses: ["HEARTBEAT_OK", JSON.stringify({ reply: "All checked." })],
     waitMs: 400,
   });
-  const texts = state.messages.filter((message) => message.role === "agent").map((message) => message.text);
+  const texts = agentTexts(state);
   assert.ok(!texts.some((text) => /^HEARTBEAT_OK/i.test(text)), `HEARTBEAT_OK leaked: ${JSON.stringify(texts)}`);
   assert.equal(texts[0], "Checking that for you.");
   assert.equal(texts[texts.length - 1], "All checked.");
@@ -1283,5 +1290,47 @@ test("the loop guidance tells user turns to tailor pre-tool messages to the ques
   assert.match(system, /context-specific/);
   assert.match(system, /directly addresses what the human asked/);
   assert.match(system, /Never write generic filler/);
+});
+
+test("a small tool indicator chip is shown when the agent runs tools", async () => {
+  const { state, traces } = await runScenario([], {
+    firstResponse: {
+      text: "",
+      toolCalls: [{
+        id: "call_chip",
+        type: "function",
+        function: { name: "web_search", arguments: JSON.stringify({ query: "GRÖNSKA" }) },
+      }],
+    },
+    responses: [JSON.stringify({ reply: "GRÖNSKA is ..." })],
+    waitMs: 350,
+  });
+  const chip = state.messages.find((message) => message.attachment?.type === "tool");
+  assert.ok(chip, "a tool indicator chip should be in the chat stream");
+  assert.equal(chip.role, "agent");
+  assert.equal(chip.attachment.label, "web search");
+  assert.equal(chip.text, "", "the chip carries no conversational text");
+  assert.ok(!chip.unread, "the chip must not trigger the unread badge");
+  assert.ok(traces.some((entry) => entry.title === "Tool indicator shown"));
+  // The chip is not counted as a conversational reply.
+  const texts = agentTexts(state);
+  assert.deepEqual(texts, ["GRÖNSKA is ..."]);
+});
+
+test("the tool indicator chip appears only once per turn even with multiple tool batches", async () => {
+  const { state } = await runScenario([], {
+    firstResponse: {
+      text: "",
+      toolCalls: [
+        { id: "call_a", type: "function", function: { name: "web_search", arguments: JSON.stringify({ query: "a" }) } },
+        { id: "call_b", type: "function", function: { name: "fetch_web_page", arguments: JSON.stringify({ url: "https://example.com" }) } },
+      ],
+    },
+    responses: [JSON.stringify({ reply: "Done." })],
+    waitMs: 350,
+  });
+  const chips = state.messages.filter((message) => message.attachment?.type === "tool");
+  assert.equal(chips.length, 1, `expected exactly one tool chip, got ${chips.length}`);
+  assert.equal(chips[0].attachment.label, "2 tools");
 });
 
