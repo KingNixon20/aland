@@ -253,7 +253,7 @@ async function openAbay(options = {}) {
 
 
 
-test("aBay starts at zero state with all four mobile tabs", async () => {
+test("aBay starts at zero state with all five mobile tabs", async () => {
   const zero = overviewPayload({
     feed: [], listings: [],
     stats: { activeListings: 0, totalListings: 0, pendingOrders: 0, deliveredOrders: 0, totalSales: 0, revenueAl: 0, totalViews: 0, drafts: 0 },
@@ -264,7 +264,7 @@ test("aBay starts at zero state with all four mobile tabs", async () => {
   assert.match(root.innerHTML, /data-phone-app="abay"/, "the home grid exposes the aBay tile");
   const markup = root.querySelector("#phone-app-shell").innerHTML;
   assert.equal(requests[0].url, "/api/abay/overview");
-  for (const tab of ["Explore", "Selling", "Orders", "Storefront"]) assert.match(markup, new RegExp(tab));
+  for (const tab of ["Explore", "Selling", "Orders", "Delivered", "Storefront"]) assert.match(markup, new RegExp(tab));
   assert.match(markup, /No listings yet/);
   assert.match(markup, /0 active listings/);
   assert.match(markup, /Fresh storefront/);
@@ -410,5 +410,35 @@ test("Product sheets and storefront surface ratings, reviews, and the fake buyer
   assert.match(markup, /Exactly as described\./);
   assert.match(markup, /Fake buyers/);
   assert.match(markup, /Moss, June/);
+});
+
+test("Delivered tab shows bought and sold products with their payloads", async () => {
+  const payload = overviewPayload();
+  payload.orders.purchases = [{
+    id: "order-9", listingId: "listing-1", listingTitle: "Pastel Gradient Pack",
+    buyerId: "test", buyerName: "Theo", amountAl: 25, quantity: 1,
+    status: "delivered", statusLabel: "DELIVERED",
+    deliveryType: "auto", deliveryLabel: "Instant Delivery", buyerNote: "",
+    deliveryNote: "Automatic delivery from aBay.", hasAttachment: true,
+    attachmentName: "gradients.txt", sellerHandle: "Moss Studio",
+    createdAt: "2026-11-28T08:00:00.000Z", deliveredAt: "2026-11-28T08:01:00.000Z",
+    payload: {
+      url: "/api/abay/orders/order-9/payload", name: "gradients.txt",
+      mime: "text/plain", size: 2048, text: "gradient-one\ngradient-two",
+    },
+  }];
+  const { root, listeners } = await openAbay({ payload });
+  listeners.root.click(click(targetFor("[data-abay-tab]", { abayTab: "delivered" })));
+  const markup = root.querySelector("#phone-app-shell").innerHTML;
+  assert.match(markup, /Your delivered library/);
+  assert.match(markup, /Your delivered items/);
+  assert.match(markup, /Delivered to buyers/);
+  assert.match(markup, /data-abay-tab="delivered"[^>]*aria-selected="true"/);
+  assert.match(markup, /Preview delivered item/);
+  assert.match(markup, /gradient-one/);
+  assert.match(markup, /gradients\.txt/);
+  assert.match(markup, /href="\/api\/abay\/orders\/order-9\/payload"/);
+  assert.match(markup, /href="\/api\/abay\/orders\/order-9\/payload\?download=1"/);
+  assert.match(markup, /Download/);
 });
 

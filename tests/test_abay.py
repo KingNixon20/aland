@@ -169,6 +169,33 @@ class AbayServiceTests(unittest.TestCase):
             abay_service.buy_listing(poor["id"], listing2["id"])
         self.assertEqual(self.balance(self.user_id), 0)
 
+    def test_delivered_payload_is_exposed_to_buyer_and_seller(self):
+        listing = self.create(delivery_type="auto", deliverable_content="download me", quantity=2)
+        bob = server.create_user("bobby", "Bob", "bob@example.com", "correct horse battery")
+        bob_id = bob["id"]
+        self.add_balance(bob_id, 10)
+        result = abay_service.buy_listing(bob_id, listing["id"])
+        order = result["order"]
+        self.assertEqual(order["status"], "delivered")
+        payload = order["payload"]
+        self.assertEqual(payload["name"], "deliverable.txt")
+        self.assertEqual(payload["mime"], "text/plain")
+        self.assertEqual(payload["text"], "download me")
+        self.assertEqual(payload["url"], "/api/abay/orders/%s/payload" % order["id"])
+
+        buyer_payload = abay_service.order_payload(bob_id, order["id"])
+        self.assertEqual(buyer_payload["path"].read_text(encoding="utf-8"), "download me")
+        self.assertEqual(buyer_payload["name"], "deliverable.txt")
+        seller_payload = abay_service.order_payload(self.user_id, order["id"])
+        self.assertEqual(seller_payload["path"], buyer_payload["path"])
+
+        stranger = server.create_user("charlie", "Charlie", "c@example.com", "correct horse battery")
+        with self.assertRaises(abay_service.AbayError):
+            abay_service.order_payload(stranger["id"], order["id"])
+
+        purchases = abay_service.list_orders(bob_id, "purchases")["purchases"]
+        self.assertEqual(purchases[0]["payload"]["text"], "download me")
+
     def test_simulated_buyers_only_arrive_with_listings_and_respect_cooldown(self):
         self.assertEqual(abay_service.simulate_buyer(self.user_id)["skipped"], "no_active_listings")
         listing = self.create(quantity=2)
@@ -398,6 +425,67 @@ class AbayEndpointTests(unittest.TestCase):
         )
         self.assertEqual(status, 400, payload)
 
+    def test_http_delivered_payload_download_is_owner_only(self):
+        status, payload, _ = self.request("/api/abay/listings", "POST", {
+            "title": "Payload Pack", "category": "code_tools", "description": "A delivered file.",
+            "price_al": 2, "quantity": 1, "delivery_type": "auto",
+            "deliverable_content": "the actual payload",
+        })
+        self.assertEqual(status, 201, payload)
+        listing = payload["listing"]
+
+        bob = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(CookieJar()))
+        status, payload, _ = self._request_with(bob, "/api/auth/signup", "POST", {
+            "displayName": "Bob", "username": "bobby", "email": "bob@example.com",
+            "password": "correct horse battery",
+        })
+        self.assertEqual(status, 201, payload)
+        bob_id = payload["user"]["id"]
+        conn = sqlite3.connect(str(server.DATA / "aland.db"))
+        try:
+            with conn:
+                conn.execute("UPDATE agent_profiles SET acash_balance = 5 WHERE user_id = ?", (bob_id,))
+        finally:
+            conn.close()
+        status, payload, _ = self._request_with(
+            bob, "/api/abay/listings/%s/buy" % listing["id"], "POST", {},
+        )
+        self.assertEqual(status, 200, payload)
+        order = payload["order"]
+        self.assertEqual(order["payload"]["text"], "the actual payload")
+
+        status, body, headers = self._request_raw(
+            bob, "/api/abay/orders/%s/payload" % order["id"]
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(body, b"the actual payload")
+        self.assertIn("text/plain", headers.get("Content-Type", ""))
+        self.assertIn("inline", headers.get("Content-Disposition", ""))
+
+        status, body, headers = self._request_raw(
+            bob, "/api/abay/orders/%s/payload?download=1" % order["id"]
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(body, b"the actual payload")
+        self.assertIn("attachment", headers.get("Content-Disposition", ""))
+
+        status, body, _headers = self._request_raw(
+            self.opener, "/api/abay/orders/%s/payload" % order["id"]
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(body, b"the actual payload")
+
+        stranger = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(CookieJar()))
+        status, payload, _ = self._request_with(stranger, "/api/auth/signup", "POST", {
+            "displayName": "Eve", "username": "eve", "email": "eve@example.com",
+            "password": "correct horse battery",
+        })
+        self.assertEqual(status, 201, payload)
+        status, _body, _headers = self._request_raw(
+            stranger, "/api/abay/orders/%s/payload" % order["id"]
+        )
+        self.assertEqual(status, 404)
+
     def _request_with(self, opener, path, method="GET", body=None):
         data = json.dumps(body).encode() if body is not None else None
         headers = {"content-type": "application/json"} if data else {}
@@ -407,6 +495,14 @@ class AbayEndpointTests(unittest.TestCase):
                 return response.status, json.loads(response.read() or b"{}"), dict(response.headers)
         except urllib.error.HTTPError as error:
             return error.code, json.loads(error.read() or b"{}"), dict(error.headers)
+
+    def _request_raw(self, opener, path, method="GET"):
+        request = urllib.request.Request(self.base + path, method=method)
+        try:
+            with opener.open(request, timeout=10) as response:
+                return response.status, response.read(), dict(response.headers)
+        except urllib.error.HTTPError as error:
+            return error.code, error.read(), dict(error.headers)
 
     def test_simulated_buyer_endpoint_is_agent_only(self):
         status, payload, _ = self.request("/api/abay/simulate-buyer", "POST", {})

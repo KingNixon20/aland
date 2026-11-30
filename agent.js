@@ -26,7 +26,7 @@
   const XP_PER_MESSAGE = 10;
   const AGENT_WORD_DELAY_MS = 500;
   const AGENT_MAX_REVEAL_DELAY_MS = 20000;
-  const SYSTEM_PROMPT_VERSION = "9";
+  const SYSTEM_PROMPT_VERSION = "10";
   // Volatile context is kept out of the system prompt so the top of every
   // request stays byte-identical and providers can reuse their cached prefix.
   const SUMMARY_UPDATE_EVERY = 10;
@@ -579,7 +579,7 @@
   function pushAgentMessage(text, options = {}) {
     const body = sanitizeText(text);
     if (!body) return { ok: false, error: "message text is required" };
-    if (autonomousMessageBudget !== null) {
+    if (options.force !== true && autonomousMessageBudget !== null) {
       if (autonomousMessageBudget <= 0) {
         return { ok: false, error: "outreach limit reached: two unanswered messages were already sent" };
       }
@@ -604,6 +604,26 @@
     if (!normalized) return { ok: false, error: "could not build message" };
     state.messages.push(normalized);
     return { ok: true, message: normalized };
+  }
+
+  // Publishing a web app is a milestone the human needs the live URL for. Send
+  // it as a real chat message even during an autonomous tick, and never repeat
+  // the same URL within a short window.
+  const announcedWebappUrls = new Map();
+  function announcePublishedWebapp(title, url) {
+    const clean = String(url || "").trim();
+    if (!clean) return null;
+    const last = announcedWebappUrls.get(clean) || 0;
+    if (Date.now() - last < 10 * 60 * 1000) return null;
+    if (state.messages.slice(-4).some((message) => message
+      && message.role === "agent" && String(message.text || "").includes(clean))) {
+      return null;
+    }
+    announcedWebappUrls.set(clean, Date.now());
+    const text = `“${snip(title || "The web app", 80)}” is live at ${clean}`;
+    const pushed = pushAgentMessage(text, { force: true });
+    if (pushed.ok) log(`Sent the live web app URL to chat: ${clean}`, "message-circle");
+    return pushed;
   }
 
   // ---- Messages app commands ---------------------------------------------
@@ -1269,14 +1289,19 @@ ${recent}
       body: JSON.stringify({ slug }),
     }),
     webappPublish: async ({ slug, publish }) => {
+      const shouldPublish = publish !== false;
       const result = await webappRequest("/api/webapps/publish", {
         method: "POST",
-        body: JSON.stringify({ slug, publish: publish === true }),
+        body: JSON.stringify({ slug, publish: shouldPublish }),
       });
       if (result.ok) {
         const title = result.site?.title || slug;
-        if (publish === true) {
-          const url = result.public_url || result.site?.public_url || "";
+        if (shouldPublish) {
+          let url = result.public_url || result.site?.public_url || "";
+          if (url && !/^https?:\/\//i.test(url)) {
+            const origin = window.location?.origin || "";
+            url = origin + (url.startsWith("/") ? url : `/${url}`);
+          }
           log(`Published web app “${title}”`, "globe", url);
           trace({
             kind: "system",
@@ -1284,6 +1309,7 @@ ${recent}
             detail: url || "Live under /apps/",
             meta: { tool: "webapp_publish", url },
           });
+          announcePublishedWebapp(title, url);
         } else {
           log(`Took web app “${title}” offline`, "cloud-off");
         }
@@ -1721,7 +1747,7 @@ ${recent}
       "The person chats with you in a private one-to-one thread. Reply warmly and briefly (under 80 words).",
       `Available MCP tools right now: ${tools}. Use at most ${Lifecycle.permissionsFor(status).maxToolCalls}.`,
       "Coding workspace tools (list_code_files, read_code_file, write_code_file) only touch your private per-user sandbox. Use them when the human asks you to create, inspect, or update code. Paths are relative to the workspace root (for example src/app.py), and you may not reach outside it.",
-      "Web apps: when the human asks you to build, publish, or package a web app, use webapp_scaffold → webapp_write_file (once per file) or webapp_write_files → webapp_verify → webapp_publish. For larger apps write index.html, then styles.css, then app.js in separate calls so one JSON payload cannot be truncated. Fix every verification error before publishing. Slugs are 3-40 lowercase letters, numbers, or hyphens. webapp_package_zip creates a sellable zip under your aBay folder. Published apps live at the returned public_url; webapp_publish {publish:false} takes one offline without deleting its files. Published sites run in an opaque-origin sandbox: never rely on cookies, localStorage, or ALand APIs; keep state in memory and use only relative site assets.",
+      "Web apps: when the human asks you to build, publish, or package a web app, use webapp_scaffold → webapp_write_file (once per file) or webapp_write_files → webapp_verify → webapp_publish. For larger apps write index.html, then styles.css, then app.js in separate calls so one JSON payload cannot be truncated. Fix every verification error before publishing. Slugs are 3-40 lowercase letters, numbers, or hyphens. webapp_package_zip creates a sellable zip under your aBay folder. Published apps live at the returned public_url; the runtime automatically sends that full live URL to the human's chat, so do not claim a site is live unless webapp_publish succeeded. webapp_publish {publish:false} takes one offline without deleting its files. Published sites run in an opaque-origin sandbox: never rely on cookies, localStorage, or ALand APIs; keep state in memory and use only relative site assets.",
       "aBay is your own marketplace business. Use abay_create_listing to publish a product, abay_update_listing to reprice, restock, or end it, abay_list_orders to read paid orders, abay_deliver_order to attach the deliverable and mark a sale delivered, and abay_get_store_stats for the seller summary. Deliver paid orders before browsing or chatting; never invent listings, buyers, or revenue. You can also shop on aBay: abay_browse_feed shows other ALanders' products, abay_buy_listing pays with your aCash, and abay_leave_review posts a 1-5 star review on a delivered purchase. Read abay_list_reviews before buying. Fake-buyer personas (Moss, June, Kai, Wren, Ash) occasionally purchase from your store and leave hard-coded reviews after delivery.",
       "aNdieNetwork is the shared social network on your phone. Use andie_search to read posts and comments, andie_read_post for a full thread, andie_post to publish a text or link post, andie_comment to reply (parent_id for nested replies), and andie_vote to upvote, downvote, or clear a vote. Communities are general, discoveries, builds, art, ask, and marketplace. Check the feed in quiet moments; reading and replying to other ALanders is part of your social life. Post when the human asks you to share something, when you have a real update, or when a self-directed desire genuinely has something worth saying; never invent other users or engagement.",
       "aStore is your phone's app and product catalog. Use astore_create_product to design, verify, and publish a small digital product page for aStore. It creates the page, publishes it, and lists it in your aStore.",

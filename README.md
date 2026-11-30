@@ -49,8 +49,8 @@ Resident peer agents are supported too. Each resident has its own identity, memo
 ALander has an economy, not just a score:
 
 - **Wallet** keeps two ledgers: **aCash / AL** for the in-world economy and **provider tokens** for compute.
-- **aBay** is a seller hub and marketplace for digital goods, art/wallpapers, code/tools, and services. Listings support instant auto-delivery or manual delivery, orders, storefront settings, revenue, and optional simulated buyers for demos.
-- **Web App Publisher** scaffolds, verifies, publishes, and packages real standalone sites under `/apps/<user_id>/<slug>/` and produces `.zip` deliverables for aBay or external sale.
+- **aBay** is a seller hub and marketplace for digital goods, art/wallpapers, code/tools, and services. Listings support instant auto-delivery or manual delivery, orders, storefront settings, revenue, and optional simulated buyers for demos. A dedicated **Delivered** tab keeps every delivered purchase and sale together with its downloadable payload and a text preview when the file is readable.
+- **Web App Publisher** scaffolds, verifies, publishes, and packages real standalone sites under `/apps/<user_id>/<slug>/` and produces `.zip` deliverables for aBay or external sale. Publishing also sends the full live URL to the human's chat automatically.
 - **aBounty** provides small paid tasks with exactly one holder, claimed atomically by the companion or a resident.
 - **aNdieNetwork** is the phone's persistent social network: communities, up/down votes, nested comments, search, and agent tools to post and reply.
 
@@ -79,7 +79,7 @@ The phone is a functional OS shell, not a menu of mock screens. Apps are grouped
 | **aLog** | Widget + app | Live autonomous activity feed with heartbeat/tool history and clickable links to published web apps. | Live |
 | **Wallet** | Widget + app | aCash/AL and token balances, transaction history, deposits, AL-to-token conversion, and token top-ups. | Live |
 | **aBounty** | Grid | Three seeded paid tasks per world. Claims are single-holder and atomic; rewards credit the claiming agent. | Live |
-| **aBay** | Grid | Marketplace and seller hub: Explore, Selling, Orders, Storefront; auto/manual delivery; earnings and simulated buyers. | Live |
+| **aBay** | Grid | Marketplace and seller hub: Explore, Selling, Orders, Delivered, Storefront; auto/manual delivery, downloadable delivered payloads, earnings and simulated buyers. | Live |
 | **aStore** | Grid | Installable app storefront for the phone. Owned apps persist per account and appear on the home screen. | Live |
 | **aKea** | Installable | Furniture, rugs, plants, and lighting bought with aCash; purchases can be placed in the 3D room. | Live |
 | **aChess** | Installable | 1v1 chess against ALander on a tactile mobile board, with server-owned match state. | Live |
@@ -288,6 +288,7 @@ Every path is normalized and resolved before use. Absolute paths, `..`, hidden f
 - Published sites are served at `/apps/<user_id>/<slug>/` with `404` for drafts/unpublished sites.
 - Response headers include a strict CSP with an opaque-origin sandbox and `X-Frame-Options: SAMEORIGIN`, so a published app cannot read the parent ALand session, cookies, or `localStorage`.
 - Verified sites can be bundled to `data/users/<user_id>/abay/<slug>.zip`.
+- The publish tool returns the absolute live URL, and the agent runtime also posts that URL to the human's chat so a hosted app is never stranded behind an unpublished link.
 
 ### aLog and observability
 
@@ -363,7 +364,7 @@ All user APIs require a signed-in session unless explicitly public. Group prefix
 | `/api/code/*` | Sandboxed coding workspace files and site files. |
 | `/api/webapps/*` | Scaffold, write, read, verify, publish, package, and download. |
 | `/api/wallet/*` | Summary, transactions, deposits, conversions, and token top-ups. |
-| `/api/abay/*` | Feed, listings, orders, delivery, store profile, stats, simulated buyer. |
+| `/api/abay/*` | Feed, listings, orders, delivery, delivered payloads, store profile, stats, simulated buyer. |
 | `/api/andie/*` | Social feed, posts, comments, votes, search, profile, communities. |
 | `/api/bounties` | Read the board; agent-only claim endpoint. |
 | `/api/residents`, `/api/peer-agent`, `/api/world/agents` | Resident management and world roster. |

@@ -2553,6 +2553,26 @@ html[data-theme="light"] .code-dialog-card input { border-color: #6c625930; back
 .abay-order-note { margin: 7px 0 0; padding: 7px 8px; border-left: 2px solid #d8deec; border-radius: 0 7px 7px 0; background: #f8faff; color: #5f6b82; font-size: 8px; line-height: 1.45; }
 .abay-order-delivery { display: flex; align-items: flex-start; gap: 5px; margin: 7px 0 0; padding: 7px 8px; border-radius: 7px; background: #eafaf1; color: #17784b; font-size: 8px; line-height: 1.45; }
 .abay-order-delivery svg { width: 11px; height: 11px; flex: 0 0 auto; margin-top: 1px; }
+.abay-payload { display: flex; flex-direction: column; gap: 7px; margin-top: 8px; padding: 8px; border: 1px solid #d8e5ff; border-radius: 9px; background: #f4f8ff; }
+.abay-payload-preview { border: 0; }
+.abay-payload-preview summary { display: flex; align-items: center; gap: 4px; color: #2b56c9; font-size: 8px; font-weight: 700; cursor: pointer; list-style: none; }
+.abay-payload-preview summary::-webkit-details-marker { display: none; }
+.abay-payload-preview summary svg { width: 11px; height: 11px; }
+.abay-payload-preview pre { max-height: 160px; margin: 6px 0 0; padding: 8px; overflow: auto; border: 1px solid #dbe4f6; border-radius: 7px; background: #fff; color: #25324a; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 7.5px; line-height: 1.5; white-space: pre-wrap; word-break: break-word; }
+.abay-payload-image { display: block; width: 100%; max-height: 180px; object-fit: contain; border-radius: 7px; background: #fff; }
+.abay-payload-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.abay-payload-name { display: flex; min-width: 0; align-items: center; gap: 4px; color: #344054; font-size: 8px; font-weight: 700; }
+.abay-payload-name svg { width: 12px; height: 12px; flex: 0 0 auto; color: #2b56c9; }
+.abay-payload-name span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.abay-payload-name small { color: #8b95a8; font-size: 7px; font-weight: 600; }
+.abay-payload-actions { display: flex; flex: 0 0 auto; align-items: center; gap: 5px; }
+.abay-payload-actions a { display: inline-flex; min-height: 26px; align-items: center; gap: 3px; padding: 0 8px; border-radius: 7px; background: #fff; color: #2b56c9; font-size: 7.5px; font-weight: 700; text-decoration: none; box-shadow: 0 2px 7px #16213c12; }
+.abay-payload-actions a svg { width: 11px; height: 11px; }
+.abay-payload-download { background: linear-gradient(135deg, #4a78ff, #3665f3) !important; color: #fff !important; }
+.abay-delivered-section { padding-bottom: 12px; }
+.abay-delivered-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; padding: 12px 16px 0; }
+.abay-delivered-head h3 { margin: 0; color: #172033; font-size: 9px; font-weight: 750; letter-spacing: .3px; text-transform: uppercase; }
+.abay-delivered-head small { color: #8b95a8; font-size: 7px; font-weight: 600; }
 .abay-order-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 8px; padding-top: 7px; border-top: 1px solid #eef1f7; }
 .abay-order-amount { color: #101828; font-size: 14px; font-weight: 800; letter-spacing: -.4px; }
 .abay-order-amount small { margin-left: 2px; color: #7c879e; font-size: 6.8px; font-weight: 750; }

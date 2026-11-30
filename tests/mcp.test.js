@@ -767,7 +767,7 @@ test("web-app tools are awake-only, Gemini-safe, and dispatch to the host", asyn
   assert.equal(packaged.result.files, 2);
 
   const missing = await mcp.invoke(host, "webapp_publish", { slug: "pomodoro-timer" }, { state: "AWAKE" });
-  assert.equal(missing.ok, false);
-  assert.match(missing.error, /publish is required/);
+  assert.equal(missing.ok, true);
+  assert.deepEqual(host.calls.at(-1), ["webapp_publish", { slug: "pomodoro-timer", publish: true }]);
 });
 
