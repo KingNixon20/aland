@@ -2596,12 +2596,6 @@ function unreadUserMessages() {
   return state.messages.filter(isUserMessageAwaitingReply);
 }
 
-// Total things the human still needs to notice: their own unanswered notes plus
-// the agent's unseen replies.
-function unreadChatCount() {
-  return unreadUserMessages().length + unreadAgentMessages().length;
-}
-
 let messageRevealTimer = null;
 
 function scheduleMessageReveals() {
@@ -2629,18 +2623,17 @@ function updateChatUnreadBadge() {
   scheduleMessageReveals();
   const badge = document.querySelector("#chat-unread-badge");
   if (!badge) return;
-  const pending = unreadUserMessages().length;
-  const unseen = unreadAgentMessages().length;
-  const count = pending + unseen;
+  // The red badge is a "new message from your agent" indicator only: it shows
+  // when an agent reply has not been seen yet. A note the human sent that is
+  // still awaiting a reply does not light it up — that is shown by the message
+  // tick in the thread instead.
+  const count = unreadAgentMessages().length;
   badge.hidden = count === 0;
   badge.textContent = count > 9 ? "9+" : String(count);
   const name = state.agent?.name || "your agent";
-  const label = count === 0
-    ? "No unread messages"
-    : [pending ? `${pending} message${pending === 1 ? "" : "s"} awaiting ${name}` : "",
-       unseen ? `${unseen} unread repl${unseen === 1 ? "y" : "ies"} from ${name}` : ""]
-      .filter(Boolean).join(", ");
-  badge.setAttribute("aria-label", label);
+  badge.setAttribute("aria-label", count
+    ? `${count} unread repl${count === 1 ? "y" : "ies"} from ${name}`
+    : `No unread messages from ${name}`);
 }
 
 function refreshVisitSurfaces() {
