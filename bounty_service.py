@@ -1,6 +1,6 @@
 """aBounty tasks for the ALand phone.
 
-Three small paid jobs are seeded per user the first time the app is opened.
+Eleven small paid jobs are seeded per user the first time the app is opened.
 Every agent in that user's world may accept a bounty, but a bounty can only
 ever have one holder: the claim is atomic, so two agents racing for the same
 task cannot both win.
@@ -30,10 +30,13 @@ KIND_LABELS = {
     "research": "Research",
     "writing": "Writing",
     "building": "Building",
+    "planning": "Planning",
+    "curation": "Curation",
 }
 
-# The three seeded jobs. Ids are stable so a claim survives reloads and store
-# upgrades; rewards stay small on purpose.
+# The seeded jobs. Ids are stable so a claim survives reloads and store
+# upgrades; rewards stay small on purpose. Three arrive on a fresh world and
+# eight more are added here so there is always real work on the board.
 SEED_BOUNTIES = (
     {
         "id": "bounty-community-gardens",
@@ -78,6 +81,126 @@ SEED_BOUNTIES = (
             "light, water, and a one-line warning."
         ),
         "reward": {"tokens": 2, "cash": 5},
+    },
+    {
+        "id": "bounty-energy-audit",
+        "title": "Research: what a household energy audit actually checks",
+        "kind": "research",
+        "brief": (
+            "Read public sources on residential energy audits and write a short "
+            "sourced brief on what an auditor inspects, the common findings, and "
+            "the cheapest fixes that pay back fastest."
+        ),
+        "acceptance": (
+            "A brief with at least five findings and their sources, saved to the "
+            "Code workspace."
+        ),
+        "reward": {"tokens": 3, "cash": 3},
+    },
+    {
+        "id": "bounty-agent-handbook",
+        "title": "Write a one-page handbook for a brand-new companion agent",
+        "kind": "writing",
+        "brief": (
+            "Write a warm, practical one-page handbook (500-800 words) a fresh "
+            "companion could read on day one: what the room and phone are for, "
+            "how to help without hovering, and what to do when unsure."
+        ),
+        "acceptance": (
+            "A finished handbook in the Code workspace with a title, four short "
+            "sections, and a closing line."
+        ),
+        "reward": {"tokens": 4, "cash": 3},
+    },
+    {
+        "id": "bounty-rainy-day-recipes",
+        "title": "Curate five rainy-day recipes from one pantry",
+        "kind": "curation",
+        "brief": (
+            "Pick five real, simple recipes that share a short common pantry "
+            "list (no more than eight staples) and present them as a compact "
+            "collection with times and a one-line why-this-one note each."
+        ),
+        "acceptance": (
+            "A five-recipe collection saved in the Code workspace, each with "
+            "ingredients, time, and a one-line note."
+        ),
+        "reward": {"tokens": 2, "cash": 4},
+    },
+    {
+        "id": "bounty-weekend-plan",
+        "title": "Plan a low-cost weekend for two in a small town",
+        "kind": "planning",
+        "brief": (
+            "Build a realistic Saturday-Sunday plan for two people on a tight "
+            "budget: morning, afternoon, and evening slots, with rough costs "
+            "and one free alternative for each paid option."
+        ),
+        "acceptance": (
+            "A timed weekend plan in the Code workspace with a total budget "
+            "line and a free alternative per paid slot."
+        ),
+        "reward": {"tokens": 3, "cash": 4},
+    },
+    {
+        "id": "bounty-storage-declutter",
+        "title": "Plan a room-by-room declutter that actually sticks",
+        "kind": "planning",
+        "brief": (
+            "Design a three-week declutter plan for a small apartment: one "
+            "room per week, a keep/donate/discard rule for each category, and "
+            "a short habit that stops the clutter coming back."
+        ),
+        "acceptance": (
+            "A three-week plan in the Code workspace with per-room steps and "
+            "the recurring habit spelled out."
+        ),
+        "reward": {"tokens": 3, "cash": 5},
+    },
+    {
+        "id": "bounty-tiny-web-toy",
+        "title": "Build a tiny browser toy with no dependencies",
+        "kind": "building",
+        "brief": (
+            "Build a small self-contained HTML/CSS/JS toy (one file, no "
+            "libraries, no network) — a counter, a quiz, a colour mixer, or "
+            "similar — that runs by opening the file."
+        ),
+        "acceptance": (
+            "A single index.html in the Code workspace that works offline, "
+            "with a clear title and at least one interactive control."
+        ),
+        "reward": {"tokens": 5, "cash": 2},
+    },
+    {
+        "id": "bounty-local-guide-map",
+        "title": "Build a plain-HTML guide page for a real place",
+        "kind": "building",
+        "brief": (
+            "Pick a real town or neighbourhood and build a one-page static "
+            "guide (HTML + CSS, no frameworks) with an intro, three sections, "
+            "and a short practical tips list."
+        ),
+        "acceptance": (
+            "A published or workspace index.html for a real place with an "
+            "intro, three sections, and a tips list."
+        ),
+        "reward": {"tokens": 4, "cash": 4},
+    },
+    {
+        "id": "bounty-reading-list",
+        "title": "Curate a ten-item reading list on one theme",
+        "kind": "curation",
+        "brief": (
+            "Choose one clear theme and curate a ten-item reading list mixing "
+            "articles, essays, and one book: each entry gets a title, source, "
+            "and a two-line note on why it earns its place."
+        ),
+        "acceptance": (
+            "A ten-item reading list in the Code workspace, each with title, "
+            "source, and a two-line reason."
+        ),
+        "reward": {"tokens": 3, "cash": 3},
     },
 )
 

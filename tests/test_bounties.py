@@ -1,4 +1,4 @@
-"""aBounty store and HTTP tests: three tasks, one holder each, paid on accept.
+"""aBounty store and HTTP tests: seeded tasks, one holder each, paid on accept.
 
 Run: python3 tests/test_bounties.py
 """
@@ -17,6 +17,8 @@ import bounty_service
 import peer_agent
 import server
 
+SEED_COUNT = len(bounty_service.SEED_BOUNTIES)
+
 
 class BountyStoreTests(unittest.TestCase):
     def setUp(self):
@@ -26,11 +28,11 @@ class BountyStoreTests(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
-    def test_three_seeded_bounties_are_open_and_paid(self):
+    def test_every_seeded_bounty_is_open_and_paid(self):
         store = bounty_service.load_store(self.directory)
-        self.assertEqual(len(store["bounties"]), 3)
-        self.assertEqual([bounty["status"] for bounty in store["bounties"]], ["OPEN"] * 3)
-        self.assertEqual(len({bounty["id"] for bounty in store["bounties"]}), 3)
+        self.assertEqual(len(store["bounties"]), SEED_COUNT)
+        self.assertEqual([bounty["status"] for bounty in store["bounties"]], ["OPEN"] * SEED_COUNT)
+        self.assertEqual(len({bounty["id"] for bounty in store["bounties"]}), SEED_COUNT)
         for bounty in store["bounties"]:
             self.assertGreater(bounty["reward"]["tokens"] + bounty["reward"]["cash"], 0)
             self.assertTrue(bounty["title"])
@@ -150,11 +152,11 @@ class BountyEndpointTests(unittest.TestCase):
         status, _, _ = self.request("/api/bounties", opener=urllib.request.build_opener())
         self.assertEqual(status, 401)
 
-    def test_board_lists_three_open_tasks_with_names_and_counts(self):
+    def test_board_lists_every_open_task_with_names_and_counts(self):
         status, payload, _ = self.request("/api/bounties")
         self.assertEqual(status, 200, payload)
-        self.assertEqual(payload["counts"], {"total": 3, "open": 3, "claimed": 0})
-        self.assertEqual(len(payload["bounties"]), 3)
+        self.assertEqual(payload["counts"], {"total": SEED_COUNT, "open": SEED_COUNT, "claimed": 0})
+        self.assertEqual(len(payload["bounties"]), SEED_COUNT)
         for bounty in payload["bounties"]:
             self.assertEqual(bounty["status"], "OPEN")
             self.assertEqual(bounty["claimedBy"], "")
@@ -191,7 +193,7 @@ class BountyEndpointTests(unittest.TestCase):
         self.assertFalse(payload["credited"])
 
         status, payload, _ = self.request("/api/bounties")
-        self.assertEqual(payload["counts"], {"total": 3, "open": 2, "claimed": 1})
+        self.assertEqual(payload["counts"], {"total": SEED_COUNT, "open": SEED_COUNT - 1, "claimed": 1})
         self.assertEqual(len([entry for entry in payload["credits"] if entry["tokens"]]), 1)
 
     def test_peer_takes_one_open_bounty_and_stops_while_holding_one(self):
