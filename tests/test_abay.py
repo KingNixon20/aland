@@ -196,6 +196,37 @@ class AbayServiceTests(unittest.TestCase):
         purchases = abay_service.list_orders(bob_id, "purchases")["purchases"]
         self.assertEqual(purchases[0]["payload"]["text"], "download me")
 
+    def test_delivered_webapp_zip_opens_the_hosted_url(self):
+        workspace = server.DATA / "users" / self.user_id / "workspace"
+        workspace.mkdir(parents=True, exist_ok=True)
+        (workspace / "my-app.zip").write_bytes(b"PK\x03\x04test")
+        listing = self.create(
+            title="My App", delivery_type="auto", quantity=1,
+            deliverable_path="workspace/my-app.zip",
+        )
+        now = "2026-11-29T00:00:00.000Z"
+        conn = sqlite3.connect(str(server.DATA / "aland.db"))
+        try:
+            with conn:
+                conn.execute(
+                    "INSERT INTO agent_webapps (id, user_id, slug, title, description, status, "
+                    "public_url, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    ("webapp-my-app", self.user_id, "my-app", "My App", "", "published",
+                     "/apps/%s/my-app/" % self.user_id, now, now),
+                )
+        finally:
+            conn.close()
+
+        bob = server.create_user("bobby", "Bob", "bob@example.com", "correct horse battery")
+        bob_id = bob["id"]
+        self.add_balance(bob_id, 10)
+        order = abay_service.buy_listing(bob_id, listing["id"])["order"]
+        payload = order["payload"]
+        self.assertEqual(payload["name"], "my-app.zip")
+        self.assertEqual(payload["webappSlug"], "my-app")
+        self.assertEqual(payload["webappUrl"], "/apps/%s/my-app/" % self.user_id)
+        self.assertEqual(payload["url"], "/api/abay/orders/%s/payload" % order["id"])
+
     def test_simulated_buyers_only_arrive_with_listings_and_respect_cooldown(self):
         self.assertEqual(abay_service.simulate_buyer(self.user_id)["skipped"], "no_active_listings")
         listing = self.create(quantity=2)

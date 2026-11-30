@@ -2920,18 +2920,22 @@
     const name = payload.name || order.attachmentName || "delivered item";
     const mime = String(payload.mime || "");
     const url = payload.url;
+    const hostedUrl = String(payload.webappUrl || "");
     const downloadUrl = `${url}${url.includes("?") ? "&" : "?"}download=1`;
     const preview = typeof payload.text === "string" && payload.text.trim()
       ? `<details class="abay-payload-preview"><summary>${lucide("file-text")} Preview delivered item</summary><pre>${escape(payload.text)}</pre></details>`
       : (mime.startsWith("image/")
         ? `<img class="abay-payload-image" src="${escape(url)}" alt="${escape(name)}" loading="lazy">`
         : "");
+    const openable = hostedUrl || mime.startsWith("text/") || mime.startsWith("image/")
+      || mime === "application/pdf" || mime.includes("html");
+    const openUrl = hostedUrl || url;
     return `<div class="abay-payload">
       ${preview}
       <div class="abay-payload-bar">
-        <span class="abay-payload-name">${lucide("package-check")}<span>${escape(name)} <small>${abayPayloadSize(payload.size)}</small></span></span>
+        <span class="abay-payload-name">${lucide(hostedUrl ? "globe" : "package-check")}<span>${escape(name)} <small>${abayPayloadSize(payload.size)}</small>${hostedUrl ? " <small>Hosted app</small>" : ""}</span></span>
         <span class="abay-payload-actions">
-          <a class="abay-payload-open" href="${escape(url)}" target="_blank" rel="noopener">${lucide("external-link")} Open</a>
+          ${openable ? `<a class="abay-payload-open" href="${escape(openUrl)}" target="_blank" rel="noopener">${lucide(hostedUrl ? "external-link" : "eye")} ${hostedUrl ? "Open app" : "Open"}</a>` : ""}
           <a class="abay-payload-download" href="${escape(downloadUrl)}" download="${escape(name)}" rel="noopener">${lucide("download")} Download</a>
         </span>
       </div>

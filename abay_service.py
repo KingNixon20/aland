@@ -604,6 +604,7 @@ def payload_info(order_row):
     target = _order_attachment_target(order_row)
     if target is None:
         return None
+    seller_id = str(order_row["seller_user_id"] or order_row["user_id"] or "").strip()
     name = str(order_row["attachment_name"] or target.name or "delivered-item").strip()[:160]
     mime = mimetypes.guess_type(name)[0] or "application/octet-stream"
     try:
@@ -623,6 +624,26 @@ def payload_info(order_row):
             info["text"] = target.read_text(encoding="utf-8", errors="replace")
         except OSError:
             pass
+    # A packaged web app is hosted separately from its .zip payload. Point Open
+    # at the seller's published site when the zip name matches its slug.
+    if lower.endswith(".zip"):
+        slug = lower[:-4].strip()
+        if re.match(r"^[a-z0-9][a-z0-9-]{2,39}$", slug):
+            conn = None
+            try:
+                conn = _connection()
+                row = conn.execute(
+                    "SELECT public_url, status FROM agent_webapps WHERE user_id = ? AND slug = ?",
+                    (seller_id, slug),
+                ).fetchone()
+            except sqlite3.Error:
+                row = None
+            finally:
+                if conn is not None:
+                    conn.close()
+            if row is not None and str(row["status"] or "") == "published":
+                info["webappSlug"] = slug
+                info["webappUrl"] = str(row["public_url"] or "/apps/%s/%s/" % (seller_id, slug))
     return info
 
 

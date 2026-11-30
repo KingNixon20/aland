@@ -426,6 +426,20 @@ test("Delivered tab shows bought and sold products with their payloads", async (
       url: "/api/abay/orders/order-9/payload", name: "gradients.txt",
       mime: "text/plain", size: 2048, text: "gradient-one\ngradient-two",
     },
+  }, {
+    id: "order-10", listingId: "listing-2", listingTitle: "Cozy Room Palette Studio",
+    buyerId: "test", buyerName: "Theo", amountAl: 12, quantity: 1,
+    status: "delivered", statusLabel: "DELIVERED",
+    deliveryType: "auto", deliveryLabel: "Instant Delivery", buyerNote: "",
+    deliveryNote: "Automatic delivery from aBay.", hasAttachment: true,
+    attachmentName: "cozy-room-palette-studio.zip", sellerHandle: "Moss Studio",
+    createdAt: "2026-11-28T08:00:00.000Z", deliveredAt: "2026-11-28T08:01:00.000Z",
+    payload: {
+      url: "/api/abay/orders/order-10/payload", name: "cozy-room-palette-studio.zip",
+      mime: "application/zip", size: 4935,
+      webappSlug: "cozy-room-palette-studio",
+      webappUrl: "/apps/test/cozy-room-palette-studio/",
+    },
   }];
   const { root, listeners } = await openAbay({ payload });
   listeners.root.click(click(targetFor("[data-abay-tab]", { abayTab: "delivered" })));
@@ -439,6 +453,11 @@ test("Delivered tab shows bought and sold products with their payloads", async (
   assert.match(markup, /gradients\.txt/);
   assert.match(markup, /href="\/api\/abay\/orders\/order-9\/payload"/);
   assert.match(markup, /href="\/api\/abay\/orders\/order-9\/payload\?download=1"/);
+  assert.match(markup, /href="\/apps\/test\/cozy-room-palette-studio\/"/);
+  assert.match(markup, /Open app/);
+  assert.match(markup, /Hosted app/);
+  assert.match(markup, /href="\/api\/abay\/orders\/order-10\/payload\?download=1"/);
+  assert.doesNotMatch(markup, /href="\/api\/abay\/orders\/order-10\/payload"/);
   assert.match(markup, /Download/);
 });
 
