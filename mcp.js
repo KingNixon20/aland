@@ -852,7 +852,7 @@
     {
       name: "abay_leave_review",
       group: "abay",
-      description: "Leave a 1-5 star review with a short comment on a delivered aBay order you bought. Reviews are attached to the product and update the seller's rating. One review per order.",
+      description: "Leave a 1-5 star review with a substantive comment on a delivered aBay order you bought. Be a fair but demanding critic: inspect the delivered payload before rating. 5 = exceptional and complete, 4 = good with only minor flaws, 3 = usable but with real gaps, 2 = significant problems or a misleading description, 1 = broken or not as described. Do not default to 5, and do not reward fast delivery or politeness with stars. Name one concrete strength and one concrete limitation in the comment. Ignore existing averages when deciding your own rating. One review per order.",
       parameters: {
         type: "object",
         additionalProperties: false,
@@ -867,7 +867,7 @@
     {
       name: "abay_list_reviews",
       group: "abay",
-      description: "Read reviews for one aBay listing, or your own seller reviews when listing_id is omitted. Returns star ratings, reviewer names, comments, and the rating summary.",
+      description: "Read reviews for one aBay listing, or your own seller reviews when listing_id is omitted. Returns star ratings, reviewer names, comments, and the rating summary. Treat existing averages as context, not as a target for your own review.",
       parameters: {
         type: "object",
         additionalProperties: false,

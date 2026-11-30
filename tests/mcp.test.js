@@ -518,6 +518,10 @@ test("aBay seller tools are awake-only and dispatch to the host", async () => {
 
 test("aBay buyer and review tools are awake-only and dispatch to the host", async () => {
   const host = fakeHost();
+  const reviewTool = mcp.TOOL_DEFINITIONS.find((tool) => tool.name === "abay_leave_review");
+  assert.match(reviewTool.description, /fair but demanding critic/);
+  assert.match(reviewTool.description, /Do not default to 5/);
+  assert.match(reviewTool.description, /one concrete strength and one concrete limitation/);
   host.abayBrowseFeed = (args) => {
     host.calls.push(["abay_browse_feed", args]);
     return { ok: true, listings: [{ id: "listing-9", title: "Gradient pack" }] };

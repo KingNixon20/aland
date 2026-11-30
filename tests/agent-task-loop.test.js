@@ -966,3 +966,11 @@ test("publishing a web app sends its full live URL in chat", async () => {
   assert.match(live[0].text, /is live at/);
 });
 
+test("aBay review guidance asks agents to be strict critics", async () => {
+  const { chatPrompts } = await runScenario([], { reply: "ok" });
+  const system = chatPrompts[0].system || "";
+  assert.match(system, /fair but demanding critic/);
+  assert.match(system, /default to 3-4 stars/);
+  assert.match(system, /one concrete strength and one concrete limitation/);
+});
+

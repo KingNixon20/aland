@@ -145,6 +145,13 @@ async function runDesire(options = {}) {
           { id: "plant-kaktus", name: "KAKTUS Cactus Trio", price: 11, owned: false },
         ],
       }),
+      abayListOrders: async () => ({
+        ok: true,
+        purchases: [{
+          id: "order-review-1", status: "delivered", review: null,
+          listingTitle: "Quiet Timer", payload: { name: "timer.txt", text: "print('tick')" },
+        }],
+      }),
     },
   };
   context.window = context;
@@ -464,6 +471,9 @@ test("the desire prompt surfaces a due aNdie social opportunity", async () => {
   assert.match(desire.user, /aNdieNetwork social moment: DUE/);
   assert.match(desire.system, /aNdieNetwork is due for a social moment/);
   assert.match(desire.user, /aNdieNetwork recent posts/);
+  assert.match(desire.user, /aBay delivered purchases waiting for your review/);
+  assert.match(desire.user, /default to 3-4 stars/);
+  assert.match(desire.user, /one strength and one limitation/);
 });
 
 

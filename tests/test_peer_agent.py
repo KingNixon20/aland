@@ -171,6 +171,7 @@ class PeerAgentRuntimeTests(unittest.TestCase):
             "abayBalance": 12.5,
             "reviewsDue": [{
                 "id": "order-1", "listingTitle": "Quiet Timer", "sellerHandle": "Theo",
+                "payload": {"name": "timer.py", "text": "print('tick')"},
             }],
         }
         result = self.runtime(chat).run_beat({}, social_context=context)
@@ -187,6 +188,9 @@ class PeerAgentRuntimeTests(unittest.TestCase):
         self.assertIn("Quiet Timer", prompt)
         self.assertIn("12.50 aCash", prompt)
         self.assertIn("Delivered purchases waiting for your review", prompt)
+        self.assertIn("delivered item: timer.py", prompt)
+        self.assertIn("preview: print('tick')", prompt)
+        self.assertIn("default to 3-4 stars", prompt)
         self.assertIn('"andie"', prompt)
         self.assertIn('"abay"', prompt)
 
