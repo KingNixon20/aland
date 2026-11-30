@@ -193,6 +193,45 @@ class StaticPageTests(unittest.TestCase):
             width, height = struct.unpack(">II", data[16:24])
             self.assertEqual((width, height), size, name)
 
+    def test_marketing_site_assets_resolve_under_site_dir(self):
+        self.assertEqual(server.SITE_DIR, ROOT / "docs")
+        for rel in ("index.html", "styles.css", "script.js"):
+            path, ctype = server.serve_site_asset(rel)
+            self.assertIsNotNone(path, rel)
+            self.assertTrue(path.is_file(), rel)
+            self.assertEqual(path.parent, server.SITE_DIR.resolve())
+        for icon in server.SITE_ICON_NAMES:
+            path, ctype = server.serve_site_asset("icons/" + icon)
+            self.assertIsNotNone(path, icon)
+            self.assertEqual(ctype, "image/png", icon)
+
+    def test_marketing_site_rejects_escapes_and_unknown_files(self):
+        for bad in ("../server.py", "server.py", "icons/index.html",
+                    "unknown.txt", "data/aland.db", "icons/../../server.py"):
+            path, ctype = server.serve_site_asset(bad)
+            self.assertIsNone(path, bad)
+            self.assertIsNone(ctype, bad)
+        # Traversal that stays inside docs/ still resolves to a whitelisted file.
+        path, ctype = server.serve_site_asset("icons/../index.html")
+        self.assertIsNotNone(path)
+        self.assertEqual(path.name, "index.html")
+        # Directory requests fall back to the site index.
+        path, ctype = server.serve_site_asset("/")
+        self.assertIsNotNone(path)
+        self.assertEqual(path.name, "index.html")
+
+    def test_marketing_site_pages_are_wired_in_handler(self):
+        source = (ROOT / "server.py").read_text()
+        for marker in ('path == "/site" or path.startswith("/site/")',
+                       "def _serve_site", "serve_site_asset", "SITE_CSP"):
+            self.assertIn(marker, source)
+        # /site must not shadow the app's own / or asset routes.
+        self.assertNotIn('"/site"', server.PAGES)
+        html = (server.SITE_DIR / "index.html").read_text()
+        self.assertIn("KingNixon20/aland", html)
+        self.assertIn('rel="stylesheet" href="styles.css"', html)
+        self.assertIn('src="script.js"', html)
+
 
 if __name__ == "__main__":
     unittest.main()

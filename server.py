@@ -82,7 +82,48 @@ TYPES = {
     ".png": "image/png",
 }
 JSON_TYPE = "application/json"
+# The public marketing site in docs/ is served under /site so its files
+# (index.html, styles.css, icons/) never collide with the app's own assets.
+SITE_DIR = ROOT / "docs"
+SITE_ASSETS = {"index.html": "index.html", "styles.css": "styles.css", "script.js": "script.js"}
+SITE_ICON_NAMES = ("favicon-32.png", "apple-touch-icon-180.png", "icon-192.png",
+                   "icon-512.png", "icon-maskable-512.png")
+SITE_CSP = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' "
+            "https://fonts.googleapis.com; font-src https://fonts.gstatic.com; "
+            "img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'self'; "
+            "frame-ancestors 'none'")
 MAX_BODY = 2 * 1024 * 1024
+
+
+def serve_site_asset(rel_path):
+    """Resolve a file under docs/ for the public /site routes.
+
+    Returns ``(path, content_type)`` or ``(None, None)``. Only the whitelisted
+    top-level files and docs/icons/*.png are served; anything else — including
+    ``..`` escapes, absolute paths, or unknown names — resolves to nothing so
+    the request falls through to a 404.
+    """
+    rel = str(rel_path or "").lstrip("/")
+    if not rel or rel.endswith("/"):
+        rel = "index.html"
+    candidate = (SITE_DIR / rel).resolve()
+    try:
+        candidate.relative_to(SITE_DIR.resolve())
+    except ValueError:
+        return None, None
+    if not candidate.is_file():
+        return None, None
+    if candidate.suffix not in TYPES:
+        return None, None
+    if candidate.parent == SITE_DIR.resolve():
+        if candidate.name not in SITE_ASSETS:
+            return None, None
+    elif candidate.parent == (SITE_DIR / "icons").resolve():
+        if candidate.name not in SITE_ICON_NAMES:
+            return None, None
+    else:
+        return None, None
+    return candidate, TYPES[candidate.suffix]
 # The tool-schema block alone is ~12K characters (room, web, email, etc.).
 # Truncating the system prompt to 8K silently hid browser_open, browser_interact,
 # and download_image from the model. Keep generous, but bounded, limits.
@@ -6310,6 +6351,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._api(path)
             if self.command in ("GET", "HEAD") and path in PAGES:
                 return self._static(path)
+            if self.command in ("GET", "HEAD") and (path == "/site" or path.startswith("/site/")):
+                return self._serve_site(path)
             if self.command in ("GET", "HEAD") and path.startswith("/apps/"):
                 return self._serve_webapp(path)
             if self.command in ("GET", "HEAD"):
@@ -6364,6 +6407,23 @@ class Handler(BaseHTTPRequestHandler):
             cache = "no-store"
         extra = {"Service-Worker-Allowed": "/"} if path == "/sw.js" else None
         self._send(200, file.read_bytes(), TYPES[file.suffix], extra=extra, cache=cache)
+
+    def _serve_site(self, path):
+        """Serve the public marketing site from docs/ under /site."""
+        if path in ("/site", "/site/"):
+            rel = "index.html"
+        else:
+            rel = path[len("/site/"):]
+        candidate, ctype = serve_site_asset(rel)
+        if not candidate:
+            return self._err(404, "not found")
+        if candidate.name == "index.html":
+            cache = "no-cache"
+        else:
+            cache = "public, max-age=3600"
+        extra = {"Content-Security-Policy": SITE_CSP,
+                 "X-Robots-Tag": "noindex"} if ctype.startswith("text/html") else None
+        self._send(200, candidate.read_bytes(), ctype, extra=extra, cache=cache)
 
     def _request_origin(self):
         host = str(self.headers.get("Host") or "localhost").strip()
