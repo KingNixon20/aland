@@ -1,4 +1,4 @@
-"""Free web search, stateful browsing, and safe image downloads.
+"""Free web search, stateful browsing, safe image downloads, and CAPTCHA handling.
 
 The module is intentionally dependency-optional:
 
@@ -10,6 +10,15 @@ The module is intentionally dependency-optional:
   require Playwright.
 * Image search uses DuckDuckGo when available, then Wikimedia Commons, then
   the keyless Openverse API.
+
+CAPTCHA and robot checks (reCAPTCHA, hCaptcha, Cloudflare Turnstile, FunCaptcha,
+Geetest, DataDome, PerimeterX, Akamai Bot Manager) are detected on every page
+snapshot as ``snapshot["challenge"]``. Solving is opt-in: set an
+``ALAND_CAPTCHA_*`` environment variable (or ``solver_credentials()``) for a
+paid solving service and call ``browser_interact(..., "solve_captcha")``. When
+no solver is configured the challenge is reported with ``solvable: false`` and
+plain-language ``human_action`` instructions the agent can hand to the human,
+rather than failing silently or pretending the page loaded.
 
 Every path and browser session is scoped to the authenticated ALand user id.
 """
@@ -57,6 +66,335 @@ BROWSER_IDLE_SECONDS = 5 * 60
 BROWSER_ACTION_TIMEOUT_MS = 30000
 IMAGE_MIMES = {"image/jpeg", "image/png", "image/webp", "image/gif"}
 WAIT_UNTIL_VALUES = {"commit", "domcontentloaded", "load", "networkidle"}
+MAX_FORM_FIELDS = 40
+CAPTCHA_WAIT_SECONDS = 30
+CAPTCHA_POLL_SECONDS = 3
+
+# ---------------------------------------------------------------------------
+# CAPTCHA / robot-check handling
+# ---------------------------------------------------------------------------
+# Challenge kinds detected in page markup and their human-readable labels.
+# Providers are keyed by the site/fingerprint that served the challenge; the
+# agent never guesses a provider, only reports what the page actually shows.
+CHALLENGE_KINDS = {
+    "recaptcha_v2": "Google reCAPTCHA (image/checkbox)",
+    "recaptcha_v3": "Google reCAPTCHA v3 (invisible score check)",
+    "recaptcha_enterprise": "Google reCAPTCHA Enterprise",
+    "hcaptcha": "hCaptcha",
+    "turnstile": "Cloudflare Turnstile",
+    "friendly_captcha": "Friendly Captcha",
+    "funcaptcha": "Arkose Labs FunCaptcha",
+    "geetest": "GeeTest slider",
+    "recaptcha_audio": "Google reCAPTCHA audio challenge",
+    "cloudflare_challenge": "Cloudflare bot check",
+    "datadome": "DataDome bot protection",
+    "perimeterx": "PerimeterX Human Challenge",
+    "akamai": "Akamai Bot Manager",
+    "generic_verify": "Generic human-verification interstitial",
+}
+
+# Site/fingerprint markers -> challenge kind. Order matters: the first match
+# wins, so specific providers come before the generic Cloudflare interstitial,
+# and provider-identifying markers come before the catch-all "verify you are
+# human" copy (which many challenge pages share).
+_CHALLENGE_MARKERS = (
+    ("recaptcha_enterprise", (
+        "recaptcha/enterprise", "www.google.com/recaptcha/enterprise",
+        "grecaptcha.enterprise",
+    )),
+    ("recaptcha_v2", (
+        "www.google.com/recaptcha/api2/anchor", "www.google.com/recaptcha/api2/iframe",
+        "g-recaptcha", "recaptcha__anchor", "recaptcha__bframe",
+        "/recaptcha/api2/",
+    )),
+    ("recaptcha_v3", (
+        "www.google.com/recaptcha/api.js?render=", "grecaptcha.execute",
+        "/recaptcha/api.js",
+    )),
+    ("recaptcha_audio", (
+        "recaptcha__audio_challenge", "audiochallenge", "recaptcha audio",
+    )),
+    ("hcaptcha", (
+        "hcaptcha.com/1/api.js", "hcaptcha.com/1/anchor", "h-captcha",
+        "hcaptcha.com/checksiteconfig",
+    )),
+    ("turnstile", (
+        "challenges.cloudflare.com/turnstile", "cf-turnstile", "turnstile/",
+        "cloudflare/turnstile/v0",
+    )),
+    ("friendly_captcha", (
+        "friendlycaptcha.com", "frc-captcha", "frc-captcha-widget",
+    )),
+    ("funcaptcha", (
+        "funcaptcha", "arkoselabs", "arkose", "enforcement/funcaptcha",
+        "client-api.arkoselabs.com",
+    )),
+    ("geetest", (
+        "geetest", "gtaptcha", "initgeetest",
+    )),
+    ("datadome", (
+        "datadome", "geo.captcha-delivery.com", "api.captcha-delivery.com",
+    )),
+    ("perimeterx", (
+        "perimeterx", "px-cdn", "captcha.perimeterx.net",
+    )),
+    ("akamai", (
+        "akamai", "akamaized.net/bot/", "akamaibot",
+    )),
+    ("cloudflare_challenge", (
+        "/cdn-cgi/challenge-platform", "cf_chl_", "challenge-form", "cf-chl-",
+        "checking your browser", "just a moment", "attention required",
+        "enable javascript and cookies to continue", "ddos protection by cloudflare",
+        "verify you are human",
+    )),
+    ("generic_verify", (
+        "are you a robot", "i'm not a robot", "im not a robot",
+        "please verify", "prove you are human", "human verification",
+        "complete the security check", "security check",
+        "unusual traffic", "automated requests",
+    )),
+)
+
+
+def detect_challenge(text="", html="", url=""):
+    """Classifies a page as a CAPTCHA/robot-check challenge, or None.
+
+    Pure and side-effect free so it can be unit tested and reused by the static
+    reader and the Playwright snapshot alike. ``text`` is the rendered copy,
+    ``html`` the raw source (form/iframe markers often only live there), and
+    ``url`` the final address (redirects to ``/cdn-cgi/challenge-platform/`` are
+    a giveaway even when the body is blank).
+    """
+    hay = " ".join(str(part or "") for part in (text, html, url)).lower()
+    if not hay.strip():
+        return None
+    for kind, needles in _CHALLENGE_MARKERS:
+        for needle in needles:
+            if needle in hay:
+                return kind
+    return None
+
+
+def challenge_label(kind):
+    return CHALLENGE_KINDS.get(str(kind or ""), "Human verification challenge")
+
+
+def challenge_instructions(kind, solvable=False, url=""):
+    """Plain-language guidance the agent can relay or follow itself."""
+    label = challenge_label(kind)
+    where = f" on {url}" if url else ""
+    if solvable:
+        return (f"A {label} is blocking the page{where}. Call browser_interact "
+                f"{{\"action\":\"solve_captcha\"}} to solve it automatically, then "
+                f"continue the task. If solving fails, ask the human to open the "
+                f"page in their own browser and complete the check.")
+    return (f"A {label} is blocking the page{where}. This check cannot be solved "
+            f"automatically. Open the page in the human's own browser, complete "
+            f"the check there, and tell them the exact URL: {url or 'the page you opened'}.")
+
+
+def solver_credentials():
+    """Returns {provider, client_key, in_url, res_url, key_param, timeout} or None.
+
+    Read from the environment so no secret ever enters the repo or browser
+    storage. Providers currently supported: "2captcha", "capsolver",
+    "anti-captcha". Any missing key means "no solver configured".
+    """
+    provider = str(os.environ.get("ALAND_CAPTCHA_PROVIDER") or "").strip().lower()
+    key = (str(os.environ.get("ALAND_CAPTCHA_API_KEY") or "").strip()
+           or str(os.environ.get(f"ALAND_CAPTCHA_{provider.upper()}_KEY") or "").strip())
+    if not provider or not key:
+        return None
+    endpoints = {
+        "2captcha": {
+            "in": "https://2captcha.com/in.php",
+            "res": "https://2captcha.com/res.php",
+            "key_param": "key",
+        },
+        "capsolver": {
+            "in": "https://api.capsolver.com/createTask",
+            "res": "https://api.capsolver.com/getTaskResult",
+            "key_param": "clientKey",
+        },
+        "anti-captcha": {
+            "in": "https://api.anti-captcha.com/createTask",
+            "res": "https://api.anti-captcha.com/getTaskResult",
+            "key_param": "clientKey",
+        },
+    }
+    endpoint = endpoints.get(provider)
+    if endpoint is None:
+        return None
+    timeout = _bounded_int(os.environ.get("ALAND_CAPTCHA_TIMEOUT"), CAPTCHA_WAIT_SECONDS, 5, 180)
+    return {
+        "provider": provider,
+        "client_key": key,
+        "in_url": endpoint["in"],
+        "res_url": endpoint["res"],
+        "key_param": endpoint["key_param"],
+        "timeout": timeout,
+    }
+
+
+def _challenge_site_key(page_html=""):
+    """Extracts the visible site key from the challenge markup, if any."""
+    for pattern in (
+        r"data-sitekey=[\"']([A-Za-z0-9_-]{10,80})[\"']",
+        r"sitekey[\"']?\s*[:=]\s*[\"']([A-Za-z0-9_-]{10,80})[\"']",
+        r"[?&]k=([A-Za-z0-9_-]{10,80})",
+    ):
+        match = re.search(pattern, str(page_html or ""), re.IGNORECASE)
+        if match:
+            return match.group(1)
+    return ""
+
+
+def _post_json(url, payload, timeout=20):
+    request = urlrequest.Request(
+        url, data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json", "User-Agent": USER_AGENT},
+        method="POST",
+    )
+    with urlrequest.urlopen(request, timeout=timeout) as response:
+        return json.loads(response.read().decode("utf-8", "replace") or "{}")
+
+
+def _solve_with_2captcha(credentials, site_key, page_url):
+    """Submits to 2Captcha's form endpoint and polls for the token."""
+    form = {
+        credentials["key_param"]: credentials["client_key"],
+        "method": "userrecaptcha",
+        "googlekey": site_key,
+        "pageurl": page_url,
+        "json": "1",
+    }
+    request = urlrequest.Request(
+        credentials["in_url"],
+        data=urlparse.urlencode(form).encode("utf-8"),
+        headers={"Content-Type": "application/x-www-form-urlencoded", "User-Agent": USER_AGENT},
+        method="POST",
+    )
+    with urlrequest.urlopen(request, timeout=30) as response:
+        data = json.loads(response.read().decode("utf-8", "replace") or "{}")
+    if str(data.get("status")) != "1":
+        raise WebToolsError(f"CAPTCHA solver rejected the task: {data.get('request') or 'unknown error'}")
+    task_id = str(data.get("request") or "")
+    if not task_id:
+        raise WebToolsError("CAPTCHA solver did not return a task id")
+    deadline = time.monotonic() + credentials["timeout"]
+    while time.monotonic() < deadline:
+        time.sleep(CAPTCHA_POLL_SECONDS)
+        poll = urlrequest.Request(
+            credentials["res_url"],
+            data=urlparse.urlencode({
+                credentials["key_param"]: credentials["client_key"],
+                "action": "get", "id": task_id, "json": "1",
+            }).encode("utf-8"),
+            headers={"Content-Type": "application/x-www-form-urlencoded", "User-Agent": USER_AGENT},
+            method="POST",
+        )
+        with urlrequest.urlopen(poll, timeout=20) as response:
+            answer = json.loads(response.read().decode("utf-8", "replace") or "{}")
+        if str(answer.get("status")) == "1":
+            return str(answer.get("request") or "")
+        if "CAPCHA_NOT_READY" not in str(answer.get("request") or "").upper():
+            raise WebToolsError(f"CAPTCHA solver failed: {answer.get('request') or 'unknown error'}")
+    raise WebToolsError("CAPTCHA solver timed out before returning a token")
+
+
+def _solve_with_task_api(credentials, site_key, page_url):
+    """CapSolver and Anti-Captcha share the createTask/getTaskResult shape."""
+    if credentials["provider"] == "capsolver":
+        body = {
+            credentials["key_param"]: credentials["client_key"],
+            "task": {
+                "type": "ReCaptchaV2TaskProxyless",
+                "websiteURL": page_url,
+                "websiteKey": site_key,
+            },
+        }
+    else:
+        body = {
+            credentials["key_param"]: credentials["client_key"],
+            "clientKey": credentials["client_key"],
+            "task": {
+                "type": "AntiCaptchaTaskProxyless",
+                "websiteURL": page_url,
+                "websiteKey": site_key,
+            },
+        }
+    created = _post_json(credentials["in_url"], body)
+    if created.get("errorId"):
+        raise WebToolsError(
+            f"CAPTCHA solver rejected the task: {created.get('errorDescription') or created.get('errorCode')}")
+    task_id = str(created.get("taskId") or "")
+    if not task_id:
+        raise WebToolsError("CAPTCHA solver did not return a task id")
+    deadline = time.monotonic() + credentials["timeout"]
+    while time.monotonic() < deadline:
+        time.sleep(CAPTCHA_POLL_SECONDS)
+        answer = _post_json(credentials["res_url"], {
+            credentials["key_param"]: credentials["client_key"],
+            "clientKey": credentials["client_key"],
+            "taskId": task_id,
+        })
+        if answer.get("errorId"):
+            raise WebToolsError(
+                f"CAPTCHA solver failed: {answer.get('errorDescription') or answer.get('errorCode')}")
+        if answer.get("status") == "ready":
+            token = ((answer.get("solution") or {}).get("gRecaptchaResponse")
+                     or (answer.get("solution") or {}).get("token") or "")
+            if token:
+                return str(token)
+        elif answer.get("status") not in ("processing", "idle"):
+            raise WebToolsError("CAPTCHA solver returned an unexpected status")
+    raise WebToolsError("CAPTCHA solver timed out before returning a token")
+
+
+def solve_captcha_token(page_url, kind, page_html="", credentials=None):
+    """Returns a CAPTCHA response token from a configured solving service.
+
+    Raises WebToolsError when no solver is configured, when the provider is
+    unsupported for this challenge kind, or when the site key cannot be found.
+    The caller injects the token into the page's hidden response field.
+    """
+    creds = credentials if credentials is not None else solver_credentials()
+    if not creds:
+        raise WebToolsError(
+            "no CAPTCHA solver is configured. Set ALAND_CAPTCHA_PROVIDER "
+            "(2captcha|capsolver|anti-captcha) and ALAND_CAPTCHA_API_KEY, or ask "
+            "the human to complete the check in their own browser.")
+    provider = creds["provider"]
+    if kind in ("funcaptcha", "geetest", "datadome", "perimeterx", "akamai",
+                "recaptcha_v3", "recaptcha_enterprise", "friendly_captcha"):
+        raise WebToolsError(
+            f"{challenge_label(kind)} cannot be solved by the {provider} integration. "
+            f"{challenge_instructions(kind, solvable=False, url=page_url)}")
+    site_key = _challenge_site_key(page_html)
+    if not site_key:
+        raise WebToolsError(
+            "no CAPTCHA site key was found on the page; the challenge may need a "
+            f"human. {challenge_instructions(kind, solvable=False, url=page_url)}")
+    if provider == "2captcha":
+        return _solve_with_2captcha(creds, site_key, page_url)
+    if provider in ("capsolver", "anti-captcha"):
+        return _solve_with_task_api(creds, site_key, page_url)
+    raise WebToolsError(f"unsupported CAPTCHA solver provider: {provider}")
+
+
+def challenge_summary(kind, url="", solvable=False, page_html=""):
+    """Builds the ``snapshot["challenge"]`` payload the agent sees."""
+    if not kind:
+        return None
+    return {
+        "kind": kind,
+        "label": challenge_label(kind),
+        "url": str(url or "")[:1000],
+        "solvable": bool(solvable),
+        "siteKey": _challenge_site_key(page_html) or None,
+        "instructions": challenge_instructions(kind, solvable=solvable, url=url),
+        "solver": (solver_credentials() or {}).get("provider"),
+    }
 
 _DATA_ROOT = None
 _CONFIG_LOCK = threading.Lock()
@@ -525,22 +863,75 @@ class _StaticPageParser(HTMLParser):
         self.parts = []
         self.controls = []
         self.images = []
+        self.forms = []
+        self.raw_html = []
         self._in_title = False
         self._skip_stack = []
         self._anchor = None
         self._button = None
+        self._form = None
+        self._select = None
+
+    @property
+    def raw(self):
+        return "".join(self.raw_html)
 
     def handle_starttag(self, tag, attrs):
         attrs = {str(key).lower(): (value or "") for key, value in attrs}
         tag = tag.lower()
+        # Keep a bounded copy of the raw source so CAPTCHA/robot-check markers
+        # that only exist in markup (iframe src, sitekey, challenge-form) are
+        # still detectable, and so a form's hidden fields survive submission.
+        if len(self.raw_html) < 400000:
+            attr_text = " ".join(f'{key}="{value}"' for key, value in list(attrs.items())[:20])
+            self.raw_html.append(f"<{tag} {attr_text}>".rstrip())
         if tag == "title":
             self._in_title = True
             return
-        if (tag in self.SKIP_TAGS or "hidden" in attrs or attrs.get("aria-hidden") == "true"):
+        if tag in ("script", "style", "noscript", "template", "svg", "canvas",
+                   "object", "embed", "nav", "aside", "footer"):
+            if tag not in self.VOID_TAGS:
+                self._skip_stack.append(tag)
+            return
+        # iframes are skipped for text, but their src is a strong CAPTCHA signal.
+        if tag == "iframe":
+            src = attrs.get("src", "")
+            if src and any(marker in src.lower() for marker in (
+                "captcha", "recaptcha", "hcaptcha", "turnstile", "funcaptcha",
+                "geetest", "challenge", "datadome", "perimeterx", "arkoselabs",
+                "friendlycaptcha",
+            )):
+                self.controls.append({
+                    "tag": "iframe", "type": "captcha", "name": "challenge",
+                    "label": "CAPTCHA / robot check", "url": src,
+                })
+            self._skip_stack.append(tag)
+            return
+        if "hidden" in attrs or attrs.get("aria-hidden") == "true":
+            # Hidden inputs (including CAPTCHA response fields) are recorded so
+            # submit_form can still send them; they are just not offered as
+            # interactive targets.
+            if tag == "input" and attrs.get("name"):
+                self.controls.append({
+                    "tag": "input", "type": "hidden", "name": attrs.get("name", ""),
+                    "label": "", "url": "", "hidden": True,
+                    "value": str(attrs.get("value", ""))[:400],
+                })
             if tag not in self.VOID_TAGS:
                 self._skip_stack.append(tag)
             return
         if self._skip_stack:
+            return
+        if tag == "form":
+            self._form = {
+                "action": attrs.get("action", ""),
+                "method": (attrs.get("method") or "get").strip().lower(),
+                "name": attrs.get("name") or attrs.get("id") or "",
+                "fields": [],
+                "submit": "",
+            }
+            self.forms.append(self._form)
+            self.parts.append(" ")
             return
         if tag == "base" and attrs.get("href"):
             url = _href_to_url(self.base_url, attrs["href"])
@@ -561,21 +952,38 @@ class _StaticPageParser(HTMLParser):
         elif tag == "button" or attrs.get("role") == "button":
             self._button = {"tag": "button", "type": attrs.get("type", ""),
                             "label": attrs.get("aria-label") or attrs.get("title") or "", "url": ""}
+            if self._form is not None and (attrs.get("type") or "submit").lower() in ("submit", "button"):
+                if not self._form["submit"]:
+                    self._form["submit"] = attrs.get("name") or attrs.get("value") or ""
         elif tag == "input":
             field_type = (attrs.get("type") or "text").strip().lower()
-            if field_type in ("hidden", "image", "file"):
+            if field_type in ("image", "file"):
                 return
-            label = attrs.get("placeholder") or attrs.get("aria-label") or attrs.get("value") or attrs.get("name") or field_type
+            name = attrs.get("name", "")
+            label = attrs.get("placeholder") or attrs.get("aria-label") or attrs.get("value") or name or field_type
+            hidden = field_type == "hidden"
             self.controls.append({
-                "tag": "input", "type": field_type, "name": attrs.get("name", ""),
-                "label": " ".join(label.split())[:120], "url": "",
+                "tag": "input", "type": field_type, "name": name,
+                "label": "" if hidden else " ".join(label.split())[:120],
+                "url": "", "hidden": hidden,
+                "value": str(attrs.get("value", ""))[:400],
             })
+            if self._form is not None and name:
+                self._form["fields"].append({
+                    "name": name, "type": field_type,
+                    "value": str(attrs.get("value", ""))[:400],
+                })
         elif tag in ("textarea", "select"):
             label = attrs.get("placeholder") or attrs.get("aria-label") or attrs.get("name") or tag
+            name = attrs.get("name", "")
             self.controls.append({
-                "tag": tag, "type": attrs.get("type", ""), "name": attrs.get("name", ""),
+                "tag": tag, "type": attrs.get("type", ""), "name": name,
                 "label": " ".join(label.split())[:120], "url": "",
             })
+            if self._form is not None and name:
+                self._form["fields"].append({"name": name, "type": tag, "value": ""})
+            if tag == "select":
+                self._select = {"name": name, "value": ""}
         elif tag in self.BLOCK_TAGS:
             self.parts.append(" ")
 
@@ -594,6 +1002,8 @@ class _StaticPageParser(HTMLParser):
         elif self._button is not None:
             self._button["label"] = (self._button["label"] + " " + text).strip()
             self.parts.append(text)
+        elif self._select is not None and not self._select["value"]:
+            self._select["value"] = text[:200]
         else:
             self.parts.append(text)
 
@@ -606,6 +1016,16 @@ class _StaticPageParser(HTMLParser):
             if self._skip_stack[-1] == tag:
                 self._skip_stack.pop()
             return
+        if tag == "form":
+            self._form = None
+            self.parts.append(" ")
+            return
+        if tag == "select" and self._select is not None:
+            if self._form is not None and self._select["name"]:
+                for field in self._form["fields"]:
+                    if field["name"] == self._select["name"] and not field["value"]:
+                        field["value"] = self._select["value"]
+            self._select = None
         if tag == "a" and self._anchor is not None:
             label = " ".join(self._anchor["text"].split())
             url = _href_to_url(self.base_url, self._anchor["href"])
@@ -690,16 +1110,20 @@ def _static_snapshot(parser, url, content_type):
         "images": [],
         "popups": [],
         "dialogs": [],
+        "forms": [],
         "readyState": "static",
         "engine": "static",
         "javascript": False,
         "contentType": content_type,
+        "challenge": None,
     }
     elements = {}
     for index, control in enumerate(parser.controls[:MAX_INTERACTIVE]):
         element_id = f"el_{index}"
         elements[element_id] = control
         label = control.get("label") or control.get("name") or control.get("type") or "control"
+        if control.get("hidden"):
+            continue
         if control["tag"] == "a":
             snapshot["interactive"].append(f'[{element_id}] <a href="{control["url"]}">{label}</a>')
         elif control["tag"] == "input":
@@ -712,6 +1136,21 @@ def _static_snapshot(parser, url, content_type):
     for index, image in enumerate(parser.images[:MAX_IMAGES]):
         dimensions = f' ({image["width"]}x{image["height"]})' if image["width"] and image["height"] else ""
         snapshot["images"].append(f'[img_{index}] {image["alt"] or "image"} — {image["url"]}{dimensions}')
+    for index, form in enumerate(parser.forms[:6]):
+        snapshot["forms"].append({
+            "id": f"form_{index}",
+            "action": _href_to_url(url, form.get("action") or "") or url,
+            "method": form.get("method") or "get",
+            "name": form.get("name") or "",
+            "fields": [f["name"] for f in (form.get("fields") or []) if f.get("name")][:MAX_FORM_FIELDS],
+        })
+    # CAPTCHA/robot-check detection: markup-only markers (iframe src, sitekey,
+    # challenge-form) live in the raw source, so both are scanned. The key is
+    # always present (null when clean) so the model can rely on it.
+    raw = parser.raw
+    kind = detect_challenge(text=text, html=raw, url=url)
+    snapshot["challenge"] = challenge_summary(
+        kind, url=url, solvable=bool(solver_credentials()), page_html=raw) if kind else None
     return snapshot, elements
 
 
@@ -743,8 +1182,196 @@ def _static_open(user_id, url):
             "history": history,
             "elements": elements,
             "snapshot": snapshot,
+            # Raw source + parsed forms + typed-in values survive across calls so
+            # static-mode forms can be filled and submitted without JavaScript.
+            "raw": parser.raw,
+            "forms": list(parser.forms),
+            "values": {},
         }
     return snapshot
+
+
+def _static_find_element(session, target):
+    element_id = str(target or "").strip()
+    element = session["elements"].get(element_id)
+    if element is None:
+        lowered = element_id.lower()
+        for candidate in session["elements"].values():
+            if lowered and lowered in str(candidate.get("label") or "").lower():
+                element = candidate
+                break
+            if lowered and lowered == str(candidate.get("name") or "").lower():
+                element = candidate
+                break
+    return element
+
+
+def _static_fill(user_id, target, value):
+    """Records a typed value so a later submit_form can send it (no JS needed)."""
+    with _STATIC_LOCK:
+        session = _STATIC_SESSIONS.get(user_id)
+        if not session:
+            raise WebToolsError("no page is open; call browser_open first")
+        element = _static_find_element(session, target)
+        if element is None:
+            raise WebToolsError(f"could not find an element matching “{str(target)[:120]}”")
+        name = str(element.get("name") or "").strip()
+        if not name:
+            raise WebToolsError(
+                "that control has no name attribute, so a form submission cannot "
+                "send it. Install Playwright + Chromium for JavaScript forms.")
+        session["values"][name] = str(value or "")[:2000]
+        snapshot = _copy_static_snapshot(session["snapshot"])
+    snapshot["action"] = "fill"
+    snapshot["filled"] = name
+    snapshot["note"] = (f"static mode: stored “{name}” for the next form submission "
+                        f"(no JavaScript, so typing is simulated).")
+    return snapshot
+
+
+def _static_submit_form(user_id, target):
+    """Submits a parsed form with GET/POST and reopens the response."""
+    with _STATIC_LOCK:
+        session = _STATIC_SESSIONS.get(user_id)
+        if not session:
+            raise WebToolsError("no page is open; call browser_open first")
+        forms = session.get("forms") or []
+        values = dict(session.get("values") or {})
+        base = session.get("url") or ""
+        raw = str(session.get("raw") or "")
+    wanted = str(target or "").strip().lower()
+    form = None
+    if wanted.startswith("form_"):
+        try:
+            index = int(wanted.split("_", 1)[1])
+        except ValueError:
+            index = -1
+        if 0 <= index < len(forms):
+            form = forms[index]
+    if form is None and wanted:
+        for candidate in forms:
+            if (wanted in str(candidate.get("name") or "").lower()
+                    or wanted in str(candidate.get("action") or "").lower()):
+                form = candidate
+                break
+    if form is None:
+        if not forms:
+            raise WebToolsError(
+                "no form was found on this page. Install Playwright + Chromium "
+                "for JavaScript-only forms; static mode only submits plain HTML forms.")
+        form = forms[0]
+    method = str(form.get("method") or "get").lower()
+    if method not in ("get", "post"):
+        method = "get"
+    # Merge page defaults, hidden fields, then the agent's typed values.
+    payload = {}
+    for field in (form.get("fields") or []):
+        name = field.get("name")
+        if name:
+            payload[name] = str(field.get("value") or "")
+    for name, value in values.items():
+        payload[name] = str(value)
+    for match in re.finditer(r'<input[^>]*type=["\']?hidden["\']?[^>]*>', raw, re.IGNORECASE):
+        tag = match.group(0)
+        name = re.search(r'name=["\']([^"\']+)["\']', tag, re.IGNORECASE)
+        val = re.search(r'value=["\']([^"\']*)["\']', tag, re.IGNORECASE)
+        if name and name.group(1) not in payload:
+            payload[name.group(1)] = val.group(1) if val else ""
+    action = _href_to_url(base, form.get("action") or "") or base
+    if not action:
+        raise WebToolsError("the form has no valid action URL")
+    parts = _require_public_url(action, "form action")
+    if method == "get":
+        query = urlparse.urlencode({k: v for k, v in payload.items() if v != ""})
+        target_url = parts.geturl()
+        if query:
+            target_url += ("&" if "?" in parts.query else "?") + query
+        snapshot = _static_open(user_id, target_url)
+        snapshot["action"] = "submit_form"
+        snapshot["formMethod"] = "get"
+        return snapshot
+    return _static_post_form(user_id, parts.geturl(), payload, base)
+
+
+def _static_post_form(user_id, action, payload, referer):
+    """POSTs form-encoded data and reopens the response as the next page."""
+    opener = urlrequest.build_opener(_SafeRedirects())
+    request = urlrequest.Request(
+        action,
+        data=urlparse.urlencode(payload).encode("utf-8"),
+        headers={
+            "User-Agent": USER_AGENT,
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Referer": str(referer or ""),
+        },
+        method="POST",
+    )
+    try:
+        with opener.open(request, timeout=20) as response:
+            raw_body = response.read(_STATIC_MAX_BYTES + 1)
+            final = response.geturl()
+            content_type = response.headers.get_content_type()
+    except urlerror.HTTPError as error:
+        raise WebToolsError(f"form submission returned {error.code}")
+    except (urlerror.URLError, OSError):
+        raise WebToolsError("could not submit that form")
+    if safe_public_url(final) is None:
+        raise WebToolsError("the form redirected to a non-public address")
+    if len(raw_body) > _STATIC_MAX_BYTES:
+        raw_body = raw_body[:_STATIC_MAX_BYTES]
+    charset = "utf-8"
+    match = re.search(rb"charset=[\"']?([A-Za-z0-9._-]+)", raw_body[:4096], re.IGNORECASE)
+    if match:
+        charset = match.group(1).decode("ascii", "ignore")
+    try:
+        text = raw_body.decode(charset, errors="replace")
+    except LookupError:
+        text = raw_body.decode("utf-8", errors="replace")
+    if not (content_type.startswith("text/") or content_type in ("application/xhtml+xml", "application/json")):
+        raise WebToolsError(f"the form returned {content_type}, not a web page")
+    parser = _StaticPageParser(final)
+    try:
+        parser.feed(text)
+        parser.close()
+    except Exception:
+        raise WebToolsError("could not read the form response")
+    snapshot, elements = _static_snapshot(parser, final, content_type)
+    snapshot["action"] = "submit_form"
+    snapshot["formMethod"] = "post"
+    snapshot["requestedUrl"] = str(action)[:1000]
+    with _STATIC_LOCK:
+        previous = _STATIC_SESSIONS.get(user_id)
+        history = list(previous.get("history") or []) if previous else []
+        if previous and previous.get("url") and previous["url"] != snapshot["url"]:
+            history.append(previous["url"])
+            history = history[-_STATIC_HISTORY_LIMIT:]
+        _STATIC_SESSIONS[user_id] = {
+            "url": snapshot["url"],
+            "history": history,
+            "elements": elements,
+            "snapshot": snapshot,
+            "raw": parser.raw,
+            "forms": list(parser.forms),
+            "values": {},
+        }
+    return snapshot
+
+
+def _static_solve_captcha(user_id):
+    """Reports the challenge; static mode cannot inject a solved token."""
+    with _STATIC_LOCK:
+        session = _STATIC_SESSIONS.get(user_id)
+        if not session:
+            raise WebToolsError("no page is open; call browser_open first")
+        snapshot = _copy_static_snapshot(session["snapshot"])
+        raw = str(session.get("raw") or "")
+    kind = detect_challenge(text=snapshot.get("text", ""), html=raw, url=snapshot.get("url", ""))
+    if not kind:
+        raise WebToolsError("no CAPTCHA or robot check was detected on this page")
+    raise WebToolsError(
+        f"static mode cannot inject a CAPTCHA token ({challenge_label(kind)}). "
+        f"Install Playwright + Chromium, or "
+        f"{challenge_instructions(kind, solvable=bool(solver_credentials()), url=snapshot.get('url', ''))}")
 
 
 def _static_interact(user_id, action, target, value, submit):
@@ -752,17 +1379,16 @@ def _static_interact(user_id, action, target, value, submit):
         session = _STATIC_SESSIONS.get(user_id)
     if not session:
         raise WebToolsError("no page is open; call browser_open first")
+    if action == "fill":
+        return _static_fill(user_id, target, value)
+    if action == "submit_form":
+        return _static_submit_form(user_id, target)
+    if action == "solve_captcha":
+        return _static_solve_captcha(user_id)
     if action == "click":
-        element_id = str(target or "").strip()
-        element = session["elements"].get(element_id)
+        element = _static_find_element(session, target)
         if element is None:
-            lowered = element_id.lower()
-            for candidate in session["elements"].values():
-                if lowered and lowered in str(candidate.get("label") or "").lower():
-                    element = candidate
-                    break
-        if element is None:
-            raise WebToolsError(f"could not find an element matching “{element_id[:120]}”")
+            raise WebToolsError(f"could not find an element matching “{str(target)[:120]}”")
         if not element.get("url"):
             raise WebToolsError(
                 "that control needs JavaScript. Install Playwright + Chromium to click forms and app buttons; "
@@ -771,11 +1397,6 @@ def _static_interact(user_id, action, target, value, submit):
         snapshot = _static_open(user_id, element["url"])
         snapshot["action"] = "click"
         return snapshot
-    if action == "fill":
-        raise WebToolsError(
-            "filling form fields needs JavaScript. Install Playwright + Chromium to type in forms; "
-            "static mode can follow links and read page text."
-        )
     if action == "back":
         with _STATIC_LOCK:
             current = _STATIC_SESSIONS.get(user_id)
@@ -1134,6 +1755,34 @@ _SNAPSHOT_JS = r"""
   const main = document.querySelector('main,article,[role="main"]') || document.body;
   const text = String(main.innerText || '')
     .replace(/\n{3,}/g, '\n\n').replace(/[ \t]{2,}/g, ' ').trim();
+  const forms = [];
+  for (const form of document.querySelectorAll('form')) {
+    if (forms.length >= 6) break;
+    const fields = [];
+    for (const field of form.querySelectorAll('input[name],textarea[name],select[name]')) {
+      if (fields.length >= 40) break;
+      const type = String(field.getAttribute('type') || field.tagName.toLowerCase()).toLowerCase();
+      if (type === 'file') continue;
+      fields.push({
+        name: String(field.getAttribute('name') || ''),
+        type: type,
+        value: String(field.value || field.getAttribute('value') || '').slice(0, 400)
+      });
+    }
+    const submitBtn = form.querySelector('button[type="submit"],input[type="submit"]');
+    forms.push({
+      action: form.getAttribute('action') || location.href,
+      method: String(form.getAttribute('method') || 'get').toLowerCase(),
+      name: form.getAttribute('name') || form.id || '',
+      fields: fields,
+      submit: submitBtn ? String(submitBtn.getAttribute('name') || submitBtn.value || submitBtn.innerText || '').slice(0, 80) : ''
+    });
+  }
+  // CAPTCHA / robot-check markers live in iframes, data-sitekey attributes and
+  // hidden response fields, so scan the whole document for their fingerprints.
+  const captchaHtml = String(document.documentElement ? document.documentElement.outerHTML : '').slice(0, 400000);
+  const siteKey = (document.querySelector('[data-sitekey]') || {}).getAttribute
+    ? document.querySelector('[data-sitekey]').getAttribute('data-sitekey') : '';
   return {
     url: location.href,
     title: document.title || '',
@@ -1141,6 +1790,9 @@ _SNAPSHOT_JS = r"""
     interactive: interactive,
     images: images,
     popups: popups,
+    forms: forms,
+    html: captchaHtml,
+    siteKey: siteKey || '',
     readyState: document.readyState
   };
 }
@@ -1163,11 +1815,24 @@ async def _snapshot_async(session):
         "interactive": list(data.get("interactive") or [])[:MAX_INTERACTIVE],
         "images": list(data.get("images") or [])[:MAX_IMAGES],
         "popups": list(data.get("popups") or [])[:6],
+        "forms": list(data.get("forms") or [])[:6],
         "dialogs": list(session.get("dialogs") or [])[-6:],
         "readyState": str(data.get("readyState") or ""),
         "engine": "playwright",
         "javascript": True,
     }
+    # CAPTCHA / robot-check detection. A page can be blocked before any of its
+    # own markup loads (Cloudflare interstitial, DataDome), so the URL counts too.
+    raw_html = str(data.get("html") or "")
+    kind = detect_challenge(text=text, html=raw_html, url=snapshot["url"])
+    if kind:
+        session["challengeKind"] = kind
+        snapshot["challenge"] = challenge_summary(
+            kind, url=snapshot["url"], solvable=bool(solver_credentials()),
+            page_html=raw_html or str(data.get("siteKey") or ""))
+    else:
+        session.pop("challengeKind", None)
+        snapshot["challenge"] = None
     return snapshot
 
 
@@ -1255,6 +1920,84 @@ async def _resolve_target(page, target):
     raise WebToolsError(f"could not find an element matching “{text[:120]}”")
 
 
+async def _submit_form_async(page, target):
+    """Finds and submits the form containing `target` (or the first form)."""
+    wanted = str(target or "").strip()
+    form = None
+    if wanted:
+        for selector in (
+            f'form:has([name={json.dumps(wanted)}])',
+            f'form:has([data-aland-el="{wanted}"])',
+            f'#{wanted}',
+            f'form[name={json.dumps(wanted)}]',
+        ):
+            try:
+                candidate = page.locator(selector).first
+                if await candidate.count() > 0:
+                    form = candidate
+                    break
+            except Exception:
+                continue
+    if form is None:
+        form = page.locator("form").first
+    if await form.count() == 0:
+        raise WebToolsError(
+            "no form was found on this page. Open the page first, or target a "
+            "field name inside the form (submit_form target=\"email\").")
+    # Prefer the form's own submit control; fall back to requestSubmit so
+    # JS-heavy forms still post without a visible button.
+    submit_btn = form.locator('button[type="submit"],input[type="submit"],button:not([type])').first
+    if await submit_btn.count() > 0:
+        try:
+            await submit_btn.click(timeout=8000)
+        except Exception:
+            await form.evaluate("(f) => f.requestSubmit ? f.requestSubmit() : f.submit()")
+    else:
+        await form.evaluate("(f) => f.requestSubmit ? f.requestSubmit() : f.submit()")
+    try:
+        await page.wait_for_load_state("domcontentloaded", timeout=15000)
+    except Exception:
+        pass
+
+
+async def _solve_captcha_async(page, kind):
+    """Submits the challenge to a solver and injects the token into the page."""
+    creds = solver_credentials()
+    if not creds:
+        raise WebToolsError(
+            "no CAPTCHA solver is configured. Set ALAND_CAPTCHA_PROVIDER "
+            "(2captcha|capsolver|anti-captcha) and ALAND_CAPTCHA_API_KEY, or ask "
+            "the human to complete the check in their own browser.")
+    try:
+        html = await page.content()
+    except Exception:
+        html = ""
+    url = page.url
+    token = solve_captcha_token(url, kind, page_html=html, credentials=creds)
+    # Write the token into every response field the page actually uses, then
+    # let the page's own callback (grecaptcha/hcaptcha/turnstile) fire.
+    injected = await page.evaluate(
+        """(token) => {
+          const names = ['g-recaptcha-response', 'h-captcha-response',
+                         'cf-turnstile-response', 'captcha_token', 'token'];
+          let count = 0;
+          for (const name of names) {
+            for (const field of document.querySelectorAll(
+              'textarea[name="' + name + '"],input[name="' + name + '"]')) {
+              try { field.value = token; field.textContent = token; count += 1; } catch (_) {}
+            }
+          }
+          return count;
+        }""",
+        token,
+    )
+    try:
+        await page.wait_for_timeout(800)
+    except Exception:
+        pass
+    return {"tokenLength": len(token), "fieldsFilled": injected, "provider": creds["provider"]}
+
+
 async def _interact_async(user_id, action, target, value, submit):
     session = await _BROWSER._get_session(user_id)
     page = session["page"]
@@ -1274,6 +2017,34 @@ async def _interact_async(user_id, action, target, value, submit):
         await locator.fill(str(value or ""), timeout=8000)
         if submit:
             await locator.press("Enter")
+    elif action == "submit_form":
+        await _submit_form_async(page, target)
+    elif action == "solve_captcha":
+        kind = session.get("challengeKind")
+        if not kind:
+            try:
+                body_text = await page.evaluate("() => document.body ? document.body.innerText : ''")
+            except Exception:
+                body_text = ""
+            try:
+                html = await page.content()
+            except Exception:
+                html = ""
+            kind = detect_challenge(text=body_text, html=html, url=page.url)
+        if not kind:
+            raise WebToolsError("no CAPTCHA or robot check was detected on this page")
+        await _solve_captcha_async(page, kind)
+        # A solved token usually advances the page; re-read before replying.
+        try:
+            await page.wait_for_timeout(800)
+        except Exception:
+            pass
+        snapshot = await _snapshot_async(session)
+        snapshot["action"] = "solve_captcha"
+        snapshot["captchaSolved"] = True
+        session["last"] = time.monotonic()
+        await _BROWSER._save_state(session)
+        return snapshot
     elif action == "dismiss_popup":
         clicked = False
         for label in ("Accept all", "Accept", "Agree", "I agree", "Got it", "Close", "Dismiss", "OK", "No thanks"):
@@ -1301,7 +2072,8 @@ async def _interact_async(user_id, action, target, value, submit):
     elif action == "back":
         await page.go_back(wait_until="domcontentloaded", timeout=20000)
     else:
-        raise WebToolsError("action must be click, fill, dismiss_popup, scroll, or back")
+        raise WebToolsError(
+            "action must be click, fill, submit_form, solve_captcha, dismiss_popup, scroll, or back")
     try:
         await page.wait_for_timeout(600)
     except Exception:
@@ -1315,15 +2087,17 @@ async def _interact_async(user_id, action, target, value, submit):
 
 def browser_interact(user_id, action, target=None, value=None, submit=False):
     action = str(action or "").strip().lower()
-    if action not in ("click", "fill", "dismiss_popup", "scroll", "back"):
-        raise WebToolsError("action must be click, fill, dismiss_popup, scroll, or back")
+    if action not in ("click", "fill", "submit_form", "solve_captcha",
+                      "dismiss_popup", "scroll", "back"):
+        raise WebToolsError(
+            "action must be click, fill, submit_form, solve_captcha, dismiss_popup, scroll, or back")
     if action in ("click", "fill") and not str(target or "").strip():
         raise WebToolsError("target is required for this action")
     if async_playwright is None:
         return _static_interact(user_id, action, target, value, bool(submit))
     try:
         return _BROWSER._run(
-            _interact_async(user_id, action, target, value, bool(submit)), timeout=75
+            _interact_async(user_id, action, target, value, bool(submit)), timeout=90
         )
     except Exception as error:
         # A static session (from browser_open's fallback) can still follow
@@ -1333,6 +2107,15 @@ def browser_interact(user_id, action, target=None, value=None, submit=False):
         if isinstance(error, WebToolsError):
             raise
         raise WebToolsError(f"browser interaction failed: {error}")
+
+
+def browser_solve_captcha(user_id):
+    """Solves the CAPTCHA/robot check on the currently open page, if any.
+
+    Thin wrapper over ``browser_interact(..., "solve_captcha")`` so the agent
+    has an explicit, discoverable entry point for this common situation.
+    """
+    return browser_interact(user_id, "solve_captcha")
 
 
 def reset_user_web_data(user_id):
@@ -1548,8 +2331,11 @@ def download_web_image(user_id, image_url, filename=None, referer=None, save_to_
 
 
 def dependencies():
+    creds = solver_credentials()
     return {
         "ddgs": DDGS is not None,
         "playwright": async_playwright is not None,
         "browser": "playwright" if async_playwright is not None else "static",
+        "captchaSolver": creds.get("provider") if creds else None,
+        "captchaKinds": sorted(CHALLENGE_KINDS),
     }

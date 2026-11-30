@@ -55,8 +55,9 @@ function fakeHost(overrides = {}) {
     aemailSendEmail(args) { this.calls.push(["aemail_send_email", args]); return { ok: true, id: "mail-2", to: args.to, subject: args.subject }; },
     webSearch(args) { this.calls.push(["web_search", args]); return { ok: true, query: args.query, results: [{ title: "A result", url: "https://example.com", snippet: "Snippet" }], backend: "test" }; },
     webImageSearch(args) { this.calls.push(["web_image_search", args]); return { ok: true, query: args.query, results: [{ title: "Image", url: "https://example.com/a.jpg", width: 100, height: 100 }] }; },
-    browserOpen(args) { this.calls.push(["browser_open", args]); return { ok: true, url: args.url, title: "Example", interactive: ["[el_0] <a href=\"/\">Home</a>"], images: [], popups: [] }; },
-    browserInteract(args) { this.calls.push(["browser_interact", args]); return { ok: true, action: args.action, url: "https://example.com", title: "Example", interactive: [], images: [] }; },
+    browserOpen(args) { this.calls.push(["browser_open", args]); return { ok: true, url: args.url, title: "Example", interactive: ["[el_0] <a href=\"/\">Home</a>"], images: [], popups: [], forms: [], challenge: null }; },
+    browserInteract(args) { this.calls.push(["browser_interact", args]); return { ok: true, action: args.action, url: "https://example.com", title: "Example", interactive: [], images: [], challenge: null }; },
+    browserCaptchaSolve(args) { this.calls.push(["captcha_solve", args]); return { ok: true, url: "https://example.com", title: "Example", captchaSolved: true, challenge: null }; },
     downloadImage(args) { this.calls.push(["download_image", args]); return { ok: true, title: "A photo", localPath: "workspace/images/a.jpg", album: args.save_to_album ? { ok: true } : null }; },
     ...overrides,
   };
@@ -76,7 +77,7 @@ test("the MCP registry exposes all lifecycle tool groups", () => {
     "time_now", "list_calendar_events", "add_calendar_event", "remove_calendar_event",
     "fetch_web_page", "search_web", "browse_akea", "buy_akea_item", "decorate_room",
     "aemail_list_messages", "aemail_read_message", "aemail_send_email",
-    "web_search", "web_image_search", "browser_open", "browser_interact", "download_image",
+    "web_search", "web_image_search", "browser_open", "browser_interact", "captcha_solve", "download_image",
     "bounties_list", "bounty_accept",
     "abay_create_listing", "abay_update_listing", "abay_list_orders", "abay_deliver_order", "abay_get_store_stats",
     "abay_browse_feed", "abay_buy_listing", "abay_leave_review", "abay_list_reviews", "astore_create_product",
@@ -276,6 +277,63 @@ test("web browsing tools are awake-only and dispatch to the host", async () => {
   const aliasedFetch = await mcp.invoke(host, "web_fetch_page", { url: "https://example.com" }, { state: "AWAKE" });
   assert.equal(aliasedFetch.ok, true);
   assert.equal(aliasedFetch.tool, "fetch_web_page");
+});
+
+test("forms and CAPTCHA tools are exposed, validated, and aliased", async () => {
+  const host = fakeHost();
+
+  // submit_form is a first-class browser_interact action.
+  const submitted = await mcp.invoke(host, "browser_interact", {
+    action: "submit_form", target: "signup",
+  }, { state: "AWAKE" });
+  assert.equal(submitted.ok, true);
+  assert.deepEqual(host.calls.at(-1), ["browser_interact", {
+    action: "submit_form", target: "signup", value: "", submit: false,
+  }]);
+
+  // solve_captcha is accepted as an action too.
+  const solved = await mcp.invoke(host, "browser_interact", {
+    action: "solve_captcha",
+  }, { state: "AWAKE" });
+  assert.equal(solved.ok, true);
+  assert.equal(host.calls.at(-1)[1].action, "solve_captcha");
+
+  // Unknown actions are rejected by the schema before reaching the host.
+  const bad = await mcp.invoke(host, "browser_interact", { action: "teleport" }, { state: "AWAKE" });
+  assert.equal(bad.ok, false);
+  assert.match(bad.error, /action must be one of/);
+
+  // The dedicated captcha_solve tool dispatches and is awake-only.
+  const asleep = await mcp.invoke(host, "captcha_solve", {}, { state: "ASLEEP" });
+  assert.equal(asleep.ok, false);
+  assert.match(asleep.error, /not available while ASLEEP/);
+
+  const captcha = await mcp.invoke(host, "captcha_solve", {}, { state: "AWAKE" });
+  assert.equal(captcha.ok, true);
+  assert.equal(captcha.result.captchaSolved, true);
+  assert.deepEqual(host.calls.at(-1), ["captcha_solve", {}]);
+
+  // Common model spellings resolve to the same tools.
+  for (const [alias, tool, args] of [
+    ["solve_captcha", "captcha_solve", {}],
+    ["handle_captcha", "captcha_solve", {}],
+    ["verify_human", "captcha_solve", {}],
+    ["browser_submit_form", "browser_interact", { action: "submit_form" }],
+    ["browser_submit", "browser_interact", { action: "submit_form" }],
+  ]) {
+    const aliased = await mcp.invoke(host, alias, args, { state: "AWAKE" });
+    assert.equal(aliased.ok, true, alias);
+    assert.equal(aliased.tool, tool, alias);
+  }
+
+  // The tool schema advertises the new actions so the model can call them.
+  const def = mcp.TOOL_DEFINITIONS.find((tool) => tool.name === "browser_interact");
+  assert.deepEqual(def.parameters.properties.action.enum,
+    ["click", "fill", "submit_form", "solve_captcha", "dismiss_popup", "scroll", "back"]);
+  const captchaDef = mcp.TOOL_DEFINITIONS.find((tool) => tool.name === "captcha_solve");
+  assert.ok(captchaDef, "captcha_solve is registered");
+  assert.equal(captchaDef.group, "web");
+  assert.match(captchaDef.description, /CAPTCHA|robot check/i);
 });
 
 test("invoke rejects unknown tools and bad arguments", async () => {
@@ -601,11 +659,13 @@ test("aNdieNetwork social tools are awake-only and dispatch to the host", async 
 
   const posted = await mcp.invoke(host, "andie_post", {
     title: "A local network", body: "Hello from the tests.", community: "general", kind: "self",
+    image_url: "https://images.example.com/window.jpg",
   }, { state: "AWAKE" });
   assert.equal(posted.ok, true);
   assert.equal(posted.result.post.title, "A local network");
   assert.deepEqual(host.calls.at(-1)[1], {
-    title: "A local network", body: "Hello from the tests.", community: "general", url: "", kind: "self",
+    title: "A local network", body: "Hello from the tests.", community: "general",
+    url: "", image_url: "https://images.example.com/window.jpg", kind: "self",
   });
 
   const commented = await mcp.invoke(host, "andie_comment", {

@@ -339,12 +339,16 @@ test("a fresh conversation receives every web tool schema", async () => {
   const prompt = `${first.system || ""}\n${first.user || ""}`;
   for (const name of [
     "fetch_web_page", "search_web", "web_search", "web_image_search",
-    "browser_open", "browser_interact", "download_image",
+    "browser_open", "browser_interact", "captcha_solve", "download_image",
   ]) {
     assert.ok(prompt.includes(`"name":"${name}"`), `${name} schema missing`);
   }
   assert.match(prompt, /Web tools are available this turn/);
   assert.match(prompt, /Never say a web tool is missing/);
+  // The model must be told how to fill/submit forms and clear robot checks.
+  assert.match(prompt, /submit_form/);
+  assert.match(prompt, /captcha_solve/);
+  assert.match(prompt, /challenge/);
 });
 
 test("decorated web tool names resolve to the real MCP tool", async () => {

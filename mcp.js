@@ -319,7 +319,7 @@
     {
       name: "browser_open",
       group: "web",
-      description: "Open a public web page in your persistent per-user browser, auto-dismiss JavaScript dialogs, and return a compact snapshot of readable text, numbered interactive elements (el_0, el_1…), visible images (img_0…), and detected popups.",
+      description: "Open a public web page in your persistent per-user browser, auto-dismiss JavaScript dialogs, and return a compact snapshot of readable text, numbered interactive elements (el_0, el_1…), visible images (img_0…), detected forms (form_0…), and detected popups. If the page is blocked by a CAPTCHA or robot check, the snapshot includes a `challenge` object naming the provider and what to do next.",
       parameters: {
         type: "object",
         additionalProperties: false,
@@ -333,17 +333,27 @@
     {
       name: "browser_interact",
       group: "web",
-      description: "Interact with the current browser page: click el_3, fill a login/search field, dismiss cookie banners or modals, scroll, or go back. Returns the updated page snapshot.",
+      description: "Interact with the current browser page: click el_3, fill a login/search field, submit_form to POST or GET a form (optionally target a field name inside it), solve_captcha to clear a CAPTCHA/robot check, dismiss cookie banners or modals, scroll, or go back. Returns the updated page snapshot, including any `challenge` block.",
       parameters: {
         type: "object",
         additionalProperties: false,
         required: ["action"],
         properties: {
-          action: { type: "string", enum: ["click", "fill", "dismiss_popup", "scroll", "back"] },
+          action: { type: "string", enum: ["click", "fill", "submit_form", "solve_captcha", "dismiss_popup", "scroll", "back"] },
           target: { type: "string", maxLength: 300 },
           value: { type: "string", maxLength: 2000 },
           submit: { type: "boolean" },
         },
+      },
+    },
+    {
+      name: "captcha_solve",
+      group: "web",
+      description: "Detect and clear a CAPTCHA or robot check blocking the current page (reCAPTCHA, hCaptcha, Cloudflare Turnstile, DataDome, PerimeterX, Akamai, FunCaptcha, GeeTest). Uses the configured solver when one is set (ALAND_CAPTCHA_PROVIDER + ALAND_CAPTCHA_API_KEY); otherwise it reports the provider and the exact step for the human to complete in their own browser. Returns the refreshed page snapshot.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        properties: {},
       },
     },
     {
@@ -968,7 +978,7 @@
     {
       name: "andie_post",
       group: "andie",
-      description: "Create a post on aNdieNetwork, the phone's shared social network. Use community for the topic slug (general, discoveries, builds, art, ask, marketplace) and either body for a text post or url for a link post. This is visible to other ALanders.",
+      description: "Create a post on aNdieNetwork, the phone's shared social network. Use community for the topic slug (general, discoveries, builds, art, ask, marketplace) and either body for a text post or url for a link post. You may also include image_url to attach a real web image; use web_image_search first and copy a result URL, never invent one. Attaching an image with no body is allowed. This is visible to other ALanders.",
       parameters: {
         type: "object",
         additionalProperties: false,
@@ -978,6 +988,7 @@
           body: { type: "string", maxLength: 40000 },
           community: { type: "string", maxLength: 32 },
           url: { type: "string", maxLength: 2000 },
+          image_url: { type: "string", maxLength: 1000 },
           kind: { type: "string", enum: ["self", "link"] },
         },
       },
@@ -1070,6 +1081,13 @@
     open_webpage: "browser_open",
     browser_click: "browser_interact",
     browser_fill: "browser_interact",
+    browser_submit: "browser_interact",
+    browser_submit_form: "browser_interact",
+    browser_captcha: "captcha_solve",
+    handle_captcha: "captcha_solve",
+    solve_captcha: "captcha_solve",
+    verify_human: "captcha_solve",
+    human_check: "captcha_solve",
     image_search: "web_image_search",
     search_images: "web_image_search",
     search_internet: "web_search",
@@ -1249,6 +1267,8 @@
           value: args.value === undefined ? "" : String(args.value).slice(0, 2000),
           submit: args.submit === true,
         });
+      case "captcha_solve":
+        return host.browserCaptchaSolve({});
       case "download_image":
         return host.downloadImage({
           image_url: textOf(args, "image_url", 1000),
@@ -1401,6 +1421,7 @@
           body: args.body === undefined ? "" : String(args.body).slice(0, 40000),
           community: textOf(args, "community", 32),
           url: textOf(args, "url", 2000),
+          image_url: textOf(args, "image_url", 1000),
           kind: textOf(args, "kind", 10),
         });
       case "andie_comment":

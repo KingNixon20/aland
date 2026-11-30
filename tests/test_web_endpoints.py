@@ -64,6 +64,7 @@ class WebEndpointTests(unittest.TestCase):
             ("/api/web/image-search", {"query": "tea"}),
             ("/api/web/browser/open", {"url": "https://example.com"}),
             ("/api/web/browser/interact", {"action": "click", "target": "el_0"}),
+            ("/api/web/browser/captcha", {}),
             ("/api/web/download-image", {"image_url": "https://example.com/a.jpg"}),
         ):
             status, payload, _ = self.request(path, "POST", body)
@@ -101,6 +102,33 @@ class WebEndpointTests(unittest.TestCase):
             )
         self.assertEqual(status, 200, payload)
         self.assertEqual(payload["title"], "Photo")
+
+    def test_captcha_route_dispatches_to_the_service(self):
+        snapshot = {"url": "https://example.com", "title": "Verify", "text": "Please verify you are human",
+                    "interactive": [], "images": [], "popups": [], "challenge": {
+                        "kind": "recaptcha_v2", "label": "Google reCAPTCHA (image/checkbox)",
+                        "solvable": False, "siteKey": "k",
+                        "instructions": "Open the page in the human's own browser.",
+                    }}
+        with mock.patch.object(web_tools_service, "browser_solve_captcha", return_value=snapshot) as solve:
+            status, payload, _ = self.request(
+                "/api/web/browser/captcha", "POST", {},
+                headers={"X-ALand-Agent": "1"},
+            )
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(payload["challenge"]["kind"], "recaptcha_v2")
+        solve.assert_called_once_with(self.user_id)
+
+    def test_captcha_route_reports_solver_errors(self):
+        with mock.patch.object(web_tools_service, "browser_solve_captcha",
+                               side_effect=web_tools_service.WebToolsError(
+                                   "no CAPTCHA solver is configured")):
+            status, payload, _ = self.request(
+                "/api/web/browser/captcha", "POST", {},
+                headers={"X-ALand-Agent": "1"},
+            )
+        self.assertEqual(status, 400, payload)
+        self.assertIn("no CAPTCHA solver is configured", payload["error"])
 
     def test_missing_playwright_returns_503(self):
         with mock.patch.object(web_tools_service, "browser_open",
