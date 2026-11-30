@@ -730,8 +730,23 @@ button { -webkit-tap-highlight-color: transparent; }
 .phone-dock-pass { background: linear-gradient(145deg, #ffffffba, #d7dde2 55%, #a5b0b8); color: #33404a; backdrop-filter: blur(12px); }
 
 
-.phone-os-app { position: absolute; z-index: 6; inset: 0; display: flex; flex-direction: column; overflow: hidden; visibility: hidden; opacity: 0; pointer-events: none; background: linear-gradient(165deg, #f8f4ef 0%, #efe9e2 52%, #e3dcd4 100%); box-shadow: 0 0 60px #3a30293d; transform: translateX(20px); transition: transform .42s cubic-bezier(.16, 1, .3, 1), opacity .24s ease, visibility 0s linear .42s; }
-.phone-os.is-app .phone-os-app { visibility: visible; opacity: 1; pointer-events: auto; transform: translateX(0); transition: transform .42s cubic-bezier(.16, 1, .3, 1), opacity .18s ease, visibility 0s; }
+/* ---- App launch: the shell grows out of the tapped tile and shrinks back ---- */
+.phone-os-app { position: absolute; z-index: 6; inset: 0; display: flex; flex-direction: column; overflow: hidden; visibility: hidden; opacity: 0; pointer-events: none; border-radius: var(--phone-app-origin-radius, 0px); background: linear-gradient(165deg, #f8f4ef 0%, #efe9e2 52%, #e3dcd4 100%); box-shadow: 0 0 60px #3a30293d; transform: translate(var(--phone-app-origin-x, 20px), var(--phone-app-origin-y, 0px)) scale(var(--phone-app-origin-scale, 1)); transform-origin: center; transition: transform .52s cubic-bezier(.16, 1, .3, 1), opacity .16s ease .26s, border-radius .52s cubic-bezier(.16, 1, .3, 1), box-shadow .4s ease, visibility 0s linear .52s; will-change: transform, opacity; }
+.phone-os.is-app .phone-os-app { visibility: visible; opacity: 1; pointer-events: auto; border-radius: 0; box-shadow: 0 0 0 #3a302900; transform: translate(0, 0) scale(1); transition: transform .52s cubic-bezier(.16, 1, .3, 1), opacity .2s ease, border-radius .52s cubic-bezier(.16, 1, .3, 1), box-shadow .5s ease, visibility 0s; }
+/* The home screen settles back behind the app so the launch reads as depth. */
+.phone-os-home { transition: transform .5s cubic-bezier(.16, 1, .3, 1), opacity .34s ease; }
+.phone-os-top { transition: opacity .3s ease; }
+.phone-os.is-app .phone-os-home { transform: scale(.97) translateY(-5px); opacity: .4; }
+.phone-os.is-app .phone-os-top { opacity: .22; }
+@keyframes phone-app-chrome-in { from { opacity: 0; transform: translateY(-10px); } to { opacity: 1; transform: none; } }
+@keyframes phone-app-content-in { from { opacity: 0; transform: translateY(15px) scale(.988); } to { opacity: 1; transform: none; } }
+.phone-os.is-app-launching .phone-app-nav { animation: phone-app-chrome-in .46s cubic-bezier(.16, 1, .3, 1) .03s both; }
+.phone-os.is-app-launching .phone-app-viewport { animation: phone-app-content-in .52s cubic-bezier(.16, 1, .3, 1) .07s both; }
+@media (prefers-reduced-motion: reduce) {
+  .phone-os-app, .phone-os.is-app .phone-os-app, .phone-os-home, .phone-os-top { transition: none; }
+  .phone-os.is-app .phone-os-home { transform: none; }
+  .phone-os.is-app-launching .phone-app-nav, .phone-os.is-app-launching .phone-app-viewport { animation: none; }
+}
 .phone-app-nav { display: flex; flex: 0 0 auto; align-items: center; gap: 8px; padding: calc(13px + env(safe-area-inset-top)) 14px 12px; border-bottom: 1px solid #74685f1f; background: #f8f4efd1; box-shadow: 0 4px 18px #4a3c330d; backdrop-filter: blur(18px) saturate(1.15); }
 .phone-app-back { display: inline-flex; min-height: 32px; align-items: center; gap: 2px; padding: 0 10px 0 6px; border: 1px solid #87766a26; border-radius: 999px; background: #ffffff9e; box-shadow: inset 0 1px #fff; color: #4a423d; font-size: 10.5px; font-weight: 600; cursor: pointer; transition: transform .18s, background .18s; }
 .phone-app-back:active { transform: scale(.94); background: #fff; }

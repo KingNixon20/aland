@@ -137,6 +137,9 @@
 
   let phoneOpen = false;
   let phoneApp = null;
+  // Tracks the "growing out of the tile" launch animation so a second launch
+  // can cancel the previous cleanup timer instead of racing it.
+  let appLaunchTimer = 0;
   // Home screen paging: page 0 holds the widgets and app grid, page 1 is a
   // deliberately blank screen to swipe to. The dots under the pager track it.
   const HOME_PAGE_COUNT = 2;
@@ -6855,6 +6858,7 @@
       }
     }
     void root.offsetWidth;
+    stopAppLaunchAnimation();
     root.classList.remove("is-app");
     root.classList.add("is-open");
     startBoot();
@@ -6900,6 +6904,7 @@
       document.activeElement.blur();
     }
     root.classList.remove("is-open", "is-app");
+    stopAppLaunchAnimation();
     root.setAttribute("aria-hidden", "true");
     root.setAttribute("inert", "");
     setHomeInert(false);
@@ -6919,13 +6924,89 @@
     }, reduceMotion ? 0 : 120);
   }
 
-  function openApp(id) {
+  // Where the app shell should appear to grow from. The shell is inset:0
+  // inside the phone, so measuring against the root keeps the maths valid even
+  // while the shell itself is mid-transform. Returns null when the layout has
+  // no measurable icon (queued heartbeat launches, headless tests).
+  function appLaunchMetrics(source, id) {
+    if (typeof root.getBoundingClientRect !== "function") return null;
+    const tile = source && typeof source.closest === "function"
+      ? source.closest("[data-phone-app]")
+      : null;
+    const scope = tile || root.querySelector(`[data-phone-app="${id}"]`);
+    if (!scope) return null;
+    const icon = typeof scope.querySelector === "function"
+      ? scope.querySelector(".phone-app-icon, .phone-dock-icon, .phone-alog-screen, .phone-wallet") || scope
+      : scope;
+    if (!icon || typeof icon.getBoundingClientRect !== "function") return null;
+    const rootRect = root.getBoundingClientRect();
+    const iconRect = icon.getBoundingClientRect();
+    if (!rootRect.width || !rootRect.height || !iconRect.width || !iconRect.height) return null;
+    const scale = Math.min(0.62, Math.max(0.16, iconRect.width / rootRect.width));
+    return {
+      x: iconRect.left + iconRect.width / 2 - (rootRect.left + rootRect.width / 2),
+      y: iconRect.top + iconRect.height / 2 - (rootRect.top + rootRect.height / 2),
+      scale,
+      // Applied before the scale transform, so divide by it to land on a tile-
+      // shaped radius, the way the icon itself is rounded.
+      radius: Math.min(140, Math.round((iconRect.width * 0.26) / scale)),
+    };
+  }
+
+  function applyAppLaunchOrigin(origin, switchingApps) {
+    const appShell = root.querySelector("#phone-app-shell");
+    if (!appShell || !appShell.style) return;
+    if (origin) {
+      appShell.style.setProperty("--phone-app-origin-x", `${Math.round(origin.x)}px`);
+      appShell.style.setProperty("--phone-app-origin-y", `${Math.round(origin.y)}px`);
+      appShell.style.setProperty("--phone-app-origin-scale", origin.scale.toFixed(3));
+      appShell.style.setProperty("--phone-app-origin-radius", `${origin.radius}px`);
+    } else if (switchingApps) {
+      // Already full-screen: stay put and let the new content cross-fade.
+      appShell.style.setProperty("--phone-app-origin-x", "0px");
+      appShell.style.setProperty("--phone-app-origin-y", "0px");
+      appShell.style.setProperty("--phone-app-origin-scale", "1");
+      appShell.style.setProperty("--phone-app-origin-radius", "0px");
+    } else {
+      appShell.style.setProperty("--phone-app-origin-x", "0px");
+      appShell.style.setProperty("--phone-app-origin-y", "20px");
+      appShell.style.setProperty("--phone-app-origin-scale", "0.97");
+      appShell.style.setProperty("--phone-app-origin-radius", "20px");
+    }
+  }
+
+  function startAppLaunchAnimation() {
+    window.clearTimeout(appLaunchTimer);
+    appLaunchTimer = 0;
+    root.classList.remove("is-app-launching");
+    if (reduceMotion) return;
+    // Flush the class removal so a back-to-back launch replays the animation.
+    void root.offsetWidth;
+    root.classList.add("is-app-launching");
+    appLaunchTimer = window.setTimeout(() => {
+      appLaunchTimer = 0;
+      root.classList.remove("is-app-launching");
+    }, 720);
+  }
+
+  function stopAppLaunchAnimation() {
+    window.clearTimeout(appLaunchTimer);
+    appLaunchTimer = 0;
+    root.classList.remove("is-app-launching");
+  }
+
+  function openApp(id, options = {}) {
     if (!phoneOpen || !APPS[id]) return;
     if (INSTALLABLE_ORDER.includes(id) && !isInstalled(id)) return;
     const appShell = root.querySelector("#phone-app-shell");
     if (!appShell) return;
     if (root.classList.contains("is-booting")) finishBoot();
     window.ALandRoom3D?.unmountItemPreview?.();
+    const source = options && options.source ? options.source : null;
+    const switchingApps = root.classList.contains("is-app");
+    // Resolve the launch origin before the new markup paints over the tile.
+    const origin = switchingApps ? null : appLaunchMetrics(source, id);
+    applyAppLaunchOrigin(origin, switchingApps);
     phoneApp = id;
     closeAppMenu({ restoreFocus: false });
     messagesView = "list";
@@ -7029,6 +7110,7 @@
     root.querySelector(".phone-os-top")?.setAttribute("inert", "");
     root.querySelector(".phone-os-home")?.setAttribute("inert", "");
     root.classList.add("is-app");
+    startAppLaunchAnimation();
     const viewport = appShell.querySelector(".phone-app-viewport");
     if (viewport) viewport.scrollTop = 0;
     if (typeof refreshIcons === "function") refreshIcons();
@@ -7093,6 +7175,9 @@
     aemailSelectedId = null;
     aemailSelectedMessage = null;
     window.clearTimeout(aemailSearchTimer);
+    stopAppLaunchAnimation();
+    // Removing is-app shrinks the shell back to the tile it launched from; the
+    // origin variables stay on the element so the next launch starts clean.
     root.classList.remove("is-app");
     const appShell = root.querySelector("#phone-app-shell");
     if (appShell) {
@@ -7810,7 +7895,7 @@
         event.preventDefault();
         return;
       }
-      openApp(appTarget.dataset.phoneApp);
+      openApp(appTarget.dataset.phoneApp, { source: appTarget });
     }
   });
 
