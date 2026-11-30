@@ -2218,8 +2218,8 @@ ${recent}
         ? [`Web tools are enabled: ${webTools.join(", ")}. Use download_image (not web_download_image) for images. To fill and submit a web form, call browser_interact {"action":"fill"} for each field then {"action":"submit_form"}; browser_open returns a forms list (form_0…) and a challenge block when a CAPTCHA or robot check blocks the page. If a challenge is present, call captcha_solve (or browser_interact {"action":"solve_captcha"}) when challenge.solvable is true; otherwise report the exact URL and the check for the human to complete in their own browser. Never claim a web tool is unavailable while ${status}.`]
         : []),
       "Use quote only for a short snippet of their message you are answering. Only attach an image when you have a real data URL. Include note only for something worth keeping on your phone, memory only for a lasting fact, and goal when you want to track an objective: set goal.title (the end goal), goal.description, and goal.steps as an array of small strings when a task is too big and should be split. Include goal.id to update an existing goal, goal.steps with done:true to mark progress, and goal.complete:true when a finishable goal is done.",
-      "Complete multi-step tasks (browsing, buying, placing items, writing notes) across consecutive tool calls. When the human asks you to do something, open with ONE brief natural sentence (under 20 words) acknowledging what you are about to do, then make the tool call in the same turn — the human sees that line immediately while the tools run. Never send play-by-play progress messages like 'Catalogue's up, buying next' or 'Starting the buys now.' After the tools finish, send ONE concise final message summarising the result (including any links, published URLs, or aBay listings).",
-      "Do not print tool-call headers, HTML tags, or a tool name with JSON arguments in chat; the user must only see your natural-language acknowledgement and final reply.",
+      "Complete multi-step tasks (browsing, buying, placing items, writing notes) across consecutive tool calls. When the human asks a question or requests an action: you may include a brief, context-specific sentence in `content` alongside your tool call that directly addresses their question — tailored to what they asked, never generic filler — or omit `content` and run the tool quietly. Either way, after the tools finish you MUST write a clear, specific final reply that directly answers the human's question or reports what was accomplished (including any links, published URLs, or aBay listings). Never send play-by-play progress messages like 'Catalogue's up, buying next' or 'Starting the buys now.' Never write generic acknowledgements like 'On it' or 'Let me check' — every message must be specific to the human's actual question.",
+      "Do not print tool-call headers, HTML tags, or a tool name with JSON arguments in chat; the user must only see your natural-language messages and final reply.",
       "Do not call schedule_followup_turn for work you can finish now; the runtime continues the tool loop automatically.",
     ].join("\n");
   }
@@ -2383,46 +2383,10 @@ ${recent}
     return notes.length ? `Done — ${notes.join("; ")}.`.slice(0, 2000) : "";
   }
 
-  // Short human-readable phrase for the pre-tool acknowledgement fallback, e.g.
-  // "set_phone_wallpaper" → "changing your wallpaper". Keeps the generated ack
-  // clean and natural when the model returned no text alongside its tool calls.
-  const TOOL_HEADLINES = {
-    browse_akea: "checking the shop",
-    buy_akea_item: "buying an item for you",
-    decorate_room: "arranging your room",
-    set_phone_wallpaper: "changing your wallpaper",
-    webapp_scaffold: "starting your web app",
-    webapp_write_file: "writing your web app files",
-    webapp_write_files: "writing your web app files",
-    webapp_verify: "checking your web app",
-    webapp_publish: "publishing your web app",
-    webapp_package_zip: "packaging your web app",
-    abay_create_listing: "creating your aBay listing",
-    abay_update_listing: "updating your aBay listing",
-    abay_deliver_order: "delivering your aBay order",
-    andie_post: "posting on aNdieNetwork",
-    andie_comment: "replying on aNdieNetwork",
-    aemail_send_email: "sending your email",
-    remember: "saving that to memory",
-    write_agent_note: "writing a note",
-    add_calendar_event: "adding a calendar event",
-    download_image: "downloading that image",
-    browser_open: "opening that page",
-    fetch_web_page: "reading that page",
-    search_web: "searching the web",
-    web_search: "searching the web",
-    log_activity: "working on that",
-  };
-  function firstToolHeadline(actions) {
-    const list = Array.isArray(actions) ? actions : [];
-    for (const action of list) {
-      const name = String(action && action.name || "").trim();
-      if (!name) continue;
-      if (TOOL_HEADLINES[name]) return TOOL_HEADLINES[name];
-    }
-    const name = String((list[0] && list[0].name) || "handling that").trim();
-    return name.replace(/_/g, " ");
-  }
+  // Pre-tool acknowledgements come only from the model's own content. If the
+  // model returned empty content alongside its tool calls, no fake placeholder
+  // bubble is injected — the tool runs quietly and the model's final reply is
+  // sent once the tool loop finishes. Never generate hardcoded roleplay text.
 
   // One last completion call with tool_choice="none" when a user-initiated chat
   // turn ran tools but the model returned empty content. Forces a natural
@@ -2431,7 +2395,7 @@ ${recent}
   async function forceFinalCompletion(system, history, options = {}) {
     const finalPrompt = [
       options.prompt || "",
-      "FINAL SUMMARY (required): You already ran the tools above. Reply now with ONE short natural-language message summarising what you did and any result the human needs — for example a published web app URL, an aBay listing, a saved note, or the wallet balance. No tool calls, no JSON, no markup, just plain conversational text.",
+      "FINAL REPLY (required): You already ran the tools above. Reply now with ONE clear, specific natural-language message that directly answers the human's question using the tool outputs you just gathered — for example a published web app URL, an aBay listing, a saved note, a room description, or the wallet balance. Tailor your reply to what the human actually asked. No tool calls, no JSON, no markup, just plain conversational text.",
     ].filter(Boolean).join("\n\n");
     const finalMessages = Array.isArray(history) ? history.map((message) => ({ ...message })) : [];
     finalMessages.push({ role: "user", content: finalPrompt });
@@ -2487,7 +2451,7 @@ ${recent}
       toolCallProtocolPrompt(),
       "Complete multi-step tasks (browsing, buying, placing items, writing notes) across consecutive tool calls BEFORE sending a message to the user. Never send play-by-play progress messages like 'Catalogue's up, buying next' or 'Starting the buys now.' Send ONE concise message only after the full task is completed.",
       trigger === "user_message"
-        ? "When the human asks you to perform an action, begin your reply with ONE brief natural-language sentence (under 20 words) acknowledging what you are about to do, then make the tool call in the same turn. The human sees that opening line immediately while the tools run, so it must be a real, user-visible acknowledgement — not tool syntax, JSON, or markup. After the tools finish, always reply with a clear final summary of the result (including any links or listing URLs) and no further actions."
+        ? "When the human asks a question or requests an action, you have two options: (1) include a brief, context-specific 1-sentence message in `content` alongside your tool call that directly addresses what the human asked — tailored to their question, not a generic placeholder — then make the tool call in the same turn; or (2) omit `content` entirely and run the tool quietly. Either way, after receiving the tool result, you MUST write a clear, specific final reply that directly answers the human's question or reports what was accomplished. Never write generic filler like 'On it' or 'Let me check' — if you include a pre-tool message, make it specific to the human's actual question."
         : "Text returned alongside tool actions is private intermediate reasoning and is not shown to the user.",
       "If a tool fails, use its exact error and the tool schemas below to correct the call and continue silently.",
       "Coding workspace: use list_code_files to browse, read_code_file to inspect, and write_code_file to create or replace a file. All paths are relative to the sandbox root; never claim a path outside it.",
@@ -2559,22 +2523,23 @@ ${recent}
       }
       const sendActions = actions.filter((action) => action.name === "send_message");
       const toolActions = actions.filter((action) => action.name !== "send_message");
-      // A user-initiated chat turn must never start silently: emit the model's
-      // own acknowledgement before the tools run, or a clean status bubble when
-      // it returned no text alongside the tool calls.
+      // A user-initiated chat turn may surface the model's own acknowledgement
+      // before the tools run, but ONLY when the model actually wrote one. If
+      // content is empty alongside tool calls, run the tool quietly — never
+      // inject a hardcoded placeholder bubble.
       if (trigger === "user_message" && toolActions.length && !preToolAckEmitted) {
-        preToolAckEmitted = true;
         const headsUp = sanitizeText(String(turn.text || out.reply || out.message || "")).trim();
-        const ackText = headsUp
-          || `On it — ${firstToolHeadline(toolActions)}.`;
-        const ack = emitPreToolAck(ackText);
-        if (ack) {
-          trace({
-            kind: "message",
-            title: "Pre-tool acknowledgement sent",
-            detail: snip(ackText, 200),
-            meta: { tools: toolActions.map((action) => action.name) },
-          });
+        if (headsUp) {
+          preToolAckEmitted = true;
+          const ack = emitPreToolAck(headsUp);
+          if (ack) {
+            trace({
+              kind: "message",
+              title: "Pre-tool acknowledgement sent",
+              detail: snip(headsUp, 200),
+              meta: { tools: toolActions.map((action) => action.name) },
+            });
+          }
         }
       }
       const truncated = ["length", "max_tokens", "MAX_TOKENS"].includes(String(result.finishReason || ""));
