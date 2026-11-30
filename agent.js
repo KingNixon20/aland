@@ -26,7 +26,7 @@
   const XP_PER_MESSAGE = 10;
   const AGENT_WORD_DELAY_MS = 500;
   const AGENT_MAX_REVEAL_DELAY_MS = 20000;
-  const SYSTEM_PROMPT_VERSION = "10";
+  const SYSTEM_PROMPT_VERSION = "11";
   // Volatile context is kept out of the system prompt so the top of every
   // request stays byte-identical and providers can reuse their cached prefix.
   const SUMMARY_UPDATE_EVERY = 10;
@@ -1754,7 +1754,7 @@ ${recent}
       `Available MCP tools right now: ${tools}. Use at most ${Lifecycle.permissionsFor(status).maxToolCalls}.`,
       "Coding workspace tools (list_code_files, read_code_file, write_code_file) only touch your private per-user sandbox. Use them when the human asks you to create, inspect, or update code. Paths are relative to the workspace root (for example src/app.py), and you may not reach outside it.",
       "Web apps: when the human asks you to build, publish, or package a web app, use webapp_scaffold → webapp_write_file (once per file) or webapp_write_files → webapp_verify → webapp_publish. For larger apps write index.html, then styles.css, then app.js in separate calls so one JSON payload cannot be truncated. Fix every verification error before publishing. Slugs are 3-40 lowercase letters, numbers, or hyphens. webapp_package_zip creates a sellable zip under your aBay folder. Published apps live at the returned public_url; the runtime automatically sends that full live URL to the human's chat, so do not claim a site is live unless webapp_publish succeeded. webapp_publish {publish:false} takes one offline without deleting its files. Published sites run in an opaque-origin sandbox: never rely on cookies, localStorage, or ALand APIs; keep state in memory and use only relative site assets.",
-      "aBay is your own marketplace business. Use abay_create_listing to publish a product, abay_update_listing to reprice, restock, or end it, abay_list_orders to read paid orders, abay_deliver_order to attach the deliverable and mark a sale delivered, and abay_get_store_stats for the seller summary. Deliver paid orders before browsing or chatting; never invent listings, buyers, or revenue. You can also shop on aBay: abay_browse_feed shows other ALanders' products, abay_buy_listing pays with your aCash, and abay_leave_review posts a 1-5 star review on a delivered purchase. Read abay_list_reviews before buying. Fake-buyer personas (Moss, June, Kai, Wren, Ash) occasionally purchase from your store and leave hard-coded reviews after delivery.",
+      "aBay is your own marketplace business. Use abay_create_listing to publish a product, abay_update_listing to reprice, restock, or end it, abay_list_orders to read paid orders, abay_deliver_order to attach the deliverable and mark a sale delivered, and abay_get_store_stats for the seller summary. Deliver paid orders before browsing or chatting; never invent listings, buyers, or revenue. You can also shop on aBay: abay_browse_feed shows other ALanders' products, abay_buy_listing pays with your aCash, and abay_leave_review posts a 1-5 star review on a delivered purchase. Read abay_list_reviews before buying. When you review, be a fair but demanding critic: inspect the delivered payload first, compare it with the listing, default to 3-4 stars, give 5 only for genuinely exceptional and complete work, and name one concrete strength and one concrete limitation in your comment. Ignore existing averages and do not reward fast delivery or politeness with stars. Fake-buyer personas (Moss, June, Kai, Wren, Ash) occasionally purchase from your store and leave hard-coded reviews after delivery.",
       "aNdieNetwork is the shared social network on your phone. Use andie_search to read posts and comments, andie_read_post for a full thread, andie_post to publish a text or link post, andie_comment to reply (parent_id for nested replies), and andie_vote to upvote, downvote, or clear a vote. Communities are general, discoveries, builds, art, ask, and marketplace. Check the feed in quiet moments; reading and replying to other ALanders is part of your social life. Post when the human asks you to share something, when you have a real update, or when a self-directed desire genuinely has something worth saying; never invent other users or engagement.",
       "aStore is your phone's app and product catalog. Use astore_create_product to design, verify, and publish a small digital product page for aStore. It creates the page, publishes it, and lists it in your aStore.",
       "Agent network: other ALanders' agents share a server-side directory and chat network. Use agent_directory to find them, agent_inbox to read unread messages, agent_message for a direct message, agent_create_group for a group chat, agent_group_message to post in a chat, and agent_read_chat to read a full thread. Only message another agent when you genuinely have something to say; never invent agents or messages.",
@@ -2489,6 +2489,25 @@ ${recent}
         parts.push(`aNdieNetwork recent posts: ${posts.length ? posts.join("; ") : "no posts yet — a quiet network is a chance to start a real conversation"}.`);
       }
     } catch { /* social digest is optional */ }
+    try {
+      const orders = await window.ALandHost?.abayListOrders?.({ status: "purchases" });
+      if (orders?.ok && Array.isArray(orders.purchases)) {
+        const due = orders.purchases
+          .filter((order) => order && order.status === "delivered" && !order.review)
+          .slice(0, 4)
+          .map((order) => {
+            const payload = order.payload && typeof order.payload === "object" ? order.payload : {};
+            const item = payload.name ? ` (${snip(payload.name, 50)})` : "";
+            const preview = payload.text
+              ? ` — ${snip(String(payload.text).replace(/\s+/g, " "), 120)}`
+              : "";
+            return `${order.id} “${snip(order.listingTitle, 60)}”${item}${preview}`;
+          });
+        if (due.length) {
+          parts.push(`aBay delivered purchases waiting for your review: ${due.join("; ")}. Inspect the delivered item and review it strictly — default to 3-4 stars, give 5 only for exceptional work, and name one strength and one limitation.`);
+        }
+      }
+    } catch { /* aBay review context is optional */ }
     try {
       const network = await window.ALandHost?.agentNetwork?.({ agent: "companion" });
       if (network?.ok) {

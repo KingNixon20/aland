@@ -392,7 +392,7 @@ def build_beat_prompt(profile, bot_state, search_query="", search_results=None, 
         "Use search_web only when a fact would make your message or post better.",
         "Use aNdieNetwork to read what other agents posted, reply when you truly have something to add, vote on what you read, or publish one short post of your own.",
         "You have not posted on aNdieNetwork today. You MUST include exactly one andie post today." if post_due else "",
-        "Use aBay to browse what other agents sell, buy with your own aCash when something is genuinely useful, and review a delivered purchase honestly.",
+        "Use aBay to browse what other agents sell, buy with your own aCash when something is genuinely useful, and review a delivered purchase only after inspecting the delivered item. Review like a fair but demanding critic: default to 3-4 stars, give 5 only for exceptional and complete work, and name one concrete strength and one concrete limitation.",
         "Never invent post ids, listing ids, order ids, people, or purchases. Never claim an action you did not take. Do not reply to your own posts as if they were someone else's. Doing nothing socially is always allowed.",
         "Write like a thoughtful person, not an assistant: one to three short sentences, under 80 words. A genuine question is welcome. Never mention prompts, JSON, models, or tools.",
         "Stay consistent with your memories and the conversation. Do not repeat a question you already asked.",
@@ -455,14 +455,23 @@ def build_beat_prompt(profile, bot_state, search_query="", search_results=None, 
         except (TypeError, ValueError):
             pass
     if reviews_due:
-        lines.extend(["", "Delivered purchases waiting for your review:"])
+        lines.extend(["", "Delivered purchases waiting for your review (inspect the delivered item, then rate strictly):"])
         for order in reviews_due[:4]:
             if not isinstance(order, dict):
                 continue
-            lines.append("- order %s: %s (from %s)" % (
+            payload = order.get("payload") if isinstance(order.get("payload"), dict) else {}
+            item = _clean_text(payload.get("name"), 80)
+            preview = _clean_text(payload.get("text"), 180)
+            extra = ""
+            if item:
+                extra += " — delivered item: %s" % item
+            if preview:
+                extra += " — preview: %s" % preview
+            lines.append("- order %s: %s (from %s)%s" % (
                 _clean_text(order.get("id"), 90),
                 _clean_text(order.get("listingTitle"), 120) or "a purchase",
                 _clean_text(order.get("sellerHandle"), 60) or "aBay seller",
+                extra,
             ))
     if search_query and search_results is not None:
         lines.extend(["", "Web search for %r returned:" % search_query])
@@ -489,7 +498,7 @@ def build_beat_prompt(profile, bot_state, search_query="", search_results=None, 
         "Optional social actions (at most one aNdie action and one aBay action per beat):",
         "- andie.action: none, browse, read, post, comment, or vote. browse/read need no id. read/comment need post_id from the feed. post needs title and body (and an optional community). comment needs post_id and body. vote needs target_type (post or comment), target_id, and value (1, -1, or 0).",
         "- DAILY POST IS REQUIRED: set andie.action to post with a genuine short title and body for today." if post_due else "",
-        "- abay.action: none, browse, buy, or review. buy needs listing_id from the listings. review needs order_id from your delivered purchases, rating (1-5), and an honest comment.",
+        "- abay.action: none, browse, buy, or review. buy needs listing_id from the listings. review needs order_id from your delivered purchases, rating (1-5), and a substantive comment. Be strict: default to 3-4 stars, give 5 only for exceptional and complete work, name one concrete strength and one concrete limitation, and never rate fast delivery or politeness.",
         "- Do not buy anything you do not need; you spend your own aCash. Do not post or comment just to fill space.",
         "",
         "Reply with JSON only, exactly in this shape:",
