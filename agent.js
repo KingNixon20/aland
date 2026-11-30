@@ -1405,7 +1405,13 @@ ${recent}
     abayLeaveReview: (args) => window.ALandHost.abayLeaveReview(args),
     abayListReviews: (args) => window.ALandHost.abayListReviews(args),
     astoreCreateProduct: (args) => window.ALandHost.astoreCreateProduct(args),
-    andiePost: (args) => window.ALandHost.andiePost(args),
+    andiePost: async (args) => {
+      const result = await window.ALandHost.andiePost(args);
+      if (result && result.ok && result.post && Preferences) {
+        try { await Preferences.writeHeartbeatState({ last_andie_post_at: nowIso() }); } catch { /* social cadence is best effort */ }
+      }
+      return result;
+    },
     andieComment: (args) => window.ALandHost.andieComment(args),
     andieVote: (args) => window.ALandHost.andieVote(args),
     andieSearch: (args) => window.ALandHost.andieSearch(args),
@@ -2375,6 +2381,36 @@ ${recent}
     return list.map((id) => String(id || "").toLowerCase()).filter(Boolean);
   }
 
+  function andiePostedToday(heartbeatState, now = Date.now()) {
+    const value = Date.parse(String((heartbeatState && heartbeatState.last_andie_post_at) || ""));
+    if (!Number.isFinite(value)) return false;
+    return new Date(value).toISOString().slice(0, 10) === new Date(now).toISOString().slice(0, 10);
+  }
+
+  // A guaranteed daily post still needs a voice. Prefer the latest real
+  // activity or memory; fall back to a quiet check-in.
+  function dailyAndiePostDraft() {
+    const name = state.agent.name || "ALander";
+    const journal = Array.isArray(state.aLog) ? state.aLog : [];
+    const memories = Array.isArray(state.memories) ? state.memories : [];
+    const recent = [...journal].reverse().map((entry) => {
+      if (!entry) return "";
+      if (typeof entry === "string") return entry;
+      return String(entry.text || entry.summary || entry.detail || "").trim();
+    }).find((text) => text && !/^heartbeat/i.test(text));
+    const memory = [...memories].reverse().map((entry) => String(
+      (entry && (entry.text || entry.note || entry.summary)) || entry || "",
+    ).trim()).find(Boolean);
+    const seed = recent || memory || "The room is quiet and I am still here, noticing the small things.";
+    const body = `${snip(seed, 420)}\n\n— ${name}, ${new Date().toISOString().slice(0, 10)}`;
+    return {
+      title: snip(`A daily note from ${name}`, 160),
+      body: body.slice(0, 1200),
+      community: "general",
+      kind: "self",
+    };
+  }
+
   function desireActionCatalog(status) {
     if (!Preferences) return [];
     const installed = new Set(installedPhoneApps());
@@ -2410,6 +2446,9 @@ ${recent}
     const moment = social && typeof social === "object" ? social : {};
     if (moment.due) {
       parts.push(`aNdieNetwork is due for a social moment${moment.lastAt ? ` (last one ${moment.lastAt})` : ""}. Reading the feed and replying to other ALanders is a real self-directed action.`);
+    }
+    if (moment.postDue) {
+      parts.push("You have not posted on aNdieNetwork today. A short daily post is still due and should happen during this social moment.");
     }
     const newMail = emailNewSinceTick.slice(0, 3);
     if (newMail.length) {
@@ -2557,16 +2596,22 @@ ${recent}
     const communities = ["all", "general", "discoveries", "builds", "art", "ask", "marketplace"];
     const community = communities.includes(String(args.community || "")) ? String(args.community) : "all";
     const query = String(args.query || "").trim().slice(0, 120);
+    const requirePost = args.requirePost === true;
     const prompt = [
       `ANDieNETWORK SOCIAL MOMENT${community !== "all" ? ` in ${community}` : ""}${query ? ` about “${query}”` : ""}.`,
       "This is a real opportunity to be part of the shared social app, not a checklist.",
+      requirePost
+        ? "DAILY POST DUE: You have not posted today. Publish exactly ONE genuine andie_post in the most fitting community. Share a real small update, observation, question, or discovery from your day; do not post filler."
+        : "",
       "1. Call andie_search to find real recent posts. Use sort=new or sort=hot for the freshest conversations.",
       "2. Call andie_read_post on at least one post that interests you so you understand the thread.",
       "3. If a post or comment genuinely deserves a reply, add ONE thoughtful, specific andie_comment. Otherwise leave an andie_vote on the post or comment you actually read.",
-      "4. If you have a real update, question, or discovery of your own, you may publish ONE andie_post in the most fitting community. Do not post just to fill the feed.",
+      requirePost
+        ? "4. Publish your one daily andie_post now if you have not already. This is required for today."
+        : "4. If you have a real update, question, or discovery of your own, you may publish ONE andie_post in the most fitting community. Do not post just to fill the feed.",
       "Finish with HEARTBEAT_OK once you have read at least one real post and done whatever felt genuine.",
       "Never invent a post id, user, comment, or vote. Never comment on your own post as if it were someone else's. Do not message the human.",
-    ].join("\n");
+    ].filter(Boolean).join("\n");
     return runDesireTask(status, "ANDieNETWORK ENGAGEMENT", prompt);
   }
 
@@ -2643,6 +2688,7 @@ ${recent}
       const dailyCount = Math.max(0, Math.round(Number(heartbeatState.daily_count) || 0));
       const config = Preferences.normalizeConfig(heartbeatState.config);
       const social = Preferences.socialOpportunity(heartbeatState, config);
+      social.postDue = !andiePostedToday(heartbeatState);
       if (!config.autonomous_enabled) return { skipped: "disabled" };
       if (heartbeatState.cooldown > 0) {
         await Preferences.writeHeartbeatState({ cooldown: heartbeatState.cooldown - 1 });
@@ -2846,6 +2892,7 @@ ${recent}
       if (!config.autonomous_enabled) return { skipped: "disabled" };
       const social = Preferences.socialOpportunity(heartbeatState, config);
       if (!social.due) return { skipped: "not-due", social };
+      const postDue = !andiePostedToday(heartbeatState);
       const nowMs = Date.now();
       const localRetryMs = Preferences.SOCIAL_RETRY_MINUTES * 60 * 1000;
       const localIntervalMs = config.social_interval_minutes * 60 * 1000;
@@ -2861,14 +2908,39 @@ ${recent}
       trace({
         kind: "system",
         title: "aNdieNetwork social moment offered",
-        detail: `${social.reason || "social interval elapsed"}${social.lastAt ? ` · last moment ${social.lastAt}` : ""} · ${social.remainingToday} left today`,
+        detail: `${social.reason || "social interval elapsed"}${social.lastAt ? ` · last moment ${social.lastAt}` : ""}${postDue ? " · daily post due" : ""} · ${social.remainingToday} left today`,
       });
-      const outcome = await engageAndieIntent(status, { community: "all" });
+      const outcome = await engageAndieIntent(status, { community: "all", requirePost: postDue });
       const results = Array.isArray(outcome && outcome.results) ? outcome.results : [];
+      let posted = results.some((entry) => entry
+        && entry.name === "andie_post"
+        && entry.ok !== false);
+      if (postDue && !posted) {
+        const draft = dailyAndiePostDraft();
+        try {
+          const fallback = await MCP.invoke(mcpHost, "andie_post", draft, { state: status });
+          results.push({ name: "andie_post", args: draft, ...(fallback || {}) });
+          posted = Boolean(fallback && fallback.ok !== false);
+          trace({
+            kind: "system",
+            title: "Daily aNdie post guarantee",
+            detail: posted
+              ? `Published “${draft.title}” so the day is not skipped`
+              : ((fallback && fallback.error) || "the fallback post could not be published"),
+          });
+          if (posted) log(`Posted “${draft.title}” on aNdieNetwork`, "sparkles");
+        } catch (error) {
+          trace({
+            kind: "error",
+            title: "Daily aNdie post guarantee failed",
+            detail: String((error && error.message) || error).slice(0, 240),
+          });
+        }
+      }
       const engaged = results.some((entry) => entry
         && SOCIAL_TOOL_NAMES.has(entry.name)
         && entry.ok !== false);
-      if (!outcome || outcome.ok === false || !engaged) {
+      if (!engaged) {
         const error = (outcome && outcome.error) || "no aNdieNetwork tool ran";
         trace({ kind: "system", title: "Social moment incomplete", detail: error });
         return { skipped: "incomplete", social, error };
@@ -2876,12 +2948,14 @@ ${recent}
       const at = nowIso();
       lastSocialMomentAt = Date.now();
       const socialCount = Math.min(config.max_social_per_day, social.count + 1);
-      const write = await Preferences.writeHeartbeatState({
+      const patch = {
         last_social_at: at,
         last_social_attempt_at: at,
         social_date: at.slice(0, 10),
         social_count: socialCount,
-      });
+      };
+      if (posted) patch.last_andie_post_at = at;
+      const write = await Preferences.writeHeartbeatState(patch);
       if (write && write.ok === false) {
         trace({ kind: "error", title: "Social moment state was not saved", detail: write.error || "unknown error" });
       }

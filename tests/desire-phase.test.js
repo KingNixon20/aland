@@ -19,6 +19,7 @@ function createStore(options = {}) {
       daily_count: 0,
       daily_date: new Date().toISOString().slice(0, 10),
       last_decay_at: new Date().toISOString(),
+      last_andie_post_at: new Date().toISOString(),
       config: {},
       ...(options.state || {}),
     },
@@ -429,6 +430,31 @@ test("a completed aNdie desire action also counts as a social moment", async () 
   assert.ok(preferences.store.state.last_social_at);
   assert.equal(preferences.store.state.social_count, 1);
   assert.equal(preferences.store.state.daily_count, 1);
+});
+
+test("a missing daily aNdie post is guaranteed with a fallback post", async () => {
+  const preferences = createStore({ state: { last_andie_post_at: null } });
+  const { hostCalls, traces, preferences: used } = await runDesire({ preferences, waitMs: 520 });
+  const post = hostCalls.find(([name]) => name === "andie_post");
+  assert.ok(post, "the runtime should publish a daily fallback post");
+  assert.match(post[1].title, /A daily note from/);
+  assert.equal(post[1].community, "general");
+  assert.ok(used.store.state.last_andie_post_at);
+  assert.ok(traces.some((entry) => entry.title === "Daily aNdie post guarantee"));
+});
+
+test("an aNdie post already made today is not duplicated", async () => {
+  const { hostCalls } = await runDesire();
+  assert.equal(hostCalls.some(([name]) => name === "andie_post"), false);
+});
+
+test("the desire prompt surfaces a due daily aNdie post", async () => {
+  const preferences = createStore({ state: { last_andie_post_at: null } });
+  const { chatPrompts } = await runDesire({ preferences });
+  const desire = chatPrompts.find((prompt) => prompt.purpose === "desire");
+  assert.ok(desire);
+  assert.match(desire.user, /Daily post: DUE today/);
+  assert.match(desire.system, /A short daily post is still required/);
 });
 
 test("the desire prompt surfaces a due aNdie social opportunity", async () => {

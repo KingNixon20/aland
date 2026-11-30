@@ -590,13 +590,16 @@
       social.due
         ? "aNdieNetwork is due for a social moment. Treat it as a genuine opportunity: choose andie_view to read real posts, andie_engage to read a thread and reply or vote, or andie_make_post only when you have something real to share. Reading and replying to other ALanders is a real action, not busywork."
         : "aNdieNetwork has had a moment recently. Only choose it again if a specific real post or social impulse genuinely calls to you.",
+      social.postDue
+        ? "You have not posted on aNdieNetwork today. A short daily post is still required: choose andie_make_post (or andie_engage with a post) and share one real observation, update, question, or small discovery from your day."
+        : "",
       "Never invent posts, users, comments, votes, or engagement. Never use act=true only to satisfy the budget.",
       "args must be a JSON object that matches that intent or tool schema exactly.",
       "memory_append is one short first-person note describing what this taught you, or null when there is nothing lasting to remember.",
     ].join("\n");
     const socialLine = social.due
-      ? `aNdieNetwork social moment: DUE (${social.reason || "interval elapsed"}).${social.lastAt ? ` Last social moment: ${social.lastAt}.` : " You have not spent a social moment yet."} Remaining social moments today: ${social.remainingToday === undefined ? "unknown" : social.remainingToday}.`
-      : `aNdieNetwork social moment: not due (${social.reason || "recently visited"}).`;
+      ? `aNdieNetwork social moment: DUE (${social.reason || "interval elapsed"}).${social.lastAt ? ` Last social moment: ${social.lastAt}.` : " You have not spent a social moment yet."} Remaining social moments today: ${social.remainingToday === undefined ? "unknown" : social.remainingToday}.${social.postDue ? " Daily post: DUE today." : ""}`
+      : `aNdieNetwork social moment: not due (${social.reason || "recently visited"}).${social.postDue ? " Daily post: DUE today." : ""}`;
     const user = [
       `My persistent preferences (oldest to newest, last ${entries.length}):`,
       preferenceText,

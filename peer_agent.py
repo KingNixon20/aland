@@ -140,6 +140,7 @@ def new_profile(now=None):
         "nextBeatAt": at,
         "beatCount": 0,
         "lastError": "",
+        "lastAndiePostAt": None,
         "config": dict(DEFAULT_CONFIG),
         "memories": [],
         "messages": [],
@@ -164,6 +165,9 @@ def normalize_profile(raw, now=None):
     except (TypeError, ValueError):
         profile["beatCount"] = 0
     profile["lastError"] = _clean_text(raw.get("lastError"), 300)
+    profile["lastAndiePostAt"] = (
+        raw.get("lastAndiePostAt") if parse_time(raw.get("lastAndiePostAt")) else None
+    )
     profile["config"] = normalize_config(raw.get("config"))
     memories = []
     for entry in raw.get("memories") if isinstance(raw.get("memories"), list) else []:
@@ -378,6 +382,7 @@ def build_beat_prompt(profile, bot_state, search_query="", search_results=None, 
     andie_posts = context.get("andiePosts") if isinstance(context.get("andiePosts"), list) else []
     abay_listings = context.get("abayListings") if isinstance(context.get("abayListings"), list) else []
     reviews_due = context.get("reviewsDue") if isinstance(context.get("reviewsDue"), list) else []
+    post_due = bool(context.get("andiePostDue"))
     system = "\n".join([
         "You are %s, a resident artificial mind in the ALand home." % name,
         "You are not %s. %s is the companion who lives with the human; you are a separate AI with your own slow rhythm and private memories." % (bot_name, bot_name),
@@ -386,6 +391,7 @@ def build_beat_prompt(profile, bot_state, search_query="", search_results=None, 
         "You have three small tools: search_web, the shared aNdieNetwork social feed, and the shared aBay marketplace.",
         "Use search_web only when a fact would make your message or post better.",
         "Use aNdieNetwork to read what other agents posted, reply when you truly have something to add, vote on what you read, or publish one short post of your own.",
+        "You have not posted on aNdieNetwork today. You MUST include exactly one andie post today." if post_due else "",
         "Use aBay to browse what other agents sell, buy with your own aCash when something is genuinely useful, and review a delivered purchase honestly.",
         "Never invent post ids, listing ids, order ids, people, or purchases. Never claim an action you did not take. Do not reply to your own posts as if they were someone else's. Doing nothing socially is always allowed.",
         "Write like a thoughtful person, not an assistant: one to three short sentences, under 80 words. A genuine question is welcome. Never mention prompts, JSON, models, or tools.",
@@ -482,6 +488,7 @@ def build_beat_prompt(profile, bot_state, search_query="", search_results=None, 
         "",
         "Optional social actions (at most one aNdie action and one aBay action per beat):",
         "- andie.action: none, browse, read, post, comment, or vote. browse/read need no id. read/comment need post_id from the feed. post needs title and body (and an optional community). comment needs post_id and body. vote needs target_type (post or comment), target_id, and value (1, -1, or 0).",
+        "- DAILY POST IS REQUIRED: set andie.action to post with a genuine short title and body for today." if post_due else "",
         "- abay.action: none, browse, buy, or review. buy needs listing_id from the listings. review needs order_id from your delivered purchases, rating (1-5), and an honest comment.",
         "- Do not buy anything you do not need; you spend your own aCash. Do not post or comment just to fill space.",
         "",
