@@ -261,9 +261,9 @@ test("tool errors are fed back into the next silent step for self-correction", a
     },
   );
   const texts = state.messages.filter((message) => message.role === "agent").map((message) => message.text);
-  // A pre-tool status bubble is emitted on the first user tool step, then the
-  // final reply after the tools finish.
-  assert.deepEqual(texts, ["On it — not a real tool.", "Fixed it and finished."]);
+  // No pre-tool bubble is emitted when the model returns empty content with
+  // its tool call — the tool runs quietly and the final reply follows.
+  assert.deepEqual(texts, ["Fixed it and finished."]);
   assert.equal(chatCalls, 3);
   assert.match(chatPrompts[1].user, /TOOL not_a_real_tool FAILED/);
   assert.match(chatPrompts[1].user, /ERROR: unknown MCP tool/);
@@ -292,11 +292,10 @@ test("the silent tool loop stops at twelve steps and sends one fallback message"
     { responses: Array.from({ length: 12 }, () => loopAction), waitMs: 300 },
   );
   const texts = state.messages.filter((message) => message.role === "agent").map((message) => message.text);
-  // One pre-tool bubble on the first step, then the fallback summary at the
-  // step limit; the intermediate steps stay silent.
-  assert.equal(texts.length, 2);
-  assert.match(texts[0], /^On it/);
-  assert.match(texts[1], /^Done —/);
+  // No pre-tool bubble when the model returns empty content; only the fallback
+  // summary at the step limit reaches chat.
+  assert.equal(texts.length, 1);
+  assert.match(texts[0], /^Done —/);
   assert.equal(chatCalls, 12);
   assert.ok(traces.some((entry) => entry.title === "Tool loop reached its step limit"));
 });
@@ -307,7 +306,7 @@ test("the agent can set a wallpaper preset through the silent loop", async () =>
     { responses: [JSON.stringify({ reply: "Wallpaper changed to Meadow." })] },
   );
   const texts = state.messages.filter((message) => message.role === "agent").map((message) => message.text);
-  assert.deepEqual(texts, ["On it — changing your wallpaper.", "Wallpaper changed to Meadow."]);
+  assert.deepEqual(texts, ["Wallpaper changed to Meadow."]);
   assert.deepEqual(hostCalls, [{ preset: "meadow", imageUrl: "", searchQuery: "", title: "", caption: "" }]);
   assert.equal(state.phoneWorkspace.wallpaper.preset, "meadow");
   assert.equal(chatCalls, 2);
@@ -473,7 +472,7 @@ test("decorated web tool names resolve to the real MCP tool", async () => {
     { responses: [JSON.stringify({ reply: "Saved the photo." })] },
   );
   const texts = state.messages.filter((message) => message.role === "agent").map((message) => message.text);
-  assert.deepEqual(texts, ["On it — web download image.", "Saved the photo."]);
+  assert.deepEqual(texts, ["Saved the photo."]);
   assert.equal(apiCalls.length, 1);
   assert.match(apiCalls[0].path, /\/api\/web\/download-image$/);
   assert.deepEqual(apiCalls[0].body, {
@@ -489,9 +488,8 @@ test("an action-only JSON turn never becomes a chat message", async () => {
     responses: [JSON.stringify({ reply: "Done quietly." })],
   });
   const texts = state.messages.filter((message) => message.role === "agent").map((message) => message.text);
-  // The action payload itself never reaches chat: only the generated pre-tool
-  // status bubble and the final reply do.
-  assert.deepEqual(texts, ["On it — working on that.", "Done quietly."]);
+  // The action payload itself never reaches chat: only the final reply does.
+  assert.deepEqual(texts, ["Done quietly."]);
   assert.equal(chatCalls, 2);
   assert.ok(!texts.some((text) => /"actions"|log_activity/.test(text)));
   assert.match(chatPrompts[1].user, /PRIVATE INTERMEDIATE TEXT|SILENT TOOL STEP/);
@@ -712,7 +710,7 @@ test("chat turns send structured tools and feed tool role results back", async (
   assert.deepEqual(hostCalls, [{ preset: "meadow", imageUrl: "", searchQuery: "", title: "", caption: "" }]);
   assert.equal(chatCalls, 2);
   const texts = state.messages.filter((message) => message.role === "agent").map((message) => message.text);
-  assert.deepEqual(texts, ["On it — changing your wallpaper.", "Wallpaper changed to Meadow."]);
+  assert.deepEqual(texts, ["Wallpaper changed to Meadow."]);
 });
 
 test("buying and placing items in one prompt runs both structured tools", async () => {
@@ -751,7 +749,7 @@ test("buying and placing items in one prompt runs both structured tools", async 
   const toolMessages = second.messages.filter((message) => message.role === "tool");
   assert.deepEqual(toolMessages.map((message) => message.tool_call_id), ["call_buy", "call_place"]);
   const texts = state.messages.filter((message) => message.role === "agent").map((message) => message.text);
-  assert.deepEqual(texts, ["On it — buying an item for you.", "Bought the cactus and placed it by the window."]);
+  assert.deepEqual(texts, ["Bought the cactus and placed it by the window."]);
   assert.equal(chatCalls, 2);
   assert.ok(!texts.some((text) => /tool calls|<b>|buy_akea_item|decorate_room|\{/.test(text)));
 });
@@ -762,7 +760,7 @@ test("pseudo-tool text is executed through the real tool instead of reaching cha
     responses: [JSON.stringify({ reply: "The wallpaper is meadow now." })],
   });
   const texts = state.messages.filter((message) => message.role === "agent").map((message) => message.text);
-  assert.deepEqual(texts, ["On it — changing your wallpaper.", "The wallpaper is meadow now."]);
+  assert.deepEqual(texts, ["The wallpaper is meadow now."]);
   assert.deepEqual(hostCalls, [{ preset: "meadow", imageUrl: "", searchQuery: "", title: "", caption: "" }]);
   assert.equal(chatCalls, 2);
   assert.ok(traces.some((entry) => entry.title === "Recovered tool calls from chat text"));
@@ -939,7 +937,7 @@ test("the agent can browse, read, and write coding workspace files", async () =>
   assert.ok(state.aLog.some((entry) => entry.summary.includes("src/app.py")));
   assert.equal(chatCalls, 2);
   const texts = state.messages.filter((message) => message.role === "agent").map((message) => message.text);
-  assert.deepEqual(texts, ["On it — list code files.", "Saved src/app.py in the coding workspace."]);
+  assert.deepEqual(texts, ["Saved src/app.py in the coding workspace."]);
 });
 
 
@@ -1174,7 +1172,7 @@ test("a user chat turn surfaces the model's acknowledgement before the tools run
   assert.ok(ack, "the acknowledgement was saved as a chat bubble");
 });
 
-test("a user chat turn with empty tool-call content still gets an ack and a final reply", async () => {
+test("a user chat turn with empty tool-call content runs quietly and sends only the final reply", async () => {
   const { state, traces } = await runScenario([], {
     firstResponse: {
       text: "",
@@ -1188,9 +1186,11 @@ test("a user chat turn with empty tool-call content still gets an ack and a fina
     waitMs: 350,
   });
   const texts = state.messages.filter((message) => message.role === "agent").map((message) => message.text);
-  // Empty content → a clean generated status bubble, then the final reply.
-  assert.deepEqual(texts, ["On it — changing your wallpaper.", "Wallpaper is meadow now."]);
-  assert.ok(traces.some((entry) => entry.title === "Pre-tool acknowledgement sent"));
+  // Empty content → no fake pre-tool bubble; the tool runs quietly and only
+  // the model's actual final reply reaches chat.
+  assert.deepEqual(texts, ["Wallpaper is meadow now."]);
+  assert.ok(!traces.some((entry) => entry.title === "Pre-tool acknowledgement sent"),
+    "empty content must not emit a placeholder acknowledgement");
 });
 
 test("a user chat turn never ends silently after tools: empty content forces a final completion", async () => {
@@ -1266,10 +1266,10 @@ test("a user chat turn never surfaces HEARTBEAT_OK as its reply", async () => {
     "the sentinel was treated as empty, forcing a real completion");
 });
 
-test("the loop guidance tells user turns to open with a brief acknowledgement", async () => {
+test("the loop guidance tells user turns to tailor pre-tool messages to the question", async () => {
   const { chatPrompts } = await runScenario([], {
     firstResponse: {
-      text: "On it.",
+      text: "Let me look that up for you.",
       toolCalls: [{
         id: "call_g",
         type: "function",
@@ -1280,7 +1280,8 @@ test("the loop guidance tells user turns to open with a brief acknowledgement", 
     waitMs: 350,
   });
   const system = `${chatPrompts[0].system || ""}\n${chatPrompts[0].user || ""}`;
-  assert.match(system, /brief natural-language sentence/);
-  assert.match(system, /acknowledging what you are about to do/);
+  assert.match(system, /context-specific/);
+  assert.match(system, /directly addresses what the human asked/);
+  assert.match(system, /Never write generic filler/);
 });
 

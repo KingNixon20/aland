@@ -170,11 +170,11 @@ test("a user message queued while background work runs is answered first", async
     id: "user-late", role: "user", text: "Are you there?",
     createdAt: new Date().toISOString(), status: "SENT", attempts: 0, retryAt: 0,
   });
-  scenario.chatResponses.push("On it — checking my inbox now.");
+  scenario.chatResponses.push("Checking your inbox now.");
   scenario.context.dispatchEvent({ type: "aland:chat", detail: {} });
   await wait(600);
 
-  assert.deepEqual(agentReplies(scenario.state), ["On it — checking my inbox now."]);
+  assert.deepEqual(agentReplies(scenario.state), ["Checking your inbox now."]);
   const userNote = scenario.state.messages.find((message) => message.id === "user-late");
   assert.ok(userNote.handledAt, "the user message must be marked handled");
   assert.equal(userNote.status, "REPLIED");
