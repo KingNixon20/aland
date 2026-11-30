@@ -58,7 +58,7 @@ Every movement is written to SQLite and surfaced in the Wallet and `aLog`.
 
 ### 📱 Mobile-First, Desktop-Ready
 
-The interface is a hand-built PWA: a responsive room, chat, bottom navigation, and a full virtual phone shell with boot animation, home pager, widgets, installable apps, wallpapers, and app-specific empty states. It works on a phone in Termux, on a laptop, or as an installed PWA. There is no bundler, no `node_modules`, and no frontend compile step.
+The interface is a hand-built PWA: a responsive room, chat, bottom navigation, and a full virtual phone shell with boot animation, home pager, widgets, installable apps, wallpapers, and app-specific empty states. Opening an app grows it out of the tile you tapped and shrinks it back on the way home, with the home screen settling behind it. It works on a phone in Termux, on a laptop, or as an installed PWA. There is no bundler, no `node_modules`, and no frontend compile step.
 
 ### 🔒 Local-First by Construction
 
