@@ -227,7 +227,8 @@ class StaticPageTests(unittest.TestCase):
     def test_marketing_site_pages_are_wired_in_handler(self):
         source = (ROOT / "server.py").read_text()
         for marker in ('path == "/site" or path.startswith("/site/")',
-                       "def _serve_site", "serve_site_asset", "SITE_CSP"):
+                       "def _serve_site", "serve_site_asset", "SITE_CSP",
+                       'extra={"Location": "/site/"}'):
             self.assertIn(marker, source)
         # /site must not shadow the app's own / or asset routes.
         self.assertNotIn('"/site"', server.PAGES)
