@@ -113,7 +113,7 @@ test("socialOpportunity respects the interval, retry delay, and daily cap", () =
   const first = Preferences.socialOpportunity({}, config, now);
   assert.equal(first.due, true);
   assert.equal(first.count, 0);
-  assert.equal(first.remainingToday, 8);
+  assert.equal(first.remainingToday, 2);
 
   const recent = Preferences.socialOpportunity({
     last_social_at: "2026-11-29T11:30:00.000Z",
@@ -130,7 +130,7 @@ test("socialOpportunity respects the interval, retry delay, and daily cap", () =
 
   const capped = Preferences.socialOpportunity({
     social_date: "2026-11-29",
-    social_count: 8,
+    social_count: 2,
     last_social_at: "2026-11-29T09:00:00.000Z",
   }, config, now);
   assert.equal(capped.due, false);
