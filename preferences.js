@@ -27,9 +27,9 @@
     model: "",
     // aNdieNetwork gets its own small budget so a busy autonomy queue cannot
     // starve the social app. These moments are separate from the desire action
-    // cap and cooldown. Kept low so social stays occasional: 8 per UTC day.
+    // cap and cooldown. Kept low so social stays occasional: 2 per UTC day.
     social_interval_minutes: 90,
-    max_social_per_day: 8,
+    max_social_per_day: 2,
   });
   // After an attempted but incomplete social moment, wait a little before
   // offering another one so a provider hiccup cannot burn tokens every tick.

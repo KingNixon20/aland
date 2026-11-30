@@ -229,10 +229,10 @@ DESIRE_DEFAULT_CONFIG = {
     "max_tokens": 800,
     "model": "",
     # aNdieNetwork is offered its own social moments so the shared action budget
-    # cannot starve the social app. Kept low so social stays occasional: 8 per
+    # cannot starve the social app. Kept low so social stays occasional: 2 per
     # UTC day.
     "social_interval_minutes": 90,
-    "max_social_per_day": 8,
+    "max_social_per_day": 2,
 }
 # Baseline self for a brand-new agent. Seeded once into preferences.md.
 DESIRE_SEED_ENTRIES = (
@@ -590,6 +590,15 @@ PROVIDERS = {
         "reasoningEffort": "low",
         "maxTokens": 2000,
     },
+    "mimo": {
+        "label": "Xiaomi MiMo · token plan",
+        "protocol": "openai",
+        "baseUrl": "https://token-plan-sgp.xiaomimimo.com/v1",
+        "model": "mimo-v2.6-flash",
+        "requiresKey": True,
+        "keyHint": "MiMo token-plan API key",
+        "note": "Xiaomi MiMo OpenAI-compatible endpoint for the token plan (tp-… keys). Model mimo-v2.6-flash.",
+    },
     "ollama": {
         "label": "Ollama / LM Studio · local, no key",
         "protocol": "openai",
@@ -627,7 +636,7 @@ PROVIDERS = {
         "note": "Any OpenAI-compatible chat-completions endpoint, including another free provider.",
     },
 }
-PROVIDER_ORDER = ["gemini", "openrouter", "groq", "mistral", "cerebras", "huggingface", "github", "together", "deepseek", "ollama", "openai", "anthropic", "custom"]
+PROVIDER_ORDER = ["gemini", "openrouter", "groq", "mistral", "cerebras", "huggingface", "github", "together", "deepseek", "mimo", "ollama", "openai", "anthropic", "custom"]
 
 
 def _utc_now():
@@ -3999,6 +4008,7 @@ def canonical_provider_id(provider_id=None, kind=None, base_url=None):
         "github-models": "github", "githubmodels": "github",
         "together-ai": "together", "togetherai": "together",
         "deep-seek": "deepseek",
+        "xiaomi": "mimo", "xiaomi-mimo": "mimo", "mimo-flash": "mimo",
     }
     requested = aliases.get(str(provider_id or "").strip().lower(), str(provider_id or "").strip().lower())
     if requested in PROVIDERS:
@@ -4007,6 +4017,10 @@ def canonical_provider_id(provider_id=None, kind=None, base_url=None):
         raise ValueError("unknown provider: %s" % requested)
     base = str(base_url or "").lower()
     if base:
+        # MiMo token-plan hosts carry the brand in the domain; match before the
+        # generic host scan so older "custom" configs resolve to the preset.
+        if "xiaomimimo.com" in base:
+            return "mimo"
         for candidate in PROVIDER_ORDER:
             if candidate == "custom":
                 continue
