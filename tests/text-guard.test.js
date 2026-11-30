@@ -30,9 +30,21 @@ test("parseAgentTurnOutput keeps a reply that accompanies actions", () => {
   assert.equal(turn.actions.length, 1);
 });
 
-test("native tool calls win and raw content is discarded", () => {
+test("native tool calls win while clean accompanying text is preserved", () => {
   const turn = guard.parseAgentTurnOutput(
     'Intermediate text {"actions": [{"name": "log_activity", "args": {"summary": "noise"}}]}',
+    [{ type: "function", function: { name: "set_phone_wallpaper", arguments: '{"preset":"meadow"}' } }],
+  );
+  assert.deepEqual(turn.actions, [{ name: "set_phone_wallpaper", args: { preset: "meadow" } }]);
+  // The clean prose survives as a pre-tool acknowledgement; the JSON payload
+  // is stripped from it.
+  assert.equal(turn.text, "Intermediate text");
+  assert.equal(turn.discardedContent, false);
+});
+
+test("native tool calls with payload-only content discard everything", () => {
+  const turn = guard.parseAgentTurnOutput(
+    '{"actions": [{"name": "log_activity", "args": {"summary": "noise"}}]}',
     [{ type: "function", function: { name: "set_phone_wallpaper", arguments: '{"preset":"meadow"}' } }],
   );
   assert.deepEqual(turn.actions, [{ name: "set_phone_wallpaper", args: { preset: "meadow" } }]);

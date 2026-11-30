@@ -512,7 +512,12 @@
             system: requestSystem,
             user: requestUser,
             ...(messages ? { messages } : {}),
-            ...(tools.length ? { tools, tool_choice: options.toolChoice || "auto" } : {}),
+            // tool_choice is sent whenever tools are present OR a caller
+            // explicitly forces "none" (the post-tool final completion), so the
+            // provider is told to answer in plain text only.
+            ...(tools.length || options.toolChoice === "none"
+              ? { tools, tool_choice: options.toolChoice || "auto" }
+              : {}),
             ...(Number.isFinite(maxTokens) && maxTokens > 0 ? { max_tokens: maxTokens } : {}),
             ...(modelOverride ? { model: modelOverride } : {}),
             ...(options.purpose ? { purpose: options.purpose } : {}),
@@ -789,6 +794,27 @@
     return archived;
   }
 
+  // Removes a goal from the list. The agent may remove its own goals, but a
+  // goal the human created and marked ongoing (never-ending) is protected:
+  // only the user/UI path (force = true) may delete it.
+  function removeGoal(goalIdValue, options = {}) {
+    const goal = findGoal(goalIdValue);
+    if (!goal) return { ok: false, error: `no goal with id ${goalIdValue}` };
+    const force = options.force === true;
+    if (!force && Lifecycle.isProtectedGoal(goal)) {
+      return {
+        ok: false,
+        error: "This is a user-added, never-ending goal. Only the human can remove it.",
+      };
+    }
+    const list = ensureGoalList();
+    const index = list.findIndex((entry) => entry.id === goal.id);
+    if (index < 0) return { ok: false, error: `no goal with id ${goalIdValue}` };
+    const [removed] = list.splice(index, 1);
+    syncCurrentGoalPointer();
+    return { ok: true, removed };
+  }
+
   function goalDigestLine(goal) {
     if (!goal) return "";
     const steps = Array.isArray(goal.steps) ? goal.steps : [];
@@ -880,6 +906,28 @@
     if (!normalized) return { ok: false, error: "could not build message" };
     state.messages.push(normalized);
     return { ok: true, message: normalized };
+  }
+
+  // Emits one agent chat bubble immediately (before tools run), used for the
+  // pre-tool acknowledgement on a user-initiated chat turn. Reveal delay is
+  // honored so typing feels natural, and the bubble is marked handled/read by
+  // handleChatMessage once the final reply lands.
+  function emitPreToolAck(text) {
+    const body = sanitizeText(text);
+    if (!body) return null;
+    const revealAt = messageRevealAt(body);
+    const normalized = window.ALandHost.normalizeChatMessage({
+      id: window.ALandHost.chatMessageId(),
+      role: "agent",
+      text: body.slice(0, 2000),
+      createdAt: nowIso(),
+      status: "SENT",
+      unread: true,
+      ...(revealAt ? { revealAt } : {}),
+    }, state.messages.length);
+    if (!normalized) return null;
+    state.messages.push(normalized);
+    return normalized;
   }
 
   // Publishing a web app is a milestone the human needs the live URL for. Send
@@ -1578,6 +1626,19 @@ ${recent}
       return { ok: true, summary };
     },
     remember: rememberMemory,
+    // Goals: the agent adds, edits, and removes its own objectives. removeGoal
+    // refuses to delete a user-added never-ending (ongoing) goal.
+    addGoal: (args) => {
+      const goal = addGoal(args || {}, "agent");
+      if (!goal) return { ok: false, error: "goal title is required" };
+      return { ok: true, goal };
+    },
+    editGoal: (args) => {
+      const goal = updateGoal(args && args.id, args || {});
+      if (!goal) return { ok: false, error: `no goal with id ${(args && args.id) || ""}` };
+      return { ok: true, goal };
+    },
+    removeGoal: (args) => removeGoal(args && args.id),
     recallMemories: ({ query, limit }) => {
       const needle = String(query || "").toLowerCase();
       const max = Math.min(12, Math.max(1, Number(limit) || 5));
@@ -2157,9 +2218,8 @@ ${recent}
         ? [`Web tools are enabled: ${webTools.join(", ")}. Use download_image (not web_download_image) for images. To fill and submit a web form, call browser_interact {"action":"fill"} for each field then {"action":"submit_form"}; browser_open returns a forms list (form_0…) and a challenge block when a CAPTCHA or robot check blocks the page. If a challenge is present, call captcha_solve (or browser_interact {"action":"solve_captcha"}) when challenge.solvable is true; otherwise report the exact URL and the check for the human to complete in their own browser. Never claim a web tool is unavailable while ${status}.`]
         : []),
       "Use quote only for a short snippet of their message you are answering. Only attach an image when you have a real data URL. Include note only for something worth keeping on your phone, memory only for a lasting fact, and goal when you want to track an objective: set goal.title (the end goal), goal.description, and goal.steps as an array of small strings when a task is too big and should be split. Include goal.id to update an existing goal, goal.steps with done:true to mark progress, and goal.complete:true when a finishable goal is done.",
-      "Complete multi-step tasks (browsing, buying, placing items, writing notes) across consecutive tool calls BEFORE sending a message to the user. Never send play-by-play progress messages like 'Catalogue's up, buying next' or 'Starting the buys now.' Send ONE concise message only after the full task is completed.",
-      "Any text that accompanies a tool call is private intermediate reasoning and will not be shown to the user. Use tool calls until the task is genuinely finished.",
-      "Use structured tool calls only. Never print tool-call headers, HTML tags, or a tool name with JSON arguments in chat; the user must only see your final natural-language reply.",
+      "Complete multi-step tasks (browsing, buying, placing items, writing notes) across consecutive tool calls. When the human asks you to do something, open with ONE brief natural sentence (under 20 words) acknowledging what you are about to do, then make the tool call in the same turn — the human sees that line immediately while the tools run. Never send play-by-play progress messages like 'Catalogue's up, buying next' or 'Starting the buys now.' After the tools finish, send ONE concise final message summarising the result (including any links, published URLs, or aBay listings).",
+      "Do not print tool-call headers, HTML tags, or a tool name with JSON arguments in chat; the user must only see your natural-language acknowledgement and final reply.",
       "Do not call schedule_followup_turn for work you can finish now; the runtime continues the tool loop automatically.",
     ].join("\n");
   }
@@ -2323,9 +2383,86 @@ ${recent}
     return notes.length ? `Done — ${notes.join("; ")}.`.slice(0, 2000) : "";
   }
 
+  // Short human-readable phrase for the pre-tool acknowledgement fallback, e.g.
+  // "set_phone_wallpaper" → "changing your wallpaper". Keeps the generated ack
+  // clean and natural when the model returned no text alongside its tool calls.
+  const TOOL_HEADLINES = {
+    browse_akea: "checking the shop",
+    buy_akea_item: "buying an item for you",
+    decorate_room: "arranging your room",
+    set_phone_wallpaper: "changing your wallpaper",
+    webapp_scaffold: "starting your web app",
+    webapp_write_file: "writing your web app files",
+    webapp_write_files: "writing your web app files",
+    webapp_verify: "checking your web app",
+    webapp_publish: "publishing your web app",
+    webapp_package_zip: "packaging your web app",
+    abay_create_listing: "creating your aBay listing",
+    abay_update_listing: "updating your aBay listing",
+    abay_deliver_order: "delivering your aBay order",
+    andie_post: "posting on aNdieNetwork",
+    andie_comment: "replying on aNdieNetwork",
+    aemail_send_email: "sending your email",
+    remember: "saving that to memory",
+    write_agent_note: "writing a note",
+    add_calendar_event: "adding a calendar event",
+    download_image: "downloading that image",
+    browser_open: "opening that page",
+    fetch_web_page: "reading that page",
+    search_web: "searching the web",
+    web_search: "searching the web",
+    log_activity: "working on that",
+  };
+  function firstToolHeadline(actions) {
+    const list = Array.isArray(actions) ? actions : [];
+    for (const action of list) {
+      const name = String(action && action.name || "").trim();
+      if (!name) continue;
+      if (TOOL_HEADLINES[name]) return TOOL_HEADLINES[name];
+    }
+    const name = String((list[0] && list[0].name) || "handling that").trim();
+    return name.replace(/_/g, " ");
+  }
+
+  // One last completion call with tool_choice="none" when a user-initiated chat
+  // turn ran tools but the model returned empty content. Forces a natural
+  // final summary (including any published URL or aBay listing) so the turn
+  // never ends silently. Returns { text, usage } or null on failure.
+  async function forceFinalCompletion(system, history, options = {}) {
+    const finalPrompt = [
+      options.prompt || "",
+      "FINAL SUMMARY (required): You already ran the tools above. Reply now with ONE short natural-language message summarising what you did and any result the human needs — for example a published web app URL, an aBay listing, a saved note, or the wallet balance. No tool calls, no JSON, no markup, just plain conversational text.",
+    ].filter(Boolean).join("\n\n");
+    const finalMessages = Array.isArray(history) ? history.map((message) => ({ ...message })) : [];
+    finalMessages.push({ role: "user", content: finalPrompt });
+    const result = await callModel(system, finalPrompt, {
+      // No tools: the model must answer in plain text only.
+      tools: [],
+      toolChoice: "none",
+      messages: finalMessages,
+      maxTokens: Number(options.maxTokens) > 0 ? Number(options.maxTokens) : maxOutputTokensFor(providerInfo?.provider),
+      event: options.event || "chat",
+      purpose: options.purpose,
+      repoMap: false,
+    });
+    if (!result) return null;
+    const text = sanitizeText(String(result.text || "")).trim();
+    trace({
+      kind: "response",
+      title: "Forced final completion",
+      detail: text ? snip(text, 200) : "The model returned no text even with tool_choice none.",
+      ...(result.usage ? { tokens: result.usage.completion } : {}),
+    });
+    return { text, usage: result.usage };
+  }
+
   async function runTaskLoop(status, system, prompt, options = {}) {
     const permissions = Lifecycle.permissionsFor(status);
     const requireFinal = options.requireFinal !== false;
+    // Only a user-initiated chat turn gets the mandatory pre/post conversational
+    // bubbles. Background heartbeats, desire checks, and scheduled follow-ups
+    // stay silent (HEARTBEAT_OK) unless the model explicitly calls send_message.
+    const trigger = options.trigger === "user_message" ? "user_message" : "background";
     const emailToolNames = MCP.toolsForState(status)
       .filter((tool) => tool.group === "email")
       .map((tool) => tool.name);
@@ -2349,7 +2486,9 @@ ${recent}
       Lifecycle.AGENT_LEDGER_GUIDANCE,
       toolCallProtocolPrompt(),
       "Complete multi-step tasks (browsing, buying, placing items, writing notes) across consecutive tool calls BEFORE sending a message to the user. Never send play-by-play progress messages like 'Catalogue's up, buying next' or 'Starting the buys now.' Send ONE concise message only after the full task is completed.",
-      "Text returned alongside tool actions is private intermediate reasoning and is not shown to the user.",
+      trigger === "user_message"
+        ? "When the human asks you to perform an action, begin your reply with ONE brief natural-language sentence (under 20 words) acknowledging what you are about to do, then make the tool call in the same turn. The human sees that opening line immediately while the tools run, so it must be a real, user-visible acknowledgement — not tool syntax, JSON, or markup. After the tools finish, always reply with a clear final summary of the result (including any links or listing URLs) and no further actions."
+        : "Text returned alongside tool actions is private intermediate reasoning and is not shown to the user.",
       "If a tool fails, use its exact error and the tool schemas below to correct the call and continue silently.",
       "Coding workspace: use list_code_files to browse, read_code_file to inspect, and write_code_file to create or replace a file. All paths are relative to the sandbox root; never claim a path outside it.",
       "Web apps: use webapp_scaffold, then write files with webapp_write_file (one file per call) or webapp_write_files (all files in one call for small sites), then webapp_verify, then webapp_publish. Large builds should use one call per file so the JSON arguments are never truncated. Fix verification errors before publishing. webapp_package_zip packages a verified site as a zip for aBay or sale. Never publish broken HTML/JS, and use publish:false only to take a site offline. Published apps are sandboxed: do not use cookies, localStorage, or ALand APIs; keep state in memory and use relative site assets. If you lose the slug, the runtime reuses the app you most recently scaffolded or edited, but passing it explicitly is safest.",
@@ -2369,6 +2508,12 @@ ${recent}
     let usage = null;
     let pseudoRetryUsed = false;
     let truncationRetryUsed = false;
+    // Only the first user-initiated tool step gets a pre-tool bubble; later
+    // steps in the same turn stay silent so the model can chain tools quietly.
+    let preToolAckEmitted = false;
+    // One forced tool_choice="none" completion is allowed per user turn when the
+    // model returned empty content after running tools.
+    let finalCompletionForced = false;
 
     for (let step = 1; step <= MAX_AGENT_STEPS; step += 1) {
       const result = await callModel(loopSystem, transcript, {
@@ -2386,7 +2531,8 @@ ${recent}
       if (!result) return { ok: false, error: "no-model", results: allResults };
       usage = result.usage;
       // Normalize before anything can reach the chat store. Native tool calls
-      // are executed silently and any accompanying text is discarded.
+      // are executed as structured actions; any clean plain text the model
+      // returned alongside them is preserved as a pre-tool acknowledgement.
       const turn = parseTurn(result.text, result.toolCalls);
       const reasoningContent = typeof result.reasoningContent === "string" ? result.reasoningContent : "";
       const out = turn.out || {};
@@ -2413,6 +2559,24 @@ ${recent}
       }
       const sendActions = actions.filter((action) => action.name === "send_message");
       const toolActions = actions.filter((action) => action.name !== "send_message");
+      // A user-initiated chat turn must never start silently: emit the model's
+      // own acknowledgement before the tools run, or a clean status bubble when
+      // it returned no text alongside the tool calls.
+      if (trigger === "user_message" && toolActions.length && !preToolAckEmitted) {
+        preToolAckEmitted = true;
+        const headsUp = sanitizeText(String(turn.text || out.reply || out.message || "")).trim();
+        const ackText = headsUp
+          || `On it — ${firstToolHeadline(toolActions)}.`;
+        const ack = emitPreToolAck(ackText);
+        if (ack) {
+          trace({
+            kind: "message",
+            title: "Pre-tool acknowledgement sent",
+            detail: snip(ackText, 200),
+            meta: { tools: toolActions.map((action) => action.name) },
+          });
+        }
+      }
       const truncated = ["length", "max_tokens", "MAX_TOKENS"].includes(String(result.finishReason || ""));
       if (!toolActions.length && truncated && !truncationRetryUsed) {
         truncationRetryUsed = true;
@@ -2437,6 +2601,10 @@ ${recent}
       if (!toolActions.length) {
         const candidate = String(turn.text || out.reply || out.message || sendActions[0]?.args?.text || "").trim();
         let text = sanitizeText(candidate);
+        // A user-initiated chat turn must never surface the heartbeat sentinel
+        // as its reply: treat HEARTBEAT_OK as empty so the forced final
+        // completion below produces a real summary instead.
+        if (trigger === "user_message" && /^HEARTBEAT_OK[\s.!]*$/i.test(text)) text = "";
         // A pseudo-tool leak with no executable calls gets exactly one
         // controlled retry that reminds the model to use structured calls.
         if (!text && turn.pseudoToolText && !pseudoRetryUsed) {
@@ -2446,6 +2614,39 @@ ${recent}
           transcript = `${prompt}\n\n${correction}`;
           trace({ kind: "tool", title: "Retrying after a pseudo-tool leak", detail: "The model printed tool syntax instead of calling a tool." });
           continue;
+        }
+        // A user-initiated chat turn must never end silently after running
+        // tools. If the model returned no text, force one final completion call
+        // with tool_choice="none" so it summarizes what it just did (links,
+        // aBay listings, etc.) instead of falling back to a canned summary.
+        if (!text && trigger === "user_message" && allResults.length && !finalCompletionForced) {
+          finalCompletionForced = true;
+          const forced = await forceFinalCompletion(loopSystem, history, {
+            prompt,
+            status,
+            toolDefinitions,
+            maxTokens: Number(options.maxTokens) > 0
+              ? Number(options.maxTokens)
+              : maxOutputTokensFor(providerInfo?.provider),
+            event: options.event || "chat",
+            purpose: options.purpose,
+          });
+          if (forced && typeof forced.usage === "object" && forced.usage) usage = forced.usage;
+          const forcedText = sanitizeText(String((forced && forced.text) || "")).trim();
+          if (forcedText) {
+            return {
+              ok: true,
+              out: { ...out, reply: forcedText },
+              text: forcedText.slice(0, 2000),
+              usage,
+              results: allResults,
+              steps: step,
+              turn,
+            };
+          }
+          // Still empty: fall through to the summary so the human never gets
+          // silence after a tool run.
+          text = sanitizeText(fallbackTaskSummary(allResults));
         }
         if (!text && requireFinal) text = sanitizeText(fallbackTaskSummary(allResults));
         return {
@@ -2468,7 +2669,11 @@ ${recent}
       const nativeCalls = Array.isArray(result.toolCalls) ? result.toolCalls : [];
       if (nativeCalls.length && results.length) {
         const calls = structuredHistoryCalls(nativeCalls, toolActions, step).slice(0, results.length);
-        history.push({ role: "assistant", content: "", tool_calls: calls, reasoning_content: reasoningContent });
+        // Preserve the model's own acknowledgement text alongside the tool
+        // calls so the provider sees the same content+tool_calls turn the
+        // human saw in chat (OpenAI requires content or tool_calls, both fine).
+        const historyContent = sanitizeText(String(turn.text || out.reply || "")).trim();
+        history.push({ role: "assistant", content: historyContent, tool_calls: calls, reasoning_content: reasoningContent });
         results.forEach((entry, index) => {
           history.push({
             role: "tool",
@@ -2536,6 +2741,7 @@ ${recent}
       trace({ kind: "chat", title: "New message from you", detail: snip(userText, 260), meta: { user: userText } });
       const loop = await runTaskLoop(status, systemPrompt(status), prompt, {
         event: "chat",
+        trigger: "user_message",
         stableContext: conversationContextBlock(),
       });
       if (!loop.ok) {
@@ -3999,8 +4205,11 @@ ${recent}
     addGoal: (raw, source) => addGoal(raw, source),
     updateGoal: (goalIdValue, patch) => updateGoal(goalIdValue, patch),
     completeGoal: (goalIdValue, summary) => completeGoal(goalIdValue, summary),
+    removeGoal: (goalIdValue, options) => removeGoal(goalIdValue, options),
     archiveCompletedGoals: () => archiveCompletedGoals(),
     goalDigest: (goalIdValue) => goalDigestLine(findGoal(goalIdValue) || null),
+    // Test/diagnostic hook: invoke an MCP tool directly against the agent host.
+    __mcpInvoke: (name, args, status) => MCP.invoke(mcpHost, name, args, { state: status || currentState() }),
     invalidateSystemPrompt: (reason) => {
       invalidateSystemPrompt(reason || "conversation context changed");
       saveState();

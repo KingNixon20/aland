@@ -296,3 +296,75 @@ test("the continue_goal intent is offered when any active goal exists", async ()
   assert.match(desire.user, /continue_goal/);
   assert.match(desire.user, /To continue/);
 });
+
+// ---- Agent goal management (MCP tools) --------------------------------
+
+test("the agent can add a goal through the MCP tool", async () => {
+  const { hb, state } = bootAgent();
+  const result = await hb.__mcpInvoke("add_goal", { title: "Agent goal", steps: ["a", "b"] });
+  assert.equal(result.ok, true);
+  assert.equal(state.agent.goals.length, 1);
+  assert.equal(state.agent.goals[0].title, "Agent goal");
+  assert.equal(state.agent.goals[0].source, "agent");
+  assert.equal(state.agent.goals[0].steps.length, 2);
+});
+
+test("the agent can edit a goal through the MCP tool", async () => {
+  const { hb, state } = bootAgent();
+  hb.addGoal({ title: "Old title", steps: ["one"] });
+  const id = state.agent.goals[0].id;
+  const result = await hb.__mcpInvoke("edit_goal", { id, title: "New title", completedSteps: ["one"] });
+  assert.equal(result.ok, true);
+  assert.equal(state.agent.goals[0].title, "New title");
+  assert.equal(state.agent.goals[0].steps[0].done, true);
+});
+
+test("the agent can remove its own goal through the MCP tool", async () => {
+  const { hb, state } = bootAgent();
+  hb.addGoal({ title: "Agent-owned", source: "agent" });
+  const id = state.agent.goals[0].id;
+  const result = await hb.__mcpInvoke("remove_goal", { id });
+  assert.equal(result.ok, true);
+  assert.equal(state.agent.goals.length, 0);
+});
+
+test("the agent cannot remove a user-added ongoing (never-ending) goal", async () => {
+  const { hb, state } = bootAgent();
+  const goal = hb.addGoal({ title: "Human's forever goal", kind: "ongoing", source: "user" });
+  const result = await hb.__mcpInvoke("remove_goal", { id: goal.id });
+  assert.equal(result.ok, false, "the agent must not delete a protected goal");
+  assert.match(result.error, /user-added, never-ending/i);
+  assert.equal(state.agent.goals.length, 1, "the goal is still there");
+});
+
+test("the agent CAN remove a user goal that is finishable, or an ongoing agent goal", async () => {
+  const { hb, state } = bootAgent();
+  // user + finishable → removable
+  const finishable = hb.addGoal({ title: "User finishable", kind: "finishable", source: "user" });
+  assert.equal((await hb.__mcpInvoke("remove_goal", { id: finishable.id })).ok, true);
+  // agent + ongoing → removable
+  const ongoing = hb.addGoal({ title: "Agent ongoing", kind: "ongoing", source: "agent" });
+  assert.equal((await hb.__mcpInvoke("remove_goal", { id: ongoing.id })).ok, true);
+  assert.equal(state.agent.goals.length, 0);
+});
+
+test("the user UI path (force) can remove a protected goal", async () => {
+  const { hb, state } = bootAgent();
+  const goal = hb.addGoal({ title: "Protected", kind: "ongoing", source: "user" });
+  const forced = hb.removeGoal(goal.id, { force: true });
+  assert.equal(forced.ok, true);
+  assert.equal(state.agent.goals.length, 0);
+  // and the non-force path still refuses
+  const goal2 = hb.addGoal({ title: "Protected 2", kind: "ongoing", source: "user" });
+  const refused = hb.removeGoal(goal2.id);
+  assert.equal(refused.ok, false);
+  assert.equal(state.agent.goals.length, 1);
+});
+
+test("isProtectedGoal only matches user + ongoing", () => {
+  assert.equal(Lifecycle.isProtectedGoal({ source: "user", kind: "ongoing" }), true);
+  assert.equal(Lifecycle.isProtectedGoal({ source: "user", kind: "finishable" }), false);
+  assert.equal(Lifecycle.isProtectedGoal({ source: "agent", kind: "ongoing" }), false);
+  assert.equal(Lifecycle.isProtectedGoal({ source: "chat", kind: "ongoing" }), false);
+  assert.equal(Lifecycle.isProtectedGoal(null), false);
+});

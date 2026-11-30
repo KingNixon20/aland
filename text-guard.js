@@ -534,29 +534,42 @@
   /**
    * Normalizes one model turn.
    *
-   * Native tool calls win: their payload is executed silently and any text the
-   * model returned alongside them is discarded. Otherwise JSON objects/blocks
-   * in `rawContent` are classified into actions, a clean reply, and metadata.
+   * Native tool calls win for execution: their payload is executed and the
+   * structured actions are returned. Any *clean* plain text the model returned
+   * alongside the tool calls is preserved (sanitized) so the chat turn handler
+   * can surface it as a pre-tool heads-up bubble. JSON action payloads,
+   * pseudo-tool text, and other machine syntax are still discarded. Otherwise
+   * JSON objects/blocks in `rawContent` are classified into actions, a clean
+   * reply, and metadata.
    */
   function parseAgentTurnOutput(rawContent, nativeToolCalls, depth = 0) {
     const nativeProvided = Array.isArray(nativeToolCalls) && nativeToolCalls.length > 0;
     const native = normalizeNativeToolCalls(nativeToolCalls);
     if (nativeProvided) {
+      const analyzed = analyze(rawContent, depth);
+      // `plainText` already has JSON/DSML/pseudo-tool payloads stripped, so any
+      // remaining non-empty sentence is clean model prose safe to surface as a
+      // pre-tool acknowledgement. Payload-only turns yield an empty plainText.
+      const plain = tidyPlainText(analyzed.plainText || "");
+      const kept = plain && !analyzed.blocked
+        && !looksLikeToolPayload(plain) && !looksLikePseudoToolText(plain)
+        ? plain
+        : "";
       return {
-        text: "",
-        replyText: "",
-        plainText: "",
+        text: kept,
+        replyText: kept,
+        plainText: kept,
         actions: native,
         hasActions: native.length > 0,
-        sawJson: false,
+        sawJson: analyzed.sawJson,
         sawActionPayload: true,
-        pseudoToolText: false,
+        pseudoToolText: analyzed.pseudoToolText,
         pseudoToolCalls: [],
-        blocked: false,
-        discardedContent: true,
+        blocked: analyzed.blocked,
+        discardedContent: !kept,
         nativeToolCalls: native,
-        metadata: {},
-        out: native.length ? { actions: native } : {},
+        metadata: analyzed.metadata,
+        out: native.length ? { actions: native, ...(kept ? { reply: kept } : {}) } : {},
       };
     }
     return { ...analyze(rawContent, depth), nativeToolCalls: [] };
