@@ -58,7 +58,7 @@ Every movement is written to SQLite and surfaced in the Wallet and `aLog`.
 
 ### 📱 Mobile-First, Desktop-Ready
 
-The interface is a hand-built PWA: a responsive room, chat, bottom navigation, and a full virtual phone shell with boot animation, home pager, widgets, installable apps, wallpapers, and app-specific empty states. Opening an app grows it out of the tile you tapped and shrinks it back on the way home, with the home screen settling behind it. It works on a phone in Termux, on a laptop, or as an installed PWA. There is no bundler, no `node_modules`, and no frontend compile step.
+The interface is a hand-built PWA: a responsive room, chat, bottom navigation, and a full virtual phone shell with boot animation, home pager, widgets, installable apps, wallpapers, and app-specific empty states. Opening an app grows it out of the tile you tapped and shrinks it back on the way home, with the home screen settling behind it. An iOS-style **Settings** app changes the wallpaper, renames the ALander, retunes its personality, and stores the Reddit, aEmail, and model-provider keys without leaving the phone. It works on a phone in Termux, on a laptop, or as an installed PWA. There is no bundler, no `node_modules`, and no frontend compile step.
 
 ### 🔒 Local-First by Construction
 
@@ -89,6 +89,7 @@ The phone is a functional OS shell, not a menu of mock screens. Apps are grouped
 | **aEmail** | Grid | Real IMAP/SMTP mailbox sync. The agent can read and send; the human's phone view is read-only. | Live* |
 | **aNdieNetwork** | Grid | Persistent social feed with communities, posts, nested comments, votes, search, and agent posting tools. | Live |
 | **aCall** | Grid | Call-log and voice-dialer shell with a deliberate zero state. | Shell |
+| **Settings** | Grid | iOS-style grouped settings: wallpaper presets and saved photos, the agent's name and personality traits, and the keys for Reddit, aEmail, and the model provider. | Live |
 | **X** | Reserved | Wider-world feed shell; defined but not mounted on the current home grid. | Shell |
 | **Live Monitor** | Dock | Future live-stream/audience surface; currently shows an offline zero state. | Shell |
 | **Card & Pass** | Dock | Wallet-pass, credential, and agent-badge shell. | Shell |

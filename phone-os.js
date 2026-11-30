@@ -11,7 +11,7 @@
   const reduceMotion = Boolean(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
   const HOME_SECTIONS = [".topbar", "#room-area", "#dashboard", ".interaction-dock"];
   const STATE_LABELS = { AWAKE: "Awake", ASLEEP: "Asleep", DEEP_SLEEP: "Deep Sleep" };
-  const GRID_ORDER = ["abounty", "abay", "adate", "astore", "album", "andiework", "acall", "aemail"];
+  const GRID_ORDER = ["abounty", "abay", "adate", "astore", "album", "andiework", "acall", "aemail", "settings"];
   const INSTALLABLE_ORDER = ["akea", "achess", "reddit"];
   const DOCK_ORDER = ["messages", "aland", "live", "pass"];
   const PETAL_COLORS = ["#ef6b62", "#f2b65a", "#79b98a", "#5c9ed6", "#a783cf", "#ef8bb7"];
@@ -132,6 +132,12 @@
       zeroTitle: "No passes yet",
       zeroCopy: "My credentials, wallet passes, and agent badge will live here.",
       chip: "Wallet pass · empty",
+    },
+    settings: {
+      label: "Settings", icon: "settings", tone: "phone-tone-settings", accent: "#8e8e93",
+      zeroTitle: "Settings",
+      zeroCopy: "Wallpaper, my name and personality, and the keys that connect my apps.",
+      chip: "Phone settings",
     },
   };
 
@@ -6789,6 +6795,453 @@
     if (phoneApp === "andiework" && andieSignature() !== andieRenderSignature) {
       renderAndieApp();
     }
+    if (phoneApp === "settings" && settingsSignature() !== settingsRenderSignature) {
+      renderSettingsApp();
+    }
+  }
+
+  // ---- Settings: the phone's own iOS-style control surface ----------------
+  // Three category tabs (Wallpaper, Agent, Keys) built as grouped inset lists.
+  // Keys are stored server-side, so the app only ever reads the public config
+  // shapes and writes through the same endpoints the main app uses.
+  const SETTINGS_TABS = [["wallpaper", "Wallpaper"], ["agent", "Agent"], ["keys", "Keys"]];
+  const WALLPAPER_LABELS = { sand: "Sand", dusk: "Dusk", meadow: "Meadow", midnight: "Midnight" };
+  let settingsTab = "wallpaper";
+  let settingsLoadToken = 0;
+  let settingsBusy = "";
+  let settingsNotice = "";
+  let settingsReddit = null;
+  let settingsEmail = null;
+  let settingsProvider = null;
+  let settingsRenderSignature = "";
+
+  function settingsTraitList() {
+    return window.ALandTraits?.LIST || [];
+  }
+
+  function settingsTraitSelection() {
+    const traits = state.agent?.traits;
+    return window.ALandTraits?.normalize ? window.ALandTraits.normalize(traits) : (Array.isArray(traits) ? traits.slice(0, 4) : []);
+  }
+
+  function settingsSignature() {
+    const wallpaper = activeWallpaper();
+    return JSON.stringify([
+      settingsTab, settingsBusy, settingsNotice,
+      wallpaper.kind === "image" ? wallpaper.photo.id : wallpaper.preset,
+      albumPhotos().map((photo) => photo.id),
+      agentName(), settingsTraitSelection(),
+      settingsReddit, settingsEmail, settingsProvider,
+    ]);
+  }
+
+  function settingsGroupMarkup(title, body) {
+    return `<section class="settings-group">
+      ${title ? `<h2 class="settings-group-title">${escape(title)}</h2>` : ""}
+      <div class="settings-card">${body}</div>
+    </section>`;
+  }
+
+  function settingsTabsMarkup() {
+    return `<nav class="settings-tabs" role="tablist" aria-label="Settings categories">
+      ${SETTINGS_TABS.map(([id, label]) => `<button class="settings-tab${settingsTab === id ? " is-active" : ""}" type="button" role="tab" id="settings-tab-${id}" aria-selected="${settingsTab === id ? "true" : "false"}" aria-controls="settings-pane-${id}" data-settings-tab="${id}">${escape(label)}</button>`).join("")}
+    </nav>`;
+  }
+
+  function settingsWallpaperPane() {
+    const active = activeWallpaper();
+    const presets = WALLPAPER_PRESETS.map((preset) => {
+      const selected = active.kind === "preset" && active.preset === preset;
+      return `<button class="settings-swatch${selected ? " is-selected" : ""}" type="button" data-settings-wallpaper="${preset}" aria-pressed="${selected ? "true" : "false"}">
+        <span class="settings-swatch-art phone-wallpaper-${preset}" aria-hidden="true"></span>
+        <span class="settings-swatch-label">${escape(WALLPAPER_LABELS[preset] || preset)}</span>
+        ${selected ? `<span class="settings-swatch-check" aria-hidden="true">${lucide("check")}</span>` : ""}
+      </button>`;
+    }).join("");
+    const photos = albumPhotos();
+    const photoGrid = photos.length
+      ? `<div class="settings-photo-grid">${photos.map((photo) => {
+        const selected = active.kind === "image" && active.photo.id === photo.id;
+        return `<button class="settings-photo${selected ? " is-selected" : ""}" type="button" data-settings-wallpaper-photo="${escape(photo.id)}" aria-pressed="${selected ? "true" : "false"}" aria-label="${escape(photo.title || "Saved photo")}">
+          <img src="${photo.dataUrl}" alt="" loading="lazy" />
+          ${selected ? `<span class="settings-photo-check" aria-hidden="true">${lucide("check")}</span>` : ""}
+        </button>`;
+      }).join("")}</div>`
+      : `<div class="settings-empty">${lucide("image")}<span>No saved photos yet. Ask your ALander to find a photo online and it lands in the Album.</span></div>`;
+    return `<div class="settings-pane" id="settings-pane-wallpaper" role="tabpanel" aria-labelledby="settings-tab-wallpaper">
+        ${settingsGroupMarkup("Home Screen", `<div class="settings-swatch-grid">${presets}</div>`)}
+        ${settingsGroupMarkup("Photo Wallpapers", photoGrid)}
+        <p class="settings-foot">Your wallpaper is saved to ${escape(agentName())}'s phone and shows behind the home screen.</p>
+      </div>`;
+  }
+
+  function settingsAgentPane() {
+    const traits = settingsTraitList();
+    const selected = settingsTraitSelection();
+    const maxTraits = window.ALandTraits?.MAX_TRAITS || 4;
+    const traitRows = traits.length
+      ? traits.map((trait) => {
+        const on = selected.includes(trait.id);
+        return `<button class="settings-row settings-trait${on ? " is-on" : ""}" type="button" data-settings-trait="${escape(trait.id)}" aria-pressed="${on ? "true" : "false"}">
+          <span class="settings-glyph" aria-hidden="true">${lucide(trait.icon)}</span>
+          <span class="settings-row-copy"><strong>${escape(trait.label)}</strong><small>${escape(trait.note)}</small></span>
+          <span class="settings-check" aria-hidden="true">${lucide("check")}</span>
+        </button>`;
+      }).join("")
+      : `<div class="settings-empty">${lucide("sparkles")}<span>Personality traits are unavailable right now.</span></div>`;
+    return `<div class="settings-pane" id="settings-pane-agent" role="tabpanel" aria-labelledby="settings-tab-agent">
+        ${settingsGroupMarkup("Name", `<form class="settings-name-form" data-settings-name-form>
+            <label class="settings-field"><span>My ALander's name</span><input name="name" maxlength="28" value="${escape(agentName())}" autocomplete="off" data-settings-name required /></label>
+            <button class="settings-action" type="submit">${lucide("check")}Save name</button>
+          </form>`)}
+        ${settingsGroupMarkup(`Personality · ${selected.length} of ${maxTraits}`, traitRows)}
+        <p class="settings-foot">Traits are written into the system prompt beside ${escape(agentName())}'s memories, so they shape how it talks and what it notices.</p>
+      </div>`;
+  }
+
+  function settingsStatusRow(ok, title, detail) {
+    return `<div class="settings-row settings-status-row">
+        <span class="settings-status ${ok ? "is-on" : "is-off"}" aria-hidden="true"></span>
+        <span class="settings-row-copy"><strong>${escape(title)}</strong><small>${escape(detail)}</small></span>
+      </div>`;
+  }
+
+  function settingsRedditStatus() {
+    const config = settingsReddit || {};
+    if (!config.configured) {
+      return { ok: false, title: "Not connected", detail: "Add a Reddit app client ID and secret to browse from the phone." };
+    }
+    if (config.lastError) return { ok: false, title: "Needs attention", detail: config.lastError };
+    if (config.userConnected) {
+      return { ok: true, title: `Connected as u/${config.username || "Reddit"}`, detail: "Reading, posting, replies, and the inbox are enabled." };
+    }
+    return { ok: true, title: "App-only connection", detail: "Browsing works. Add account credentials to post or read messages." };
+  }
+
+  function settingsEmailStatus() {
+    const config = settingsEmail || {};
+    if (!config.configured) {
+      return { ok: false, title: "No agent mailbox", detail: "aEmail stays at zero state until an account is connected." };
+    }
+    const synced = config.lastSyncedAt
+      ? new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }).format(new Date(config.lastSyncedAt))
+      : "never";
+    return { ok: true, title: config.emailAddress || "Mailbox connected", detail: `IMAP and SMTP saved · last sync ${synced}` };
+  }
+
+  function settingsProviderStatus() {
+    const config = settingsProvider || {};
+    if (config.configured) {
+      return { ok: true, title: `Connected · ${config.label || config.provider || "provider"}`, detail: config.model ? `Model ${config.model}` : "The model connection is saved on your ALand server." };
+    }
+    return { ok: false, title: "No model connected", detail: "Connect a provider so chats and heartbeats can reach a model." };
+  }
+
+  function settingsKeysPane() {
+    const reddit = settingsReddit || {};
+    const email = settingsEmail || {};
+    const provider = settingsProviderStatus();
+    const redditStatus = settingsRedditStatus();
+    const emailStatus = settingsEmailStatus();
+    const busy = settingsBusy;
+    const redditForm = `<form class="settings-form" data-settings-reddit-form>
+        <label class="settings-field"><span>Client ID</span><input name="clientId" value="${escape(reddit.clientId || "")}" autocomplete="off" /></label>
+        <label class="settings-field"><span>Client secret</span><input name="clientSecret" type="password" autocomplete="off" placeholder="${reddit.hasSecret ? "Saved · leave blank to keep" : "Reddit app secret"}" /></label>
+        <label class="settings-field"><span>Username · optional</span><input name="username" value="${escape(reddit.username || "")}" autocomplete="off" placeholder="your reddit username" /></label>
+        <label class="settings-field"><span>Password · optional</span><input name="password" type="password" autocomplete="off" placeholder="${reddit.hasPassword ? "Saved · leave blank to keep" : "Reddit password"}" /></label>
+        <label class="settings-field"><span>Refresh token · preferred</span><input name="refreshToken" type="password" autocomplete="off" placeholder="${reddit.hasRefreshToken ? "Saved · leave blank to keep" : "Permanent refresh token"}" /></label>
+        <button class="settings-action" type="submit" ${busy === "reddit" ? "disabled" : ""}>${lucide("plug")}${busy === "reddit" ? "Saving…" : "Save &amp; test"}</button>
+        ${reddit.configured ? `<button class="settings-action is-danger" type="button" data-settings-reddit-disconnect>${lucide("trash-2")}Disconnect Reddit</button>` : ""}
+      </form>`;
+    const emailForm = `<form class="settings-form" data-settings-email-form>
+        <label class="settings-field"><span>Agent email address</span><input name="emailAddress" type="email" autocomplete="off" value="${escape(email.emailAddress || "")}" placeholder="alander@example.com" /></label>
+        <label class="settings-field"><span>IMAP / SMTP username</span><input name="username" autocomplete="off" value="${escape(email.username || email.emailAddress || "")}" placeholder="Usually the full email address" /></label>
+        <label class="settings-field"><span>Display name</span><input name="displayName" maxlength="80" autocomplete="off" value="${escape(email.displayName || "")}" placeholder="ALander" /></label>
+        <div class="settings-field-pair">
+          <label class="settings-field"><span>IMAP host</span><input name="imapHost" autocomplete="off" value="${escape(email.imapHost || "")}" placeholder="imap.gmail.com" /></label>
+          <label class="settings-field is-port"><span>Port</span><input name="imapPort" type="number" min="1" max="65535" inputmode="numeric" value="${escape(String(email.imapPort || 993))}" /></label>
+        </div>
+        <div class="settings-field-pair">
+          <label class="settings-field"><span>SMTP host</span><input name="smtpHost" autocomplete="off" value="${escape(email.smtpHost || "")}" placeholder="smtp.gmail.com" /></label>
+          <label class="settings-field is-port"><span>Port</span><input name="smtpPort" type="number" min="1" max="65535" inputmode="numeric" value="${escape(String(email.smtpPort || 587))}" /></label>
+        </div>
+        <label class="settings-field"><span>Password / app password</span><input name="password" type="password" autocomplete="off" placeholder="${email.hasPassword ? "Saved · leave blank to keep" : "App password"}" /></label>
+        <button class="settings-action" type="submit" ${busy === "email" ? "disabled" : ""}>${lucide("save")}${busy === "email" ? "Saving…" : "Save mailbox"}</button>
+        <div class="settings-action-row">
+          <button class="settings-action is-quiet" type="button" data-settings-email-test ${email.configured ? "" : "disabled"}>${lucide("plug-zap")}Test</button>
+          <button class="settings-action is-danger" type="button" data-settings-email-disconnect ${email.configured ? "" : "disabled"}>${lucide("unplug")}Disconnect</button>
+        </div>
+      </form>`;
+    return `<div class="settings-pane" id="settings-pane-keys" role="tabpanel" aria-labelledby="settings-tab-keys">
+        ${busy === "loading"
+          ? `<div class="settings-group"><div class="settings-card"><div class="settings-row"><span class="settings-row-copy"><strong>Loading saved keys…</strong><small>Reading the public config from your ALand server.</small></span></div></div></div>`
+          : ""}
+        ${settingsGroupMarkup("Reddit", settingsStatusRow(redditStatus.ok, redditStatus.title, redditStatus.detail) + redditForm)}
+        ${settingsGroupMarkup("aEmail", settingsStatusRow(emailStatus.ok, emailStatus.title, emailStatus.detail) + emailForm)}
+        ${settingsGroupMarkup("Model provider", settingsStatusRow(provider.ok, provider.title, provider.detail) + `<button class="settings-action" type="button" data-settings-provider>${lucide("settings-2")}Manage model connection</button>`)}
+        <p class="settings-foot">Keys are stored on your ALand server and are never sent back to the browser. Leave a saved secret blank to keep it.</p>
+      </div>`;
+  }
+
+  function settingsAppMarkup() {
+    return `${appNavMarkup("Settings")}
+      <div class="phone-app-viewport phone-settings-viewport" data-app="settings" style="--phone-app-accent:#8e8e93">
+        <div class="phone-settings-inner">
+          ${settingsTabsMarkup()}
+          ${settingsNotice ? `<p class="settings-notice">${escape(settingsNotice)}</p>` : ""}
+          ${settingsTab === "wallpaper" ? settingsWallpaperPane()
+            : settingsTab === "agent" ? settingsAgentPane()
+              : settingsKeysPane()}
+        </div>
+      </div>`;
+  }
+
+  function renderSettingsApp(options = {}) {
+    if (phoneApp !== "settings") return;
+    const appShell = root.querySelector("#phone-app-shell");
+    if (!appShell) return;
+    const viewport = appShell.querySelector(".phone-settings-viewport");
+    const scroll = viewport ? viewport.scrollTop : 0;
+    appShell.innerHTML = settingsAppMarkup();
+    settingsRenderSignature = settingsSignature();
+    if (typeof refreshIcons === "function") refreshIcons();
+    const next = appShell.querySelector(".phone-settings-viewport");
+    if (next) next.scrollTop = options.resetScroll ? 0 : scroll;
+    if (options.focus) appShell.querySelector(options.focus)?.focus?.({ preventScroll: true });
+  }
+
+  function settingsSwitchTab(tab) {
+    if (!SETTINGS_TABS.some(([id]) => id === tab) || settingsTab === tab) return;
+    settingsTab = tab;
+    settingsNotice = "";
+    renderSettingsApp({ resetScroll: true });
+  }
+
+  function settingsApplyWallpaperPreset(preset) {
+    if (!WALLPAPER_PRESETS.includes(preset)) return;
+    state.phoneWorkspace.wallpaper = { kind: "preset", preset, at: new Date().toISOString() };
+    applyWallpaper();
+    saveState();
+    if (typeof pushTrace === "function") {
+      pushTrace({ kind: "phone", title: `Phone · Wallpaper set to ${WALLPAPER_LABELS[preset] || preset}`, detail: "Changed from the Settings app." });
+    }
+    if (typeof showToast === "function") showToast(`Wallpaper set to ${WALLPAPER_LABELS[preset] || preset}`);
+    renderSettingsApp();
+  }
+
+  function settingsApplyWallpaperPhoto(photoId) {
+    const photo = albumPhotos().find((entry) => entry.id === photoId);
+    if (!photo) return;
+    state.phoneWorkspace.wallpaper = { kind: "image", photoId: photo.id, at: new Date().toISOString() };
+    applyWallpaper();
+    saveState();
+    if (typeof showToast === "function") showToast(`${photo.title || "Photo"} is now the wallpaper`);
+    renderSettingsApp();
+  }
+
+  async function settingsRequest(path, options = {}) {
+    const response = await fetch(path, {
+      credentials: "same-origin",
+      ...options,
+      headers: { ...(options.body ? { "content-type": "application/json" } : {}), ...(options.headers || {}) },
+    });
+    let data = {};
+    try { data = await response.json(); } catch { /* empty body */ }
+    if (!response.ok) {
+      const error = new Error(data.error || `Request failed (${response.status})`);
+      error.status = response.status;
+      throw error;
+    }
+    return data;
+  }
+
+  // Keys live on the server, so the panel opens instantly and fills in when the
+  // three public config shapes arrive.
+  async function loadSettingsConfigs() {
+    const token = ++settingsLoadToken;
+    settingsBusy = "loading";
+    settingsNotice = "";
+    renderSettingsApp();
+    try {
+      const [reddit, email, provider] = await Promise.all([
+        settingsRequest("/api/reddit/config"),
+        settingsRequest("/api/email/config"),
+        settingsRequest("/api/provider"),
+      ]);
+      if (token !== settingsLoadToken) return;
+      settingsReddit = reddit.config || null;
+      settingsEmail = email || null;
+      settingsProvider = provider || null;
+      settingsBusy = "";
+      settingsNotice = "";
+    } catch (error) {
+      if (token !== settingsLoadToken) return;
+      settingsBusy = "";
+      settingsNotice = `Could not load saved keys: ${error.message || "server unavailable"}`;
+    }
+    renderSettingsApp();
+  }
+
+  function settingsSaveName(form) {
+    const input = form?.querySelector ? form.querySelector("[data-settings-name]") : null;
+    const name = String(input?.value || "").trim().replace(/\s+/g, " ").slice(0, 28);
+    if (!name) {
+      if (typeof showToast === "function") showToast("Give your ALander a name first");
+      return;
+    }
+    if (name === agentName()) {
+      if (typeof showToast === "function") showToast("That is already my name");
+      renderSettingsApp();
+      return;
+    }
+    state.agent.name = name;
+    // A new name (or personality) invalidates the cached system prompt line.
+    state.agent.systemPromptSentAt = null;
+    state.agent.systemPromptSignature = "";
+    saveState();
+    if (typeof render === "function") render();
+    refresh();
+    renderSettingsApp();
+    if (typeof showToast === "function") showToast(`Renamed to ${name}`);
+  }
+
+  function settingsToggleTrait(id) {
+    const traitList = settingsTraitList();
+    const trait = traitList.find((entry) => entry.id === id);
+    if (!trait) return;
+    const selected = settingsTraitSelection();
+    const on = selected.includes(id);
+    const maxTraits = window.ALandTraits?.MAX_TRAITS || 4;
+    if (!on && selected.length >= maxTraits) {
+      if (typeof showToast === "function") showToast(`Choose up to ${maxTraits} traits`);
+      return;
+    }
+    const next = on ? selected.filter((entry) => entry !== id) : [...selected, id];
+    state.agent.traits = window.ALandTraits?.normalize ? window.ALandTraits.normalize(next) : next;
+    state.agent.systemPromptSentAt = null;
+    state.agent.systemPromptSignature = "";
+    saveState();
+    if (typeof render === "function") render();
+    renderSettingsApp({ focus: `[data-settings-trait="${id}"]` });
+    if (typeof showToast === "function") showToast(on ? `${trait.label} removed` : `${trait.label} added`);
+  }
+
+  async function settingsSaveReddit(form) {
+    const values = new FormData(form);
+    const payload = {
+      clientId: String(values.get("clientId") || "").trim(),
+      clientSecret: String(values.get("clientSecret") || "").trim(),
+      username: String(values.get("username") || "").trim(),
+      password: String(values.get("password") || ""),
+      refreshToken: String(values.get("refreshToken") || "").trim(),
+    };
+    settingsBusy = "reddit";
+    settingsNotice = "Saving and testing Reddit…";
+    renderSettingsApp();
+    try {
+      const data = await settingsRequest("/api/reddit/config", { method: "POST", body: JSON.stringify(payload) });
+      settingsReddit = data.config || settingsReddit;
+      settingsNotice = data.ok ? "Reddit connected." : (data.error || "Reddit could not connect with those keys.");
+    } catch (error) {
+      settingsNotice = error.message || "Reddit could not be saved.";
+    }
+    settingsBusy = "";
+    renderSettingsApp();
+  }
+
+  async function settingsDisconnectReddit() {
+    settingsBusy = "reddit";
+    settingsNotice = "Disconnecting Reddit…";
+    renderSettingsApp();
+    try {
+      const data = await settingsRequest("/api/reddit/config", { method: "DELETE" });
+      settingsReddit = data.config || null;
+      settingsNotice = "Reddit disconnected.";
+    } catch (error) {
+      settingsNotice = error.message || "Reddit could not be disconnected.";
+    }
+    settingsBusy = "";
+    renderSettingsApp();
+  }
+
+  async function settingsSaveEmail(form) {
+    const values = Object.fromEntries(new FormData(form));
+    settingsBusy = "email";
+    settingsNotice = "Saving the agent mailbox…";
+    renderSettingsApp();
+    try {
+      await settingsRequest("/api/email/config", {
+        method: "POST",
+        body: JSON.stringify({
+          emailAddress: values.emailAddress,
+          username: values.username,
+          displayName: values.displayName,
+          imapHost: values.imapHost,
+          imapPort: values.imapPort,
+          smtpHost: values.smtpHost,
+          smtpPort: values.smtpPort,
+          password: values.password,
+          enabled: true,
+        }),
+      });
+      settingsEmail = await settingsRequest("/api/email/config");
+      window.dispatchEvent(new CustomEvent("aland:email-config"));
+      settingsNotice = "Mailbox saved. Testing IMAP and SMTP…";
+      settingsBusy = "";
+      renderSettingsApp();
+      await settingsTestEmail();
+      return;
+    } catch (error) {
+      settingsNotice = `Couldn't save the mailbox: ${error.message || "server unavailable"}`;
+    }
+    settingsBusy = "";
+    renderSettingsApp();
+  }
+
+  async function settingsTestEmail() {
+    settingsBusy = "email";
+    renderSettingsApp();
+    try {
+      const result = await settingsRequest("/api/email/test", { method: "POST" });
+      settingsNotice = result.ok
+        ? "Mailbox reachable · IMAP and SMTP are up"
+        : `IMAP ${result.imap ? "ok" : "failed"} · SMTP ${result.smtp ? "ok" : "failed"}`;
+      settingsEmail = await settingsRequest("/api/email/config");
+    } catch (error) {
+      settingsNotice = `Mailbox test failed: ${error.message || "unknown error"}`;
+    }
+    settingsBusy = "";
+    renderSettingsApp();
+  }
+
+  async function settingsDisconnectEmail() {
+    if (typeof window.confirm === "function"
+      && !window.confirm("Disconnect the agent mailbox? Cached aEmail messages will be cleared.")) return;
+    settingsBusy = "email";
+    settingsNotice = "Disconnecting the mailbox…";
+    renderSettingsApp();
+    try {
+      await settingsRequest("/api/email/config", { method: "DELETE" });
+      settingsEmail = await settingsRequest("/api/email/config");
+      window.dispatchEvent(new CustomEvent("aland:email-config"));
+      settingsNotice = "Mailbox disconnected · aEmail is back at zero state";
+    } catch (error) {
+      settingsNotice = error.message || "The mailbox could not be disconnected.";
+    }
+    settingsBusy = "";
+    renderSettingsApp();
+  }
+
+  // The provider sheet lives above the main app, so hand back to it cleanly
+  // instead of stacking two full-screen surfaces.
+  function settingsOpenProvider() {
+    if (typeof window.showProvider !== "function") {
+      settingsNotice = "Model connection settings are only available in the main app.";
+      renderSettingsApp();
+      return;
+    }
+    closePhone();
+    window.showProvider();
   }
 
   function setHomeInert(value) {
@@ -6900,6 +7353,9 @@
     aemailSelectedId = null;
     aemailSelectedMessage = null;
     window.clearTimeout(aemailSearchTimer);
+    settingsLoadToken += 1;
+    settingsBusy = "";
+    settingsNotice = "";
     if (document.activeElement && root.contains(document.activeElement) && typeof document.activeElement.blur === "function") {
       document.activeElement.blur();
     }
@@ -7103,6 +7559,12 @@
       aemailConfig = null;
       appShell.innerHTML = aemailAppMarkup();
       bootstrapAEmail();
+    } else if (id === "settings") {
+      settingsNotice = "";
+      settingsBusy = "";
+      appShell.innerHTML = settingsAppMarkup();
+      settingsRenderSignature = settingsSignature();
+      loadSettingsConfigs();
     } else {
       appShell.innerHTML = appViewMarkup(id);
     }
@@ -7168,6 +7630,12 @@
     if (id === "achess") {
       achessStopTimers();
       achessThinking = false;
+    }
+    if (id === "settings") {
+      // Cancel any in-flight key fetch so it cannot paint over the home screen.
+      settingsLoadToken += 1;
+      settingsBusy = "";
+      settingsNotice = "";
     }
     aemailLoadToken += 1;
     aemailView = "list";
@@ -7251,6 +7719,24 @@
   });
 
   root.addEventListener("click", (event) => {
+    if (phoneApp === "settings") {
+      const settingsTabTarget = event.target.closest("[data-settings-tab]");
+      if (settingsTabTarget) { settingsSwitchTab(settingsTabTarget.dataset.settingsTab); return; }
+      const settingsWallpaperTarget = event.target.closest("[data-settings-wallpaper]");
+      if (settingsWallpaperTarget) { settingsApplyWallpaperPreset(settingsWallpaperTarget.dataset.settingsWallpaper); return; }
+      const settingsPhotoTarget = event.target.closest("[data-settings-wallpaper-photo]");
+      if (settingsPhotoTarget) { settingsApplyWallpaperPhoto(settingsPhotoTarget.dataset.settingsWallpaperPhoto); return; }
+      const settingsTraitTarget = event.target.closest("[data-settings-trait]");
+      if (settingsTraitTarget) { settingsToggleTrait(settingsTraitTarget.dataset.settingsTrait); return; }
+      const settingsProviderTarget = event.target.closest("[data-settings-provider]");
+      if (settingsProviderTarget) { settingsOpenProvider(); return; }
+      const settingsRedditDisconnect = event.target.closest("[data-settings-reddit-disconnect]");
+      if (settingsRedditDisconnect) { settingsDisconnectReddit(); return; }
+      const settingsEmailTest = event.target.closest("[data-settings-email-test]");
+      if (settingsEmailTest) { settingsTestEmail(); return; }
+      const settingsEmailDisconnect = event.target.closest("[data-settings-email-disconnect]");
+      if (settingsEmailDisconnect) { settingsDisconnectEmail(); return; }
+    }
     const menuClose = event.target.closest("[data-phone-app-menu-close]");
     if (menuClose) {
       const isAction = menuClose.classList.contains("phone-app-menu-action");
@@ -7902,6 +8388,23 @@
   root.addEventListener("submit", (event) => {
     const form = event.target;
     if (!form || typeof form.matches !== "function") return;
+    if (phoneApp === "settings") {
+      if (form.matches("[data-settings-name-form]")) {
+        event.preventDefault();
+        settingsSaveName(form);
+        return;
+      }
+      if (form.matches("[data-settings-reddit-form]")) {
+        event.preventDefault();
+        void settingsSaveReddit(form);
+        return;
+      }
+      if (form.matches("[data-settings-email-form]")) {
+        event.preventDefault();
+        void settingsSaveEmail(form);
+        return;
+      }
+    }
     if (phoneApp === "aland") {
       if (form.matches("[data-agent-direct-form]")) {
         event.preventDefault();
