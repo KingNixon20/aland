@@ -1,10 +1,12 @@
 """Provider settings and request-builder tests. Run: python3 tests/test_provider.py"""
 import io
 import json
+import socket
 import sys
 import unittest
 import urllib.error
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import server
@@ -748,6 +750,100 @@ class ProviderErrorTests(unittest.TestCase):
     def test_missing_body_still_returns_a_message(self):
         failure = server.provider_error_details(self.http_error(402, b""))
         self.assertEqual(failure["message"], "provider balance is empty (402)")
+
+
+class ProviderTimeoutTests(unittest.TestCase):
+    def test_provider_calls_get_a_five_minute_budget(self):
+        # Slow-thinking models reason for minutes before the first token; a 60s
+        # socket timeout aborted them mid-thought.
+        self.assertEqual(server.PROVIDER_TIMEOUT_SECONDS, 300)
+        self.assertIn("300s", server.PROVIDER_TIMEOUT_MESSAGE)
+        chat_source = (Path(__file__).resolve().parent.parent / "server.py").read_text()
+        self.assertNotIn("timeout=60) as response", chat_source)
+        self.assertIn("timeout=PROVIDER_TIMEOUT_SECONDS", chat_source)
+
+    def test_call_provider_text_maps_a_socket_timeout_to_a_readable_error(self):
+        cfg = {"protocol": "openai", "baseUrl": "https://api.example.com/v1", "model": "m", "apiKey": "k"}
+        with mock.patch.object(server, "build_provider_request", return_value=("https://x", {}, {})), \
+                mock.patch.object(server.urlrequest, "urlopen", side_effect=socket.timeout("timed out")):
+            with self.assertRaises(RuntimeError) as caught:
+                server.call_provider_text(cfg, "sys", "user")
+        self.assertEqual(str(caught.exception), server.PROVIDER_TIMEOUT_MESSAGE)
+
+    def test_stream_idle_timeout_raises_the_readable_message(self):
+        class StallingStream:
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                raise socket.timeout("timed out")
+
+        with self.assertRaises(server.ProviderStreamTimeout) as caught:
+            server.accumulate_openai_stream(StallingStream())
+        self.assertEqual(str(caught.exception), server.PROVIDER_TIMEOUT_MESSAGE)
+
+    def test_stream_survives_chunks_longer_than_sixty_seconds(self):
+        # The socket timeout is an idle timeout that resets per chunk, so a
+        # stream of reasoning/keep-alive lines is never cut off for total
+        # duration.
+        lines = [
+            b'data: {"choices":[{"delta":{"reasoning_content":"thinking hard"}}]}\n',
+            b'data: {"choices":[{"delta":{"content":"done"}}]}\n',
+            b'data: [DONE]\n',
+        ]
+        text, calls, usage, finish_reason, reasoning = server.accumulate_openai_stream(io.BytesIO(b"".join(lines)))
+        self.assertEqual(text, "done")
+        self.assertEqual(reasoning, "thinking hard")
+        self.assertEqual(calls, [])
+        self.assertIsNone(usage)
+        self.assertEqual(finish_reason, "")
+
+    def test_chat_logs_owner_and_elapsed_on_socket_timeout(self):
+        # A server-side socket timeout must name the AbortSignal owner and the
+        # elapsed time so it can be told apart from a client-side abort.
+        captured = []
+
+        class FakeHandler(server.Handler):
+            def __init__(self):
+                self.headers = {
+                    "X-ALand-Request-Owner": "heartbeat_request",
+                    "X-ALand-Request-Start": "1700000000000",
+                }
+
+            def log_message(self, fmt, *args):
+                captured.append(fmt % args if args else fmt)
+
+            def _body_json(self):
+                return {"user": "hello", "system": "sys"}
+
+            def _json(self, code, obj, extra=None):
+                self.response = (code, obj)
+
+            def _err(self, code, message):
+                self.response = (code, {"error": message})
+
+        handler = FakeHandler()
+        cfg = {"protocol": "openai", "baseUrl": "https://api.example.com/v1", "model": "m", "apiKey": "k"}
+        with mock.patch.object(server, "read_user_provider_config", return_value=cfg), \
+                mock.patch.object(server.urlrequest, "urlopen", side_effect=socket.timeout("timed out")):
+            handler._chat(cfg, user_id="u1")
+        code, payload = handler.response
+        self.assertEqual(code, 504)
+        self.assertEqual(payload["code"], "PROVIDER_TIMEOUT")
+        self.assertIn("server socket idle timeout after", payload["error"])
+        joined = "\n".join(captured)
+        self.assertIn("provider socket timeout", joined)
+        self.assertIn("owner=heartbeat_request", joined)
+        self.assertIn("client start header=1700000000000", joined)
+
+    def test_chat_sends_diagnostic_headers_from_the_client(self):
+        # The browser attaches the signal owner and start time to every LLM
+        # request; the server reads them back for its log lines.
+        source = (Path(__file__).resolve().parent.parent / "agent.js").read_text()
+        self.assertIn("X-ALand-Request-Owner", source)
+        self.assertIn("X-ALand-Request-Start", source)
+        self.assertIn("ctrl.abort(ABORT_REASON_TIMEOUT)", source)
+        self.assertNotIn("ctrl.abort()", source, "a bare .abort() hides the reason")
 
 
 if __name__ == "__main__":

@@ -186,6 +186,11 @@ EMAIL_BODY_LIMIT = 200000
 # client asks for 8192 on tool loops and providers that cannot honor it fail
 # cleanly upstream.
 MAX_PROVIDER_OUTPUT_TOKENS = 8192
+# Slow-thinking models (mimo-v2.6-flash, MiniMax-M2.7, DeepSeek thinking) can
+# spend minutes reasoning before the first token arrives. A 60s socket timeout
+# aborts them mid-thought, so every provider call gets a full five minutes.
+PROVIDER_TIMEOUT_SECONDS = 300
+PROVIDER_TIMEOUT_MESSAGE = "Provider timed out waiting for first token (exceeded %ds)." % PROVIDER_TIMEOUT_SECONDS
 TOOL_ARGUMENTS_ERROR = (
     "Tool arguments were truncated or invalid JSON (likely hit max output tokens). "
     "Write fewer/smaller files per call or use single-file updates."
@@ -4895,71 +4900,89 @@ def extract_provider_finish_reason(cfg, data):
     return str(first.get("finish_reason") or "")
 
 
+class ProviderStreamTimeout(RuntimeError):
+    """Raised when a streamed provider reply stops delivering chunks."""
+
+
 def accumulate_openai_stream(response):
     """Consumes an OpenAI-compatible SSE stream and accumulates tool-call deltas.
 
     Providers split `function.arguments` across chunks, so each delta is merged
     by tool-call index until the stream completes. Returns (text, tool_calls,
     usage, finish_reason, reasoning_content).
+
+    The socket timeout is an *idle* timeout: it resets on every received chunk,
+    including reasoning and keep-alive lines, so a long thinking stream is never
+    cut off for exceeding a total-duration budget.
     """
     content_parts = []
     reasoning_parts = []
     calls = {}
     usage = None
     finish_reason = ""
-    for raw in response:
-        line = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else str(raw)
-        line = line.strip()
-        if not line.startswith("data:"):
-            continue
-        payload = line[5:].strip()
-        if payload == "[DONE]":
-            break
-        try:
-            chunk = json.loads(payload)
-        except ValueError:
-            continue
-        if not isinstance(chunk, dict):
-            continue
-        if isinstance(chunk.get("usage"), dict):
-            usage = chunk["usage"]
-        for choice in chunk.get("choices") or []:
-            if not isinstance(choice, dict):
+    try:
+        chunks = iter(response)
+        while True:
+            try:
+                raw = next(chunks)
+            except StopIteration:
+                break
+            except (TimeoutError, socket.timeout):
+                raise ProviderStreamTimeout(PROVIDER_TIMEOUT_MESSAGE)
+            line = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else str(raw)
+            line = line.strip()
+            if not line.startswith("data:"):
                 continue
-            reason = choice.get("finish_reason")
-            if reason:
-                finish_reason = str(reason)
-            delta = choice.get("delta") if isinstance(choice.get("delta"), dict) else {}
-            if isinstance(delta.get("content"), str):
-                content_parts.append(delta["content"])
-            reasoning_delta = delta.get("reasoning_content")
-            if reasoning_delta is None:
-                reasoning_delta = delta.get("reasoning")
-            if isinstance(reasoning_delta, str):
-                reasoning_parts.append(reasoning_delta)
-            tool_delta = delta.get("tool_calls")
-            if not isinstance(tool_delta, list) and isinstance(delta.get("function_call"), dict):
-                # Legacy OpenAI-compatible streaming shape.
-                tool_delta = [{"index": 0, "function": delta["function_call"]}]
-            for item in tool_delta or []:
-                if not isinstance(item, dict):
+            payload = line[5:].strip()
+            if payload == "[DONE]":
+                break
+            try:
+                chunk = json.loads(payload)
+            except ValueError:
+                continue
+            if not isinstance(chunk, dict):
+                continue
+            if isinstance(chunk.get("usage"), dict):
+                usage = chunk["usage"]
+            for choice in chunk.get("choices") or []:
+                if not isinstance(choice, dict):
                     continue
-                try:
-                    index = int(item.get("index", 0))
-                except (TypeError, ValueError):
-                    index = 0
-                entry = calls.setdefault(index, {
-                    "id": "",
-                    "type": "function",
-                    "function": {"name": "", "arguments": ""},
-                })
-                if item.get("id"):
-                    entry["id"] = str(item["id"])
-                function = item.get("function") if isinstance(item.get("function"), dict) else {}
-                if function.get("name"):
-                    entry["function"]["name"] += str(function["name"])
-                if function.get("arguments"):
-                    entry["function"]["arguments"] += str(function["arguments"])
+                reason = choice.get("finish_reason")
+                if reason:
+                    finish_reason = str(reason)
+                delta = choice.get("delta") if isinstance(choice.get("delta"), dict) else {}
+                if isinstance(delta.get("content"), str):
+                    content_parts.append(delta["content"])
+                reasoning_delta = delta.get("reasoning_content")
+                if reasoning_delta is None:
+                    reasoning_delta = delta.get("reasoning")
+                if isinstance(reasoning_delta, str):
+                    reasoning_parts.append(reasoning_delta)
+                tool_delta = delta.get("tool_calls")
+                if not isinstance(tool_delta, list) and isinstance(delta.get("function_call"), dict):
+                    # Legacy OpenAI-compatible streaming shape.
+                    tool_delta = [{"index": 0, "function": delta["function_call"]}]
+                for item in tool_delta or []:
+                    if not isinstance(item, dict):
+                        continue
+                    try:
+                        index = int(item.get("index", 0))
+                    except (TypeError, ValueError):
+                        index = 0
+                    entry = calls.setdefault(index, {
+                        "id": "",
+                        "type": "function",
+                        "function": {"name": "", "arguments": ""},
+                    })
+                    if item.get("id"):
+                        entry["id"] = str(item["id"])
+                    function = item.get("function") if isinstance(item.get("function"), dict) else {}
+                    if function.get("name"):
+                        entry["function"]["name"] += str(function["name"])
+                    if function.get("arguments"):
+                        entry["function"]["arguments"] += str(function["arguments"])
+    except (TimeoutError, socket.timeout):
+        raise ProviderStreamTimeout(PROVIDER_TIMEOUT_MESSAGE)
     ordered = []
     for index in sorted(calls):
         call = calls[index]
@@ -4970,7 +4993,7 @@ def accumulate_openai_stream(response):
     return "".join(content_parts), ordered, usage, finish_reason, "".join(reasoning_parts)
 
 
-def call_provider_text(cfg, system, user, max_tokens=None, model_override=None, timeout=90):
+def call_provider_text(cfg, system, user, max_tokens=None, model_override=None, timeout=PROVIDER_TIMEOUT_SECONDS):
     """Synchronous provider call used by server-side background agents.
 
     Unlike Handler._chat this never touches the HTTP response cycle. It raises
@@ -4986,6 +5009,8 @@ def call_provider_text(cfg, system, user, max_tokens=None, model_override=None, 
     except urlerror.HTTPError as error:
         failure = provider_error_details(error)
         raise RuntimeError(failure.get("message") or "provider returned %s" % failure.get("status"))
+    except (TimeoutError, socket.timeout):
+        raise RuntimeError(PROVIDER_TIMEOUT_MESSAGE)
     except (urlerror.URLError, OSError, json.JSONDecodeError) as error:
         raise RuntimeError("could not reach the provider: %s" % error)
     text = extract_provider_text(cfg, data)
@@ -5612,6 +5637,20 @@ def peer_agent_web_search(user_id, query):
     return rows if isinstance(rows, list) else []
 
 
+def peer_agent_image_search(user_id, query):
+    """The peer's image-search tool: free image search for real post images."""
+    clean = " ".join(str(query or "").split())[:200]
+    if not clean:
+        return []
+    web_tools_service.configure(DATA)
+    try:
+        result = web_tools_service.free_image_search(clean, 5, user_id)
+    except Exception:
+        return []
+    rows = result.get("results") if isinstance(result, dict) else None
+    return rows if isinstance(rows, list) else []
+
+
 # ---- Resident social identities -----------------------------------------
 # aNdieNetwork and aBay are keyed to rows in ``users``. Residents are not
 # sign-in accounts, so each one gets a stable, non-login shadow identity. That
@@ -5825,14 +5864,16 @@ def execute_resident_andie_action(account_id, decision):
         if action == "post":
             title = str((decision or {}).get("title") or "").strip()
             body = str((decision or {}).get("body") or "").strip()
+            image_url = str((decision or {}).get("image_url") or "").strip()
             if not title:
                 return {"ok": False, "action": "post", "error": "title is required"}
-            if not body:
-                return {"ok": False, "action": "post", "error": "body is required"}
+            if not body and not image_url:
+                return {"ok": False, "action": "post", "error": "body or image_url is required"}
             payload = andie_service.create_post(account_id, {
                 "title": title,
                 "body": body,
                 "community": (decision or {}).get("community") or "general",
+                "image_url": image_url,
                 "kind": "self",
             })
             post = payload.get("post") or {}
@@ -6019,6 +6060,7 @@ def run_peer_agent_beat(user_id, agent_id=resident_service.LEGACY_ID, force=Fals
         directory,
         chat=chat,
         search=lambda query: peer_agent_web_search(user_id, query),
+        image_search=lambda query: peer_agent_image_search(user_id, query),
         logger=lambda message: print("resident %s/%s: %s" % (user_id, agent_id, message)),
     )
     if not configured:
@@ -7527,7 +7569,7 @@ class Handler(BaseHTTPRequestHandler):
             with lock:
                 result = append_user_heartbeat_log(user_id, self._body_json())
             return self._json(200, result)
-        elif path == "/api/akea/photo" and method in ("GET", "HEAD"):
+        elif path in ("/api/akea/photo", "/api/andie/image") and method in ("GET", "HEAD"):
             try:
                 raw, mime = proxy_public_image(q("url"))
             except ValueError as error:
@@ -7552,7 +7594,8 @@ class Handler(BaseHTTPRequestHandler):
             except web_tools_service.WebToolsError as error:
                 return self._json(400, {"error": str(error)})
             return self._json(200, result)
-        elif path in ("/api/web/image-search", "/api/web/browser/open", "/api/web/browser/interact", "/api/web/download-image"):
+        elif path in ("/api/web/image-search", "/api/web/browser/open", "/api/web/browser/interact",
+                      "/api/web/browser/captcha", "/api/web/download-image"):
             if self.headers.get("X-ALand-Agent") != "1":
                 return self._err(403, "agent runtime only")
             if method != "POST":
@@ -7572,6 +7615,8 @@ class Handler(BaseHTTPRequestHandler):
                         str(body.get("url", "")),
                         body.get("wait_until") or "domcontentloaded",
                     )
+                elif path == "/api/web/browser/captcha":
+                    result = web_tools_service.browser_solve_captcha(user_id)
                 elif path == "/api/web/browser/interact":
                     result = web_tools_service.browser_interact(
                         user_id,
@@ -7627,6 +7672,12 @@ class Handler(BaseHTTPRequestHandler):
         if config_requires_key(cfg) and not cfg.get("apiKey"):
             return self._err(409, "provider API key is missing")
         body = self._body_json()
+        # Diagnostics: the browser sends the AbortSignal owner and start time
+        # with every LLM request so a client-side abort (signal.reason) can be
+        # told apart from a server-side socket timeout in one log line.
+        owner = str(self.headers.get("X-ALand-Request-Owner") or "chat_request")
+        client_started_ms = self.headers.get("X-ALand-Request-Start") or ""
+        chat_started = time.time()
         system, user = prompt_texts(body)
         messages = body.get("messages") if isinstance(body.get("messages"), list) else None
         if not user and not messages:
@@ -7657,7 +7708,7 @@ class Handler(BaseHTTPRequestHandler):
             request = urlrequest.Request(
                 built_url, data=json.dumps(built_payload).encode(), headers=built_headers, method="POST",
             )
-            with urlrequest.urlopen(request, timeout=60) as response:
+            with urlrequest.urlopen(request, timeout=PROVIDER_TIMEOUT_SECONDS) as response:
                 if stream and protocol == "openai":
                     text, raw_calls, stream_usage, finish_reason, reasoning_content = accumulate_openai_stream(response)
                     tool_calls = []
@@ -7687,12 +7738,41 @@ class Handler(BaseHTTPRequestHandler):
             return self._err(400, str(error))
         except urlerror.HTTPError as error:
             failure = provider_error_details(error)
+            self.log_message(
+                "provider HTTP %s for owner=%s after %dms (client start header=%s)",
+                failure["status"], owner, int((time.time() - chat_started) * 1000), client_started_ms or "-",
+            )
             return self._json(502, {
                 "error": failure["message"],
                 "code": failure["code"],
                 "providerStatus": failure["status"],
             })
-        except (urlerror.URLError, OSError, json.JSONDecodeError):
+        except ProviderStreamTimeout as error:
+            self.log_message(
+                "provider stream idle timeout for owner=%s after %dms: %s (client start header=%s)",
+                owner, int((time.time() - chat_started) * 1000), error, client_started_ms or "-",
+            )
+            return self._json(504, {
+                "error": str(error),
+                "code": "PROVIDER_TIMEOUT",
+                "providerStatus": 504,
+            })
+        except (TimeoutError, socket.timeout) as error:
+            elapsed_ms = int((time.time() - chat_started) * 1000)
+            self.log_message(
+                "provider socket timeout for owner=%s after %dms: %r (client start header=%s)",
+                owner, elapsed_ms, error, client_started_ms or "-",
+            )
+            return self._json(504, {
+                "error": "%s (server socket idle timeout after %dms)" % (PROVIDER_TIMEOUT_MESSAGE, elapsed_ms),
+                "code": "PROVIDER_TIMEOUT",
+                "providerStatus": 504,
+            })
+        except (urlerror.URLError, OSError, json.JSONDecodeError) as error:
+            self.log_message(
+                "provider unreachable for owner=%s after %dms: %r (client start header=%s)",
+                owner, int((time.time() - chat_started) * 1000), error, client_started_ms or "-",
+            )
             return self._err(502, "could not reach the provider")
         if outcome["streamed"]:
             return self._json(200, {
