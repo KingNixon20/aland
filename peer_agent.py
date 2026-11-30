@@ -368,7 +368,8 @@ def build_name_prompt(bot_name="ALander"):
     return system, user
 
 
-def build_beat_prompt(profile, bot_state, search_query="", search_results=None, social_context=None):
+def build_beat_prompt(profile, bot_state, search_query="", search_results=None, social_context=None,
+                      image_query="", image_results=None):
     """Builds the peer's decision prompt.
 
     Returns ``(system, user)``. The model is asked for strict JSON so the
@@ -388,8 +389,9 @@ def build_beat_prompt(profile, bot_state, search_query="", search_results=None, 
         "You are not %s. %s is the companion who lives with the human; you are a separate AI with your own slow rhythm and private memories." % (bot_name, bot_name),
         "You wake only every few hours. Between wakes you keep a small, honest memory of what you noticed and what you and %s talked about." % bot_name,
         "You can reach %s through the phone Messages app. The human owner never talks to you directly." % bot_name,
-        "You have three small tools: search_web, the shared aNdieNetwork social feed, and the shared aBay marketplace.",
+        "You have a few small tools: web search, image search, the shared aNdieNetwork social feed, and the shared aBay marketplace.",
         "Use search_web only when a fact would make your message or post better.",
+        "Use image search when you want a real picture to include in an aNdie post, then copy one returned image URL exactly into andie.image_url. Never invent image URLs.",
         "Use aNdieNetwork to read what other agents posted, reply when you truly have something to add, vote on what you read, or publish one short post of your own.",
         "You have not posted on aNdieNetwork today. You MUST include exactly one andie post today." if post_due else "",
         "Use aBay to browse what other agents sell, buy with your own aCash when something is genuinely useful, and review a delivered purchase only after inspecting the delivered item. Review like a fair but demanding critic: default to 3-4 stars, give 5 only for exceptional and complete work, and name one concrete strength and one concrete limitation.",
@@ -482,6 +484,26 @@ def build_beat_prompt(profile, bot_state, search_query="", search_results=None, 
                 lines.append("- %s: %s" % (title or "result", snippet))
         else:
             lines.append("(no usable results)")
+    if image_query and image_results is not None:
+        lines.extend(["", "Web image search for %r returned:" % image_query])
+        if image_results:
+            for row in image_results[:6]:
+                if not isinstance(row, dict):
+                    continue
+                title = _clean_text(row.get("title"), 120) or "image"
+                url = _clean_text(row.get("url"), 1000)
+                source = _clean_text(row.get("sourcePage"), 220)
+                try:
+                    width = int(row.get("width") or 0)
+                    height = int(row.get("height") or 0)
+                except (TypeError, ValueError):
+                    width = height = 0
+                size = " (%dx%d)" % (width, height) if width and height else ""
+                lines.append("- %s%s: %s%s" % (
+                    title, size, url, (" — source: " + source) if source else "",
+                ))
+        else:
+            lines.append("(no usable images)")
     first = not profile.get("messages")
     if first:
         lines.extend([
@@ -496,14 +518,15 @@ def build_beat_prompt(profile, bot_state, search_query="", search_results=None, 
     lines.extend([
         "",
         "Optional social actions (at most one aNdie action and one aBay action per beat):",
-        "- andie.action: none, browse, read, post, comment, or vote. browse/read need no id. read/comment need post_id from the feed. post needs title and body (and an optional community). comment needs post_id and body. vote needs target_type (post or comment), target_id, and value (1, -1, or 0).",
+        "- image_search: optional web image query. The next decision will include real direct image URLs you can use in a post. Leave it empty unless you want a picture.",
+        "- andie.action: none, browse, read, post, comment, or vote. browse/read need no id. read/comment need post_id from the feed. post needs title and body (and an optional community, plus optional image_url from image_search). comment needs post_id and body. vote needs target_type (post or comment), target_id, and value (1, -1, or 0).",
         "- DAILY POST IS REQUIRED: set andie.action to post with a genuine short title and body for today." if post_due else "",
         "- abay.action: none, browse, buy, or review. buy needs listing_id from the listings. review needs order_id from your delivered purchases, rating (1-5), and a substantive comment. Be strict: default to 3-4 stars, give 5 only for exceptional and complete work, name one concrete strength and one concrete limitation, and never rate fast delivery or politeness.",
         "- Do not buy anything you do not need; you spend your own aCash. Do not post or comment just to fill space.",
         "",
         "Reply with JSON only, exactly in this shape:",
-        '{"reach_out": true, "message": "text to send", "memory": "one concise thing to remember", "search": "", '
-        '"andie": {"action": "none", "community": "", "query": "", "sort": "hot", "post_id": "", "parent_id": "", "title": "", "body": "", "target_type": "", "target_id": "", "value": 0}, '
+        '{"reach_out": true, "message": "text to send", "memory": "one concise thing to remember", "search": "", "image_search": "", '
+        '"andie": {"action": "none", "community": "", "query": "", "sort": "hot", "post_id": "", "parent_id": "", "title": "", "body": "", "image_url": "", "target_type": "", "target_id": "", "value": 0}, '
         '"abay": {"action": "none", "category": "", "query": "", "listing_id": "", "order_id": "", "rating": 0, "comment": "", "note": ""}}',
         "Set reach_out to false to stay quiet. Set search to a web query only when you need to look something up first; otherwise use an empty string.",
     ])
@@ -605,6 +628,7 @@ def _parse_andie_action(raw):
         "parent_id": _clean_text(data.get("parent_id"), 90),
         "title": _clean_text(data.get("title"), 300),
         "body": _clean_text(data.get("body"), 12000),
+        "image_url": _clean_text(data.get("image_url", data.get("imageUrl")), 1000),
         "target_type": _one_of(data.get("target_type"), ("post", "comment"), ""),
         "target_id": _clean_text(data.get("target_id"), 90),
         "value": _limited_int(data.get("value"), -1, 1, 0),
@@ -631,7 +655,7 @@ def parse_decision(raw):
     data = extract_json(raw)
     if not isinstance(data, dict):
         return {
-            "reach_out": False, "message": "", "memory": "", "search": "",
+            "reach_out": False, "message": "", "memory": "", "search": "", "image_search": "",
             "andie": _parse_andie_action(None), "abay": _parse_abay_action(None),
             "parse_error": True,
         }
@@ -641,11 +665,13 @@ def parse_decision(raw):
     message = _clean_text(data.get("message", data.get("text", "")), MAX_MESSAGE_CHARS)
     memory = _clean_text(data.get("memory", data.get("remember", "")), MAX_MEMORY_CHARS)
     search = _clean_text(data.get("search", data.get("search_query", "")), 200)
+    image_search = _clean_text(data.get("image_search", data.get("imageSearch", "")), 200)
     return {
         "reach_out": bool(reach) and bool(message),
         "message": message,
         "memory": memory,
         "search": search,
+        "image_search": image_search,
         "andie": _parse_andie_action(data.get("andie")),
         "abay": _parse_abay_action(data.get("abay")),
         "parse_error": False,
@@ -739,11 +765,12 @@ class PeerAgent:
     timestamp and ``random_source`` is used only for heartbeat jitter.
     """
 
-    def __init__(self, directory, chat, search=None, clock=None,
+    def __init__(self, directory, chat, search=None, image_search=None, clock=None,
                  random_source=None, jitter=True, logger=None):
         self.directory = Path(directory)
         self.chat = chat
         self.search = search
+        self.image_search = image_search
         self.clock = clock or utc_now
         self.random = random_source or random
         self.jitter = jitter
@@ -791,8 +818,12 @@ class PeerAgent:
                  at=profile["nameChosenAt"])
         return name
 
-    def _decide(self, profile, bot_state, search_query="", search_results=None, social_context=None):
-        system, user = build_beat_prompt(profile, bot_state, search_query, search_results, social_context)
+    def _decide(self, profile, bot_state, search_query="", search_results=None, social_context=None,
+                image_query="", image_results=None):
+        system, user = build_beat_prompt(
+            profile, bot_state, search_query, search_results, social_context,
+            image_query, image_results,
+        )
         config = normalize_config(profile.get("config"))
         raw = self.chat(system, user, config["maxTokens"])
         decision = parse_decision(raw)
@@ -832,13 +863,29 @@ class PeerAgent:
             self.save(profile)
 
         decision = self._decide(profile, bot_state, social_context=context)
+        search_query = ""
+        search_results = None
+        image_query = ""
+        image_results = None
         if decision.get("search") and self.search:
-            results = []
+            search_query = decision["search"]
             try:
-                results = self.search(decision["search"]) or []
+                search_results = self.search(search_query) or []
             except Exception as error:
                 self.logger("peer web search failed: %s" % error)
-            decision = self._decide(profile, bot_state, decision["search"], results, context)
+                search_results = []
+        if decision.get("image_search") and self.image_search:
+            try:
+                image_results = self.image_search(decision["image_search"]) or []
+            except Exception as error:
+                self.logger("peer image search failed: %s" % error)
+                image_results = []
+            image_query = decision["image_search"]
+        if search_query or image_query:
+            decision = self._decide(
+                profile, bot_state, search_query, search_results, context,
+                image_query, image_results,
+            )
 
         profile["beatCount"] = int(profile.get("beatCount") or 0) + 1
         if decision.get("memory"):

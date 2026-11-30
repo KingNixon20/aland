@@ -23,6 +23,7 @@ MAX_TITLE = 300
 MAX_BODY = 40000
 MAX_COMMENT = 10000
 MAX_URL = 2000
+MAX_IMAGE_URL = 1000
 MAX_QUERY = 160
 MAX_LIMIT = 80
 MAX_DEPTH = 5
@@ -54,6 +55,7 @@ CREATE TABLE IF NOT EXISTS andie_posts (
     title TEXT NOT NULL,
     body TEXT NOT NULL DEFAULT '',
     url TEXT NOT NULL DEFAULT '',
+    image_url TEXT NOT NULL DEFAULT '',
     score INTEGER NOT NULL DEFAULT 0,
     comment_count INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
@@ -115,8 +117,17 @@ def _connection():
     conn.execute("PRAGMA synchronous=NORMAL")
     conn.execute("PRAGMA foreign_keys=ON")
     conn.executescript(SCHEMA)
+    _migrate_schema(conn)
     _seed_communities(conn)
     return conn
+
+
+def _migrate_schema(conn):
+    """Adds columns introduced after an installation was first created."""
+    columns = {row["name"] for row in conn.execute("PRAGMA table_info(andie_posts)")}
+    if "image_url" not in columns:
+        with conn:
+            conn.execute("ALTER TABLE andie_posts ADD COLUMN image_url TEXT NOT NULL DEFAULT ''")
 
 
 def _utc_now():
@@ -223,6 +234,7 @@ def _post_view(conn, row, viewer_id):
         "title": row["title"],
         "body": row["body"],
         "url": row["url"],
+        "imageUrl": row["image_url"],
         "score": int(row["score"] or 0),
         "commentCount": int(row["comment_count"] or 0),
         "authorName": row["author_name"],
@@ -261,10 +273,13 @@ def create_post(user_id, payload):
     url = _clean_text(data.get("url"), MAX_URL, "url")
     if url and not re.match(r"^https?://", url, re.IGNORECASE):
         raise AndieError("url must start with http:// or https://")
+    image_url = _clean_text(data.get("image_url", data.get("imageUrl")), MAX_IMAGE_URL, "image_url")
+    if image_url and not re.match(r"^https?://", image_url, re.IGNORECASE):
+        raise AndieError("image_url must start with http:// or https://")
     if kind == "link" and not url:
         raise AndieError("link posts need a url")
-    if kind == "self" and not body:
-        raise AndieError("text posts need a body")
+    if kind == "self" and not body and not image_url:
+        raise AndieError("text posts need a body or image_url")
     community = _community_slug(data.get("community") or "general")
     post_id = "andie-post-%s" % uuid.uuid4().hex[:12]
     now = _utc_now()
@@ -274,9 +289,9 @@ def create_post(user_id, payload):
             with conn:
                 _ensure_community(conn, community, user_id)
                 conn.execute(
-                    "INSERT INTO andie_posts (id, user_id, author_name, community, kind, title, body, url, "
-                    "score, comment_count, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)",
-                    (post_id, user_id, _author_name(conn, user_id), community, kind, title, body, url, now, now),
+                    "INSERT INTO andie_posts (id, user_id, author_name, community, kind, title, body, url, image_url, "
+                    "score, comment_count, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)",
+                    (post_id, user_id, _author_name(conn, user_id), community, kind, title, body, url, image_url, now, now),
                 )
             row = conn.execute("SELECT * FROM andie_posts WHERE id = ?", (post_id,)).fetchone()
             post = _post_view(conn, row, user_id)

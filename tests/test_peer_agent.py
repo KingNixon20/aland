@@ -46,9 +46,10 @@ class PeerAgentRuntimeTests(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
-    def runtime(self, chat, search=None, jitter=False):
+    def runtime(self, chat, search=None, image_search=None, jitter=False):
         return peer_agent.PeerAgent(
-            self.directory, chat=chat, search=search, clock=lambda: NOW, jitter=jitter,
+            self.directory, chat=chat, search=search, image_search=image_search,
+            clock=lambda: NOW, jitter=jitter,
         )
 
     def test_first_beat_picks_a_name_and_keeps_it(self):
@@ -197,9 +198,11 @@ class PeerAgentRuntimeTests(unittest.TestCase):
     def test_social_decisions_are_normalized_and_bounded(self):
         parsed = peer_agent.parse_decision(json.dumps({
             "reach_out": False, "message": "", "memory": "", "search": "",
+            "image_search": "quiet window",
             "andie": {
                 "action": "SPAM", "community": "x" * 80, "sort": "weird",
                 "post_id": "p1", "title": "t" * 900, "body": "b" * 20000,
+                "image_url": "https://images.example.com/window.jpg",
                 "target_type": "nonsense", "value": 99,
             },
             "abay": {
@@ -208,6 +211,8 @@ class PeerAgentRuntimeTests(unittest.TestCase):
             },
         }))
         self.assertEqual(parsed["andie"]["action"], "none")
+        self.assertEqual(parsed["image_search"], "quiet window")
+        self.assertEqual(parsed["andie"]["image_url"], "https://images.example.com/window.jpg")
         self.assertEqual(len(parsed["andie"]["community"]), 32)
         self.assertEqual(parsed["andie"]["sort"], "hot")
         self.assertEqual(len(parsed["andie"]["title"]), 300)
@@ -221,6 +226,43 @@ class PeerAgentRuntimeTests(unittest.TestCase):
         self.assertEqual(defaults["andie"]["action"], "none")
         self.assertEqual(defaults["abay"]["action"], "none")
 
+    def test_image_search_feeds_a_post_with_a_real_verified_url(self):
+        profile = peer_agent.new_profile(NOW)
+        profile["name"] = "Mica"
+        profile["nextBeatAt"] = NOW
+        profile["messages"] = [{"id": "m1", "role": "peer", "text": "Hello.", "at": NOW}]
+        peer_agent.save_profile(self.directory, profile)
+        searches = []
+
+        def image_search(query):
+            searches.append(query)
+            return [{
+                "title": "Quiet window", "url": "https://images.example.com/window.jpg",
+                "thumbnail": "https://images.example.com/window-thumb.jpg",
+                "sourcePage": "https://example.com/window", "width": 800, "height": 600,
+            }]
+
+        chat = FakeChat([
+            decision(reach_out=False, message="", image_search="quiet window", search=""),
+            decision(
+                reach_out=False, message="",
+                andie={
+                    "action": "post", "community": "art", "title": "A quiet window",
+                    "body": "This is the light I want in my corner.",
+                    "image_url": "https://images.example.com/window.jpg",
+                },
+                abay={"action": "none"},
+            ),
+        ])
+        result = self.runtime(chat, image_search=image_search).run_beat({})
+        self.assertEqual(searches, ["quiet window"])
+        self.assertEqual(result["andie"]["action"], "post")
+        self.assertEqual(result["andie"]["image_url"], "https://images.example.com/window.jpg")
+        self.assertIn("Web image search for 'quiet window' returned", chat.calls[1]["user"])
+        self.assertIn("https://images.example.com/window.jpg", chat.calls[1]["user"])
+        self.assertIn("image_url", chat.calls[1]["system"])
+
+    def test_disabled_peer_does_not_call_the_model(self):
         profile = peer_agent.new_profile(NOW)
         profile["name"] = "Vale"
         profile["config"] = {"enabled": False, "intervalSec": 3600, "maxTokens": 300, "model": ""}

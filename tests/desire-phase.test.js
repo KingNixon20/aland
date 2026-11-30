@@ -294,12 +294,31 @@ test("continue_goal runs a private goal task and marks the goal", async () => {
   assert.ok(state.agent.currentGoal.lastContinuedAt);
 });
 
+test("an aNdie post intent can attach a searched image URL", async () => {
+  const { hostCalls } = await runDesire({
+    desireText: actText({
+      action: "andie_make_post",
+      args: {
+        community: "art", title: "A calm window",
+        body: "Found a quiet reference image.",
+        image_url: "https://images.example.com/window.jpg",
+      },
+    }),
+  });
+  const postCall = hostCalls.find(([name]) => name === "andie_post");
+  assert.ok(postCall);
+  assert.equal(postCall[1].image_url, "https://images.example.com/window.jpg");
+});
+
 test("andie_engage runs a private social task", async () => {
   const { chatPrompts, preferences } = await runDesire({
     desireText: actText({ action: "andie_engage", args: { community: "art" } }),
     waitMs: 520,
   });
-  assert.ok(chatPrompts.some((prompt) => String(prompt.user || "").includes("ANDieNETWORK SOCIAL MOMENT")));
+  const social = chatPrompts.find((prompt) => String(prompt.user || "").includes("ANDieNETWORK SOCIAL MOMENT"));
+  assert.ok(social);
+  assert.match(String(social.user), /web_image_search/);
+  assert.match(String(social.user), /image_url/);
   assert.equal(preferences.store.state.daily_count, 1);
 });
 
