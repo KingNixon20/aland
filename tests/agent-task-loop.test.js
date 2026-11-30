@@ -1249,6 +1249,8 @@ test("a background heartbeat turn stays silent even when it runs tools", async (
   assert.deepEqual(texts, []);
   assert.ok(!traces.some((entry) => entry.title === "Pre-tool acknowledgement sent"),
     "background heartbeats must not emit pre-tool chat bubbles");
+  const chip = state.messages.find((message) => message.attachment?.type === "tool");
+  assert.ok(!chip, "background heartbeats must not emit a tool indicator chip");
 });
 
 test("a user chat turn never surfaces HEARTBEAT_OK as its reply", async () => {
@@ -1332,5 +1334,25 @@ test("the tool indicator chip appears only once per turn even with multiple tool
   const chips = state.messages.filter((message) => message.attachment?.type === "tool");
   assert.equal(chips.length, 1, `expected exactly one tool chip, got ${chips.length}`);
   assert.equal(chips[0].attachment.label, "2 tools");
+});
+
+test("no tool indicator chip appears during autonomous or background turns", async () => {
+  // Desire/heartbeat/followup turns never pass trigger:"user_message", so the
+  // chip must not appear even when tools run.
+  const { state, traces } = await runScenario([], {
+    messages: [],
+    firstResponse: {
+      text: "",
+      toolCalls: [
+        { id: "call_auto_a", type: "function", function: { name: "log_activity", args: { summary: "auto work" } } },
+      ],
+    },
+    responses: [JSON.stringify({ reply: "HEARTBEAT_OK" })],
+    waitMs: 400,
+  });
+  const chip = state.messages.find((message) => message.attachment?.type === "tool");
+  assert.ok(!chip, "autonomous turns must not emit a tool indicator chip");
+  assert.ok(!traces.some((entry) => entry.title === "Tool indicator shown"));
+  assert.ok(!traces.some((entry) => entry.title === "Pre-tool acknowledgement sent"));
 });
 
