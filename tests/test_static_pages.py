@@ -164,11 +164,13 @@ class StaticPageTests(unittest.TestCase):
         agent = (ROOT / "agent.js").read_text()
         chat = (ROOT / "chat.js").read_text()
         styles = (ROOT / "styles.css").read_text()
-        # The shared "awaiting a reply" predicate and badge maths live in app.js.
+        # The shared "awaiting a reply" predicate lives in app.js.
         for marker in ("function agentHasRepliedTo", "function isUserMessageAwaitingReply",
-                       "function unreadUserMessages", "function unreadChatCount",
-                       "unreadUserMessages().length + unreadAgentMessages().length"):
+                       "function unreadUserMessages", "function unreadAgentMessages"):
             self.assertIn(marker, app)
+        # The red badge shows only unseen agent replies, never pending user notes.
+        self.assertIn("const count = unreadAgentMessages().length;", app)
+        self.assertNotIn("unreadUserMessages().length + unreadAgentMessages().length", app)
         # The agent no longer marks a note READ up front; it waits for a reply.
         self.assertNotIn("message.status = \"READ\";\n      message.readAt", agent)
         self.assertIn("stays unread (awaiting a reply)", agent)
