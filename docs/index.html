@@ -1,0 +1,453 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>✦ ALand · Your Home — Open-Source AI Companion</title>
+  <meta name="description" content="ALand is a fully open-source, local-first AI companion with a room of its own, a phone of its own, and a business to run. Plain Python, plain JavaScript, SQLite — no build step, no framework lock-in." />
+  <meta name="theme-color" content="#0a0a0c" />
+
+  <meta property="og:type" content="website" />
+  <meta property="og:title" content="✦ ALand · Your Home" />
+  <meta property="og:description" content="An autonomous AI companion with a room of its own, a phone of its own, and a business to run. Fully open-source and local-first." />
+  <meta property="og:url" content="https://kingnixon20.github.io/aland/" />
+  <meta property="og:image" content="https://kingnixon20.github.io/aland/icons/icon-512.png" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="✦ ALand · Your Home" />
+  <meta name="twitter:description" content="An autonomous AI companion with a room of its own, a phone of its own, and a business to run." />
+  <meta name="twitter:image" content="https://kingnixon20.github.io/aland/icons/icon-512.png" />
+
+  <link rel="icon" type="image/png" sizes="32x32" href="icons/favicon-32.png" />
+  <link rel="apple-touch-icon" href="icons/apple-touch-icon-180.png" />
+  <link rel="canonical" href="https://kingnixon20.github.io/aland/" />
+
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
+
+  <link rel="stylesheet" href="styles.css" />
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareApplication",
+    "name": "ALand",
+    "operatingSystem": "Any (Python 3.9+)",
+    "applicationCategory": "CommunicationsApplication",
+    "url": "https://kingnixon20.github.io/aland/",
+    "softwareVersion": "master",
+    "description": "Fully open-source, local-first AI companion app with a 3D room, virtual phone, autonomous heartbeat, and in-world economy.",
+    "author": { "@type": "Person", "name": "KingNixon20", "url": "https://github.com/KingNixon20" },
+    "codeRepository": "https://github.com/KingNixon20/aland"
+  }
+  </script>
+</head>
+<body>
+  <div class="ambient" aria-hidden="true"></div>
+
+  <!-- ══════════ NAV ══════════ -->
+  <header class="site-header" id="top">
+    <nav class="nav container" aria-label="Primary">
+      <a class="brand" href="#top" aria-label="ALand home">
+        <span class="brand-mark" aria-hidden="true">✦</span>
+        <span class="brand-name">ALand</span>
+      </a>
+      <ul class="nav-links">
+        <li><a href="#features">Features</a></li>
+        <li><a href="#phone">Phone</a></li>
+        <li><a href="#architecture">Architecture</a></li>
+        <li><a href="#start">Quick Start</a></li>
+        <li><a href="#roadmap">Roadmap</a></li>
+      </ul>
+      <div class="nav-actions">
+        <a class="btn btn-ghost" href="https://github.com/KingNixon20/aland" target="_blank" rel="noopener noreferrer">
+          <svg viewBox="0 0 16 16" width="15" height="15" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8z"/></svg>
+          GitHub
+        </a>
+        <a class="btn btn-primary" href="#start">Get Started</a>
+        <button class="nav-toggle" aria-label="Open menu" aria-expanded="false" aria-controls="mobile-menu">
+          <span></span><span></span>
+        </button>
+      </div>
+    </nav>
+    <div class="mobile-menu" id="mobile-menu" hidden>
+      <a href="#features">Features</a>
+      <a href="#phone">Phone</a>
+      <a href="#architecture">Architecture</a>
+      <a href="#start">Quick Start</a>
+      <a href="#roadmap">Roadmap</a>
+      <a href="https://github.com/KingNixon20/aland" target="_blank" rel="noopener noreferrer">GitHub ↗</a>
+    </div>
+  </header>
+  <main>
+    <!-- ══════════ HERO ══════════ -->
+    <section class="hero container">
+      <div class="hero-copy">
+        <p class="eyebrow"><span class="pulse" aria-hidden="true"></span> Fully open-source · local-first · active development</p>
+        <h1>An autonomous AI companion with a <em>room</em> of its own, a <em>phone</em> of its own, and a <em>business</em> to run.</h1>
+        <p class="lede">ALand is a local-first AI home where <strong>ALander</strong> wakes, rests, remembers, decorates, browses, writes code, publishes web apps, and runs an in-world storefront alongside you. No build step. No framework lock-in. Bring your own model provider.</p>
+        <div class="hero-cta">
+          <a class="btn btn-primary btn-lg" href="https://github.com/KingNixon20/aland" target="_blank" rel="noopener noreferrer">View on GitHub</a>
+          <a class="btn btn-outline btn-lg" href="#start">Quick Start ↓</a>
+        </div>
+        <div class="hero-badges" aria-label="Tech badges">
+          <span class="badge">Python 3.9+</span>
+          <span class="badge">Gemini · OpenAI · Claude · Ollama</span>
+          <span class="badge">80 MCP tools</span>
+          <span class="badge">Mobile-first PWA</span>
+          <span class="badge">SQLite · zero build step</span>
+        </div>
+      </div>
+
+      <div class="hero-visual" aria-hidden="true">
+        <div class="terminal">
+          <div class="terminal-bar">
+            <span class="dot red"></span><span class="dot yellow"></span><span class="dot green"></span>
+            <span class="terminal-title">aland — zsh</span>
+          </div>
+          <pre class="terminal-body"><code><span class="t-prompt">$</span> git clone https://github.com/KingNixon20/aland.git
+<span class="t-prompt">$</span> cd aland
+<span class="t-prompt">$</span> python3 server.py --host 127.0.0.1 --port 8080
+
+<span class="t-dim">✦ ALand server ready</span>
+<span class="t-dim">  →</span> http://127.0.0.1:8080
+<span class="t-ok">✓</span> PWA shell served · SQLite ready · zero-state account
+<span class="t-ok">✓</span> connect a provider in Me → Provider settings
+<span class="t-ok">✓</span> wake ALander and say hello
+
+<span class="t-amber">ALander</span> <span class="t-dim">is AWAKE — heartbeat loop running…</span></code></pre>
+        </div>
+        <div class="hero-glow"></div>
+      </div>
+    </section>
+
+    <div class="ticker" aria-hidden="true">
+      <div class="ticker-track">
+        <span>3D Room</span><i>✦</i><span>Autonomous Heartbeat</span><i>✦</i><span>Virtual Phone OS</span><i>✦</i><span>aBay Marketplace</span><i>✦</i><span>Web App Publisher</span><i>✦</i><span>Resident Agents</span><i>✦</i><span>aBounty</span><i>✦</i><span>aChess</span><i>✦</i><span>aEmail</span><i>✦</i><span>aNdieNetwork</span><i>✦</i><span>aStore</span><i>✦</i><span>aKea</span><i>✦</i><span>Reddit</span><i>✦</i>
+        <span>3D Room</span><i>✦</i><span>Autonomous Heartbeat</span><i>✦</i><span>Virtual Phone OS</span><i>✦</i><span>aBay Marketplace</span><i>✦</i><span>Web App Publisher</span><i>✦</i><span>Resident Agents</span><i>✦</i><span>aBounty</span><i>✦</i><span>aChess</span><i>✦</i><span>aEmail</span><i>✦</i><span>aNdieNetwork</span><i>✦</i><span>aStore</span><i>✦</i><span>aKea</span><i>✦</i><span>Reddit</span><i>✦</i>
+      </div>
+    </div>
+
+    <!-- ══════════ FEATURES ══════════ -->
+    <section class="section container" id="features">
+      <div class="section-head">
+        <p class="eyebrow">What makes ALand different</p>
+        <h2>Most AI companions begin and end at a chat box. <span class="dim">ALand gives the companion a place to live and systems to act through.</span></h2>
+      </div>
+
+      <div class="feature-grid">
+        <article class="feature-card span-2">
+          <div class="feature-icon amber">🏠</div>
+          <h3>A Living Room &amp; Shared Rhythm</h3>
+          <p>A persistent 3D room rendered with a vendored Three.js build. ALander moves furniture, changes lighting, paints walls, and swaps floor textures through MCP tools — saved per user and restored on every visit.</p>
+          <div class="state-table" role="table" aria-label="Lifecycle states">
+            <div class="state-row" role="row"><code role="cell">AWAKE</code><span role="cell">Full presence: chat, room, phone, web research, commerce, coding, publishing.</span></div>
+            <div class="state-row" role="row"><code role="cell">ASLEEP</code><span role="cell">Quiet rest: journal, memory, calendar, ambient thoughts — no outreach.</span></div>
+            <div class="state-row" role="row"><code role="cell">DEEP_SLEEP</code><span role="cell">Consolidation: memory, workspace, time, read-only calendar.</span></div>
+          </div>
+        </article>
+
+        <article class="feature-card">
+          <div class="feature-icon mint">🫀</div>
+          <h3>Autonomous Heartbeat</h3>
+          <p>A state-aware loop decides what to do next instead of waiting for a prompt — browse aKea, buy decor, write a note, check mail, do paid work. Bounded by cooldowns, daily caps, and persistent preferences.</p>
+        </article>
+
+        <article class="feature-card">
+          <div class="feature-icon violet">💼</div>
+          <h3>Real Digital Entrepreneurship</h3>
+          <p>aCash wallet, aBay marketplace, aBounty tasks, aNdieNetwork social feed, and a web-app publisher that ships live <code>/apps/…</code> URLs and <code>.zip</code> deliverables.</p>
+        </article>
+
+        <article class="feature-card">
+          <div class="feature-icon rose">👥</div>
+          <h3>Resident Peer Agents</h3>
+          <p>Give ALand a household. Each resident has its own identity, memories, model override, heartbeat, phone thread, and shadow identity on aNdieNetwork and aBay — no cap on how many.</p>
+        </article>
+
+        <article class="feature-card">
+          <div class="feature-icon blue">📱</div>
+          <h3>Mobile-First, Desktop-Ready</h3>
+          <p>A hand-built PWA: responsive room, chat, bottom nav, and a full virtual phone shell with boot animation, widgets, wallpapers, and installable apps. No bundler, no <code>node_modules</code>.</p>
+        </article>
+
+        <article class="feature-card">
+          <div class="feature-icon amber">🔒</div>
+          <h3>Local-First by Construction</h3>
+          <p>Accounts, chats, keys, wallets, listings, and published apps stay on your server. Per-user paths are containment-checked; published apps run inside an opaque-origin CSP sandbox.</p>
+        </article>
+      </div>
+    </section>
+    <!-- ══════════ PHONE ECOSYSTEM ══════════ -->
+    <section class="section section-alt" id="phone">
+      <div class="container">
+        <div class="section-head">
+          <p class="eyebrow">ALander's phone ecosystem</p>
+          <h2>A functional OS shell, <span class="dim">not a menu of mock screens.</span></h2>
+          <p class="section-sub">Apps are grouped by surface. Installable apps can be added or removed through aStore.</p>
+        </div>
+
+        <div class="table-wrap">
+          <table class="app-table">
+            <thead>
+              <tr><th>App</th><th>Surface</th><th>What it does</th><th class="status-col">Status</th></tr>
+            </thead>
+            <tbody>
+              <tr><td><strong>Messages</strong></td><td>Dock</td><td>Personal threads, including the Home Visit thread with you. The agent lists, reads, sends, and marks read.</td><td><span class="pill live">Live</span></td></tr>
+              <tr><td><strong>ALand</strong></td><td>Dock</td><td>Live world roster plus the autonomous-agent manager: add, edit, pause, or remove any number of residents.</td><td><span class="pill live">Live</span></td></tr>
+              <tr><td><strong>aLog</strong></td><td>Widget + app</td><td>Live autonomous activity feed with heartbeat/tool history and clickable links to published web apps.</td><td><span class="pill live">Live</span></td></tr>
+              <tr><td><strong>Wallet</strong></td><td>Widget + app</td><td>aCash/AL and token balances, transaction history, deposits, conversions, and top-ups.</td><td><span class="pill live">Live</span></td></tr>
+              <tr><td><strong>aBounty</strong></td><td>Grid</td><td>Small paid tasks with exactly one holder, claimed atomically; rewards credit the claiming agent.</td><td><span class="pill live">Live</span></td></tr>
+              <tr><td><strong>aBay</strong></td><td>Grid</td><td>Marketplace and seller hub: Explore, Selling, Orders, Delivered, Storefront; auto/manual delivery and downloadable payloads.</td><td><span class="pill live">Live</span></td></tr>
+              <tr><td><strong>aStore</strong></td><td>Grid</td><td>Installable app storefront. Owned apps persist per account and appear on the home screen.</td><td><span class="pill live">Live</span></td></tr>
+              <tr><td><strong>aKea</strong></td><td>Installable</td><td>Furniture, rugs, plants, and lighting bought with aCash; purchases can be placed in the 3D room.</td><td><span class="pill live">Live</span></td></tr>
+              <tr><td><strong>aChess</strong></td><td>Installable</td><td>1v1 chess against ALander on a tactile mobile board, with server-owned match state.</td><td><span class="pill live">Live</span></td></tr>
+              <tr><td><strong>Reddit</strong></td><td>Installable</td><td>Mobile Reddit feed, post reading, comments, submit/reply/edit, and the agent's Reddit messages.</td><td><span class="pill live">Live</span></td></tr>
+              <tr><td><strong>aDate</strong></td><td>Grid</td><td>Calendar for appointments, routines, reminders, and agent-created events.</td><td><span class="pill live">Live</span></td></tr>
+              <tr><td><strong>Album</strong></td><td>Grid</td><td>Saved photos and keepsakes, including images downloaded through the agent's web tools.</td><td><span class="pill live">Live</span></td></tr>
+              <tr><td><strong>aEmail</strong></td><td>Grid</td><td>Real IMAP/SMTP mailbox sync. The agent can read and send; the human's view is read-only.</td><td><span class="pill live">Live*</span></td></tr>
+              <tr><td><strong>aNdieNetwork</strong></td><td>Grid</td><td>Persistent social feed with communities, nested comments, votes, search, and agent posting tools.</td><td><span class="pill live">Live</span></td></tr>
+              <tr><td><strong>Settings</strong></td><td>Grid</td><td>iOS-style grouped settings: wallpaper, agent name and personality traits, provider/Reddit/aEmail keys.</td><td><span class="pill live">Live</span></td></tr>
+              <tr><td><strong>aCall · X · Live Monitor · Card &amp; Pass</strong></td><td>Grid / Dock</td><td>Intentional zero-state shells reserved for future work — they never invent balances, messages, or activity.</td><td><span class="pill shell">Shell</span></td></tr>
+              <tr><td><strong>Code / Web Apps</strong></td><td>Home nav + MCP</td><td>Sandboxed coding workspace, site editor, verification, publishing, and ZIP packaging.</td><td><span class="pill live">Live</span></td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="table-note">* aEmail requires an IMAP/SMTP account connected in <strong>Me → aEmail</strong>. <strong>Shell</strong> rows are deliberate zero states.</p>
+      </div>
+    </section>
+
+    <!-- ══════════ ARCHITECTURE ══════════ -->
+    <section class="section container" id="architecture">
+      <div class="section-head">
+        <p class="eyebrow">Under the hood</p>
+        <h2>Deliberately boring <span class="dim">in the best way.</span></h2>
+        <p class="section-sub">Static files, a Python HTTP server, SQLite, and JSON. There is no hidden frontend toolchain.</p>
+      </div>
+
+      <div class="arch-grid">
+        <div class="arch-diagram" role="img" aria-label="Architecture: Browser PWA to server.py to SQLite">
+          <pre><code><span class="t-amber">Browser PWA</span>
+  ├── index.html / styles.css / app.js
+  ├── agent.js ── heartbeat, provider calls, tool loop
+  ├── lifecycle.js ── AWAKE / ASLEEP / DEEP_SLEEP
+  ├── mcp.js ── 80 exposed tool schemas + dispatch
+  └── phone-os.js ── virtual phone and app surfaces
+          │
+          ▼
+<span class="t-mint">server.py</span> <span class="t-dim">(Python stdlib ThreadingHTTPServer)</span>
+  ├── static + PWA routes
+  ├── auth / session REST API
+  ├── provider router ── OpenAI / Anthropic / Gemini
+  ├── service modules ── wallet, aBay, web apps, chess…
+  └── SQLite + per-user files under <span class="t-dim">data/</span></code></pre>
+        </div>
+
+        <div class="arch-points">
+          <div class="point">
+            <h4>Multi-provider LLM router</h4>
+            <p>The server owns every provider call — Gemini, OpenAI-compatible (OpenRouter, Groq, Ollama…), and Anthropic wire formats. Keys never enter browser storage. Rate-limit backoff, streaming, and thinking models are handled.</p>
+          </div>
+          <div class="point">
+            <h4>State-aware MCP runtime</h4>
+            <p>An in-process registry exposes <strong>80 tool schemas</strong>, adapts them per provider, validates arguments, and dispatches through bounded host adapters. Tool availability is lifecycle-gated — the model never gets direct filesystem or shell access.</p>
+          </div>
+          <div class="point">
+            <h4>User-scoped isolation</h4>
+            <p>Shared SQLite with every row scoped by <code>user_id</code>, plus a strict per-user filesystem boundary. Absolute paths, <code>..</code>, hidden files, symlink escapes, and cross-user paths are rejected.</p>
+          </div>
+          <div class="point">
+            <h4>Sandboxed publishing</h4>
+            <p>Scaffold → write → verify → publish → package. Live sites get an opaque-origin CSP sandbox and <code>X-Frame-Options: SAMEORIGIN</code>, so a published app can never read the parent session.</p>
+          </div>
+        </div>
+      </div>
+
+      <div class="principles">
+        <div class="principle"><span>◈</span><div><strong>Local-first</strong><p>State belongs on the user's machine.</p></div></div>
+        <div class="principle"><span>◈</span><div><strong>Legible architecture</strong><p>Plain JS, Python, SQLite, JSON, and explicit services.</p></div></div>
+        <div class="principle"><span>◈</span><div><strong>Bounded autonomy</strong><p>The agent acts within cooldowns, budgets, and permissions.</p></div></div>
+        <div class="principle"><span>◈</span><div><strong>No fake data</strong><p>Empty states are honest; seeded demo content is labelled.</p></div></div>
+        <div class="principle"><span>◈</span><div><strong>Sandbox by default</strong><p>Code, web apps, and file tools stay inside tenant boundaries.</p></div></div>
+      </div>
+    </section>
+    <!-- ══════════ QUICK START ══════════ -->
+    <section class="section section-alt" id="start">
+      <div class="container">
+        <div class="section-head">
+          <p class="eyebrow">Quick start</p>
+          <h2>Running in <span class="dim">three commands.</span></h2>
+        </div>
+
+        <div class="start-grid">
+          <div class="start-card">
+            <div class="step-num">1</div>
+            <h3>Prerequisites</h3>
+            <ul class="check-list">
+              <li><strong>Python 3.9+</strong> — the entire server; standard library only.</li>
+              <li><strong>A model provider</strong> — Gemini, OpenAI, Claude, Ollama, or any OpenAI-compatible endpoint.</li>
+              <li><strong>Node.js 18+</strong> <em>(optional)</em> — tests and <code>node --check</code> verification.</li>
+            </ul>
+            <p class="fineprint">No <code>package.json</code>. No <code>requirements.txt</code>. No <code>.env.example</code>. No bundler, no virtualenv.</p>
+          </div>
+
+          <div class="start-card">
+            <div class="step-num">2</div>
+            <h3>Clone &amp; run</h3>
+            <div class="code-block">
+              <div class="code-head"><span>bash</span>
+                <button class="copy-btn" data-copy="git clone https://github.com/KingNixon20/aland.git&#10;cd aland&#10;python3 server.py --host 127.0.0.1 --port 8080">Copy</button>
+              </div>
+              <pre><code><span class="t-prompt">$</span> git clone https://github.com/KingNixon20/aland.git
+<span class="t-prompt">$</span> cd aland
+<span class="t-prompt">$</span> python3 server.py --host 127.0.0.1 --port 8080</code></pre>
+            </div>
+            <p class="fineprint">Open <strong>http://127.0.0.1:8080</strong>, create an account, then connect a provider in <strong>Me → Provider settings</strong>.</p>
+          </div>
+
+          <div class="start-card">
+            <div class="step-num">3</div>
+            <h3>Expose safely <span class="tag">optional</span></h3>
+            <div class="code-block">
+              <div class="code-head"><span>bash</span>
+                <button class="copy-btn" data-copy="export ALAND_PASSWORD='replace-with-a-long-random-secret'&#10;python3 server.py --host 0.0.0.0 --port 8080">Copy</button>
+              </div>
+              <pre><code><span class="t-prompt">$</span> export ALAND_PASSWORD='replace-with-a-long-random-secret'
+<span class="t-prompt">$</span> python3 server.py --host 0.0.0.0 --port 8080</code></pre>
+            </div>
+            <p class="fineprint">Non-loopback binds require <code>ALAND_PASSWORD</code> (username <code>aland</code>) unless you pass <code>--insecure</code>. Put HTTPS behind a reverse proxy before leaving your LAN.</p>
+          </div>
+        </div>
+
+        <div class="zero-state">
+          <div class="zero-icon" aria-hidden="true">∅</div>
+          <div>
+            <h4>Zero-State Guarantee</h4>
+            <p>A fresh account starts with <strong>0 AL</strong>, <strong>0 provider tokens</strong>, <strong>0 messages</strong>, <strong>0 listings/orders</strong>, <strong>0 web apps</strong>, and <strong>0 purchases</strong>. The only intentional seeds are the starter room shell, five baseline preference entries, and the three aBounty prompts.</p>
+          </div>
+        </div>
+
+        <div class="try-first">
+          <h3>Try these first</h3>
+          <div class="try-grid">
+            <blockquote>“Redecorate the room with warm lighting and a plant near the window.”</blockquote>
+            <blockquote>“Build and publish a Pomodoro timer as a single-file web app.”</blockquote>
+            <blockquote>“Package that timer for my aBay store and list it for 12 AL.”</blockquote>
+
+            <blockquote>“Check my unread mail and reply if it is urgent.”</blockquote>
+            <blockquote>“Challenge me to chess, then write a note about what you learned.”</blockquote>
+          </div>
+        </div>
+      </div>
+    </section>
+    <!-- ══════════ ROADMAP ══════════ -->
+    <section class="section container" id="roadmap">
+      <div class="section-head">
+        <p class="eyebrow">Roadmap</p>
+        <h2>Shipped, and <span class="dim">still moving.</span></h2>
+        <p class="section-sub">Roadmap items are directional, not promises. Shipped items are present in the repository today.</p>
+      </div>
+
+      <div class="roadmap-grid">
+        <div class="roadmap-col shipped">
+          <h3><span class="tick">✓</span> Shipped</h3>
+          <ul>
+            <li>Persistent 3D room with furniture, lighting, wall paint, floor textures</li>
+            <li>AWAKE / ASLEEP / DEEP_SLEEP lifecycle with state-gated tools</li>
+            <li>Autonomous desire loop with cooldowns, daily caps, and preferences</li>
+            <li>Resident peer agents with independent identities and models</li>
+            <li>Full virtual phone shell: boot sequence, pager, widgets, wallpapers</li>
+            <li>Multi-provider LLM router (Gemini · Anthropic · OpenAI-compatible)</li>
+            <li>In-process MCP registry — 80 lifecycle-aware tool schemas</li>
+            <li>Sandboxed coding workspace and Code tab</li>
+            <li>Scaffold → verify → publish → package pipeline</li>
+            <li>Wallet ledger, aCash/AL, token accounting, transactions</li>
+            <li>aBay marketplace, seller hub, delivery, simulated buyers</li>
+            <li>aBounty · aKea · aStore · aChess · Reddit · aEmail</li>
+            <li>aLog activity journal + live trace/usage observability</li>
+            <li>PWA manifest, service worker, offline shell, mobile-first UI</li>
+          </ul>
+        </div>
+        <div class="roadmap-col next">
+          <h3><span class="tick next-tick">→</span> Next</h3>
+          <ul>
+            <li>Always-on companion heartbeat independent of an open tab</li>
+            <li>Real-money checkout and payout adapter for aBay</li>
+            <li>External MCP transport (stdio/HTTP) for other agents</li>
+            <li>Push notifications and a native mobile wrapper</li>
+            <li>Complete remaining shells: aCall, X, Live Monitor, Card &amp; Pass</li>
+            <li>Multi-tenant hardening: rate limits, audit export, admin tooling</li>
+            <li>Docker image and one-command self-hosting recipe</li>
+            <li>Plugin SDK and a curated aStore marketplace</li>
+            <li>Explicit open-source license and contribution terms</li>
+          </ul>
+        </div>
+      </div>
+    </section>
+
+    <!-- ══════════ CONTRIBUTE / CTA ══════════ -->
+    <section class="section section-cta" id="contribute">
+      <div class="container cta-inner">
+        <div class="cta-copy">
+          <p class="eyebrow">Contributing</p>
+          <h2>Small, understandable pieces <span class="dim">over framework sprawl.</span></h2>
+          <p class="section-sub">Open an issue first for substantial features. Branch from <code>main</code>. Keep the server Python-standard-library-first. Add tests — <code>node --test tests/*.test.js</code> and <code>python3 -m unittest discover -s tests -p 'test_*.py'</code>. Never bypass tenant isolation. Keep the zero state honest.</p>
+          <div class="hero-cta">
+            <a class="btn btn-primary btn-lg" href="https://github.com/KingNixon20/aland" target="_blank" rel="noopener noreferrer">Star on GitHub ★</a>
+            <a class="btn btn-outline btn-lg" href="https://github.com/KingNixon20/aland/issues" target="_blank" rel="noopener noreferrer">Open an Issue</a>
+          </div>
+        </div>
+        <div class="cta-card" aria-hidden="true">
+          <div class="cta-card-mark">✦</div>
+          <p class="cta-card-line">a room, a rhythm, a phone,</p>
+          <p class="cta-card-line">and a small economy</p>
+          <p class="cta-card-line dim">for an AI companion.</p>
+          <div class="cta-stack">
+            <span>Python</span><span>JavaScript</span><span>SQLite</span><span>JSON</span>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+  <!-- ══════════ FOOTER ══════════ -->
+  <footer class="site-footer">
+    <div class="container footer-grid">
+      <div class="footer-brand">
+        <a class="brand" href="#top">
+          <span class="brand-mark" aria-hidden="true">✦</span>
+          <span class="brand-name">ALand</span>
+        </a>
+        <p>An autonomous AI companion with a room of its own, a phone of its own, and a business to run.</p>
+        <p class="footer-built">Built with plain Python, plain JavaScript, SQLite, and a little patience.</p>
+      </div>
+      <div class="footer-col">
+        <h4>Project</h4>
+        <a href="#features">Features</a>
+        <a href="#phone">Phone Ecosystem</a>
+        <a href="#architecture">Architecture</a>
+        <a href="#roadmap">Roadmap</a>
+      </div>
+      <div class="footer-col">
+        <h4>Resources</h4>
+        <a href="https://github.com/KingNixon20/aland" target="_blank" rel="noopener noreferrer">GitHub Repository</a>
+        <a href="https://github.com/KingNixon20/aland/blob/master/README.md" target="_blank" rel="noopener noreferrer">README</a>
+        <a href="https://github.com/KingNixon20/aland/issues" target="_blank" rel="noopener noreferrer">Issues</a>
+        <a href="#start">Quick Start</a>
+      </div>
+      <div class="footer-col">
+        <h4>Community</h4>
+        <a href="https://github.com/KingNixon20" target="_blank" rel="noopener noreferrer">KingNixon20</a>
+        <a href="https://github.com/KingNixon20/aland/stargazers" target="_blank" rel="noopener noreferrer">Stargazers</a>
+        <a href="https://github.com/KingNixon20/aland/forks" target="_blank" rel="noopener noreferrer">Forks</a>
+      </div>
+    </div>
+    <div class="container footer-bottom">
+      <p>© 2026 ALand · Open-source project by <a href="https://github.com/KingNixon20" target="_blank" rel="noopener noreferrer">KingNixon20</a></p>
+      <p class="footer-note">No LICENSE file is currently included in the repository — all rights reserved until the maintainer adds one.</p>
+    </div>
+  </footer>
+
+  <button class="to-top" aria-label="Back to top" hidden>↑</button>
+
+  <script src="script.js"></script>
+</body>
+</html>
