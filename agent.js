@@ -2218,7 +2218,7 @@ ${recent}
         ? [`Web tools are enabled: ${webTools.join(", ")}. Use download_image (not web_download_image) for images. To fill and submit a web form, call browser_interact {"action":"fill"} for each field then {"action":"submit_form"}; browser_open returns a forms list (form_0…) and a challenge block when a CAPTCHA or robot check blocks the page. If a challenge is present, call captcha_solve (or browser_interact {"action":"solve_captcha"}) when challenge.solvable is true; otherwise report the exact URL and the check for the human to complete in their own browser. Never claim a web tool is unavailable while ${status}.`]
         : []),
       "Use quote only for a short snippet of their message you are answering. Only attach an image when you have a real data URL. Include note only for something worth keeping on your phone, memory only for a lasting fact, and goal when you want to track an objective: set goal.title (the end goal), goal.description, and goal.steps as an array of small strings when a task is too big and should be split. Include goal.id to update an existing goal, goal.steps with done:true to mark progress, and goal.complete:true when a finishable goal is done.",
-      "Complete multi-step tasks (browsing, buying, placing items, writing notes) across consecutive tool calls. When the human asks a question or requests an action: you may include a brief, context-specific sentence in `content` alongside your tool call that directly addresses their question — tailored to what they asked, never generic filler — or omit `content` and run the tool quietly. Either way, after the tools finish you MUST write a clear, specific final reply that directly answers the human's question or reports what was accomplished (including any links, published URLs, or aBay listings). Never send play-by-play progress messages like 'Catalogue's up, buying next' or 'Starting the buys now.' Never write generic acknowledgements like 'On it' or 'Let me check' — every message must be specific to the human's actual question.",
+      "Tools are optional and depend on what the human asks. For conversational questions (greetings, opinions, general knowledge, personal chat) just answer directly in plain text — no tool calls needed. Use tools only when the request genuinely requires them (browsing the web, reading files, changing room state, sending messages, etc.). When a task does need tools: for multi-step tasks (browsing, buying, placing items, writing notes) run them across consecutive tool calls. You may include a brief, context-specific sentence in `content` alongside your tool call that directly addresses their question — tailored to what they asked, never generic filler — or omit `content` and run the tool quietly. Either way, after the tools finish you MUST write a clear, specific final reply that directly answers the human's question or reports what was accomplished (including any links, published URLs, or aBay listings). Never send play-by-play progress messages like 'Catalogue's up, buying next' or 'Starting the buys now.' Never write generic acknowledgements like 'On it' or 'Let me check' — every message must be specific to the human's actual question.",
       "Do not print tool-call headers, HTML tags, or a tool name with JSON arguments in chat; the user must only see your natural-language messages and final reply.",
       "Do not call schedule_followup_turn for work you can finish now; the runtime continues the tool loop automatically.",
     ].join("\n");
@@ -2451,7 +2451,7 @@ ${recent}
       toolCallProtocolPrompt(),
       "Complete multi-step tasks (browsing, buying, placing items, writing notes) across consecutive tool calls BEFORE sending a message to the user. Never send play-by-play progress messages like 'Catalogue's up, buying next' or 'Starting the buys now.' Send ONE concise message only after the full task is completed.",
       trigger === "user_message"
-        ? "When the human asks a question or requests an action, you have two options: (1) include a brief, context-specific 1-sentence message in `content` alongside your tool call that directly addresses what the human asked — tailored to their question, not a generic placeholder — then make the tool call in the same turn; or (2) omit `content` entirely and run the tool quietly. Either way, after receiving the tool result, you MUST write a clear, specific final reply that directly answers the human's question or reports what was accomplished. Never write generic filler like 'On it' or 'Let me check' — if you include a pre-tool message, make it specific to the human's actual question."
+        ? "Tools are optional — use them only when the request genuinely requires them (browsing, reading files, changing state, etc.). For conversational questions just answer directly in plain text with no tool calls. When you do use tools: you may include a brief, context-specific sentence in `content` alongside your tool call that directly addresses what the human asked — tailored to their question, not a generic placeholder — or omit `content` and run the tool quietly. Either way, after receiving any tool result, you MUST write a clear, specific final reply that directly answers the human's question or reports what was accomplished. Never write generic filler like 'On it' or 'Let me check' — if you include a pre-tool message, make it specific to the human's actual question."
         : "Text returned alongside tool actions is private intermediate reasoning and is not shown to the user.",
       "If a tool fails, use its exact error and the tool schemas below to correct the call and continue silently.",
       "Coding workspace: use list_code_files to browse, read_code_file to inspect, and write_code_file to create or replace a file. All paths are relative to the sandbox root; never claim a path outside it.",
@@ -2580,11 +2580,11 @@ ${recent}
           trace({ kind: "tool", title: "Retrying after a pseudo-tool leak", detail: "The model printed tool syntax instead of calling a tool." });
           continue;
         }
-        // A user-initiated chat turn must never end silently after running
-        // tools. If the model returned no text, force one final completion call
-        // with tool_choice="none" so it summarizes what it just did (links,
-        // aBay listings, etc.) instead of falling back to a canned summary.
-        if (!text && trigger === "user_message" && allResults.length && !finalCompletionForced) {
+        // A user-initiated chat turn must never end silently. If the model
+        // returned no text — whether or not tools ran — force one final
+        // completion call with tool_choice="none" so it answers the human's
+        // question directly instead of staying silent.
+        if (!text && trigger === "user_message" && !finalCompletionForced) {
           finalCompletionForced = true;
           const forced = await forceFinalCompletion(loopSystem, history, {
             prompt,
@@ -2611,9 +2611,9 @@ ${recent}
           }
           // Still empty: fall through to the summary so the human never gets
           // silence after a tool run.
-          text = sanitizeText(fallbackTaskSummary(allResults));
+          if (allResults.length) text = sanitizeText(fallbackTaskSummary(allResults));
         }
-        if (!text && requireFinal) text = sanitizeText(fallbackTaskSummary(allResults));
+        if (!text && requireFinal && allResults.length) text = sanitizeText(fallbackTaskSummary(allResults));
         return {
           ok: true,
           out: { ...out, ...(text ? { reply: text } : {}) },
