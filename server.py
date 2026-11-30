@@ -6452,7 +6452,12 @@ class Handler(BaseHTTPRequestHandler):
 
     def _serve_site(self, path):
         """Serve the public marketing site from docs/ under /site."""
-        if path in ("/site", "/site/"):
+        # A trailing slash is required so the page's relative asset URLs
+        # (styles.css, script.js, icons/) resolve under /site/ and not /.
+        if path == "/site":
+            return self._send(301, b"", "text/plain; charset=utf-8",
+                              extra={"Location": "/site/"}, cache="no-store")
+        if path == "/site/":
             rel = "index.html"
         else:
             rel = path[len("/site/"):]
