@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import mimetypes
 import re
 import secrets
 import shutil
@@ -120,6 +121,11 @@ MAX_STORE_NAME = 60
 MAX_STORE_BIO = 400
 MAX_DELIVERABLE_BYTES = 1024 * 1024
 MAX_IMAGE_BYTES = 1500 * 1024
+MAX_PAYLOAD_PREVIEW_BYTES = 64 * 1024
+TEXT_PAYLOAD_SUFFIXES = (
+    ".txt", ".md", ".markdown", ".json", ".csv", ".html", ".htm", ".css",
+    ".js", ".mjs", ".py", ".svg", ".yml", ".yaml", ".xml", ".log",
+)
 MAX_PRICE_AL = 1_000_000.0
 MAX_QUANTITY = 100_000
 SIMULATE_COOLDOWN_SECONDS = 30 * 60
@@ -573,10 +579,84 @@ def _listing_view(conn, row, viewer_id=None):
     }
 
 
+def _order_attachment_target(order_row):
+    """Resolves a delivered order's stored attachment without leaving aBay."""
+    if str(order_row["status"] or "") != "delivered":
+        return None
+    relative = str(order_row["attachment_path"] or "").strip()
+    if not relative:
+        return None
+    seller_id = str(order_row["seller_user_id"] or order_row["user_id"] or "").strip()
+    try:
+        seller_id = _safe_user_id(seller_id)
+        base = _abay_dir(seller_id, create=False)
+        candidate = (base / relative).resolve()
+        candidate.relative_to(base)
+    except (AbayError, OSError, ValueError):
+        return None
+    if candidate.is_symlink() or not candidate.is_file():
+        return None
+    return candidate
+
+
+def payload_info(order_row):
+    """Public metadata for a delivered order's payload, with a small text preview."""
+    target = _order_attachment_target(order_row)
+    if target is None:
+        return None
+    name = str(order_row["attachment_name"] or target.name or "delivered-item").strip()[:160]
+    mime = mimetypes.guess_type(name)[0] or "application/octet-stream"
+    try:
+        size = target.stat().st_size
+    except OSError:
+        return None
+    info = {
+        "url": "/api/abay/orders/%s/payload" % order_row["id"],
+        "name": name,
+        "mime": mime,
+        "size": int(size),
+    }
+    lower = name.lower()
+    is_text = mime.startswith("text/") or lower.endswith(TEXT_PAYLOAD_SUFFIXES)
+    if is_text and size <= MAX_PAYLOAD_PREVIEW_BYTES:
+        try:
+            info["text"] = target.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            pass
+    return info
+
+
+def order_payload(user_id, order_id):
+    """Returns the delivered file for an order the account bought or sold."""
+    user_id = _safe_user_id(user_id)
+    value = str(order_id or "").strip()
+    if not value:
+        raise AbayError("order_id is required")
+    conn = _connection()
+    try:
+        row = conn.execute(
+            "SELECT * FROM abay_orders WHERE id = ? AND "
+            "(buyer_user_id = ? OR user_id = ? OR seller_user_id = ?)",
+            (value, user_id, user_id, user_id),
+        ).fetchone()
+    finally:
+        conn.close()
+    if row is None:
+        raise AbayError("no order with that id")
+    if str(row["status"] or "") != "delivered":
+        raise AbayError("this order has not been delivered yet")
+    target = _order_attachment_target(row)
+    if target is None:
+        raise AbayError("this order has no delivered file")
+    name = str(row["attachment_name"] or target.name or "delivered-item").strip()[:160]
+    mime = mimetypes.guess_type(name)[0] or "application/octet-stream"
+    return {"path": target, "name": name, "mime": mime, "size": target.stat().st_size}
+
+
 def _order_view(conn, row):
     seller = row["seller_user_id"] or row["user_id"]
     status = row["status"]
-    return {
+    view = {
         "id": row["id"],
         "sellerId": seller,
         "sellerHandle": _seller_handle(conn, seller),
@@ -599,6 +679,10 @@ def _order_view(conn, row):
         "createdAt": row["created_at"],
         "deliveredAt": row["delivered_at"],
     }
+    payload = payload_info(row) if status == "delivered" else None
+    if payload:
+        view["payload"] = payload
+    return view
 
 
 def _profile_balance(conn, user_id):

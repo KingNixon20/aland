@@ -271,7 +271,8 @@
   ];
   const ABAY_TABS = [
     ["explore", "Explore", "search"], ["selling", "Selling", "tag"],
-    ["orders", "Orders", "package"], ["storefront", "Storefront", "store"],
+    ["orders", "Orders", "package"], ["delivered", "Delivered", "package-check"],
+    ["storefront", "Storefront", "store"],
   ];
   const ABAY_ORDER_FILTERS = [
     ["awaiting", "Awaiting Delivery"], ["delivered", "Delivered"], ["purchases", "Purchases"],
@@ -2906,6 +2907,37 @@
       date.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
   }
 
+  function abayPayloadSize(bytes) {
+    const value = Number(bytes) || 0;
+    if (value >= 1024 * 1024) return `${(value / (1024 * 1024)).toFixed(1)} MB`;
+    if (value >= 1024) return `${Math.round(value / 1024)} KB`;
+    return `${value} B`;
+  }
+
+  function abayPayloadMarkup(order) {
+    const payload = order?.payload;
+    if (!payload || !payload.url) return "";
+    const name = payload.name || order.attachmentName || "delivered item";
+    const mime = String(payload.mime || "");
+    const url = payload.url;
+    const downloadUrl = `${url}${url.includes("?") ? "&" : "?"}download=1`;
+    const preview = typeof payload.text === "string" && payload.text.trim()
+      ? `<details class="abay-payload-preview"><summary>${lucide("file-text")} Preview delivered item</summary><pre>${escape(payload.text)}</pre></details>`
+      : (mime.startsWith("image/")
+        ? `<img class="abay-payload-image" src="${escape(url)}" alt="${escape(name)}" loading="lazy">`
+        : "");
+    return `<div class="abay-payload">
+      ${preview}
+      <div class="abay-payload-bar">
+        <span class="abay-payload-name">${lucide("package-check")}<span>${escape(name)} <small>${abayPayloadSize(payload.size)}</small></span></span>
+        <span class="abay-payload-actions">
+          <a class="abay-payload-open" href="${escape(url)}" target="_blank" rel="noopener">${lucide("external-link")} Open</a>
+          <a class="abay-payload-download" href="${escape(downloadUrl)}" download="${escape(name)}" rel="noopener">${lucide("download")} Download</a>
+        </span>
+      </div>
+    </div>`;
+  }
+
   function abayOrderCardMarkup(order, side) {
     const awaiting = order.status === "awaiting_delivery";
     const buyerLine = side === "purchases"
@@ -2923,6 +2955,7 @@
       </div>
       ${order.buyerNote ? `<p class="abay-order-note">“${escape(order.buyerNote)}”</p>` : ""}
       ${order.deliveryNote && !awaiting ? `<p class="abay-order-delivery">${lucide("package-check")}<span>${escape(order.deliveryNote)}</span></p>` : ""}
+      ${!awaiting ? abayPayloadMarkup(order) : ""}
       ${order.review
         ? `<div class="abay-order-review">${abayStarsMarkup(order.review.rating)}<span>“${escape(order.review.comment || "No comment")}”</span><small>${escape(order.review.reviewerName || "Buyer")}</small></div>`
         : (side === "purchases" && !awaiting
@@ -2959,6 +2992,33 @@
     </div>
     ${abayError ? `<div class="abay-inline-error">${lucide("circle-alert")}<span>${escape(abayError)}</span></div>` : ""}
     ${cards}`;
+  }
+
+  function abayDeliveredMarkup() {
+    const purchases = (abayOrders.purchases || []).filter((order) => order.status === "delivered");
+    const sales = (abayOrders.delivered || []).filter((order) => order.status === "delivered");
+    const total = purchases.length + sales.length;
+    const section = (title, copy, orders, side) => `<section class="abay-delivered-section">
+      <div class="abay-delivered-head"><h3>${escape(title)}</h3><small>${escape(copy)}</small></div>
+      <div class="abay-order-list">${orders.map((order) => abayOrderCardMarkup(order, side)).join("")}</div>
+    </section>`;
+    const body = total
+      ? [
+        purchases.length ? section("Your delivered items", "Files and payloads you bought", purchases, "purchases") : "",
+        sales.length ? section("Delivered to buyers", "What you sent and its payload", sales, "delivered") : "",
+      ].filter(Boolean).join("")
+      : abayEmptyMarkup(
+        "package-check",
+        "Nothing delivered yet",
+        "When an order is delivered, the product and its downloadable payload collect here.",
+      );
+    return `<header class="abay-selling-head">
+      <span class="abay-eyebrow">${lucide("package-check")} DELIVERED PRODUCTS</span>
+      <h2>Your delivered library</h2>
+      <p>${purchases.length} bought · ${sales.length} sold · every delivered payload stays here</p>
+    </header>
+    ${abayError ? `<div class="abay-inline-error">${lucide("circle-alert")}<span>${escape(abayError)}</span></div>` : ""}
+    ${body}`;
   }
 
   function abayStorefrontMarkup() {
@@ -3210,8 +3270,9 @@
   function abayAppMarkup() {
     const content = abayTab === "selling" ? abaySellingMarkup()
       : abayTab === "orders" ? abayOrdersMarkup()
-        : abayTab === "storefront" ? abayStorefrontMarkup()
-          : abayExploreMarkup();
+        : abayTab === "delivered" ? abayDeliveredMarkup()
+          : abayTab === "storefront" ? abayStorefrontMarkup()
+            : abayExploreMarkup();
     const notice = abayNotice
       ? `<div class="abay-notice" role="status">${lucide("check-circle-2")}<span>${escape(abayNotice)}</span><button type="button" data-abay-dismiss-notice aria-label="Dismiss">${lucide("x")}</button></div>`
       : "";

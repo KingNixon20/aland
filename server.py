@@ -6741,6 +6741,29 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, abay_service.list_orders(
                 user_id, q("status") or "all"
             ))
+        elif path.startswith("/api/abay/orders/") and path.endswith("/payload"):
+            if method not in ("GET", "HEAD"):
+                return self._err(405, "method not allowed")
+            abay_service.configure(DATA)
+            order_id = urlparse.unquote(path[len("/api/abay/orders/"):-len("/payload")]).strip("/")[:80]
+            if not order_id:
+                return self._err(404, "no order with that id")
+            try:
+                payload = abay_service.order_payload(user_id, order_id)
+            except abay_service.AbayError as error:
+                return self._err(404, str(error))
+            try:
+                body = payload["path"].read_bytes()
+            except OSError:
+                return self._err(404, "the delivered file is no longer available")
+            disposition = "attachment" if q("download") else "inline"
+            extra = {
+                "Content-Disposition": '%s; filename="%s"' % (
+                    disposition, quote(payload["name"] or "delivered-item")),
+                "X-Content-Type-Options": "nosniff",
+            }
+            return self._send(200, body, payload["mime"] or "application/octet-stream",
+                              extra=extra, cache="no-store")
         elif path.startswith("/api/abay/orders/") and path.endswith("/deliver"):
             if method != "POST":
                 return self._err(405, "method not allowed")

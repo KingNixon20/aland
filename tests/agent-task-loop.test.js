@@ -130,6 +130,7 @@ async function runScenario(actions, options = {}) {
       return jsonResponse({});
     },
     state, saveState() {}, render() {}, showToast() {},
+    location: { origin: "https://aland.test" },
     document: { addEventListener() {}, hidden: false },
     ALandLifecycle: Lifecycle,
     ALandMCP: MCP,
@@ -942,5 +943,26 @@ test("thinking tool calls include an empty reasoning_content key when the provid
   );
   assert.ok(assistant, "the follow-up request must include the prior assistant tool-call turn");
   assert.equal(assistant.reasoning_content, "");
+});
+
+test("publishing a web app sends its full live URL in chat", async () => {
+  const { state, chatPrompts } = await runScenario([], {
+    firstResponse: {
+      text: "",
+      toolCalls: [{
+        id: "call_publish_1",
+        type: "function",
+        function: { name: "webapp_publish", arguments: JSON.stringify({ slug: "quiet-timer" }) },
+      }],
+    },
+    responses: [JSON.stringify({ reply: "Published." })],
+    waitMs: 350,
+  });
+  assert.ok(chatPrompts.length >= 2);
+  const live = state.messages.filter((message) => message.role === "agent"
+    && /https:\/\/aland\.test\/apps\/test\/quiet-timer\//.test(message.text));
+  assert.equal(live.length, 1, "exactly one live-URL chat message should be sent");
+  assert.match(live[0].text, /quiet-timer/);
+  assert.match(live[0].text, /is live at/);
 });
 

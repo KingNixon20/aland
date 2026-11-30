@@ -731,10 +731,10 @@
     {
       name: "webapp_publish",
       group: "webapps",
-      description: "Verify and publish a web app to its live /apps/<user_id>/<slug>/ URL. publish true marks it published and returns the live public_url; publish false takes it offline without deleting files. Publishing is refused when verification fails, and the exact diagnostics are returned so you can fix them. If slug is omitted, the runtime reuses the app you most recently scaffolded or edited.",
+      description: "Verify and publish a web app to its live /apps/<user_id>/<slug>/ URL. publish defaults to true; publish false takes it offline without deleting files. Publishing is refused when verification fails, and the exact diagnostics are returned so you can fix them. If slug is omitted, the runtime reuses the app you most recently scaffolded or edited.",
       parameters: {
         type: "object",
-        required: ["slug", "publish"],
+        required: ["slug"],
         properties: {
           slug: { type: "string", minLength: 3, maxLength: 40 },
           publish: { type: "boolean" },
@@ -1206,7 +1206,7 @@
       case "webapp_publish":
         return host.webappPublish({
           slug: textOf(args, "slug", 40),
-          publish: args.publish === true,
+          publish: args.publish === undefined ? true : args.publish === true,
         });
       case "webapp_package_zip":
         return host.webappPackageZip({ slug: textOf(args, "slug", 40) });
