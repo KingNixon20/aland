@@ -186,6 +186,11 @@ EMAIL_BODY_LIMIT = 200000
 # client asks for 8192 on tool loops and providers that cannot honor it fail
 # cleanly upstream.
 MAX_PROVIDER_OUTPUT_TOKENS = 8192
+# Per-provider output ceilings. MiMo's token-plan endpoint accepts far larger
+# completions than the global default, so requests to it are allowed up to
+# 110K output tokens instead of being clamped to 8K.
+MIMO_MAX_OUTPUT_TOKENS = 110000
+MAX_OUTPUT_TOKENS_BY_PROVIDER = {"mimo": MIMO_MAX_OUTPUT_TOKENS}
 # Slow-thinking models (mimo-v2.6-flash, MiniMax-M2.7, DeepSeek thinking) can
 # spend minutes reasoning before the first token arrives. A 60s socket timeout
 # aborts them mid-thought, so every provider call gets a full five minutes.
@@ -598,6 +603,7 @@ PROVIDERS = {
         "requiresKey": True,
         "keyHint": "MiMo token-plan API key",
         "note": "Xiaomi MiMo OpenAI-compatible endpoint for the token plan (tp-… keys). Model mimo-v2.6-flash.",
+        "maxTokens": MIMO_MAX_OUTPUT_TOKENS,
     },
     "ollama": {
         "label": "Ollama / LM Studio · local, no key",
@@ -3971,6 +3977,13 @@ def mirror_state_chats(state):
         traceback.print_exc()
 
 
+def max_output_tokens_for(provider_id):
+    """Returns the output-token ceiling for a provider id."""
+    return MAX_OUTPUT_TOKENS_BY_PROVIDER.get(
+        str(provider_id or "").strip().lower(), MAX_PROVIDER_OUTPUT_TOKENS,
+    )
+
+
 def provider_options():
     """Public provider catalog for the settings sheet. Never includes keys."""
     return [
@@ -4527,7 +4540,7 @@ def build_provider_request(cfg, system, user, max_tokens=None, model_override=No
         token_limit = int(max_tokens) if max_tokens is not None else 0
     except (TypeError, ValueError):
         token_limit = 0
-    token_limit = max(50, min(MAX_PROVIDER_OUTPUT_TOKENS, token_limit)) if token_limit else 0
+    token_limit = max(50, min(max_output_tokens_for(provider_id), token_limit)) if token_limit else 0
     headers = {"content-type": JSON_TYPE}
     has_system = bool(str(system or "").strip())
     specs = normalize_tool_specs(tools)
