@@ -637,6 +637,18 @@
     return state.messages.find((message) => message.role === "user" && !message.handledAt && (message.retryAt || 0) <= now);
   }
 
+  // Unanswered user messages are the agent's top priority. This covers both a
+  // fresh message and one queued for retry after a provider error.
+  function pendingChatWork() {
+    return Boolean(pendingMessage()) || state.messages.some(
+      (message) => message.role === "user" && !message.handledAt && (message.retryAt || 0) > Date.now(),
+    );
+  }
+
+  // Set while autonomous phases run so a message that lands mid-phase can
+  // interrupt them instead of waiting for every self-directed action to end.
+  let chatWorkPending = false;
+
   function unreadNotes() {
     return state.messages.filter((message) => message.role === "user" && !message.handledAt);
   }
@@ -3512,15 +3524,19 @@ ${recent}
     const wait = Number.isFinite(delay) && delay >= 0
       ? Math.round(delay)
       : Lifecycle.cadenceMs(status, hb.intervalsSec);
-    hb.nextTickAt = new Date(Date.now() + wait).toISOString();
+    // An unanswered user message outranks the normal cadence: while one is
+    // queued (or waiting to retry), poll fast so it is answered promptly.
+    const chatWait = chatWorkPending || pendingChatWork() ? 1000 : 0;
+    const effective = chatWait > 0 ? Math.min(wait || chatWait, chatWait) : wait;
+    hb.nextTickAt = new Date(Date.now() + effective).toISOString();
     saveState();
     trace({
       kind: "heartbeat",
-      title: `Next heartbeat in ${Math.max(1, Math.round(wait / 1000))}s`,
+      title: `Next heartbeat in ${Math.max(1, Math.round(effective / 1000))}s`,
       detail: `Scheduled for ${new Date(hb.nextTickAt).toLocaleTimeString()} while ${status}.`,
-      meta: { nextTickAt: hb.nextTickAt, intervalSec: Math.round(wait / 1000) },
+      meta: { nextTickAt: hb.nextTickAt, intervalSec: Math.round(effective / 1000) },
     });
-    timer = setTimeout(() => { timer = null; tick(); }, wait);
+    timer = setTimeout(() => { timer = null; tick(); }, effective);
   }
 
   // aBay's order queue is server-owned. Each AWAKE tick refreshes the paid
@@ -3701,9 +3717,31 @@ ${recent}
           // its own desires. Existing task handling above is untouched. The
           // shared desire check goes first, then aNdieNetwork gets its own
           // guaranteed social moment so the social app cannot be crowded out.
+          // A message that lands mid-phase aborts the autonomous work so the
+          // user's reply is the next thing this agent does.
           await desirePhase(status);
-          await socialPhase(status);
-          await autonomousTick(status);
+          if (chatWorkPending || pendingMessage()) {
+            chatWorkPending = false;
+            requestWhenIdle(0);
+            trace({
+              kind: "chat",
+              title: "Replying to you before more background work",
+              detail: "A user message arrived during the autonomous phases; they were paused.",
+            });
+          } else {
+            await socialPhase(status);
+            if (chatWorkPending || pendingMessage()) {
+              chatWorkPending = false;
+              requestWhenIdle(0);
+              trace({
+                kind: "chat",
+                title: "Replying to you before more background work",
+                detail: "A user message arrived during the social moment; it was paused.",
+              });
+            } else {
+              await autonomousTick(status);
+            }
+          }
         }
       } else if (status === "ASLEEP") {
         await autonomousTick(status);
@@ -3777,6 +3815,9 @@ ${recent}
   // ---- Manual and event triggers ----
   window.addEventListener("aland:chat", (event) => {
     if (event?.detail?.message) cancelFollowup("a new user message arrived");
+    // The user's message outranks any self-directed work: interrupt autonomous
+    // phases immediately and re-queue this tick to answer it first.
+    chatWorkPending = true;
     requestWhenIdle(0);
   });
   window.addEventListener("aland:followup-cancel", (event) => {

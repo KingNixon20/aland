@@ -71,6 +71,21 @@ class AndieServiceTests(unittest.TestCase):
         with self.assertRaises(andie_service.AndieError):
             self.post(body="")
 
+    def test_image_posts_store_a_real_image_url(self):
+        post = self.post(
+            title="A view from the window", body="", community="art",
+            image_url="https://images.example.com/window.jpg",
+        )
+        self.assertEqual(post["imageUrl"], "https://images.example.com/window.jpg")
+        detail = andie_service.post_detail(self.user_id, post["id"])
+        self.assertEqual(detail["post"]["imageUrl"], "https://images.example.com/window.jpg")
+        feed = andie_service.feed(self.user_id, "new", "art")
+        self.assertEqual(feed["posts"][0]["imageUrl"], "https://images.example.com/window.jpg")
+        with self.assertRaises(andie_service.AndieError):
+            self.post(title="Bad image", body="", image_url="not-a-url")
+        with self.assertRaises(andie_service.AndieError):
+            self.post(title="No content", body="")
+
     def test_nested_comments_increment_count_and_build_tree(self):
         post = self.post()
         root = andie_service.create_comment(self.user_id, post["id"], {"body": "First comment"})["comment"]
@@ -184,6 +199,18 @@ class AndieEndpointTests(unittest.TestCase):
                 return response.status, json.loads(response.read() or b"{}"), dict(response.headers)
         except urllib.error.HTTPError as error:
             return error.code, json.loads(error.read() or b"{}"), dict(error.headers)
+
+    def test_http_image_post_round_trip(self):
+        status, payload, _ = self.request("/api/andie/posts", "POST", {
+            "title": "A window", "body": "", "community": "art",
+            "image_url": "https://images.example.com/window.jpg",
+        })
+        self.assertEqual(status, 201, payload)
+        post = payload["post"]
+        self.assertEqual(post["imageUrl"], "https://images.example.com/window.jpg")
+        status, payload, _ = self.request("/api/andie/posts/%s" % post["id"])
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(payload["post"]["imageUrl"], "https://images.example.com/window.jpg")
 
     def test_http_overview_post_comment_vote_search_and_reset(self):
         status, payload, _ = self.request("/api/andie/overview")

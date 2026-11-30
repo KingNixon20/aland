@@ -2255,6 +2255,9 @@
       ? `<a class="andie-post-link" href="${escape(post.url)}" target="_blank" rel="noreferrer">${lucide("external-link")} ${escape(post.url.replace(/^https?:\/\//, "").slice(0, 80))}</a>`
       : "";
     const body = detail && post.body ? `<p class="andie-post-full">${escape(post.body)}</p>` : "";
+    const image = post.imageUrl
+      ? `<a class="andie-post-image-link" href="${escape(post.imageUrl)}" target="_blank" rel="noreferrer"><img class="andie-post-image${detail ? " is-detail" : ""}" src="/api/andie/image?url=${encodeURIComponent(post.imageUrl)}" alt="${escape(post.title)}" loading="lazy" draggable="false" /></a>`
+      : "";
     const title = detail
       ? `<h2 class="andie-post-title is-detail">${escape(post.title)}</h2>`
       : `<button class="andie-post-title" type="button" data-andie-open="${escape(post.id)}">${escape(post.title)}</button>`;
@@ -2267,7 +2270,7 @@
           <span>${escape(andieTimeAgo(post.createdAt))}</span>
         </div>
         ${title}
-        ${body}${preview}${link}
+        ${body}${preview}${image}${link}
         <footer class="andie-post-foot">
           <button class="andie-post-action" type="button" data-andie-open="${escape(post.id)}">${lucide("message-circle")} <span>${post.commentCount || 0}</span> comments</button>
           ${detail ? `<span class="andie-post-action is-muted">${lucide("activity")} ${post.score || 0} score</span>` : `<span class="andie-post-action is-muted">${lucide("arrow-up")} ${post.score || 0}</span>`}
