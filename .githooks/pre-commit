@@ -14,6 +14,15 @@ for path in $files; do
     *.db|*.sqlite|*.sqlite3|*.jsonl|*.log|*.pid) add_blocked=1 ;;
     *.pem|*.key|*.secret|*.token|*credentials*.json) add_blocked=1 ;;
     provider.json|*/provider.json|id_rsa*|id_ed25519*) add_blocked=1 ;;
+    # Agent-generated sites, apps, and workspaces (data/users/<id>/sites,
+    # .../coding, .../workspace, .../talents, packaged *.zip under .../abay).
+    # These are runtime output and must never enter the repository, even if
+    # someone stages them with `git add -f`.
+    sites/*|*/sites/*|apps/*|*/apps/*|webapps/*|*/webapps/*) add_blocked=1 ;;
+    workspace/*|*/workspace/*|coding/*|*/coding/*) add_blocked=1 ;;
+    generated/*|*/generated/*|artifacts/*|*/artifacts/*) add_blocked=1 ;;
+    talents/*/SKILL.md|*/talents/*/SKILL.md|talents/*/*.md|*/talents/*/*.md) add_blocked=1 ;;
+    *.zip|*/.aland-*.tmp|*/.aland-zip-*|*/.aland-webapp-*) add_blocked=1 ;;
     *) add_blocked=0 ;;
   esac
   if [ "$add_blocked" -eq 1 ]; then
