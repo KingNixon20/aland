@@ -22,6 +22,7 @@ async function runScenario(actions, options = {}) {
       remindedTopics: options.remindedTopics || {},
       currentGoal: null, lastConsolidationAt: null, lastConsolidationSignature: "",
       systemPromptSentAt: null, systemPromptSignature: "",
+      ...(options.conversationSummary ? { conversationSummary: options.conversationSummary } : {}),
     },
     heartbeat: { paused: false, tickCount: 0, skippedTicks: 0, intervalsSec: {}, lastTickAt: null },
     messages: options.messages !== undefined ? options.messages : [{
@@ -860,6 +861,44 @@ test("a rolling summary is reused until enough older messages accumulate", async
   context.ALandHeartbeat.tick();
   await wait(200);
   assert.equal(state.agent.conversationSummary.text, summary.text, "summary should stay stable for the next turn");
+});
+
+test("a stale unsigned summary is rebuilt and empty turns are excluded", async () => {
+  const history = [
+    // An old, already-handled instruction the human wants gone from context.
+    { id: "old", role: "user", text: "Redecorate your room to however you want it to be. No limits",
+      createdAt: new Date(Date.now() - 60 * 60000).toISOString(), status: "REPLIED" },
+  ];
+  for (let index = 0; index < 12; index += 1) {
+    history.push({
+      id: `m-${index}`, role: index % 2 === 0 ? "user" : "agent", text: `Message ${index}`,
+      createdAt: new Date(Date.now() - (50 - index) * 60000).toISOString(), status: "SENT",
+    });
+  }
+  // Empty agent turns must not consume window slots or enter the summary.
+  history.push({ id: "empty-1", role: "agent", text: "", createdAt: new Date().toISOString(), status: "SENT" });
+  history.push({ id: "empty-2", role: "agent", text: "   ", createdAt: new Date().toISOString(), status: "SENT" });
+  history.push({ id: "current", role: "user", text: "Current question",
+    createdAt: new Date().toISOString(), status: "SENT" });
+
+  const { state, chatPrompts } = await runScenario([], {
+    messages: history,
+    // Seed a stale summary written by an older build: no signature, and it
+    // still names the old message.
+    conversationSummary: {
+      text: "- human: Redecorate your room to however you want it to be. No limits",
+      count: 3, at: new Date().toISOString(),
+    },
+    firstResponse: JSON.stringify({ reply: "Answer." }),
+  });
+  const summary = state.agent.conversationSummary;
+  assert.ok(summary && summary.signature, "the rebuilt summary carries a signature");
+  // The stale, unsigned blob was discarded and rebuilt from the current list
+  // (the count now matches the real covered length, not the stale 3).
+  assert.equal(summary.count, Math.max(0, 14 - 8), "summary rebuilt from the real message list");
+  // Empty agent turns are filtered out of the prompt entirely.
+  const prompt = `${chatPrompts[0].system || ""}\n${chatPrompts[0].user || ""}`;
+  assert.ok(!prompt.includes("empty-1") && !prompt.includes("empty-2"), "empty turns excluded");
 });
 
 test("clearing the conversation or tidying the live file requests a fresh primer", async () => {
