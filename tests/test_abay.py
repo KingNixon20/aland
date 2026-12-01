@@ -299,6 +299,58 @@ class AbayServiceTests(unittest.TestCase):
         self.assertEqual(viewed["rating"]["count"], 1)
         self.assertEqual(viewed["reviews"][0]["comment"], "Great pack, clean files.")
 
+    def test_buyer_cannot_purchase_the_same_listing_twice(self):
+        listing = self.create(quantity=5)
+        bob = server.create_user("bobby", "Bob", "bob@example.com", "correct horse battery")
+        bob_id = bob["id"]
+        self.add_balance(bob_id, 30)
+        first = abay_service.buy_listing(bob_id, listing["id"])
+        self.assertEqual(first["order"]["buyerName"], "Bob")
+        with self.assertRaises(abay_service.AbayError) as ctx:
+            abay_service.buy_listing(bob_id, listing["id"])
+        self.assertIn("already bought", str(ctx.exception))
+        # Balance was debited only once.
+        self.assertEqual(self.balance(bob_id), 30 - 6.5)
+        # A different buyer can still purchase it.
+        carol = server.create_user("carol", "Carol", "carol@example.com", "correct horse battery")
+        carol_id = carol["id"]
+        self.add_balance(carol_id, 10)
+        carol_order = abay_service.buy_listing(carol_id, listing["id"])
+        self.assertEqual(carol_order["order"]["buyerName"], "Carol")
+
+    def test_reviewer_cannot_review_the_same_product_twice_across_orders(self):
+        # Two separate orders for the same listing (e.g. bought before the
+        # one-purchase rule existed, or via demo/simulated paths). The
+        # per-order guard passes but the per-listing guard must block.
+        listing = self.create(quantity=5)
+        bob = server.create_user("bobby", "Bob", "bob@example.com", "correct horse battery")
+        bob_id = bob["id"]
+        self.add_balance(bob_id, 30)
+        # Simulate two existing orders directly to bypass the buy guard.
+        conn = sqlite3.connect(str(server.DATA / "aland.db"))
+        try:
+            with conn:
+                for i in range(2):
+                    conn.execute(
+                        "INSERT INTO abay_orders (id, user_id, seller_user_id, buyer_user_id, "
+                        "buyer_name, buyer_origin, listing_id, listing_title, amount_al, quantity, "
+                        "status, delivery_type, buyer_note, delivery_note, attachment_path, "
+                        "attachment_name, created_at, delivered_at) "
+                        "VALUES (?, ?, ?, ?, 'Bob', 'account', ?, ?, 6.5, 1, 'delivered', "
+                        "'manual', '', '', '', '', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')",
+                        (f"order-dup-{i}", self.user_id, self.user_id, bob_id,
+                         listing["id"], listing["title"]),
+                    )
+        finally:
+            conn.close()
+        # Review the first order — allowed.
+        result = abay_service.leave_review(bob_id, "order-dup-0", 4, "Solid work.")
+        self.assertEqual(result["review"]["rating"], 4)
+        # Review the second order for the same listing — blocked.
+        with self.assertRaises(abay_service.AbayError) as ctx:
+            abay_service.leave_review(bob_id, "order-dup-1", 5, "Trying again.")
+        self.assertIn("already reviewed", str(ctx.exception))
+
     def test_storefront_settings_and_reset_to_zero(self):
         listing = self.create()
         order = abay_service.buy_listing(self.user_id, listing["id"], demo=True)["order"]

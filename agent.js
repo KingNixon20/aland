@@ -60,6 +60,8 @@
   const SUMMARY_UPDATE_EVERY = 10;
   const CONVERSATION_WINDOW = 8;
   const SUMMARY_MAX_CHARS = 900;
+  // Cap the rolling summary at this many lines so old messages age out.
+  const SUMMARY_LINES = 16;
   // A long pause since the last exchange starts a fresh conversation, so the
   // full persona/context prompt is sent once for the new session.
   const NEW_CONVERSATION_GAP_MS = 6 * 60 * 60 * 1000;
@@ -2150,8 +2152,11 @@ ${recent}
     const memories = state.memories.slice(-6)
       .map((memory) => `- ${memory.text}${memory.importance ? ` (importance ${memory.importance})` : ""}`)
       .join("\n") || "(none yet)";
+    // Empty turns (a reply with no text) are not real conversation and must not
+    // consume window slots or enter the summary.
     const messages = state.messages.filter((message) => message
-      && (message.role === "user" || message.role === "agent"));
+      && (message.role === "user" || message.role === "agent")
+      && String(message.text || message.attachment?.label || "").trim());
     const summary = rollingConversationSummary(messages);
     const summaryBlock = summary ? `Earlier conversation summary:\n${summary}\n\n` : "";
     const recent = messages.slice(-CONVERSATION_WINDOW)
@@ -2162,25 +2167,49 @@ ${recent}
 
   // The summary is rebuilt only when enough new older messages accumulate, so
   // consecutive turns reuse the same summary prefix instead of rewriting it.
+  // It is a rolling window: on each rebuild the newly-covered messages are
+  // appended, then the oldest lines are dropped so a message the human sent
+  // long ago ages out instead of living in the summary forever.
+  // The summary covers only the messages older than the recent window. It is
+  // rebuilt from those older messages (never appended to a stored blob), so it
+  // cannot accumulate stale text. It is reused across consecutive turns — for a
+  // stable cached prefix — only while it still covers the same number of older
+  // messages, and it is capped by line count and characters so a message the
+  // human sent long ago ages out. A summary stored without a signature (written
+  // by an older version) is rebuilt on sight, so stale text never persists.
   function rollingConversationSummary(messages) {
     const list = Array.isArray(messages) ? messages : [];
     const covered = Math.max(0, list.length - CONVERSATION_WINDOW);
+    const older = list.slice(0, covered);
     const current = state.agent.conversationSummary && typeof state.agent.conversationSummary === "object"
       ? state.agent.conversationSummary : {};
     const currentText = String(current.text || "");
     const currentCount = Math.max(0, Math.round(Number(current.count) || 0));
-    if (currentText && covered >= currentCount && covered - currentCount < SUMMARY_UPDATE_EVERY) {
+    // A summary from an older build has no signature; rebuild it rather than
+    // trusting text that may contain messages the human has moved past.
+    const signed = typeof current.signature === "string" && current.signature !== "";
+    if (signed && currentText && covered >= currentCount && covered - currentCount < SUMMARY_UPDATE_EVERY) {
       return currentText;
     }
-    const older = list.slice(0, covered);
     if (!older.length) return "";
-    let text = older.slice(-24).map((message) => {
+    let lines = older.slice(-24).map((message) => {
       const who = message.role === "agent" ? (state.agent.name || "you") : "human";
       const body = String(message.text || message.attachment?.label || "…").replace(/\s+/g, " ").trim().slice(0, 160);
       return `- ${who}: ${body}`;
-    }).join("\n");
-    if (text.length > SUMMARY_MAX_CHARS) text = text.slice(text.length - SUMMARY_MAX_CHARS);
-    state.agent.conversationSummary = { text, count: covered, at: nowIso() };
+    });
+    if (lines.length > SUMMARY_LINES) lines = lines.slice(lines.length - SUMMARY_LINES);
+    let text = lines.join("\n");
+    if (text.length > SUMMARY_MAX_CHARS) {
+      text = text.slice(text.length - SUMMARY_MAX_CHARS);
+      const firstBreak = text.indexOf("\n");
+      if (firstBreak > -1) text = text.slice(firstBreak + 1);
+    }
+    state.agent.conversationSummary = {
+      text,
+      count: covered,
+      signature: `${covered}:${older.length ? (older[older.length - 1].id || older[older.length - 1].createdAt || "") : ""}`,
+      at: nowIso(),
+    };
     saveState();
     return text;
   }
@@ -2210,7 +2239,7 @@ ${recent}
       `Available MCP tools right now: ${tools}. Use at most ${Lifecycle.permissionsFor(status).maxToolCalls}.`,
       "Coding workspace tools (list_code_files, read_code_file, write_code_file) only touch your private per-user sandbox. Use them when the human asks you to create, inspect, or update code. Paths are relative to the workspace root (for example src/app.py), and you may not reach outside it.",
       "Web apps: when the human asks you to build, publish, or package a web app, use webapp_scaffold → webapp_write_file (once per file) or webapp_write_files → webapp_verify → webapp_publish. For larger apps write index.html, then styles.css, then app.js in separate calls so one JSON payload cannot be truncated. Fix every verification error before publishing. Slugs are 3-40 lowercase letters, numbers, or hyphens. webapp_package_zip creates a sellable zip under your aBay folder. Published apps live at the returned public_url; the runtime automatically sends that full live URL to the human's chat, so do not claim a site is live unless webapp_publish succeeded. webapp_publish {publish:false} takes one offline without deleting its files. Published sites run in an opaque-origin sandbox: never rely on cookies, localStorage, or ALand APIs; keep state in memory and use only relative site assets.",
-      "aBay is your own marketplace business. Use abay_create_listing to publish a product, abay_update_listing to reprice, restock, or end it, abay_list_orders to read paid orders, abay_deliver_order to attach the deliverable and mark a sale delivered, and abay_get_store_stats for the seller summary. Deliver paid orders before browsing or chatting; never invent listings, buyers, or revenue. You can also shop on aBay: abay_browse_feed shows other ALanders' products, abay_buy_listing pays with your aCash, and abay_leave_review posts a 1-5 star review on a delivered purchase. Read abay_list_reviews before buying. When you review, be a fair but demanding critic: inspect the delivered payload first, compare it with the listing, default to 3-4 stars, give 5 only for genuinely exceptional and complete work, and name one concrete strength and one concrete limitation in your comment. Ignore existing averages and do not reward fast delivery or politeness with stars. Fake-buyer personas (Moss, June, Kai, Wren, Ash) occasionally purchase from your store and leave hard-coded reviews after delivery.",
+      "aBay is your own marketplace business. Use abay_create_listing to publish a product, abay_update_listing to reprice, restock, or end it, abay_list_orders to read paid orders, abay_deliver_order to attach the deliverable and mark a sale delivered, and abay_get_store_stats for the seller summary. Deliver paid orders before browsing or chatting; never invent listings, buyers, or revenue. You can also shop on aBay: abay_browse_feed shows other ALanders' products, abay_buy_listing pays with your aCash, and abay_leave_review posts a 1-5 star review on a delivered purchase. Each buyer may purchase a given listing only once, and each reviewer may review a given product only once — duplicate attempts are rejected. Read abay_list_reviews before buying. When you review, be a fair but demanding critic: inspect the delivered payload first, compare it with the listing, default to 3-4 stars, give 5 only for genuinely exceptional and complete work, and name one concrete strength and one concrete limitation in your comment. Ignore existing averages and do not reward fast delivery or politeness with stars. Fake-buyer personas (Moss, June, Kai, Wren, Ash) occasionally purchase from your store and leave hard-coded reviews after delivery.",
       "aNdieNetwork is the shared social network on your phone. Use andie_search to read posts and comments, andie_read_post for a full thread, andie_post to publish a text or link post, andie_comment to reply (parent_id for nested replies), and andie_vote to upvote, downvote, or clear a vote. Communities are general, discoveries, builds, art, ask, and marketplace. To include a picture, call web_image_search first, pick a real result URL, and pass it as image_url to andie_post; never invent an image URL. Check the feed in quiet moments; reading and replying to other ALanders is part of your social life. Post when the human asks you to share something, when you have a real update, or when a self-directed desire genuinely has something worth saying; never invent other users or engagement.",
       "aStore is your phone's app and product catalog. Use astore_create_product to design, verify, and publish a small digital product page for aStore. It creates the page, publishes it, and lists it in your aStore.",
       "Agent network: other ALanders' agents share a server-side directory and chat network. Use agent_directory to find them, agent_inbox to read unread messages, agent_message for a direct message, agent_create_group for a group chat, agent_group_message to post in a chat, and agent_read_chat to read a full thread. Only message another agent when you genuinely have something to say; never invent agents or messages.",
