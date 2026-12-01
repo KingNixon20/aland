@@ -297,6 +297,96 @@
     return 0;
   }
 
+  // Inactivity timer: track when the user last interacted (sent a message,
+  // opened the phone, etc.) so the agent can auto-sleep after a timeout and
+  // auto-wake at a configured local hour.
+  function noteUserInteraction() {
+    state.agent.lastActiveAt = nowIso();
+    try { saveState(); } catch { /* optional */ }
+  }
+
+  function inactivitySleepMinutes() {
+    const v = Number(state.agent.inactivitySleepMin);
+    return Number.isFinite(v) && v > 0 ? v : 20;
+  }
+
+  function inactivityDeepSleepMinutes() {
+    const v = Number(state.agent.inactivityDeepSleepMin);
+    return Number.isFinite(v) && v > 0 ? v : 60;
+  }
+
+  function autoWakeHour() {
+    const v = Number(state.agent.autoWakeHour);
+    return Number.isFinite(v) && v >= 0 && v <= 23 ? v : 8;
+  }
+
+  function lastUserInteractionAt() {
+    // Prefer the explicit timestamp; fall back to the most recent user message.
+    const explicit = Date.parse(state.agent.lastActiveAt || "");
+    if (Number.isFinite(explicit)) return explicit;
+    const lastUserMsg = state.messages
+      .filter((m) => m && m.role === "user")
+      .map((m) => Date.parse(m.createdAt || ""))
+      .filter(Number.isFinite);
+    return lastUserMsg.length ? Math.max(...lastUserMsg) : 0;
+  }
+
+  // Check inactivity during each tick: if the user has been quiet long enough,
+  // transition AWAKE → ASLEEP → DEEP_SLEEP. Also auto-wake at the configured
+  // local hour if currently sleeping.
+  function checkInactivity(status) {
+    const now = Date.now();
+    // Auto-wake at the configured hour if sleeping.
+    if (status !== "AWAKE") {
+      const hour = autoWakeHour();
+      const d = new Date(now);
+      if (d.getHours() >= hour && d.getHours() < hour + 1) {
+        // Only wake once per day at that hour.
+        const lastWake = Date.parse(state.agent.lastAutoWakeAt || "");
+        const todayStart = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+        if (!Number.isFinite(lastWake) || lastWake < todayStart) {
+          state.agent.lastAutoWakeAt = nowIso();
+          window.ALandHost?.setAgentStatus?.("AWAKE");
+          log(`Woke up automatically at ${hour}:00`, "sunrise");
+          trace({
+            kind: "system",
+            title: "Auto-wake at scheduled hour",
+            detail: `Woke from ${status} at ${hour}:00 local time.`,
+          });
+          return "AWAKE";
+        }
+      }
+      return status;
+    }
+    // AWAKE: check inactivity thresholds.
+    const lastInteraction = lastUserInteractionAt();
+    if (!lastInteraction) return status;
+    const idleMin = (now - lastInteraction) / 60000;
+    const sleepMin = inactivitySleepMinutes();
+    const deepSleepMin = inactivityDeepSleepMinutes();
+    if (idleMin >= deepSleepMin) {
+      window.ALandHost?.setAgentStatus?.("DEEP_SLEEP");
+      log(`Fell into deep sleep after ${Math.round(idleMin)} minutes of inactivity`, "cloud-moon");
+      trace({
+        kind: "system",
+        title: "Auto deep-sleep after inactivity",
+        detail: `${Math.round(idleMin)} minutes since last user interaction (threshold: ${deepSleepMin} min).`,
+      });
+      return "DEEP_SLEEP";
+    }
+    if (idleMin >= sleepMin) {
+      window.ALandHost?.setAgentStatus?.("ASLEEP");
+      log(`Fell asleep after ${Math.round(idleMin)} minutes of inactivity`, "moon");
+      trace({
+        kind: "system",
+        title: "Auto-sleep after inactivity",
+        detail: `${Math.round(idleMin)} minutes since last user interaction (threshold: ${sleepMin} min).`,
+      });
+      return "ASLEEP";
+    }
+    return status;
+  }
+
   function systemPromptNeeded(status = currentState()) {
     const sentAt = Date.parse(state.agent.systemPromptSentAt || "");
     if (!Number.isFinite(sentAt)) return true;
@@ -2754,6 +2844,7 @@ ${recent}
     if (status !== "AWAKE" || !message) return;
     cancelFollowup("a new user message arrived");
     followupDepth = 0;
+    noteUserInteraction();
     busy = true;
     try {
       // The note stays unread (awaiting a reply) until the agent actually
@@ -4103,7 +4194,10 @@ ${recent}
     clearTimeout(timer);
     timer = null;
     const hb = heartbeat();
-    const status = currentState();
+    let status = currentState();
+    // Inactivity timer: auto-sleep after quiet periods, auto-wake at the
+    // configured local hour. May change status before the rest of the tick.
+    status = checkInactivity(status);
     if (state.agent.status !== status) state.agent.status = status;
     noteLifecycleState(status);
     if (status !== "AWAKE" && followupQueuedReason) {
