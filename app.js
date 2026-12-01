@@ -76,6 +76,9 @@ const DEFAULT_STATE = {
     systemPromptSentAt: null,
     systemPromptSignature: "",
     conversationSummary: null,
+    inactivitySleepMin: 20,
+    inactivityDeepSleepMin: 60,
+    autoWakeHour: 8,
   },
   heartbeat: {
     paused: false,

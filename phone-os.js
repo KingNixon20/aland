@@ -6898,12 +6898,33 @@
         </button>`;
       }).join("")
       : `<div class="settings-empty">${lucide("sparkles")}<span>Personality traits are unavailable right now.</span></div>`;
+    const sleepMin = Number(state.agent.inactivitySleepMin) || 20;
+    const deepSleepMin = Number(state.agent.inactivityDeepSleepMin) || 60;
+    const wakeHour = Number(state.agent.autoWakeHour) || 8;
+    const sleepOptions = [5, 10, 15, 20, 30, 45, 60, 90, 120]
+      .map((m) => `<option value="${m}"${m === sleepMin ? " selected" : ""}>${m} min</option>`).join("");
+    const deepOptions = [30, 45, 60, 90, 120, 180, 240, 480]
+      .map((m) => `<option value="${m}"${m === deepSleepMin ? " selected" : ""}>${m >= 60 ? `${Math.round(m / 60)} hr${m % 60 ? ` ${m % 60} min` : ""}` : `${m} min`}</option>`).join("");
+    const wakeOptions = Array.from({ length: 24 }, (_, h) =>
+      `<option value="${h}"${h === wakeHour ? " selected" : ""}>${String(h).padStart(2, "0")}:00</option>`).join("");
     return `<div class="settings-pane" id="settings-pane-agent" role="tabpanel" aria-labelledby="settings-tab-agent">
         ${settingsGroupMarkup("Name", `<form class="settings-name-form" data-settings-name-form>
             <label class="settings-field"><span>My ALander's name</span><input name="name" maxlength="28" value="${escape(agentName())}" autocomplete="off" data-settings-name required /></label>
             <button class="settings-action" type="submit">${lucide("check")}Save name</button>
           </form>`)}
         ${settingsGroupMarkup(`Personality · ${selected.length} of ${maxTraits}`, traitRows)}
+        ${settingsGroupMarkup("Inactivity Timer", `
+          <label class="settings-field"><span>Sleep after inactivity</span>
+            <select data-settings-inactivity-sleep>${sleepOptions}</select>
+          </label>
+          <label class="settings-field"><span>Deep sleep after inactivity</span>
+            <select data-settings-inactivity-deep>${deepOptions}</select>
+          </label>
+          <label class="settings-field"><span>Auto-wake at</span>
+            <select data-settings-inactivity-wake>${wakeOptions}</select>
+          </label>
+          <p class="settings-foot">After the sleep timer expires with no interaction, ${escape(agentName())} dozes off. After the deep-sleep timer, it enters deep sleep. It wakes automatically at the set hour each day.</p>
+        `)}
         <p class="settings-foot">Traits are written into the system prompt beside ${escape(agentName())}'s memories, so they shape how it talks and what it notices.</p>
       </div>`;
   }
@@ -7950,6 +7971,27 @@
       if (settingsEmailTest) { settingsTestEmail(); return; }
       const settingsEmailDisconnect = event.target.closest("[data-settings-email-disconnect]");
       if (settingsEmailDisconnect) { settingsDisconnectEmail(); return; }
+      const inactivitySleep = event.target.closest("[data-settings-inactivity-sleep]");
+      if (inactivitySleep) {
+        state.agent.inactivitySleepMin = Math.max(1, Number(inactivitySleep.value) || 20);
+        saveState();
+        if (typeof showToast === "function") showToast(`Sleep timer set to ${state.agent.inactivitySleepMin} min`);
+        return;
+      }
+      const inactivityDeep = event.target.closest("[data-settings-inactivity-deep]");
+      if (inactivityDeep) {
+        state.agent.inactivityDeepSleepMin = Math.max(1, Number(inactivityDeep.value) || 60);
+        saveState();
+        if (typeof showToast === "function") showToast(`Deep sleep timer set to ${state.agent.inactivityDeepSleepMin} min`);
+        return;
+      }
+      const inactivityWake = event.target.closest("[data-settings-inactivity-wake]");
+      if (inactivityWake) {
+        state.agent.autoWakeHour = Math.min(23, Math.max(0, Number(inactivityWake.value) || 8));
+        saveState();
+        if (typeof showToast === "function") showToast(`Auto-wake set to ${String(state.agent.autoWakeHour).padStart(2, "0")}:00`);
+        return;
+      }
     }
     const menuClose = event.target.closest("[data-phone-app-menu-close]");
     if (menuClose) {
@@ -8724,6 +8766,29 @@
   });
 
   root.addEventListener("change", (event) => {
+    if (phoneApp === "settings") {
+      const inactivitySleep = event.target.closest("[data-settings-inactivity-sleep]");
+      if (inactivitySleep) {
+        state.agent.inactivitySleepMin = Math.max(1, Number(inactivitySleep.value) || 20);
+        saveState();
+        if (typeof showToast === "function") showToast(`Sleep timer set to ${state.agent.inactivitySleepMin} min`);
+        return;
+      }
+      const inactivityDeep = event.target.closest("[data-settings-inactivity-deep]");
+      if (inactivityDeep) {
+        state.agent.inactivityDeepSleepMin = Math.max(1, Number(inactivityDeep.value) || 60);
+        saveState();
+        if (typeof showToast === "function") showToast(`Deep sleep timer set to ${state.agent.inactivityDeepSleepMin} min`);
+        return;
+      }
+      const inactivityWake = event.target.closest("[data-settings-inactivity-wake]");
+      if (inactivityWake) {
+        state.agent.autoWakeHour = Math.min(23, Math.max(0, Number(inactivityWake.value) || 8));
+        saveState();
+        if (typeof showToast === "function") showToast(`Auto-wake set to ${String(state.agent.autoWakeHour).padStart(2, "0")}:00`);
+        return;
+      }
+    }
     if (phoneApp === "abackups") {
       const fileInput = event.target.closest("[data-abackups-import]");
       if (fileInput && fileInput.files && fileInput.files[0]) {
