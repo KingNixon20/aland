@@ -41,6 +41,23 @@ talents/*/*.md
 .aland-zip-*
 .aland-webapp-*
 
+# Agent conversations, notes, and personal state — never committed.
+# These normally live under data/users/<user_id>/ (covered by data/ above);
+# the names also catch a stray copy at the repo root or a leftover test file.
+preferences.md
+state.json
+room.json
+peer_agent.json
+heartbeat_state.json
+browser_state.json
+home_chat.jsonl
+phone_messages.jsonl
+alog_journal.jsonl
+memories.jsonl
+heartbeat_log.jsonl
+.pytests.log
+*.pytests.log
+
 # Python
 __pycache__/
 *.py[cod]

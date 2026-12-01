@@ -23,6 +23,17 @@ for path in $files; do
     generated/*|*/generated/*|artifacts/*|*/artifacts/*) add_blocked=1 ;;
     talents/*/SKILL.md|*/talents/*/SKILL.md|talents/*/*.md|*/talents/*/*.md) add_blocked=1 ;;
     *.zip|*/.aland-*.tmp|*/.aland-zip-*|*/.aland-webapp-*) add_blocked=1 ;;
+    # Agent conversations, notes, and personal state (normally under
+    # data/users/<id>/). Blocked even when force-added so chat logs, journals,
+    # memories, and preference notes never reach GitHub.
+    preferences.md|*/preferences.md) add_blocked=1 ;;
+    state.json|*/state.json|room.json|*/room.json) add_blocked=1 ;;
+    peer_agent.json|*/peer_agent.json|heartbeat_state.json|*/heartbeat_state.json) add_blocked=1 ;;
+    browser_state.json|*/browser_state.json) add_blocked=1 ;;
+    home_chat.jsonl|*/home_chat.jsonl|phone_messages.jsonl|*/phone_messages.jsonl) add_blocked=1 ;;
+    alog_journal.jsonl|*/alog_journal.jsonl|memories.jsonl|*/memories.jsonl) add_blocked=1 ;;
+    heartbeat_log.jsonl|*/heartbeat_log.jsonl) add_blocked=1 ;;
+    .pytests.log|*/.pytests.log|*.pytests.log|*/*.pytests.log) add_blocked=1 ;;
     *) add_blocked=0 ;;
   esac
   if [ "$add_blocked" -eq 1 ]; then
