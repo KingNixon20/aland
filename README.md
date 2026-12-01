@@ -311,11 +311,27 @@ Provider usage is normalized across `prompt_tokens_details.cached_tokens`, DeepS
 
 ALand uses shared SQLite databases with every row scoped by `user_id`, plus a strict per-user filesystem boundary:
 
-- `data/aland.db` — accounts, profiles, memories, sessions, inventory, installed apps, chess, Reddit/email config, wallet ledger, aBay listings/orders, and the web-app registry.
+- `data/aland.db` — accounts, profiles, memories, sessions, inventory, installed apps, talents, chess, Reddit/email config, wallet ledger, aBay listings/orders, and the web-app registry.
 - `data/chats.db` — canonical chat records and message history.
-- `data/users/<user_id>/` — `state.json`, `room.json`, `provider.json`, preferences, heartbeat logs, JSONL chat mirrors, coding workspace, sites, aBay deliverables, downloaded images, and resident profiles.
+- `data/users/<user_id>/` — `state.json`, `room.json`, `provider.json`, preferences, heartbeat logs, JSONL chat mirrors, coding workspace, sites, aBay deliverables, downloaded images, talent books, and resident profiles.
 
 Every path is normalized and resolved before use. Absolute paths, `..`, hidden files, symlinked escapes, and cross-user paths are rejected. The shared database is not one SQLite file per user; isolation is row-level (`user_id`) and filesystem-level (`data/users/<id>/`).
+
+### Talents (progressive-disclosure skill books)
+
+Agents grow through modular **talent books** — reusable playbooks, templates, and scripts — using a three-layer progressive disclosure design so capabilities expand without bloating the base system prompt or invalidating prefix prompt caches:
+
+- **Layer 1 — stable catalog index.** Every turn sends a compact `TALENT BOOKS` index (slug, category, cost, one-line description) in the same byte-stable context slot as the workspace repo map. It changes only when the talent set itself changes, so provider prefix caches hold.
+- **Layer 2 — on-demand playbook.** `read_talent {slug}` loads the full `SKILL.md` body (YAML frontmatter + Markdown instructions) only when a task matches a talent.
+- **Layer 3 — aStore Talent Books.** The phone's aStore app has a **Talents** tab: browse built-in starters (free, always on), learn paid talent books with aCash (AL), and open each book's detail page.
+
+Layout and rules:
+
+- Built-in books live read-only in `talents/<slug>/SKILL.md` (starter set: `web-game-designer`, `public-speaking`, `data-storytelling`).
+- Purchased and custom books live in `data/users/<user_id>/talents/<slug>/` with strict slug and path-traversal validation (`user_talents` DB table tracks unlocks).
+- Paid books debit `acash_balance` atomically (never below zero) and write an `astore_purchase` wallet ledger row; purchases are idempotent.
+- On **"Reset to Zero State"**, `user_talents` rows and the user's talent folder are wiped — the account returns to the default starter set with `0` purchased/custom talents, while built-ins remain.
+- MCP tools `list_talents` and `read_talent` are available in every lifecycle state; the system prompt tells the model to consult the index and follow the matching playbook.
 
 ### Published web apps
 

@@ -54,7 +54,7 @@
   const XP_PER_MESSAGE = 10;
   const AGENT_WORD_DELAY_MS = 500;
   const AGENT_MAX_REVEAL_DELAY_MS = 20000;
-  const SYSTEM_PROMPT_VERSION = "11";
+  const SYSTEM_PROMPT_VERSION = "12";
   // Volatile context is kept out of the system prompt so the top of every
   // request stays byte-identical and providers can reuse their cached prefix.
   const SUMMARY_UPDATE_EVERY = 10;
@@ -615,6 +615,10 @@
             ...(options.purpose ? { purpose: options.purpose } : {}),
             ...(options.jsonMode ? { json_mode: true } : {}),
             ...(options.repoMap === true ? { repo_map: true } : {}),
+            // The talent catalog index rides the same stable context slot as
+            // the repo map (server-side), so the prompt prefix stays
+            // byte-identical until the talent set itself changes.
+            ...(options.talents === false ? {} : { talents: true }),
           }),
         });
         if (!res.ok) {
@@ -1867,6 +1871,8 @@ ${recent}
       return phone.launch(app);
     },
     installPhoneApp: ({ app_id }) => window.ALandHost.installPhoneApp(app_id),
+    listTalents: () => window.ALandHost.listTalents(),
+    readTalent: ({ slug }) => window.ALandHost.readTalent(slug),
     chessGetBoard: ({ game_id }) => window.ALandHost.chessGetBoard({ game_id }),
     chessMakeMove: ({ game_id, move }) => window.ALandHost.chessMakeMove({ game_id, move }),
     redditBrowse: (args) => window.ALandHost.redditBrowse(args),
@@ -2333,6 +2339,7 @@ ${recent}
       context.system,
       "The person chats with you in a private one-to-one thread. Reply warmly and briefly (under 80 words).",
       `Available MCP tools right now: ${tools}. Use at most ${Lifecycle.permissionsFor(status).maxToolCalls}.`,
+      "Talents are your specialized playbooks. The TALENT BOOKS index (in your stable context) lists every talent you can use: slug, category, cost, and what it is for. When a task matches a talent's description, call read_talent with its slug and follow that playbook for the rest of the task. Use list_talents only when the index is missing or you need an updated catalog. Never invent talent slugs; never claim a talent is active without reading it first.",
       "Coding workspace tools (list_code_files, read_code_file, write_code_file) only touch your private per-user sandbox. Use them when the human asks you to create, inspect, or update code. Paths are relative to the workspace root (for example src/app.py), and you may not reach outside it.",
       "Web apps: when the human asks you to build, publish, or package a web app, use webapp_scaffold → webapp_write_file (once per file) or webapp_write_files → webapp_verify → webapp_publish. For larger apps write index.html, then styles.css, then app.js in separate calls so one JSON payload cannot be truncated. Fix every verification error before publishing. Slugs are 3-40 lowercase letters, numbers, or hyphens. webapp_package_zip creates a sellable zip under your aBay folder. Published apps live at the returned public_url; the runtime automatically sends that full live URL to the human's chat, so do not claim a site is live unless webapp_publish succeeded. webapp_publish {publish:false} takes one offline without deleting its files. Published sites run in an opaque-origin sandbox: never rely on cookies, localStorage, or ALand APIs; keep state in memory and use only relative site assets.",
       "aBay is your own marketplace business. Use abay_create_listing to publish a product, abay_update_listing to reprice, restock, or end it, abay_list_orders to read paid orders, abay_deliver_order to attach the deliverable and mark a sale delivered, and abay_get_store_stats for the seller summary. Deliver paid orders before browsing or chatting; never invent listings, buyers, or revenue. You can also shop on aBay: abay_browse_feed shows other ALanders' products, abay_buy_listing pays with your aCash, and abay_leave_review posts a 1-5 star review on a delivered purchase. Each buyer may purchase a given listing only once, and each reviewer may review a given product only once — duplicate attempts are rejected. Read abay_list_reviews before buying. When you review, be a fair but demanding critic: inspect the delivered payload first, compare it with the listing, default to 3-4 stars, give 5 only for genuinely exceptional and complete work, and name one concrete strength and one concrete limitation in your comment. Ignore existing averages and do not reward fast delivery or politeness with stars. Fake-buyer personas (Moss, June, Kai, Wren, Ash) occasionally purchase from your store and leave hard-coded reviews after delivery.",

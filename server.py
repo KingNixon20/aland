@@ -160,6 +160,9 @@ SESSION_REMEMBER_TTL_DAYS = 90
 USERNAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{2,31}$")
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,80}$")
+# Talent book slugs mirror the webapp slug rules: lowercase, hyphenated, no
+# traversal characters. Enforced before any talent path is touched.
+TALENT_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,38}[a-z0-9]$")
 MIN_PASSWORD_LENGTH = 8
 CHAT_CHANNELS = ("HOME_CHAT", "PHONE_MESSAGES", "ALOG_JOURNAL", "MEMORIES")
 EMAIL_FOLDERS = ("inbox", "starred", "sent", "drafts", "all", "trash")
@@ -464,6 +467,13 @@ CREATE TABLE IF NOT EXISTS user_installed_apps (
     PRIMARY KEY (user_id, app_id)
 );
 CREATE INDEX IF NOT EXISTS idx_installed_apps_user ON user_installed_apps (user_id);
+CREATE TABLE IF NOT EXISTS user_talents (
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    slug TEXT NOT NULL,
+    unlocked_at TEXT NOT NULL,
+    PRIMARY KEY (user_id, slug)
+);
+CREATE INDEX IF NOT EXISTS idx_user_talents_user ON user_talents (user_id);
 CREATE TABLE IF NOT EXISTS agent_chess_games (
     id TEXT PRIMARY KEY,
     user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -1826,6 +1836,456 @@ def code_workspace_map(user_id):
     return text
 
 
+# ---- Talents: progressive-disclosure skill books -------------------------
+# Layer 1 is a compact slug/name/category index appended to the stable prompt
+# context (byte-stable until the talent set changes, so prefix caches hold).
+# Layer 2 is the full SKILL.md body, fetched on demand with read_talent.
+# Built-in books live read-only in talents/; purchased and custom books live
+# in data/users/<user_id>/talents/<slug>/ with strict path validation.
+TALENTS_DIR_NAME = "talents"
+TALENT_USER_DIR_NAME = "talents"
+TALENT_SKILL_FILE = "SKILL.md"
+TALENTS_ROOT = Path(__file__).resolve().parent / TALENTS_DIR_NAME
+TALENT_MAX_BOOK_CHARS = 30000
+TALENT_MAX_DESC_CHARS = 300
+TALENT_MAX_NAME_CHARS = 80
+TALENT_MAX_CATEGORY_CHARS = 40
+TALENT_MAX_BODY_CHARS = 24000
+_TALENT_INDEX_CACHE = {}
+_TALENT_MAX_CACHED = 64
+
+
+class TalentError(ValueError):
+    """Raised for invalid talent slugs, missing books, or bad purchases."""
+
+
+def validate_talent_slug(slug):
+    """Returns a normalized talent slug or raises TalentError."""
+    value = str(slug or "").strip().lower()
+    if not TALENT_SLUG_RE.match(value) or value in (".", ".."):
+        raise TalentError("invalid talent slug")
+    return value
+
+
+def _skill_frontmatter(text):
+    """Parses the YAML-ish frontmatter of a SKILL.md book without dependencies.
+
+    Only the flat scalar keys used by talent books are supported (strings and
+    non-negative numbers). Anything else falls back to a string value so a
+    malformed book degrades gracefully instead of failing the whole index.
+    """
+    raw = str(text or "")
+    if not raw.startswith("---"):
+        return {}, raw.strip()
+    end = raw.find("\n---", 3)
+    if end < 0:
+        return {}, raw.strip()
+    block = raw[3:end].strip("\n")
+    body = raw[end + 4:].strip()
+    meta = {}
+    for line in block.splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        key, sep, value = line.partition(":")
+        if not sep:
+            continue
+        key = key.strip()
+        value = value.strip().strip("\"'")
+        if not key:
+            continue
+        if re.fullmatch(r"-?\d+(?:\.\d+)?", value):
+            meta[key] = float(value) if "." in value else int(value)
+        else:
+            meta[key] = value
+    return meta, body
+
+
+def _normalize_talent(meta, body, source, origin):
+    slug = validate_talent_slug(meta.get("slug") or Path(source).name)
+    name = str(meta.get("name") or slug).strip()[:TALENT_MAX_NAME_CHARS] or slug
+    description = re.sub(r"\s+", " ", str(meta.get("description") or "")).strip()[:TALENT_MAX_DESC_CHARS]
+    category = str(meta.get("category") or "General").strip()[:TALENT_MAX_CATEGORY_CHARS] or "General"
+    try:
+        cost = max(0, int(float(meta.get("cost_al") or 0)))
+    except (TypeError, ValueError):
+        cost = 0
+    body_text = str(body or "").strip()[:TALENT_MAX_BODY_CHARS]
+    return {
+        "slug": slug,
+        "name": name,
+        "description": description,
+        "category": category,
+        "costAl": cost,
+        "origin": origin,
+        "body": body_text,
+    }
+
+
+def user_talent_dir(user_id):
+    """Private per-user talent root; refuses unsafe user ids."""
+    return user_dir(user_id) / TALENT_USER_DIR_NAME
+
+
+def _talent_file_path(user_id, slug, origin):
+    """Resolves one talent's SKILL.md, rejecting traversal and symlinks out."""
+    value = validate_talent_slug(slug)
+    builtin_root = TALENTS_ROOT.resolve()
+    try:
+        user_root = user_talent_dir(user_id).resolve()
+    except ValueError as exc:
+        raise TalentError(str(exc)) from exc
+    root = builtin_root if origin == "builtin" else user_root
+    candidate = (root / value / TALENT_SKILL_FILE).resolve()
+    if root not in candidate.parents:
+        raise TalentError("talent path escapes its root")
+    if not candidate.is_file():
+        raise TalentError("talent not found: %s" % value)
+    return candidate
+
+
+def _read_skill_file(path, origin):
+    try:
+        if path.stat().st_size > TALENT_MAX_BOOK_CHARS:
+            raise TalentError("talent book is too large")
+        text = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise TalentError("could not read talent book") from exc
+    meta, body = _skill_frontmatter(text)
+    return _normalize_talent(meta, body, path.parent.name, origin)
+
+
+def list_builtin_talents():
+    """Read-only built-in talent books from the repo talents/ folder."""
+    root = TALENTS_ROOT
+    if not root.is_dir():
+        return []
+    books = []
+    for entry in sorted(root.iterdir(), key=lambda item: item.name):
+        if not entry.is_dir() or entry.name.startswith("."):
+            continue
+        skill = entry / TALENT_SKILL_FILE
+        if not skill.is_file():
+            continue
+        try:
+            books.append(_read_skill_file(skill, "builtin"))
+        except TalentError:
+            continue
+    return books
+
+
+def list_user_talent_rows(user_id):
+    """Unlocked/purchased talent rows for one user (slugs only)."""
+    conn = _auth_connection()
+    try:
+        rows = conn.execute(
+            "SELECT slug, unlocked_at FROM user_talents WHERE user_id = ? ORDER BY unlocked_at, slug",
+            (user_id,),
+        ).fetchall()
+    finally:
+        conn.close()
+    return [dict(row) for row in rows]
+
+
+def _user_skill_files(user_id):
+    """SKILL.md files that physically exist in the user's talent root."""
+    try:
+        root = user_talent_dir(user_id)
+    except ValueError as exc:
+        raise TalentError(str(exc)) from exc
+    if not root.is_dir():
+        return []
+    files = []
+    for entry in sorted(root.iterdir(), key=lambda item: item.name):
+        if not entry.is_dir() or entry.name.startswith("."):
+            continue
+        skill = entry / TALENT_SKILL_FILE
+        if skill.is_file():
+            files.append((entry.name, skill))
+    return files
+
+
+def _user_talent_slugs(user_id):
+    """Slugs visible to the user: purchased rows plus on-disk custom books."""
+    slugs = {row["slug"] for row in list_user_talent_rows(user_id)}
+    slugs.update(name for name, _path in _user_skill_files(user_id))
+    return slugs
+
+
+def list_user_talents(user_id):
+    """Custom and purchased talent books for one user."""
+    books = []
+    for name, path in _user_skill_files(user_id):
+        try:
+            books.append(_read_skill_file(path, "user"))
+        except TalentError:
+            continue
+    return books
+
+
+def list_talents(user_id):
+    """Every talent visible to one user.
+
+    User-owned copies (purchased or custom) take precedence over built-ins
+    with the same slug, so a purchased book is identity "user" even while the
+    catalog still ships a built-in of the same name.
+    """
+    books = {book["slug"]: book for book in list_builtin_talents()}
+    for book in list_user_talents(user_id):
+        books[book["slug"]] = book
+    return list(books.values())
+
+
+def talent_book(user_id, slug):
+    """Layer 2: full SKILL.md for a slug the user can see."""
+    value = validate_talent_slug(slug)
+    for book in list_talents(user_id):
+        if book["slug"] == value:
+            return book
+    raise TalentError("talent not found: %s" % value)
+
+
+def talent_index(user_id):
+    """Layer 1: the compact catalog index shown in the prompt and tools."""
+    books = list_talents(user_id)
+    return {
+        "talents": [
+            {
+                "slug": book["slug"],
+                "name": book["name"],
+                "category": book["category"],
+                "costAl": book["costAl"],
+                "origin": book["origin"],
+                "description": book["description"],
+            }
+            for book in books
+        ],
+        "count": len(books),
+    }
+
+
+def talent_catalog_index(user_id):
+    """Signature-cached Layer-1 index text for the stable prompt context."""
+    books = list_talents(user_id)
+    signature = tuple(
+        (book["slug"], book["name"], book["category"], book["costAl"], book["origin"], book["description"])
+        for book in books
+    )
+    cached = _TALENT_INDEX_CACHE.get(user_id)
+    if cached and cached[0] == signature:
+        return cached[1]
+    lines = []
+    for book in books:
+        label = "%s (%s" % (book["slug"], book["category"])
+        if book["costAl"]:
+            label += ", %d AL" % book["costAl"]
+        label += ")"
+        line = "- %s: %s" % (label, book["description"] or book["name"])
+        if len(line) > 240:
+            line = line[:237] + "..."
+        lines.append(line)
+    text = ""
+    if lines:
+        text = ("TALENT BOOKS (stable index; read a book's full playbook with read_talent {\"slug\": \"...\"}):\n"
+                + "\n".join(lines))
+    _TALENT_INDEX_CACHE[user_id] = (signature, text)
+    if len(_TALENT_INDEX_CACHE) > _TALENT_MAX_CACHED:
+        _TALENT_INDEX_CACHE.pop(next(iter(_TALENT_INDEX_CACHE)), None)
+    return text
+
+
+def _talent_profile_balance(conn, user_id):
+    row = conn.execute(
+        "SELECT acash_balance FROM agent_profiles WHERE user_id = ?", (user_id,),
+    ).fetchone()
+    return round(float(row["acash_balance"] or 0), 3) if row else 0.0
+
+
+def _profile_acash(user_id):
+    conn = _auth_connection()
+    try:
+        return _talent_profile_balance(conn, user_id)
+    finally:
+        conn.close()
+
+
+def unlock_talent(user_id, slug):
+    """Purchases/learns a talent book: free books cost 0 AL, paid books debit
+    the aCash balance atomically and refuse to go below zero.
+
+    A book is "purchased" the moment a user_talents row exists, which also
+    gives it an on-disk copy under the user's talent root (and marks it as a
+    user book, so it can later be uninstalled or reset).
+    """
+    value = validate_talent_slug(slug)
+    book = talent_book(user_id, value)  # raises when unknown
+    cost = int(book["costAl"] or 0)
+    owned = value in _user_talent_slugs(user_id)
+    if book["origin"] == "builtin" and cost <= 0 and not owned:
+        # Free built-in books are always available; nothing to unlock.
+        return {"ok": True, "talent": book, "alreadyUnlocked": True, "balance": _profile_acash(user_id)}
+    now = _utc_now()
+    conn = _auth_connection()
+    try:
+        with conn:
+            existing = conn.execute(
+                "SELECT slug FROM user_talents WHERE user_id = ? AND slug = ?",
+                (user_id, value),
+            ).fetchone()
+            if existing:
+                return {"ok": True, "talent": book, "alreadyUnlocked": True,
+                        "balance": _talent_profile_balance(conn, user_id)}
+            balance = _talent_profile_balance(conn, user_id)
+            if cost > 0 and balance < cost - 0.0001:
+                raise TalentError("not enough aCash for this talent book (%d AL)" % cost)
+            if cost > 0:
+                conn.execute(
+                    "UPDATE agent_profiles SET acash_balance = ?, updated_at = ? WHERE user_id = ?",
+                    (max(0.0, round(balance - cost, 3)), now, user_id),
+                )
+            conn.execute(
+                "INSERT OR IGNORE INTO user_talents (user_id, slug, unlocked_at) VALUES (?, ?, ?)",
+                (user_id, value, now),
+            )
+            balance_after = _talent_profile_balance(conn, user_id)
+    finally:
+        conn.close()
+    _mirror_talent_copy(user_id, value, book)
+    if cost > 0:
+        try:
+            wallet_service.configure(DATA)
+            wallet_service.record(
+                user_id, "acash", "debit", cost, balance_after=balance_after,
+                category="astore_purchase",
+                title="Talent book: %s" % book["name"],
+                subtitle="aStore talent unlock",
+                reference_id=value, adjust=False,
+            )
+        except (ValueError, sqlite3.Error, OSError):
+            pass  # ledger hiccups must not undo a completed unlock
+    return {"ok": True, "talent": talent_book(user_id, value), "alreadyUnlocked": False,
+            "balance": _profile_acash(user_id)}
+
+
+def _mirror_talent_copy(user_id, slug, book):
+    """Writes the purchased book into the user's talent root (best effort).
+
+    The copy makes the purchase durable across catalog changes and gives the
+    book a user-origin identity for uninstall/reset. Failure never undoes a
+    completed purchase.
+    """
+    try:
+        root = user_talent_dir(user_id).resolve()
+    except ValueError:
+        return
+    directory = root / slug
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        text = (
+            "---\n"
+            "slug: %s\n"
+            "name: %s\n"
+            "description: %s\n"
+            "category: %s\n"
+            "cost_al: %d\n"
+            "---\n\n%s\n" % (
+                slug, book["name"], book["description"], book["category"],
+                int(book["costAl"] or 0), book["body"],
+            )
+        )
+        path = directory / TALENT_SKILL_FILE
+        path.write_text(text, encoding="utf-8")
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def uninstall_talent(user_id, slug):
+    """Removes a purchased/custom talent; built-ins cannot be removed."""
+    value = validate_talent_slug(slug)
+    books = {book["slug"]: book for book in list_talents(user_id)}
+    book = books.get(value)
+    if not book:
+        raise TalentError("talent not found: %s" % value)
+    owned = value in _user_talent_slugs(user_id)
+    if not owned and book["origin"] == "builtin":
+        raise TalentError("built-in talents cannot be uninstalled")
+    conn = _auth_connection()
+    try:
+        with conn:
+            conn.execute("DELETE FROM user_talents WHERE user_id = ? AND slug = ?", (user_id, value))
+    finally:
+        conn.close()
+    shutil.rmtree(user_talent_dir(user_id) / value, ignore_errors=True)
+    return {"ok": True, "slug": value}
+
+
+def save_talent(user_id, slug, name, description, category, body):
+    """Writes or updates a custom talent book under the user's talent root."""
+    value = validate_talent_slug(slug)
+    if value in {book["slug"] for book in list_builtin_talents()}:
+        raise TalentError("built-in talents cannot be overwritten")
+    if value in _user_talent_slugs(user_id):
+        raise TalentError("talent already exists: %s" % value)
+    clean_name = re.sub(r"\s+", " ", str(name or "").strip())[:TALENT_MAX_NAME_CHARS]
+    clean_desc = re.sub(r"\s+", " ", str(description or "").strip())[:TALENT_MAX_DESC_CHARS]
+    clean_category = re.sub(r"\s+", " ", str(category or "").strip())[:TALENT_MAX_CATEGORY_CHARS] or "General"
+    clean_body = str(body or "").strip()
+    if not clean_body:
+        raise TalentError("talent playbook body is required")
+    if len(clean_body) > TALENT_MAX_BODY_CHARS:
+        raise TalentError("talent playbook is too long")
+    if not clean_name:
+        clean_name = value
+    try:
+        root = user_talent_dir(user_id).resolve()
+    except ValueError as exc:
+        raise TalentError(str(exc)) from exc
+    directory = root / value
+    if not str(directory).startswith(str(root)):
+        raise TalentError("talent path escapes its root")
+    directory.mkdir(parents=True, exist_ok=True)
+    text = (
+        "---\n"
+        "slug: %s\n"
+        "name: %s\n"
+        "description: %s\n"
+        "category: %s\n"
+        "cost_al: 0\n"
+        "---\n\n%s\n" % (value, clean_name, clean_desc, clean_category, clean_body)
+    )
+    path = directory / TALENT_SKILL_FILE
+    try:
+        path.write_text(text, encoding="utf-8")
+        os.chmod(path, 0o600)
+    except OSError as exc:
+        raise TalentError("could not save talent book") from exc
+    # Register the book (free, user origin) so it is visible immediately and
+    # counts as a custom talent for reset/uninstall.
+    conn = _auth_connection()
+    try:
+        with conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO user_talents (user_id, slug, unlocked_at) VALUES (?, ?, ?)",
+                (user_id, value, _utc_now()),
+            )
+    finally:
+        conn.close()
+    return talent_book(user_id, value)
+
+
+def reset_user_talents(user_id):
+    """Zero state: no purchased or custom talents, built-ins stay available."""
+    _TALENT_INDEX_CACHE.pop(user_id, None)
+    conn = _auth_connection()
+    try:
+        with conn:
+            conn.execute("DELETE FROM user_talents WHERE user_id = ?", (user_id,))
+    finally:
+        conn.close()
+    shutil.rmtree(user_talent_dir(user_id), ignore_errors=True)
+    return {"ok": True}
+
+
 def ensure_user_chat_files(user_id):
     """Creates the empty per-user chat files and their chat_records rows."""
     directory = user_dir(user_id)
@@ -3099,6 +3559,12 @@ def reset_user_account(user_id):
     except (ValueError, OSError, sqlite3.Error):
         pass
     reset_user_code_workspace(user_id)
+    # Talents return to the default starter set: built-ins stay, purchased and
+    # custom books (and their folders) are wiped.
+    try:
+        reset_user_talents(user_id)
+    except (ValueError, OSError, sqlite3.Error):
+        pass
     return {"ok": True, "userId": user_id, "room": _load_starter_room()}
 
 
@@ -7153,6 +7619,41 @@ class Handler(BaseHTTPRequestHandler):
                 result["installed"] = [entry["app_id"] for entry in result["installed"]]
                 return self._json(200, result)
             return self._err(405, "method not allowed")
+        elif path == "/api/talents" or path.startswith("/api/talents/"):
+            if path == "/api/talents" and method == "GET":
+                return self._json(200, {
+                    "ok": True,
+                    "index": talent_index(user_id),
+                    "balance": _profile_acash(user_id),
+                })
+            if path == "/api/talents/unlock" and method == "POST":
+                body = self._body_json()
+                result = unlock_talent(user_id, body.get("slug"))
+                result["index"] = talent_index(user_id)
+                return self._json(200, result)
+            if path == "/api/talents/uninstall" and method == "POST":
+                body = self._body_json()
+                result = uninstall_talent(user_id, body.get("slug"))
+                result["index"] = talent_index(user_id)
+                result["balance"] = _profile_acash(user_id)
+                return self._json(200, result)
+            if path == "/api/talents/save" and method == "POST":
+                body = self._body_json()
+                result = save_talent(
+                    user_id, body.get("slug"), body.get("name"),
+                    body.get("description"), body.get("category"), body.get("body"),
+                )
+                return self._json(200, {
+                    "ok": True,
+                    "talent": {key: result[key] for key in
+                               ("slug", "name", "description", "category", "costAl", "origin")},
+                    "index": talent_index(user_id),
+                })
+            if path.startswith("/api/talents/") and method == "GET":
+                slug = path[len("/api/talents/"):]
+                book = talent_book(user_id, slug)
+                return self._json(200, {"ok": True, "talent": book})
+            return self._err(405, "method not allowed")
         elif path == "/api/code/files":
             if method != "GET":
                 return self._err(405, "method not allowed")
@@ -7741,12 +8242,24 @@ class Handler(BaseHTTPRequestHandler):
                 repo_map = code_workspace_map(user_id)
             except (ValueError, OSError):
                 repo_map = ""
+        # Talent catalog (Layer 1 index) rides in the same stable context slot
+        # as the repo map so the prompt prefix stays byte-identical between
+        # turns until the talent set itself changes.
+        talent_index_text = ""
+        if as_bool(body.get("talents"), False) and user_id:
+            try:
+                talent_index_text = talent_catalog_index(user_id)
+            except (ValueError, OSError):
+                talent_index_text = ""
+        stable_context = "\n\n".join(
+            part for part in (repo_map, talent_index_text) if part
+        )
         protocol = str(cfg.get("protocol") or cfg.get("kind") or "openai").lower()
         def send_request(structured):
             built_url, built_headers, built_payload = build_provider_request(
                 cfg, system, user, max_tokens, model_override,
                 tools=tools, tool_choice=tool_choice, messages=messages, stream=stream,
-                json_mode=structured, stable_context=repo_map, cache_prompts=True,
+                json_mode=structured, stable_context=stable_context, cache_prompts=True,
             )
             if protocol == "gemini":
                 finalize_gemini_tools(built_payload)

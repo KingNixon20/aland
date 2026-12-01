@@ -1323,13 +1323,25 @@ window.ALandHost = {
     if (!state.agent || !next) return;
     const lifecycle = window.ALandLifecycle;
     const resolved = lifecycle ? lifecycle.normalizeState(next) : (ROOM_STATES[next] ? next : "ASLEEP");
+    const changed = state.agent.status !== resolved;
     state.agent.status = resolved;
     if (state.room && window.ALandRoomSchema) {
       state.room.moodLighting = window.ALandRoomSchema.moodForStatus(resolved);
       // Being awake means the room is lived in: the lamp comes on.
       if (resolved === "AWAKE") state.room.lampOn = true;
     }
-    pushTrace({ kind: "system", title: `State changed to ${resolved}`, detail: `Room lighting follows the ${resolved} state.` });
+    if (changed) {
+      pushTrace({ kind: "system", title: `State changed to ${resolved}`, detail: `Room lighting follows the ${resolved} state.` });
+      // Persist and refresh the UI here so every caller — the manual Sleep/Wake
+      // button and the automatic inactivity sleep/wake — updates the status
+      // bubble and room immediately. Without this, an auto-sleep left the
+      // header showing "is Awake" with a Sleep button while the agent slept.
+      // Wrapped so a render hiccup can never break the heartbeat tick.
+      try {
+        saveState();
+        render();
+      } catch { /* the next commit() will refresh the UI */ }
+    }
     window.dispatchEvent(new CustomEvent("aland:state-change", { detail: { state: resolved } }));
   },
   setHeartbeatPaused(paused) {
@@ -2057,6 +2069,62 @@ window.ALandHost = {
         }).catch(() => {});
       }
       return { ok: true, installed: merged };
+    } catch (error) {
+      return { ok: false, error: error.message };
+    }
+  },
+  // ---- Talents (progressive-disclosure skill books) ----------------------
+  // Layer 1 (list_talents) returns the compact catalog; Layer 2 (read_talent)
+  // returns the full SKILL.md body. Both read the same server tables the
+  // aStore talent tab and the prompt index use.
+  async listTalents() {
+    if (typeof fetch !== "function") return { ok: false, error: "talents need the ALand server" };
+    try {
+      const response = await fetch("/api/talents", { credentials: "same-origin" });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok || !payload.ok) return { ok: false, error: payload.error || `status ${response.status}` };
+      return { ok: true, talents: payload.index?.talents || [], count: payload.index?.count || 0, balance: payload.balance ?? null };
+    } catch (error) {
+      return { ok: false, error: error.message };
+    }
+  },
+  async readTalent(slug) {
+    const value = String(slug || "").trim().toLowerCase();
+    if (!/^[a-z0-9][a-z0-9-]{1,38}[a-z0-9]$/.test(value)) return { ok: false, error: "invalid talent slug" };
+    if (typeof fetch !== "function") return { ok: false, error: "talents need the ALand server" };
+    try {
+      const response = await fetch(`/api/talents/${encodeURIComponent(value)}`, { credentials: "same-origin" });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok || !payload.ok) return { ok: false, error: payload.error || `status ${response.status}` };
+      return { ok: true, talent: payload.talent };
+    } catch (error) {
+      return { ok: false, error: error.message };
+    }
+  },
+  async unlockTalent(slug) {
+    if (typeof fetch !== "function") return { ok: false, error: "talents need the ALand server" };
+    try {
+      const response = await fetch("/api/talents/unlock", {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ slug: String(slug || "") }),
+      });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok || !payload.ok) return { ok: false, error: payload.error || `status ${response.status}` };
+      return payload;
+    } catch (error) {
+      return { ok: false, error: error.message };
+    }
+  },
+  async uninstallTalent(slug) {
+    if (typeof fetch !== "function") return { ok: false, error: "talents need the ALand server" };
+    try {
+      const response = await fetch("/api/talents/uninstall", {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ slug: String(slug || "") }),
+      });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok || !payload.ok) return { ok: false, error: payload.error || `status ${response.status}` };
+      return payload;
     } catch (error) {
       return { ok: false, error: error.message };
     }
