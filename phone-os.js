@@ -11,7 +11,7 @@
   const reduceMotion = Boolean(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
   const HOME_SECTIONS = [".topbar", "#room-area", "#dashboard", ".interaction-dock"];
   const STATE_LABELS = { AWAKE: "Awake", ASLEEP: "Asleep", DEEP_SLEEP: "Deep Sleep" };
-  const GRID_ORDER = ["abounty", "abay", "adate", "astore", "album", "andiework", "acall", "aemail", "settings"];
+  const GRID_ORDER = ["abounty", "abay", "adate", "astore", "album", "andiework", "acall", "aemail", "abackups", "settings"];
   const INSTALLABLE_ORDER = ["akea", "achess", "reddit"];
   const DOCK_ORDER = ["messages", "aland", "live", "pass"];
   const PETAL_COLORS = ["#ef6b62", "#f2b65a", "#79b98a", "#5c9ed6", "#a783cf", "#ef8bb7"];
@@ -138,6 +138,12 @@
       zeroTitle: "Settings",
       zeroCopy: "Wallpaper, my name and personality, and the keys that connect my apps.",
       chip: "Phone settings",
+    },
+    abackups: {
+      label: "aBackups", icon: "hard-drive-download", tone: "phone-tone-backup", accent: "#5b7c99",
+      zeroTitle: "Your data, your control",
+      zeroCopy: "Export chat logs, memories, and settings as a file you can keep or restore later.",
+      chip: "Export & import",
     },
   };
 
@@ -7454,6 +7460,196 @@
     root.classList.remove("is-app-launching");
   }
 
+  // ---- aBackups: export & import user data --------------------------------
+  let abackupsNotice = "";
+  let abackupsBusy = false;
+  let abackupsRenderSignature = "";
+
+  function abackupsSignature() {
+    return JSON.stringify({
+      notice: abackupsNotice,
+      busy: abackupsBusy,
+      messages: state.messages.length,
+      memories: state.memories.length,
+    });
+  }
+
+  function abackupsExportPayload() {
+    return {
+      version: 1,
+      exportedAt: new Date().toISOString(),
+      agent: {
+        name: state.agent?.name || "",
+        status: state.agent?.status || "AWAKE",
+        level: state.agent?.level || 1,
+        xp: state.agent?.xp || 0,
+        traits: Array.isArray(state.agent?.traits) ? state.agent.traits : [],
+        walletBalance: state.agent?.walletBalance || 0,
+        cashBalance: state.agent?.cashBalance || 0,
+      },
+      settings: {
+        theme: state.preferences?.theme || "dark",
+        widgetVisible: state.preferences?.widgetVisible !== false,
+        ambientSound: state.preferences?.ambientSound === true,
+      },
+      wallpaper: state.phoneWorkspace?.wallpaper || { kind: "preset", preset: "sand" },
+      messages: Array.isArray(state.messages) ? state.messages : [],
+      memories: Array.isArray(state.memories) ? state.memories : [],
+      aLog: Array.isArray(state.aLog) ? state.aLog : [],
+      notes: Array.isArray(state.phoneWorkspace?.notes) ? state.phoneWorkspace.notes : [],
+      contacts: Array.isArray(state.phoneWorkspace?.contacts) ? state.phoneWorkspace.contacts : [],
+      calendarEvents: Array.isArray(state.phoneWorkspace?.calendarEvents) ? state.phoneWorkspace.calendarEvents : [],
+      agentNotes: Array.isArray(state.agentNotes) ? state.agentNotes : [],
+      goals: Array.isArray(state.agent?.goals) ? state.agent.goals : [],
+      phoneWorkspace: {
+        installedApps: Array.isArray(state.phoneWorkspace?.installedApps) ? state.phoneWorkspace.installedApps : [],
+        messagesThreads: Array.isArray(state.phoneWorkspace?.messagesThreads) ? state.phoneWorkspace.messagesThreads : [],
+        liveState: state.phoneWorkspace?.liveState || "",
+      },
+    };
+  }
+
+  function abackupsDownload(filename, data) {
+    const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.download = filename;
+    document.body.appendChild(anchor);
+    anchor.click();
+    document.body.removeChild(anchor);
+    URL.revokeObjectURL(url);
+  }
+
+  function abackupsApplySettings(data) {
+    if (!data || typeof data !== "object") return false;
+    let applied = 0;
+    const agent = data.agent;
+    if (agent && typeof agent === "object") {
+      if (typeof agent.name === "string" && agent.name.trim()) {
+        state.agent.name = agent.name.trim().slice(0, 40);
+        applied += 1;
+      }
+      if (Array.isArray(agent.traits)) {
+        const valid = window.ALandTraits?.normalize
+          ? window.ALandTraits.normalize(agent.traits)
+          : agent.traits.filter((t) => typeof t === "string").slice(0, 4);
+        if (valid.length) { state.agent.traits = valid; applied += 1; }
+      }
+    }
+    const settings = data.settings;
+    if (settings && typeof settings === "object") {
+      if (settings.theme === "dark" || settings.theme === "light") {
+        state.preferences.theme = settings.theme; applied += 1;
+      }
+      if (typeof settings.widgetVisible === "boolean") {
+        state.preferences.widgetVisible = settings.widgetVisible; applied += 1;
+      }
+      if (typeof settings.ambientSound === "boolean") {
+        state.preferences.ambientSound = settings.ambientSound; applied += 1;
+      }
+    }
+    const wallpaper = data.wallpaper;
+    if (wallpaper && typeof wallpaper === "object" && state.phoneWorkspace) {
+      const preset = wallpaper.preset;
+      if (["sand", "dusk", "meadow", "midnight"].includes(preset)) {
+        state.phoneWorkspace.wallpaper = { kind: "preset", preset, at: wallpaper.at || null };
+        applied += 1;
+      }
+    }
+    if (applied > 0) {
+      try { saveState(); } catch { /* optional */ }
+      try { render(); } catch { /* optional */ }
+    }
+    return applied > 0;
+  }
+
+  function abackupsImportFile(file) {
+    if (!file) return;
+    abackupsBusy = true;
+    abackupsNotice = "";
+    renderAbackupsApp();
+    const reader = new FileReader();
+    reader.onload = () => {
+      try {
+        const data = JSON.parse(String(reader.result || ""));
+        if (!data || typeof data !== "object" || !data.version) {
+          abackupsNotice = "That file doesn't look like an aBackups export.";
+        } else if (abackupsApplySettings(data)) {
+          abackupsNotice = "Settings imported successfully.";
+        } else {
+          abackupsNotice = "The file was valid but contained no importable settings.";
+        }
+      } catch {
+        abackupsNotice = "Could not read that file — it may be corrupted.";
+      }
+      abackupsBusy = false;
+      renderAbackupsApp();
+    };
+    reader.onerror = () => {
+      abackupsNotice = "Could not read the selected file.";
+      abackupsBusy = false;
+      renderAbackupsApp();
+    };
+    reader.readAsText(file);
+  }
+
+  function abackupsAppMarkup() {
+    const msgCount = Array.isArray(state.messages) ? state.messages.length : 0;
+    const memCount = Array.isArray(state.memories) ? state.memories.length : 0;
+    const noteCount = Array.isArray(state.phoneWorkspace?.notes) ? state.phoneWorkspace.notes.length : 0;
+    const logCount = Array.isArray(state.aLog) ? state.aLog.length : 0;
+    return `${appNavMarkup("aBackups")}
+      <div class="phone-app-viewport" data-app="abackups" style="--phone-app-accent:#5b7c99">
+        <div class="abackups-inner">
+          <div class="abackups-hero">
+            ${appIconMarkup("abackups", "abackups-hero-icon")}
+            <div class="abackups-hero-text">
+              <span class="phone-app-eyebrow">Data portability</span>
+              <h2 class="phone-app-title">aBackups</h2>
+              <p class="phone-app-copy">Download your data or restore settings from a previous export.</p>
+            </div>
+          </div>
+          <section class="abackups-section">
+            <h3 class="abackups-section-title">Export</h3>
+            <p class="abackups-section-copy">Download a JSON file containing all your chat logs, memories, activity, and settings.</p>
+            <div class="abackups-stats">
+              <span class="abackups-stat"><strong>${msgCount}</strong> messages</span>
+              <span class="abackups-stat"><strong>${memCount}</strong> memories</span>
+              <span class="abackups-stat"><strong>${noteCount}</strong> notes</span>
+              <span class="abackups-stat"><strong>${logCount}</strong> log entries</span>
+            </div>
+            <button class="abackups-btn abackups-btn-primary" type="button" data-abackups-export>
+              ${lucide("download")} <span>Download backup file</span>
+            </button>
+          </section>
+          <section class="abackups-section">
+            <h3 class="abackups-section-title">Import settings</h3>
+            <p class="abackups-section-copy">Restore agent name, traits, wallpaper, and preferences from a previously exported aBackups file.</p>
+            <label class="abackups-btn abackups-btn-secondary" data-abackups-import-label>
+              ${lucide("upload")} <span>${abackupsBusy ? "Reading file…" : "Choose backup file"}</span>
+              <input type="file" accept=".json,application/json" data-abackups-import hidden ${abackupsBusy ? "disabled" : ""} />
+            </label>
+            ${abackupsNotice ? `<div class="abackups-notice" role="status">${escape(abackupsNotice)}</div>` : ""}
+          </section>
+          <p class="abackups-foot">Backups are generated locally in your browser. Nothing is uploaded.</p>
+        </div>
+      </div>`;
+  }
+
+  function renderAbackupsApp() {
+    if (phoneApp !== "abackups") return;
+    const appShell = root.querySelector("#phone-app-shell");
+    if (!appShell) return;
+    const viewport = appShell.querySelector(".phone-app-viewport");
+    const scroll = viewport ? viewport.scrollTop : 0;
+    appShell.innerHTML = abackupsAppMarkup();
+    abackupsRenderSignature = abackupsSignature();
+    const nextViewport = appShell.querySelector(".phone-app-viewport");
+    if (nextViewport) nextViewport.scrollTop = scroll;
+    if (typeof refreshIcons === "function") refreshIcons();
+  }
+
   function openApp(id, options = {}) {
     if (!phoneOpen || !APPS[id]) return;
     if (INSTALLABLE_ORDER.includes(id) && !isInstalled(id)) return;
@@ -7568,6 +7764,11 @@
       appShell.innerHTML = settingsAppMarkup();
       settingsRenderSignature = settingsSignature();
       loadSettingsConfigs();
+    } else if (id === "abackups") {
+      abackupsNotice = "";
+      abackupsBusy = false;
+      appShell.innerHTML = abackupsAppMarkup();
+      abackupsRenderSignature = abackupsSignature();
     } else {
       appShell.innerHTML = appViewMarkup(id);
     }
@@ -7722,6 +7923,16 @@
   });
 
   root.addEventListener("click", (event) => {
+    if (phoneApp === "abackups") {
+      const exportTarget = event.target.closest("[data-abackups-export]");
+      if (exportTarget) {
+        const filename = `aland-backup-${new Date().toISOString().slice(0, 10)}.json`;
+        abackupsDownload(filename, abackupsExportPayload());
+        abackupsNotice = `Downloaded ${filename}`;
+        renderAbackupsApp();
+        return;
+      }
+    }
     if (phoneApp === "settings") {
       const settingsTabTarget = event.target.closest("[data-settings-tab]");
       if (settingsTabTarget) { settingsSwitchTab(settingsTabTarget.dataset.settingsTab); return; }
@@ -8513,6 +8724,13 @@
   });
 
   root.addEventListener("change", (event) => {
+    if (phoneApp === "abackups") {
+      const fileInput = event.target.closest("[data-abackups-import]");
+      if (fileInput && fileInput.files && fileInput.files[0]) {
+        abackupsImportFile(fileInput.files[0]);
+        return;
+      }
+    }
     if (phoneApp === "andiework") {
       const kindInput = event.target.closest("[data-andie-kind]");
       if (!kindInput) return;
