@@ -2677,30 +2677,6 @@ function render() {
   document.querySelector("#activity-label").textContent = latestActivity || "No activity logs yet";
   document.querySelector("#talent-count").textContent = `${agent.talents.length} unlocked`;
   document.querySelector("#collection-count").textContent = `${agent.collections.length} items`;
-  const activeGoals = (Array.isArray(agent.goals) ? agent.goals : []).filter((goal) => goal.status === "active");
-  const goalsTitle = document.querySelector("#goals-title");
-  const goalsProgress = document.querySelector("#goals-progress");
-  if (goalsTitle && goalsProgress) {
-    if (activeGoals.length) {
-      const top = activeGoals[activeGoals.length - 1];
-      const steps = Array.isArray(top.steps) ? top.steps : [];
-      const done = steps.filter((step) => step.done).length;
-      const progress = typeof top.progress === "number"
-        ? top.progress
-        : (steps.length ? Math.round((done / steps.length) * 100) : 0);
-      goalsTitle.textContent = top.title;
-      goalsProgress.textContent = `${activeGoals.length} active · ${progress}% · ${done}/${steps.length} steps`;
-    } else {
-      goalsTitle.textContent = "No active goals";
-      goalsProgress.textContent = "—";
-    }
-    const goalsCard = document.querySelector(".goals-card");
-    if (goalsCard) {
-      goalsCard.setAttribute("aria-label", activeGoals.length
-        ? `Open goals, ${activeGoals.length} active, top goal ${activeGoals[activeGoals.length - 1].title}`
-        : "Open goals, none active");
-    }
-  }
   updateLogCard();
   document.querySelector("#inbox-badge").hidden = state.inbox.length === 0;
   document.querySelector("#inbox-badge").textContent = String(state.inbox.length);
@@ -3610,11 +3586,6 @@ function showCall() {
   showSheet("VOICE CONNECTION", "Call ALander", "No call server is connected.", content);
 }
 
-function showTrade() {
-  const content = emptyState("compass", "No listings just yet", "Skills and thoughtful little tasks will appear in the marketplace.");
-  showSheet("SKILLS & LITTLE TASKS", "Trade", "A new place, still taking shape.", content);
-}
-
 function setView(view) {
   if (view !== "code" && codeScreenOpen && !closeCodeScreen()) {
     setView("code");
@@ -3631,7 +3602,7 @@ function setView(view) {
   else if (view === "inbox") showInbox();
   else if (view === "me") showMe();
   else if (view === "code") openCodeScreen();
-  else showTrade();
+  else showGoals();
 }
 
 function toggleStatus() {
@@ -3752,7 +3723,7 @@ document.addEventListener("click", (event) => {
   }
   if (target.matches("[data-view]")) { setView(target.dataset.view); return; }
   if (target.matches("[data-open]")) {
-    const actions = { alog: showActivity, log: showLog, notes: showAgentNotes, wallet: showWallet, decor: showDecor, phone: showPhone, talent: showTalent, collections: showCollections, goals: showGoals, widget: showWidget, call: showCall };
+    const actions = { alog: showActivity, log: showLog, notes: showAgentNotes, wallet: showWallet, decor: showDecor, phone: showPhone, talent: showTalent, collections: showCollections, widget: showWidget, call: showCall };
     actions[target.dataset.open]?.();
     return;
   }
