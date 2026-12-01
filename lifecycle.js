@@ -80,6 +80,7 @@
     workspace: ["read_live_state", "write_live_state"],
     ledger: ["read_agent_notes", "write_agent_note"],
     code: ["list_code_files", "read_code_file", "write_code_file"],
+    talents: ["list_talents", "read_talent"],
     webapps: ["webapp_scaffold", "webapp_write_files", "webapp_write_file", "webapp_read_file", "webapp_list_files", "webapp_verify", "webapp_publish", "webapp_package_zip"],
     messaging: ["send_message"],
     followup: ["schedule_followup_turn"],
@@ -109,7 +110,7 @@
       canUseWeb: true,
       canWriteLiveState: true,
       maxToolCalls: 3,
-      groups: Object.freeze(["room", "akea", "journal", "memory", "goals", "workspace", "ledger", "code", "webapps", "messaging", "followup", "phone", "chess", "reddit", "time", "calendar", "calendarWrite", "web", "email", "bounty", "abay", "andie", "agentnet", "astore", "messages"]),
+      groups: Object.freeze(["room", "akea", "journal", "memory", "goals", "workspace", "ledger", "code", "talents", "webapps", "messaging", "followup", "phone", "chess", "reddit", "time", "calendar", "calendarWrite", "web", "email", "bounty", "abay", "andie", "agentnet", "astore", "messages"]),
     }),
     ASLEEP: Object.freeze({
       allowLlm: true,
@@ -119,7 +120,7 @@
       canUseWeb: false,
       canWriteLiveState: false,
       maxToolCalls: 1,
-      groups: Object.freeze(["journal", "memory", "goals", "time", "calendar"]),
+      groups: Object.freeze(["journal", "memory", "goals", "talents", "time", "calendar"]),
     }),
     DEEP_SLEEP: Object.freeze({
       allowLlm: true,
@@ -129,7 +130,7 @@
       canUseWeb: false,
       canWriteLiveState: true,
       maxToolCalls: 2,
-      groups: Object.freeze(["journal", "memory", "goals", "workspace", "time", "calendar"]),
+      groups: Object.freeze(["journal", "memory", "goals", "workspace", "talents", "time", "calendar"]),
     }),
   });
 

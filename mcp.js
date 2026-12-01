@@ -212,6 +212,21 @@
       },
     },
     {
+      name: "list_talents",
+      group: "talents",
+      description: "List every talent book available right now (built-in starter talents plus purchased and custom books) as a compact catalog: slug, name, category, cost in AL, origin, and one-line description. Use it to discover which specialized playbook fits the current task, then load it with read_talent.",
+      parameters: { type: "object", additionalProperties: false, properties: {} },
+    },
+    {
+      name: "read_talent",
+      group: "talents",
+      description: "Load the full playbook body of one talent book by slug (from the TALENT BOOKS index in your system context or from list_talents). Follow the playbook's instructions for the task at hand. Books are read-only views: built-ins always load, purchased and custom books load once unlocked.",
+      parameters: {
+        type: "object", additionalProperties: false, required: ["slug"],
+        properties: { slug: { type: "string", maxLength: 60 } },
+      },
+    },
+    {
       name: "send_message",
       group: "messaging",
       description: "Send a short chat message to the person from the agent.",
@@ -1256,6 +1271,10 @@
           path: textOf(args, "path", 200),
           content: args.content === undefined ? "" : String(args.content).slice(0, 200000),
         });
+      case "list_talents":
+        return host.listTalents();
+      case "read_talent":
+        return host.readTalent({ slug: textOf(args, "slug", 60) });
       case "webapp_scaffold":
         return host.webappScaffold({
           slug: textOf(args, "slug", 40),

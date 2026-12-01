@@ -182,6 +182,10 @@
   let astoreRenderSignature = "";
   let astoreJustInstalledApp = null;
   const astoreInstalls = new Map();
+  // Talent books (Layer 1 catalog + Layer 2 bodies) fetched from the server.
+  let talentBooks = [];
+  let talentLoadState = "idle";
+  let talentLoadSignature = "";
   const ASTORE_INSTALL_DURATION_MS = 2200;
   // aChess match state lives on the server; this is only render/view state.
   let achessGame = null;
@@ -6002,6 +6006,7 @@
   const ASTORE_TABS = [
     ["today", "Today", "sparkles"],
     ["apps", "Apps", "grid-2x2"],
+    ["talents", "Talents", "book-open"],
     ["updates", "Updates", "refresh-cw"],
     ["owned", "Owned", "package"],
     ["search", "Search", "search"],
@@ -6068,6 +6073,159 @@
         if (phoneApp === "astore") renderAstoreApp();
       }
     } catch { /* the product shelf simply keeps its cached copy */ }
+  }
+
+  function astoreFind(id) {
+    return astoreApps().find((item) => item.id === id) || null;
+  }
+
+  // ---- Talent books (aStore → Talents) -----------------------------------
+  // The catalog (Layer 1) and full playbook bodies (Layer 2) come from the
+  // same /api/talents tables the agent's read_talent tool and the prompt
+  // index use, so the phone, the model, and the server never disagree.
+  function talentIsUnlocked(book) {
+    if (!book) return false;
+    if (book.origin === "builtin" && !(Number(book.costAl) > 0)) return true;
+    return book.unlocked === true;
+  }
+
+  function talentStatus(book) {
+    if (!book) return "available";
+    if (talentIsUnlocked(book)) return "unlocked";
+    return Number(book.costAl) > 0 ? "paid" : "available";
+  }
+
+  function talentItems() {
+    return Array.isArray(talentBooks) ? talentBooks.filter(Boolean) : [];
+  }
+
+  function talentFind(slug) {
+    return talentItems().find((book) => book.slug === slug) || null;
+  }
+
+  function talentSignature() {
+    return [
+      talentLoadState,
+      talentItems().map((book) => `${book.slug}:${talentStatus(book)}:${book.costAl}`).join(","),
+    ].join("|");
+  }
+
+  async function loadTalents(force) {
+    if (typeof fetch !== "function") return;
+    if (!force && talentLoadState === "ready") return;
+    talentLoadState = "loading";
+    if (phoneApp === "astore") renderAstoreApp();
+    try {
+      const response = await fetch("/api/talents", { credentials: "same-origin" });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok || !payload.ok) throw new Error(payload.error || `status ${response.status}`);
+      const entries = payload.index?.talents || [];
+      const unlockedSlugs = new Set(
+        entries
+          .filter((entry) => entry && entry.origin === "user")
+          .map((entry) => entry.slug),
+      );
+      talentBooks = entries.map((entry) => ({
+        ...entry,
+        // Free built-ins are always learned; anything else needs a row.
+        unlocked: entry.origin === "builtin" && !(Number(entry.costAl) > 0)
+          ? true : unlockedSlugs.has(entry.slug),
+      }));
+      talentLoadState = "ready";
+    } catch {
+      // Offline or server down: keep whatever we already have and show the
+      // zero/loading state instead of failing the whole store.
+      talentLoadState = talentBooks.length ? "ready" : "error";
+    }
+    if (phoneApp === "astore") renderAstoreApp();
+  }
+
+  function talentPill(book) {
+    const status = talentStatus(book);
+    const slug = escape(book.slug || "");
+    if (status === "unlocked") {
+      return `<span class="astore-pill is-builtin" aria-label="${escape(book.name)} is learned">LEARNED</span>`;
+    }
+    if (status === "paid") {
+      return `<button class="astore-pill is-talent-buy" type="button" data-talent-unlock="${slug}" aria-label="Learn ${escape(book.name)} for ${Number(book.costAl)} AL">${Number(book.costAl)} AL</button>`;
+    }
+    return `<button class="astore-pill is-talent-buy" type="button" data-talent-unlock="${slug}" aria-label="Learn ${escape(book.name)}">LEARN</button>`;
+  }
+
+  function talentRowMarkup(book) {
+    const palette = { primary: "#7b5cff", accent: "#c9c2ff" };
+    return `<article class="astore-row astore-row-talent" data-talent-item="${escape(book.slug || "")}" role="button" tabindex="0" style="--astore-primary:${escape(palette.primary)};--astore-accent:${escape(palette.accent)}">
+      <span class="astore-icon astore-icon-lg" aria-hidden="true">${lucide("book-open")}</span>
+      <span class="astore-row-copy">
+        <strong>${escape(book.name || book.slug || "Talent")}</strong>
+        <small>${escape(book.category || "General")} · ${talentStatus(book) === "unlocked" ? "Learned" : Number(book.costAl) > 0 ? `${Number(book.costAl)} AL` : "Free"}</small>
+        <p>${escape(book.description || "")}</p>
+      </span>
+      ${talentPill(book)}
+    </article>`;
+  }
+
+  function talentDetailMarkup(book) {
+    const status = talentStatus(book);
+    const slug = escape(book.slug || "");
+    const action = status === "unlocked"
+      ? `<div class="astore-sheet-note">${lucide("check-circle")}<span><strong>Learned</strong><small>This playbook is part of my skill set. The agent reads it with read_talent when a task matches.</small></span></div>`
+      : `<button class="astore-talent-learn" type="button" data-talent-unlock="${slug}">${lucide("book-open")} ${Number(book.costAl) > 0 ? `Learn for ${Number(book.costAl)} AL` : "Learn this talent"}</button>
+         <div class="astore-sheet-note">${lucide("sparkles")}<span><strong>${Number(book.costAl) > 0 ? "Talent Book" : "Free talent"}</strong><small>${Number(book.costAl) > 0 ? `Costs ${Number(book.costAl)} AL from my aCash balance.` : "Built-in starter talent — always available."}</small></span></div>`;
+    return `<div class="astore-detail" data-astore-detail>
+      <button class="astore-detail-scrim" type="button" data-astore-detail-close aria-label="Close talent details"></button>
+      <article class="astore-sheet" role="dialog" aria-modal="true" aria-label="${escape(book.name || "Talent")}">
+        <header class="astore-sheet-head">
+          <button class="astore-sheet-close" type="button" data-astore-detail-close aria-label="Close talent details">${lucide("x")}</button>
+          <span class="astore-sheet-kicker">aStore · Talent book</span>
+          <span class="astore-balance astore-balance-sm"><strong>${talentItems().filter(talentIsUnlocked).length}</strong><small>learned</small></span>
+        </header>
+        <div class="astore-sheet-scroll">
+          <div class="astore-sheet-hero" style="--astore-primary:#7b5cff;--astore-accent:#c9c2ff">
+            <span class="astore-sheet-art" aria-hidden="true">${lucide("book-open")}</span>
+            <span class="astore-sheet-tag">${escape(String(book.category || "General").toUpperCase())}</span>
+          </div>
+          <div class="astore-sheet-body">
+            <div class="astore-sheet-title-row">
+              <div>
+                <span class="astore-sheet-category">${escape(book.category || "General")}</span>
+                <h2>${escape(book.name || book.slug || "Talent")}</h2>
+                <span class="astore-sheet-maker">ALand Catalog · ${escape(book.origin === "builtin" ? "built-in starter" : "talent book")}</span>
+              </div>
+              ${talentPill(book)}
+            </div>
+            <p class="astore-sheet-description">${escape(book.description || "")}</p>
+            <div class="astore-sheet-facts">
+              <div><small>Slug</small><strong>${escape(book.slug || "")}</strong></div>
+              <div><small>Category</small><strong>${escape(book.category || "General")}</strong></div>
+              <div><small>Status</small><strong>${status === "unlocked" ? "Learned" : Number(book.costAl) > 0 ? `${Number(book.costAl)} AL` : "Free"}</strong></div>
+            </div>
+            ${action}
+          </div>
+        </div>
+      </article>
+    </div>`;
+  }
+
+  function talentOpenItem(slug) {
+    const book = talentFind(slug);
+    if (!book) return;
+    astoreDetailId = `talent:${slug}`;
+    renderAstoreApp();
+  }
+
+  function talentsMarkup() {
+    const items = talentItems();
+    if (talentLoadState === "loading" && !items.length) {
+      return `<section class="astore-section"><div class="astore-zero">${lucide("book-open")}<strong>Loading talent books…</strong><small>The catalog arrives from the server.</small></div></section>`;
+    }
+    if (!items.length) {
+      return `<section class="astore-section"><div class="astore-zero">${lucide("book-open")}<strong>No talent books yet</strong><small>Specialized playbooks for games, talks, analysis, and more will appear here.</small></div></section>`;
+    }
+    const learned = items.filter(talentIsUnlocked);
+    const available = items.filter((book) => !talentIsUnlocked(book));
+    return `${learned.length ? `<section class="astore-section">${astoreSectionHeadMarkup("Learned", `${learned.length} active`)}<div class="astore-list">${learned.map(talentRowMarkup).join("")}</div></section>` : ""}
+      <section class="astore-section">${astoreSectionHeadMarkup("Talent books", `${available.length} to learn`)}<div class="astore-list">${available.length ? available.map(talentRowMarkup).join("") : `<div class="astore-zero">${lucide("check-circle")}<strong>Every book is learned</strong><small>The whole catalog is part of my skill set.</small></div>`}</div></section>`;
   }
 
   function astoreFind(id) {
@@ -6188,7 +6346,7 @@
   }
 
   function astoreMastheadMarkup(tab) {
-    const titles = { today: "Today", apps: "Apps", updates: "Updates", owned: "Owned", search: "Search" };
+    const titles = { today: "Today", apps: "Apps", talents: "Talents", updates: "Updates", owned: "Owned", search: "Search" };
     return `<div class="astore-masthead">
       <span class="astore-eyebrow">${escape(astoreDateLine())} · ${escape(agentName().toUpperCase())}'S APP CATALOG</span>
       <div class="astore-masthead-row">
@@ -6386,6 +6544,7 @@
       astoreTab, astoreQuery, astoreAppsCategory, astoreSearchCategory, astoreDetailId || "",
       installedApps().join(","),
       astoreApps().map((item) => item.id).join(","),
+      talentSignature(),
     ].join("|");
   }
 
@@ -6414,6 +6573,11 @@
   }
 
   function astoreOpenItem(id) {
+    const value = String(id || "");
+    if (value.startsWith("talent:")) {
+      talentOpenItem(value.slice("talent:".length));
+      return;
+    }
     if (!astoreFind(id)) return;
     astoreDetailId = id;
     renderAstoreApp();
@@ -6425,10 +6589,35 @@
     renderAstoreApp();
   }
 
+  async function learnTalent(slug) {
+    const book = talentFind(slug);
+    if (!book || talentIsUnlocked(book)) return;
+    const host = window.ALandHost;
+    if (!host || typeof host.unlockTalent !== "function") return;
+    const result = await host.unlockTalent(slug);
+    if (!result || !result.ok) {
+      if (typeof showToast === "function") showToast(result?.error || "Could not learn that talent");
+      return;
+    }
+    await loadTalents(true);
+    if (typeof pushTrace === "function") {
+      pushTrace({
+        kind: "phone",
+        title: `aStore · Learned ${book.name || slug}`,
+        detail: Number(book.costAl) > 0
+          ? `Paid ${Number(book.costAl)} AL for the talent book.`
+          : "Added the playbook to my skill set.",
+      });
+    }
+    if (typeof showToast === "function") showToast(`${book.name || slug} learned`);
+    if (phoneApp === "astore") renderAstoreApp();
+  }
+
   function astoreSelectTab(tab) {
     if (!ASTORE_TABS.some(([id]) => id === tab)) return;
     astoreTab = tab;
     astoreDetailId = null;
+    if (tab === "talents") loadTalents(true);
     renderAstoreApp({ toTop: true, focusSearch: tab === "search" });
   }
 
@@ -6577,11 +6766,14 @@
 
   function astoreAppMarkup() {
     const content = astoreTab === "apps" ? astoreAppsMarkup()
-      : astoreTab === "updates" ? astoreUpdatesMarkup()
-        : astoreTab === "owned" ? astoreOwnedMarkup()
-          : astoreTab === "search" ? astoreSearchMarkup()
-            : astoreTodayMarkup();
-    const detail = astoreFind(astoreDetailId);
+      : astoreTab === "talents" ? talentsMarkup()
+        : astoreTab === "updates" ? astoreUpdatesMarkup()
+          : astoreTab === "owned" ? astoreOwnedMarkup()
+            : astoreTab === "search" ? astoreSearchMarkup()
+              : astoreTodayMarkup();
+    const talentSlug = String(astoreDetailId || "").startsWith("talent:")
+      ? String(astoreDetailId).slice("talent:".length) : "";
+    const detail = talentSlug ? talentFind(talentSlug) : astoreFind(astoreDetailId);
     return `${astoreNavMarkup()}
       <div class="phone-app-viewport astore-viewport" data-app="astore" style="--phone-app-accent:#e06a4c">
         ${astoreMastheadMarkup(astoreTab)}
@@ -6589,7 +6781,7 @@
         <div class="astore-body">${content}</div>
       </div>
       ${astoreTabbarMarkup()}
-      ${detail ? astoreDetailMarkup(detail) : ""}`;
+      ${detail ? (talentSlug ? talentDetailMarkup(detail) : astoreDetailMarkup(detail)) : ""}`;
   }
 
 
@@ -7724,6 +7916,7 @@
       appShell.innerHTML = astoreAppMarkup();
       astoreRenderSignature = astoreSignature();
       loadAstoreProducts();
+      loadTalents();
     } else if (id === "achess") {
       achessResetView();
       achessLoadState = "loading";
@@ -8124,6 +8317,16 @@
     }
     if (event.target.matches("[data-astore-detail]")) {
       astoreCloseDetail();
+      return;
+    }
+    const talentUnlock = event.target.closest("[data-talent-unlock]");
+    if (talentUnlock) {
+      learnTalent(talentUnlock.dataset.talentUnlock);
+      return;
+    }
+    const talentRow = event.target.closest("[data-talent-item]");
+    if (talentRow) {
+      talentOpenItem(talentRow.dataset.talentItem);
       return;
     }
     const astorePhoneOpen = event.target.closest("[data-astore-item] [data-phone-app]");
@@ -9099,6 +9302,12 @@
     currentApp: () => phoneApp,
     isInstalling: (id) => astoreIsInstalling(id),
     installProgress: (id) => astoreInstallProgress(id),
+    // Test-only: lets UI tests inject the talent catalog without a server.
+    __setTalentBooksForTest(list) {
+      talentBooks = Array.isArray(list) ? list : [];
+      talentLoadState = talentBooks.length ? "ready" : "idle";
+      if (phoneApp === "astore") renderAstoreApp();
+    },
   };
 
   // Older cached app shells may not include akea.js in index.html. Load it as

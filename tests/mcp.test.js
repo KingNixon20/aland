@@ -90,7 +90,8 @@ test("the MCP registry exposes all lifecycle tool groups", () => {
     assert.ok(mcp.TOOL_NAMES.includes(name), name);
   }
   assert.deepEqual(mcp.toolsForState("ASLEEP").map((tool) => tool.name), [
-    "log_activity", "remember", "recall_memories", "update_memory", "forget_memory", "add_goal", "edit_goal", "remove_goal", "time_now", "list_calendar_events",
+    "log_activity", "remember", "recall_memories", "update_memory", "forget_memory", "add_goal", "edit_goal", "remove_goal",
+    "list_talents", "read_talent", "time_now", "list_calendar_events",
   ]);
   assert.equal(mcp.toolsForState("AWAKE").length, mcp.TOOL_DEFINITIONS.length);
 });
