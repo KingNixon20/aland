@@ -46,6 +46,38 @@ class GitIgnoreTests(unittest.TestCase):
                     "%s should be ignored" % sample,
                 )
 
+    def test_conversations_notes_and_state_are_ignored(self):
+        # Chat logs, journals, memories, preferences, and personal state files
+        # must never be committable, wherever they appear.
+        samples = [
+            "data/users/u1/home_chat.jsonl",
+            "data/users/u1/phone_messages.jsonl",
+            "data/users/u1/alog_journal.jsonl",
+            "data/users/u1/memories.jsonl",
+            "data/users/u1/heartbeat_log.jsonl",
+            "data/users/u1/preferences.md",
+            "data/users/u1/state.json",
+            "data/users/u1/room.json",
+            "data/users/u1/peer_agent.json",
+            "data/users/u1/heartbeat_state.json",
+            "data/users/u1/browser_state.json",
+            # Stray copies at the repo root (e.g. a custom --data root).
+            "preferences.md",
+            "state.json",
+            "room.json",
+            "peer_agent.json",
+            "home_chat.jsonl",
+            "memories.jsonl",
+            ".pytests.log",
+            "sub/.pytests.log",
+        ]
+        for sample in samples:
+            with self.subTest(sample=sample):
+                self.assertTrue(
+                    git("check-ignore", "-q", "--", sample, cwd=ROOT).returncode == 0,
+                    "%s should be ignored" % sample,
+                )
+
     def test_repo_root_agent_output_directories_are_ignored(self):
         # A custom --data root, stray copy, or leftover fixture at the repo
         # root must not become committable just because it sits outside data/.
@@ -78,6 +110,9 @@ class GitIgnoreTests(unittest.TestCase):
             "talents/data-storytelling/SKILL.md",
             "docs/index.html",
             "tests/test_gitignore.py",
+            "package.json",
+            "manifest.json",
+            "README.md",
         ]
         for sample in samples:
             with self.subTest(sample=sample):
@@ -127,6 +162,22 @@ class PreCommitHookTests(unittest.TestCase):
             "data/users/u1/abay/demo-site.zip",
             "data/users/u1/coding/scratch.py",
             "data/users/u1/workspace/images/photo.png",
+            # Conversations, notes, and personal state.
+            "preferences.md",
+            "state.json",
+            "room.json",
+            "peer_agent.json",
+            "heartbeat_state.json",
+            "browser_state.json",
+            "home_chat.jsonl",
+            "phone_messages.jsonl",
+            "alog_journal.jsonl",
+            "memories.jsonl",
+            "heartbeat_log.jsonl",
+            ".pytests.log",
+            "data/users/u1/home_chat.jsonl",
+            "data/users/u1/preferences.md",
+            "data/users/u1/state.json",
         ]
         for rel in blocked:
             path = self.repo / rel
