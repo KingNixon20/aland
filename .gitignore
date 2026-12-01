@@ -20,6 +20,27 @@ provider.json
 .aland-server.pid
 aland-server.log
 
+# Agent-generated content (sites, apps, workspaces) — never committed.
+# Runtime copies live under data/users/<user_id>/, which is ignored above;
+# these patterns also catch a custom --data root, a stray copy at the repo
+# root, or a fixture directory left behind by a test run.
+sites/
+apps/
+webapps/
+workspace/
+coding/
+generated/
+artifacts/
+# Purchased/custom talent books (data/users/<user_id>/talents/), not the
+# built-in books that ship in talents/.
+talents/*/SKILL.md
+talents/*/*.md
+# Packaged site zips (data/users/<user_id>/abay/*.zip) and staging temp files.
+*.zip
+.aland-*.tmp
+.aland-zip-*
+.aland-webapp-*
+
 # Python
 __pycache__/
 *.py[cod]
