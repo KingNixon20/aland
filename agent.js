@@ -668,17 +668,21 @@
   // a derived pointer (the most recently touched active goal) for backward
   // compatibility with older state and prompts.
 
+  let goalsMigrated = false;
   function ensureGoalList() {
     if (!Array.isArray(state.agent.goals)) state.agent.goals = Lifecycle.normalizeGoalList(state.agent.goals);
-    // Migrate a legacy single currentGoal into the list so older state (which
-    // only had currentGoal) keeps working with the goals system.
-    if (!state.agent.goals.length && state.agent.currentGoal && state.agent.currentGoal.title) {
+    // Migrate a legacy single currentGoal into the list exactly once at load so
+    // older state (which only had currentGoal) keeps working. The flag stops the
+    // migration from re-importing currentGoal after the list is emptied by a
+    // removal (which would resurrect a just-deleted goal).
+    if (!goalsMigrated && !state.agent.goals.length && state.agent.currentGoal && state.agent.currentGoal.title) {
       const legacy = Lifecycle.normalizeGoal(state.agent.currentGoal, 0);
       if (legacy) {
         state.agent.goals = [legacy];
         state.agent.currentGoal = legacy;
       }
     }
+    goalsMigrated = true;
     return state.agent.goals;
   }
 
@@ -698,9 +702,11 @@
   }
 
   // Appends a goal to the list. When the model splits a big task, the split
-  // goal is added here — it never replaces an existing goal.
-  function addGoal(raw, source = "chat") {
-    const goal = Lifecycle.normalizeGoal({ ...raw, source }, ensureGoalList().length);
+  // goal is added here — it never replaces an existing goal. The source may be
+  // passed as the 2nd arg or embedded in raw (raw wins only if no explicit arg).
+  function addGoal(raw, source) {
+    const origin = source || (raw && raw.source) || "chat";
+    const goal = Lifecycle.normalizeGoal({ ...raw, source: origin }, ensureGoalList().length);
     if (!goal) return null;
     const list = ensureGoalList();
     const existingIndex = list.findIndex((entry) => entry.id === goal.id);
