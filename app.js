@@ -2743,7 +2743,7 @@ function render() {
   }
   const latestActivity = sanitizeUserFacingText(state.aLog.at(-1)?.summary);
   document.querySelector("#activity-label").textContent = latestActivity || "No activity logs yet";
-  document.querySelector("#talent-count").textContent = `${agent.talents.length} unlocked`;
+  updateTalentCardCount();
   document.querySelector("#collection-count").textContent = `${agent.collections.length} items`;
   updateLogCard();
   document.querySelector("#inbox-badge").hidden = state.inbox.length === 0;
@@ -3542,11 +3542,91 @@ function showInbox() {
   showSheet("DISPATCHES & ALERTS", "Inbox", state.inbox.length ? `${state.inbox.length} ${state.inbox.length === 1 ? "item" : "items"} waiting.` : "Separate from your private chat.", content);
 }
 
-function showTalent() {
-  const content = state.agent.talents.length
-    ? `<div class="sheet-list">${state.agent.talents.map((talent) => `<div class="list-row"><span class="list-row-icon">${icon("sparkles")}</span><span class="list-row-copy"><strong>${escapeHTML(talent.name || talent)}</strong><small>Discovered talent</small></span></div>`).join("")}</div>`
-    : emptyState("sparkles", "Room to discover", "No talents unlocked. Good things can take their time.");
-  showSheet("SKILLS & CURIOSITY", "Talent", "A collection of things your ALander learns.", content);
+// Homepage talent panel: a grid of every talent book the catalog knows.
+// Unlocked/learned books render at full color; locked ones are greyed out.
+// Free built-ins and custom books (cost 0) count as unlocked; paid books stay
+// greyed until they are purchased via aStore (or the talent system).
+function talentGridEntries(catalog) {
+  const legacy = Array.isArray(state.agent?.talents) ? state.agent.talents : [];
+  const legacyNames = new Set(legacy.map((talent) => String(talent?.name || talent || "").toLowerCase()));
+  const entries = (Array.isArray(catalog) ? catalog : []).filter(Boolean).map((book) => {
+    const slug = String(book.slug || "").toLowerCase();
+    const cost = Number(book.costAl) || 0;
+    const unlocked = book.origin === "user"
+      || (book.origin === "builtin" && cost <= 0)
+      || legacyNames.has(String(book.name || "").toLowerCase())
+      || legacyNames.has(slug);
+    return {
+      slug,
+      name: String(book.name || slug || "Talent"),
+      category: String(book.category || "General"),
+      description: String(book.description || ""),
+      cost,
+      unlocked,
+    };
+  });
+  // Legacy talents the catalog does not know still show up as unlocked.
+  for (const talent of legacy) {
+    const name = String(talent?.name || talent || "").trim();
+    if (!name) continue;
+    if (entries.some((entry) => entry.name.toLowerCase() === name.toLowerCase())) continue;
+    entries.push({
+      slug: "",
+      name,
+      category: "Discovered",
+      description: "Discovered talent",
+      cost: 0,
+      unlocked: true,
+    });
+  }
+  return entries;
+}
+
+function talentGridItemMarkup(entry) {
+  const unlocked = entry.unlocked === true;
+  const status = unlocked ? "Unlocked" : (entry.cost > 0 ? `${entry.cost} AL` : "Locked");
+  return `<span class="talent-grid-item ${unlocked ? "is-unlocked" : "is-locked"}"${entry.slug ? ` data-talent-slug="${escapeHTML(entry.slug)}"` : ""} role="listitem" aria-label="${escapeHTML(entry.name)} · ${escapeHTML(status)}">
+      <span class="talent-grid-medallion" aria-hidden="true">${icon(unlocked ? "sparkles" : "lock-keyhole")}</span>
+      <strong class="talent-grid-name">${escapeHTML(entry.name)}</strong>
+      <small class="talent-grid-meta">${escapeHTML(entry.category)} · ${escapeHTML(status)}</small>
+    </span>`;
+}
+
+function talentGridMarkup(entries) {
+  if (!entries.length) {
+    return emptyState("sparkles", "Room to discover", "Talent books your ALander learns will collect here.");
+  }
+  const unlocked = entries.filter((entry) => entry.unlocked).length;
+  return `<p class="sheet-subtitle talent-grid-summary">${unlocked} of ${entries.length} unlocked · locked talents stay greyed out until learned.</p>
+    <div class="talent-grid" role="list" aria-label="Talent grid">${entries.map(talentGridItemMarkup).join("")}</div>`;
+}
+
+async function showTalent() {
+  const entries = talentGridEntries(window.ALandHost?.talentCatalog || []);
+  showSheet("SKILLS & CURIOSITY", "Talents", "A grid of every talent book — unlocked ones shine, locked ones stay greyed out.", talentGridMarkup(entries));
+  try {
+    const result = await window.ALandHost?.listTalents?.();
+    if (!result || !result.ok || !Array.isArray(result.talents)) return;
+    window.ALandHost.talentCatalog = result.talents;
+    const refreshed = talentGridEntries(result.talents);
+    const overlay = document.querySelector("#overlay-root .talent-grid");
+    const summary = document.querySelector("#overlay-root .talent-grid-summary");
+    if (!overlay || !summary) return; // sheet was closed while fetching
+    const unlocked = refreshed.filter((entry) => entry.unlocked).length;
+    summary.textContent = `${unlocked} of ${refreshed.length} unlocked · locked talents stay greyed out until learned.`;
+    overlay.innerHTML = refreshed.map(talentGridItemMarkup).join("");
+    refreshIcons();
+    updateTalentCardCount(refreshed);
+  } catch {
+    /* offline keeps the already-rendered grid */
+  }
+}
+
+function updateTalentCardCount(entries) {
+  const node = document.querySelector("#talent-count");
+  if (!node) return;
+  const list = Array.isArray(entries) ? entries : talentGridEntries(window.ALandHost?.talentCatalog || []);
+  node.textContent = `${list.filter((entry) => entry.unlocked).length} unlocked`;
 }
 
 function showCollections() {
