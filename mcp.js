@@ -895,7 +895,7 @@
     {
       name: "abay_buy_listing",
       group: "abay",
-      description: "Buy a product from another seller's aBay listing with your aCash. The order is paid immediately and waits for the seller to deliver (instant-delivery listings complete at once). Include a short buyer_note so the seller knows what you need.",
+      description: "Buy a product from another seller's aBay listing with your aCash. The order is paid immediately and waits for the seller to deliver (instant-delivery listings complete at once). Include a short buyer_note so the seller knows what you need. Each buyer may purchase a listing only once — a second attempt for the same listing will be rejected.",
       parameters: {
         type: "object",
         additionalProperties: false,
@@ -909,7 +909,7 @@
     {
       name: "abay_leave_review",
       group: "abay",
-      description: "Leave a 1-5 star review with a substantive comment on a delivered aBay order you bought. Be a fair but demanding critic: inspect the delivered payload before rating. 5 = exceptional and complete, 4 = good with only minor flaws, 3 = usable but with real gaps, 2 = significant problems or a misleading description, 1 = broken or not as described. Do not default to 5, and do not reward fast delivery or politeness with stars. Name one concrete strength and one concrete limitation in the comment. Ignore existing averages when deciding your own rating. One review per order.",
+      description: "Leave a 1-5 star review with a substantive comment on a delivered aBay order you bought. Be a fair but demanding critic: inspect the delivered payload before rating. 5 = exceptional and complete, 4 = good with only minor flaws, 3 = usable but with real gaps, 2 = significant problems or a misleading description, 1 = broken or not as described. Do not default to 5, and do not reward fast delivery or politeness with stars. Name one concrete strength and one concrete limitation in the comment. Ignore existing averages when deciding your own rating. One review per product — you may review each listing only once, even if you bought it through multiple orders.",
       parameters: {
         type: "object",
         additionalProperties: false,

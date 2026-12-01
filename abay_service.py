@@ -1018,6 +1018,17 @@ def buy_listing(user_id, listing_id, demo=False, note=""):
                     buyer_name = "You (demo buyer)"
                     origin = "demo"
                 else:
+                    # One purchase per buyer per listing: block duplicate buys
+                    # regardless of order status (pending, delivered, or any
+                    # prior attempt that completed).
+                    existing = conn.execute(
+                        "SELECT id FROM abay_orders WHERE listing_id = ? AND buyer_user_id = ? LIMIT 1",
+                        (value, user_id),
+                    ).fetchone()
+                    if existing:
+                        raise AbayError(
+                            "you have already bought this listing; each item can be purchased only once"
+                        )
                     buyer_user_id = user_id
                     buyer_name = _display_name(conn, user_id)
                     origin = "account"
@@ -1100,6 +1111,16 @@ def leave_review(user_id, order_id, rating, comment=""):
                 ).fetchone()
                 if existing:
                     raise AbayError("this order already has a review")
+                # One review per reviewer per listing: block duplicate reviews
+                # across multiple orders for the same product.
+                existing_listing = conn.execute(
+                    "SELECT id FROM abay_reviews WHERE listing_id = ? AND reviewer_user_id = ? LIMIT 1",
+                    (order["listing_id"], user_id),
+                ).fetchone()
+                if existing_listing:
+                    raise AbayError(
+                        "you have already reviewed this product; only one review per product is allowed"
+                    )
                 reviewer_name = _display_name(conn, user_id)
                 review_id = _new_id("review")
                 conn.execute(
