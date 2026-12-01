@@ -61,7 +61,7 @@
 
   /* Reveal on scroll */
   const revealTargets = document.querySelectorAll(
-    ".feature-card, .point, .principle, .start-card, .roadmap-col, .zero-state, .try-grid blockquote, .cta-card, .state-row"
+    ".feature-card, .point, .principle, .start-card, .zero-state, .try-grid blockquote, .cta-card, .state-row"
   );
   revealTargets.forEach((el) => el.classList.add("reveal"));
 
