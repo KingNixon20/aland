@@ -45,7 +45,7 @@
       glyph: "cloud-moon",
       mood: "DREAM_TINT",
       copy: "{name} is deep in sleep, sorting the day into memory.",
-      cadenceSec: 300,
+      cadenceSec: 900,
     }),
   });
 
@@ -60,13 +60,28 @@
     ASLEEP: STATES.ASLEEP.cadenceSec,
     DEEP_SLEEP: STATES.DEEP_SLEEP.cadenceSec,
   });
-  const MIN_INTERVAL_SEC = 15;
+  // Sane floor for every background heartbeat. A resting tick must never be
+  // clamped down to a sub-second busy-loop; only an explicit user message or
+  // the Wake button may run faster than this.
+  const MIN_INTERVAL_SEC = 30;
+  // Resting states (ASLEEP / DEEP_SLEEP) sleep for minutes, never seconds.
+  const MIN_RESTING_INTERVAL_SEC = 300;
+  const MIN_INTERVALS_SEC = Object.freeze({
+    AWAKE: MIN_INTERVAL_SEC,
+    ASLEEP: MIN_RESTING_INTERVAL_SEC,
+    DEEP_SLEEP: MIN_RESTING_INTERVAL_SEC,
+  });
   const MAX_INTERVAL_SEC = 3600;
   const MEMORY_LIMIT = 120;
   const MAX_LIVE_FILE = 6000;
   const MESSAGING_IDLE_MS = 6 * 60 * 60 * 1000;
   const OUTREACH_COOLDOWN_MS = 6 * 60 * 60 * 1000;
   const MAX_UNPROMPTED_MESSAGES = 2;
+  // A user note is claimed the moment a turn starts (readAt/status set, so a
+  // failed or timed-out turn can never replay it from scratch). After a
+  // failure the note may be re-claimed automatically at most this many times;
+  // further attempts would replay the whole tool loop (and duplicate goals).
+  const MAX_MESSAGE_RETRIES = 1;
   const HEARTBEAT_OK = "HEARTBEAT_OK";
 
   const AGENT_LEDGER_GUIDANCE = "Agent ledger: after a self-directed event, call write_agent_note with one short factual entry. This includes browsing the web without being asked, meeting or chatting with a new person or agent, a discovery, a promise, or an action you chose yourself. The human can read the ledger but cannot edit it. Do not write routine housekeeping or private reasoning.";
@@ -175,10 +190,23 @@
     const source = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
     const next = {};
     for (const state of STATE_LIST) {
-      const seconds = finite(Number(source[state]), DEFAULT_INTERVALS_SEC[state]);
-      next[state] = clamp(Math.round(seconds), MIN_INTERVAL_SEC, MAX_INTERVAL_SEC);
+      const supplied = Number(source[state]);
+      const configured = source[state] !== undefined && source[state] !== null && Number.isFinite(supplied);
+      const seconds = finite(supplied, DEFAULT_INTERVALS_SEC[state]);
+      // The floors clamp only caller-supplied values: the built-in defaults
+      // are already sane and must survive as-is (ASLEEP's 180s default sits
+      // below the resting floor and is only raised when explicitly set).
+      next[state] = configured
+        ? clamp(Math.round(seconds), MIN_INTERVALS_SEC[state], MAX_INTERVAL_SEC)
+        : Math.round(seconds);
     }
     return next;
+  }
+
+  // Floor for the wait the scheduler may actually sleep for, in milliseconds.
+  // Never below 30s while awake and never below 5 minutes while resting.
+  function minIntervalMs(status) {
+    return MIN_INTERVALS_SEC[normalizeState(status)] * 1000;
   }
 
   function cadenceMs(status, overrides) {
@@ -587,6 +615,36 @@
     return list.filter((goal) => goal && goal.status === "active");
   }
 
+  // Stable key for comparing goal titles so a retry of the same task can find
+  // the goal it already created instead of appending a duplicate.
+  function goalTitleKey(title) {
+    return cleanText(title, 120).toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+  }
+
+  // True when two titles are the same or near-identical (identical after
+  // punctuation/case folding, or one contained in the other for titles long
+  // enough for that to be meaningful).
+  function isDuplicateGoalTitle(a, b) {
+    const left = goalTitleKey(a);
+    const right = goalTitleKey(b);
+    if (!left || !right) return false;
+    if (left === right) return true;
+    const shorter = left.length < right.length ? left : right;
+    const longer = left.length < right.length ? right : left;
+    if (shorter.length < 8) return false;
+    return longer.includes(shorter);
+  }
+
+  // First active goal whose title matches the given title, so add_goal can
+  // return it (alreadyExists) instead of creating a duplicate on every retry.
+  function findActiveGoalByTitle(goals, title) {
+    const list = activeGoals(goals);
+    for (const goal of list) {
+      if (isDuplicateGoalTitle(goal.title, title)) return goal;
+    }
+    return null;
+  }
+
   function goalLine(goal) {
     if (!goal || typeof goal !== "object") return "";
     const title = cleanText(goal.title || "", 100);
@@ -629,9 +687,77 @@
     return lines.slice(0, 4).join("; ") || fallback;
   }
 
+  // Is a user message already answered? Matches app.js's reply predicate: the
+  // turn wrote handledAt, or a later agent message answers it by replyTo.
+  function isUserMessageReplied(message) {
+    if (!message || message.role !== "user") return false;
+    if (message.handledAt) return true;
+    return false;
+  }
+
+  // The HEARTBEAT_OK sentinel is a control token, not conversation content.
+  // A turn can still record it verbatim in the history, but it must never take
+  // a slot in the latest-3 window or count as "the latest message".
+  function isHeartbeatSentinel(message) {
+    return Boolean(message) && message.role === "agent"
+      && String(message.text || "").trim() === HEARTBEAT_OK;
+  }
+
+  // Whether the newest user conversation message is already answered.
+  function latestConversationStatus(messages) {
+    const list = (Array.isArray(messages) ? messages : [])
+      .filter((message) => message && (message.role === "user" || message.role === "agent") && !isHeartbeatSentinel(message))
+      .slice(-3);
+    const last = list.length ? list[list.length - 1] : null;
+    return {
+      hasConversation: Boolean(last),
+      lastRole: last ? last.role : null,
+      // Only a user message can be "unreplied": agent lines are always sent.
+      latestReplied: !last || last.role !== "user" || isUserMessageReplied(last),
+    };
+  }
+
+  // The exact no-op instruction emitted when the newest user message is already
+  // marked [replied] and nothing else awaits action.
+  const NOOP_LATEST_REPLIED_RULE = "The latest user message is already marked [replied]. Do NOT re-answer it, repeat prior replies, or take reactive chat action on it unless you have a genuine, non-repetitive autonomous step or active goal to advance.";
+  const ANTI_ECHO_RULE = "Anti-echo guardrail: do not copy or repeat verbatim phrasing from earlier assistant messages shown in the latest 3 messages. Never echo their sentences, closings, or sign-offs; if you must reference one, paraphrase it in your own words.";
+
+  // User messages still awaiting action (read/claimed but never answered, or
+  // brand new). Already-handled notes never re-surface, so a later heartbeat
+  // cannot re-answer something the agent already dealt with.
+  function unrepliedUserMessages(messages) {
+    return (Array.isArray(messages) ? messages : [])
+      .filter((message) => message
+        && message.role === "user"
+        && !message.handledAt
+        && !agentRepliedTo(messages, message));
+  }
+
+  // Did an agent message explicitly answer this user note?
+  function agentRepliedTo(messages, message) {
+    if (!message || !message.id) return false;
+    return (Array.isArray(messages) ? messages : []).some((entry) => entry
+      && entry.role === "agent"
+      && entry.replyTo === message.id);
+  }
+
+  function unrepliedLines(messages, limit) {
+    const list = unrepliedUserMessages(messages).slice(-Math.max(1, limit || 8));
+    if (!list.length) return [];
+    return list.map((message, index) => {
+      const text = cleanText(message.text || message.attachment?.label || "", 180) || "(a quiet note)";
+      return `${index + 1}. [unreplied] ${text}`;
+    });
+  }
+
+  // Every entry is tagged so the model can see at a glance what still needs a
+  // reply. The newest conversation message is always the last line, so the
+  // window can never drop the message the model is about to be judged on.
+  // Heartbeat sentinel lines are not conversation content and never take a
+  // window slot.
   function recentConversation(messages) {
     const list = (Array.isArray(messages) ? messages : [])
-      .filter((message) => message && (message.role === "user" || message.role === "agent"))
+      .filter((message) => message && (message.role === "user" || message.role === "agent") && !isHeartbeatSentinel(message))
       .slice(-3);
     if (!list.length) return ["(no recent conversation)"];
     return list.map((message, index) => {
@@ -641,8 +767,178 @@
         ? new Date(at).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" })
         : "unknown time";
       const text = cleanText(message.text || message.attachment?.label || "", 180) || "(no text)";
-      return `${index + 1}. ${who} (${time}): "${text}"`;
+      // An agent line is always sent; a user line is replied only when a turn
+      // marked it handled (handledAt) or answered it (replyTo).
+      const tag = message.role === "agent" || isUserMessageReplied(message)
+        || agentRepliedTo(messages, message)
+        ? "[replied]"
+        : "[unreplied]";
+      return `${index + 1}. ${who} (${time}) ${tag}: "${text}"`;
     });
+  }
+
+  // ---- Heartbeat payload assembly ---------------------------------------
+  // The AWAKE heartbeat payload is assembled as a stable system prefix (kept
+  // byte-identical so provider prompt caches stay warm) followed by a dynamic
+  // user tail whose changing values (state, wallet, queues, clock) live only in
+  // the tail.
+
+  // Wraps any section so a missing or malformed entry degrades to a readable
+  // placeholder instead of throwing and killing the heartbeat loop.
+  function section(label, lines, emptyText) {
+    const kept = (Array.isArray(lines) ? lines : []).filter(Boolean);
+    return [`[${label}]`, ...kept.length ? kept : [emptyText || "None"]];
+  }
+
+  // Renders one relationship entry. A malformed entry degrades to "None" so
+  // the whole relationship block can never throw on empty/null data.
+  function relationshipEntryLine(entry) {
+    if (typeof entry === "string") return cleanText(entry, 160) || "None";
+    if (!entry || typeof entry !== "object") return "None";
+    const name = cleanText(entry.name || entry.label || entry.who || "", 60);
+    const detail = typeof entry.detail === "string" ? entry.detail : "";
+    const role = cleanText(entry.role || entry.relationship || entry.type || detail, 100);
+    const tone = cleanText(entry.tone || entry.style || "", 60);
+    if (name && (role || tone)) return `${name} (${[role, tone].filter(Boolean).join(" — ")})`;
+    if (name) return name;
+    return "None";
+  }
+
+  // "None" when there are no active goals, never a throw on empty/null.
+  function currentGoalLines(goalsValue) {
+    let entries = [];
+    try {
+      entries = Array.isArray(goalsValue)
+        ? normalizeGoalList(goalsValue)
+        : normalizeGoalList([goalsValue]);
+    } catch {
+      entries = [];
+    }
+    const active = activeGoals(entries);
+    const lines = active
+      .map((entry) => {
+        try {
+          return entry ? `- Goal: ${goalLine(entry)}` : "";
+        } catch {
+          return "";
+        }
+      })
+      .filter(Boolean);
+    return lines.length ? lines : ["None"];
+  }
+
+  // "None" when the relationship tree is empty, never a throw.
+  function relationshipTreeLines(value) {
+    let lines = [];
+    try {
+      if (typeof value === "string") {
+        const text = cleanText(value, 300);
+        lines = text ? [text] : [];
+      } else if (Array.isArray(value)) {
+        lines = value.map(relationshipEntryLine);
+      } else if (value && typeof value === "object") {
+        lines = Object.keys(value).map((name) => relationshipEntryLine({ name, detail: value[name] }));
+      }
+    } catch {
+      lines = [];
+    }
+    const kept = lines.filter(Boolean);
+    return kept.length ? kept : ["None"];
+  }
+
+  // The stable, cacheable system prefix: no timestamps or any other value
+  // that changes between ticks. Only the persona, lifecycle directive, and
+  // rules live here so the cached prefix stays byte-identical.
+  function buildHeartbeatSystemPrefix(input) {
+    const options = input || {};
+    const status = normalizeState(options.state);
+    const agent = options.agent && typeof options.agent === "object" ? options.agent : {};
+    const name = cleanText(agent.name || options.agentName, 40) || "ALander";
+    const directive = status === AWAKE
+      ? "You are awake. Be present, keep the room comfortable, and act only when it genuinely helps."
+      : status === ASLEEP
+        ? "You are asleep. Stay quiet. You may keep one small ambient thought, but do not start conversations or change the room."
+        : "You are in deep sleep. Consolidate raw experience instead of chatting: summarize, prune, tag, and tidy your live file.";
+    return [
+      `You are ${name}, a small autonomous companion living in ALand.`,
+      `Current lifecycle state: ${status}. ${directive}`,
+      "Never send a chat message just to report routine room/lighting changes, quiet hours, that everything is tidied, or that nothing is pending; those belong in aLog. Unprompted chat is only for a brand-new external event or a genuinely useful check-in.",
+      "Keep the payload compact. Never invent memories. Prefer doing nothing over busywork.",
+      ANTI_ECHO_RULE,
+      "Treat every [unreplied] line as work that still needs a response; treat every [replied] line as history only.",
+    ].filter(Boolean).join("\n");
+  }
+
+  // The dynamic tail: state, wallet, queues, goals, relationships, the latest
+  // three conversation messages, the action rules, and finally Time and Date.
+  function buildHeartbeatUserTail(input) {
+    const options = input || {};
+    const status = normalizeState(options.state);
+    const now = options.now ? new Date(options.now) : new Date();
+    const safeNow = Number.isNaN(now.getTime()) ? new Date() : now;
+    const agent = options.agent && typeof options.agent === "object" ? options.agent : {};
+    const messages = Array.isArray(options.messages) ? options.messages : [];
+    const unread = Array.isArray(options.unread) ? options.unread : [];
+    const emailUnread = Array.isArray(options.emailUnread) ? options.emailUnread : [];
+    const lastAgent = messages.filter((message) => message && message.role === "agent").slice(-1)[0];
+    const lastProactive = options.lastProactiveAt || agent.lastProactiveAt || (lastAgent && lastAgent.createdAt) || "";
+    const ordersValue = options.abayOrders !== undefined ? options.abayOrders : agent.abayOrders;
+    const orders = pendingOrders(ordersValue);
+    const goalsValue = options.goals !== undefined
+      ? options.goals
+      : (Array.isArray(agent.goals) && agent.goals.length
+          ? agent.goals
+          : (agent.currentGoal ? [agent.currentGoal] : []));
+    const relationshipsValue = options.relationships !== undefined
+      ? options.relationships
+      : (agent.relationships !== undefined ? agent.relationships : options.relationshipTree);
+    const unreadCount = options.unreadCount !== undefined
+      ? Math.max(0, Math.round(Number(options.unreadCount) || 0))
+      : unread.length;
+    const orderText = typeof orders === "number"
+      ? String(orders)
+      : (orders.length ? `${orders.length} (${orders.slice(0, 3).join("; ")})` : "0");
+    const recent = recentConversation(messages);
+    const latestStatus = latestConversationStatus(messages);
+    const unreplied = unrepliedLines(messages);
+    const hasUnrepliedWork = unreplied.length > 0 || unreadCount > 0;
+    const noopRule = latestStatus.hasConversation && latestStatus.latestReplied && !hasUnrepliedWork
+      ? NOOP_LATEST_REPLIED_RULE
+      : "";
+    const unrepliedRule = unreplied.length
+      ? "Answer every [unreplied] user message listed above once. Do not re-answer anything already marked [replied]."
+      : "No unreplied messages: there is no chat work this tick.";
+    const timeLine = `Time: ${formatHeartbeatTime(safeNow)}`;
+    const dateLine = `Date: ${safeNow.toLocaleDateString(undefined, { weekday: "long", year: "numeric", month: "long", day: "numeric" })}`;
+    return [
+      "[HEARTBEAT TICK]",
+      `State: ${status} | Wallet: ${walletLine(options.walletBalance !== undefined ? options.walletBalance : agent.walletBalance)} | Last proactive message: ${relativeTime(lastProactive, safeNow)}`,
+      "",
+      ...section("INBOX & QUEUES", [
+        `- Unread chat messages: ${unreadCount}`,
+        `- Unread/unreplied user messages awaiting action: ${unreplied.length}`,
+        `- Pending aBay orders: ${orderText}`,
+        `- Unread emails: ${emailUnread.length}`,
+        ...unreplied,
+      ], "(no unread or unreplied messages)"),
+      "",
+      ...section("CURRENT GOALS", currentGoalLines(goalsValue), "None"),
+      "",
+      ...section("CURRENT RELATIONSHIP TREE", relationshipTreeLines(relationshipsValue), "None"),
+      "",
+      ...section("LATEST 3 MESSAGES (USER CONVERSATION)", recent, "(no recent conversation)"),
+      "",
+      "[ACTION RULES]",
+      ...[noopRule, unrepliedRule, ANTI_ECHO_RULE].filter(Boolean),
+      "",
+      timeLine,
+      dateLine,
+    ].filter((line) => line !== undefined && line !== null).join("\n");
+  }
+
+  // Full AWAKE heartbeat payload: stable system prefix + dynamic user tail.
+  function buildHeartbeatPayload(input) {
+    return `${buildHeartbeatSystemPrefix(input)}\n\n${buildHeartbeatUserTail(input)}`;
   }
 
   function buildTickContext(input) {
@@ -779,58 +1075,23 @@
 
   // The autonomous heartbeat prompt is intentionally different from a chat
   // turn: the model sees a compact status board and must either act silently
-  // with tools or reply exactly HEARTBEAT_OK.
+  // with tools or reply exactly HEARTBEAT_OK. The full payload is the stable
+  // system prefix plus the dynamic user tail; `system`/`user` are exposed for
+  // callers that want the two halves separately (cache-friendly splitting).
   function buildHeartbeatPrompt(input) {
     const options = input || {};
-    const status = normalizeState(options.state);
-    const now = options.now ? new Date(options.now) : new Date();
-    const agent = options.agent && typeof options.agent === "object" ? options.agent : {};
-    const unread = Array.isArray(options.unread) ? options.unread : [];
-    const messages = Array.isArray(options.messages) ? options.messages : [];
-    const emailUnread = Array.isArray(options.emailUnread) ? options.emailUnread : [];
-    const lastAgent = messages.filter((message) => message && message.role === "agent").slice(-1)[0];
-    const lastProactive = options.lastProactiveAt || agent.lastProactiveAt || (lastAgent && lastAgent.createdAt) || "";
-    const ordersValue = options.abayOrders !== undefined ? options.abayOrders : agent.abayOrders;
-    const orders = pendingOrders(ordersValue);
-    const goalsValue = options.goals !== undefined
-      ? options.goals
-      : (Array.isArray(agent.goals) && agent.goals.length
-          ? agent.goals
-          : (agent.currentGoal ? [agent.currentGoal] : []));
-    // Normalize so a legacy string/object currentGoal still renders.
-    const activeGoalEntries = activeGoals(
-      Array.isArray(goalsValue) ? normalizeGoalList(goalsValue) : normalizeGoalList([goalsValue]),
-    );
-    const relationshipsValue = options.relationships !== undefined
-      ? options.relationships
-      : (agent.relationships !== undefined ? agent.relationships : options.relationshipTree);
-    const unreadCount = options.unreadCount !== undefined
-      ? Math.max(0, Math.round(Number(options.unreadCount) || 0))
-      : unread.length;
-    const orderText = typeof orders === "number"
-      ? String(orders)
-      : (orders.length ? `${orders.length} (${orders.slice(0, 3).join("; ")})` : "0");
-    return [
-      "[HEARTBEAT TICK]",
-      `Time: ${formatHeartbeatTime(now)}`,
-      `State: ${status} | Wallet: ${walletLine(options.walletBalance !== undefined ? options.walletBalance : agent.walletBalance)} | Last proactive message: ${relativeTime(lastProactive, now)}`,
-      "",
-      "[INBOX & QUEUES]",
-      `- Unread chat messages: ${unreadCount}`,
-      `- Pending aBay orders: ${orderText}`,
-      `- Unread emails: ${emailUnread.length}`,
-      "",
-      "[ACTIVE GOALS & RELATIONSHIPS]",
-      ...activeGoalEntries.map((entry) => `- Goal: ${goalLine(entry)}`),
-      activeGoalEntries.length ? "" : "- Goals: none",
-      `- Relationship tree: ${relationshipsLine(relationshipsValue)}`,
-      "",
-      "[RECENT USER CONVERSATION (LAST 3)]",
-      ...recentConversation(messages),
-      "",
-      "[INSTRUCTIONS]",
-      "Act silently using tools if there is pending work (e.g., fulfill orders, check emails, pursue active goals). Do NOT message the user unless replying to an unread message, reporting a major completed milestone, or cooldown (30m) has elapsed with something genuinely useful. If no action or message is needed, respond only with: HEARTBEAT_OK",
-    ].join("\n");
+    return buildHeartbeatPayload(options);
+  }
+
+  // Split payload for callers that want the stable half cached: the system
+  // prefix never changes between ticks, the tail always carries the clock.
+  function buildHeartbeatPromptParts(input) {
+    const options = input || {};
+    return {
+      state: normalizeState(options.state),
+      system: buildHeartbeatSystemPrefix(options),
+      user: buildHeartbeatUserTail(options),
+    };
   }
 
 
@@ -897,6 +1158,10 @@
     STATE_LIST,
     LEGACY_STATE,
     DEFAULT_INTERVALS_SEC,
+    MIN_INTERVAL_SEC,
+    MIN_RESTING_INTERVAL_SEC,
+    MIN_INTERVALS_SEC,
+    MAX_INTERVAL_SEC,
     MEMORY_LIMIT,
     AGENT_LEDGER_GUIDANCE,
     TOOL_GROUPS,
@@ -904,6 +1169,7 @@
     isState,
     stateMeta,
     normalizeIntervals,
+    minIntervalMs,
     cadenceMs,
     normalizeHeartbeat,
     permissionsFor,
@@ -922,9 +1188,22 @@
     normalizeGoalList,
     goalProgress,
     activeGoals,
+    goalTitleKey,
+    isDuplicateGoalTitle,
+    findActiveGoalByTitle,
     goalLine,
     goalsLine,
     isProtectedGoal,
+    // Heartbeat payload assembly (stable system prefix + dynamic tail).
+    buildHeartbeatPayload,
+    buildHeartbeatSystemPrefix,
+    buildHeartbeatUserTail,
+    buildHeartbeatPromptParts,
+    latestConversationStatus,
+    unrepliedUserMessages,
+    recentConversation,
+    NOOP_LATEST_REPLIED_RULE,
+    ANTI_ECHO_RULE,
     buildTickContext,
     buildHeartbeatPrompt,
     formatHeartbeatTime,
@@ -934,6 +1213,7 @@
     messagingStatus,
     outreachBudget,
     MAX_UNPROMPTED_MESSAGES,
+    MAX_MESSAGE_RETRIES,
     MESSAGING_IDLE_MS,
     OUTREACH_COOLDOWN_MS,
   };

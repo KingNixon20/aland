@@ -27,6 +27,7 @@
     tokenCount: document.querySelector("#chat-token-count"),
     call: document.querySelector("#chat-call"),
     menu: document.querySelector("#chat-menu"),
+    export: document.querySelector("#chat-export"),
   };
   const VIBES = ["Cozy", "Quiet", "Hopeful", "Tired", "Playful", "Curious"];
   const reduceMotion = Boolean(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
@@ -440,6 +441,9 @@
   function wake() {
     if (state.agent.status === "AWAKE") return;
     window.ALandHost.setAgentStatus("AWAKE");
+    // Replying is the strongest form of interaction: the inactivity timer
+    // must not race the reply and put the agent straight back to sleep.
+    state.agent.lastActiveAt = new Date().toISOString();
     saveState();
     render();
     window.ALandHost.requestHeartbeat(0);
@@ -601,6 +605,7 @@
     const visibleCount = visibleMessages().length;
     const content = `<div class="setting-row" style="border-top:0"><span class="setting-label"><strong>${visibleCount} ${visibleCount === 1 ? "message" : "messages"}</strong><small>Model provider: ${escapeHTML(provider)}</small></span>${icon("messages-square")}</div>
       <div class="action-row"><button class="secondary-action" data-chat-menu-action="provider">${icon("settings-2")}Provider settings</button></div>
+      <div class="action-row"><button class="secondary-action" data-chat-menu-action="export">${icon("download")}Download transcript</button></div>
       <div class="action-row"><button class="secondary-action" data-chat-menu-action="clear">${icon("eraser")}Clear conversation</button></div>
       <div class="action-row"><button class="secondary-action danger-action" data-chat-menu-action="reset">${icon("rotate-ccw")}Reset to zero state</button></div>
       <p class="sheet-subtitle">Clearing removes the conversation. Reset returns messages, stats, logs, memories, the wallet, and the room to their first-launch state.</p>`;
@@ -615,6 +620,70 @@
       reset ? "This removes messages, stats, logs, memories, the wallet balance, and returns the room to its starter chair and lamp. This cannot be undone." : "This removes the conversation only. Stats and room decor stay.",
       `<div class="action-row"><button class="secondary-action" data-close>${reset ? "Keep everything" : "Keep messages"}</button><button class="primary-action ${reset ? "danger-action-solid" : ""}" data-chat-confirm="${reset ? "reset" : "clear"}">${reset ? "Reset everything" : "Clear conversation"}</button></div>`,
     );
+  }
+
+  // Export a plaintext transcript of the conversation. Only messages that are
+  // actually revealed on screen are included, so a held-back reply never leaks
+  // into the saved copy.
+  function chatExportTranscript() {
+    const agentName = state.agent.name || "ALander";
+    const now = new Date();
+    const stamp = new Intl.DateTimeFormat(undefined, {
+      year: "numeric", month: "short", day: "numeric",
+      hour: "numeric", minute: "2-digit",
+    }).format(now);
+    const lines = [
+      `Chat with ${agentName}`,
+      `Exported ${stamp}`,
+      "",
+    ];
+    const messages = visibleMessages();
+    if (!messages.length) {
+      lines.push("No messages yet.");
+    }
+    for (const message of messages) {
+      const time = formatTime(message.createdAt);
+      const role = message.role === "agent" ? agentName
+        : message.role === "system" ? "System"
+        : "You";
+      const body = message.role === "agent" || message.role === "system"
+        ? safeText(message.text)
+        : (typeof message.text === "string" ? message.text : "");
+      lines.push(`[${time}] ${role}:`);
+      lines.push(body || "(no text)");
+      const attachment = message.attachment;
+      if (attachment?.type === "image") lines.push("[Photo attached]");
+      else if (attachment?.type === "card" && attachment.label) lines.push(`[Tag: ${attachment.label}]`);
+      else if (attachment?.type === "tool" && attachment.label) lines.push(`[Tool: ${attachment.label}]`);
+      else if (attachment?.type === "captcha") lines.push("[Human check requested]");
+      lines.push("");
+    }
+    return `${lines.join("\n").replace(/\n+$/, "")}\n`;
+  }
+
+  function chatExportFilename() {
+    const agentName = (state.agent.name || "alander").replace(/[^\w-]+/g, "-").replace(/^-+|-+$/g, "").toLowerCase() || "alander";
+    const stamp = new Date().toISOString().slice(0, 10);
+    return `chat-${agentName}-${stamp}.txt`;
+  }
+
+  function downloadTranscript() {
+    const transcript = chatExportTranscript();
+    const filename = chatExportFilename();
+    try {
+      const blob = new Blob([transcript], { type: "text/plain;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement("a");
+      anchor.href = url;
+      anchor.download = filename;
+      document.body.appendChild(anchor);
+      anchor.click();
+      document.body.removeChild(anchor);
+      URL.revokeObjectURL(url);
+      showToast("Transcript downloaded");
+    } catch {
+      showToast("Couldn't export the transcript here.");
+    }
   }
 
   function showProviderSafe() {
@@ -647,6 +716,7 @@
   el.back.addEventListener("click", close);
   el.call.addEventListener("click", () => { stopDictation(); showCall(); });
   el.menu.addEventListener("click", showChatMenu);
+  el.export?.addEventListener("click", downloadTranscript);
   el.wake.addEventListener("click", wake);
   el.latest.addEventListener("click", () => scrollToBottom(true));
   el.attach.addEventListener("click", () => {
@@ -733,6 +803,7 @@
     if (menuAction) {
       const actionName = menuAction.dataset.chatMenuAction;
       if (actionName === "provider") { showProviderSafe(); return; }
+      if (actionName === "export") { closeSheet(); downloadTranscript(); return; }
       if (actionName === "clear" || actionName === "reset") { showChatConfirm(actionName); return; }
       if (actionName === "clear-confirm") {
         window.ALandHost.clearConversation();
@@ -795,6 +866,8 @@
     refresh,
     send,
     isOpen: () => chatOpen,
+    exportTranscript: downloadTranscript,
+    buildTranscript: chatExportTranscript,
   };
 
   syncMicSupport();

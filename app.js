@@ -28,6 +28,9 @@ const ALBUM_DATA_LIMIT = 1200000;
  * @property {string} [replyTo] id of the visit note an agent reply answers
  * @property {number} [retryAt] next retry after a provider error
  * @property {number} [attempts] provider attempts so far
+ * @property {number} [retryCount] automatic retries used for this note (max 1);
+ *   a note is claimed (readAt set) when a turn starts, so a failed turn is
+ *   retried at most once instead of replayed as a fresh unread message
  * @property {boolean} [unread] true while an agent message is unseen, or while a
  *   user message is still waiting for the agent's reply
  */
@@ -82,7 +85,7 @@ const DEFAULT_STATE = {
   },
   heartbeat: {
     paused: false,
-    intervalsSec: { AWAKE: 45, ASLEEP: 180, DEEP_SLEEP: 300 },
+    intervalsSec: { AWAKE: 45, ASLEEP: 180, DEEP_SLEEP: 900 },
     lastTickAt: null,
     nextTickAt: null,
     lastTickState: null,
@@ -164,7 +167,7 @@ function normalizeVisitMessage(message, index) {
       label: String(message.attachment.label || "A small tag"),
     };
   }
-  for (const key of ["handledAt", "readAt", "replyTo", "retryAt", "attempts"]) {
+  for (const key of ["handledAt", "readAt", "replyTo", "retryAt", "attempts", "retryCount"]) {
     if (message?.[key] !== undefined && message[key] !== null) normalized[key] = message[key];
   }
   return normalized;
@@ -248,7 +251,7 @@ function normalizeChatMessage(message, index) {
     if (quoteText) normalized.quote = { text: quoteText, ...(quoteName ? { name: quoteName } : {}) };
   }
   if (attachment) normalized.attachment = attachment;
-  for (const key of ["handledAt", "readAt", "replyTo", "retryAt", "attempts"]) {
+  for (const key of ["handledAt", "readAt", "replyTo", "retryAt", "attempts", "retryCount"]) {
     if (message[key] !== undefined && message[key] !== null) normalized[key] = message[key];
   }
   if (message.captchaCleared === true) {
@@ -1325,6 +1328,11 @@ window.ALandHost = {
     const resolved = lifecycle ? lifecycle.normalizeState(next) : (ROOM_STATES[next] ? next : "ASLEEP");
     const changed = state.agent.status !== resolved;
     state.agent.status = resolved;
+    // A wake is a user interaction: refresh the inactivity clock so the very
+    // next heartbeat tick cannot immediately put the agent back to sleep.
+    // (Auto-sleep ticks call this for AWAKE→sleep too, but those only run
+    // when the clock is already stale, so the timestamp just re-stales it.)
+    if (resolved === "AWAKE") state.agent.lastActiveAt = new Date().toISOString();
     if (state.room && window.ALandRoomSchema) {
       state.room.moodLighting = window.ALandRoomSchema.moodForStatus(resolved);
       // Being awake means the room is lived in: the lamp comes on.
@@ -1341,6 +1349,12 @@ window.ALandHost = {
         saveState();
         render();
       } catch { /* the next commit() will refresh the UI */ }
+    }
+    // The heartbeat tick already applied an auto-sleep change itself; skip
+    // the event so it cannot re-enter itself through aland:state-change.
+    if (state._suppressStateEvent) {
+      state._suppressStateEvent = false;
+      return;
     }
     window.dispatchEvent(new CustomEvent("aland:state-change", { detail: { state: resolved } }));
   },
@@ -3355,9 +3369,9 @@ function autonomyControlsMarkup() {
     </div>
     <form class="form-stack autonomy-intervals" id="heartbeat-form">
       <div class="autonomy-interval-grid">
-        <label class="field-label">Awake (s)<input class="field-input" type="number" name="AWAKE" min="15" max="3600" value="${hb.intervalsSec.AWAKE}" required /></label>
-        <label class="field-label">Asleep (s)<input class="field-input" type="number" name="ASLEEP" min="15" max="3600" value="${hb.intervalsSec.ASLEEP}" required /></label>
-        <label class="field-label">Deep (s)<input class="field-input" type="number" name="DEEP_SLEEP" min="15" max="3600" value="${hb.intervalsSec.DEEP_SLEEP}" required /></label>
+        <label class="field-label">Awake (s)<input class="field-input" type="number" name="AWAKE" min="30" max="3600" value="${hb.intervalsSec.AWAKE}" required /></label>
+        <label class="field-label">Asleep (s)<input class="field-input" type="number" name="ASLEEP" min="300" max="3600" value="${hb.intervalsSec.ASLEEP}" required /></label>
+        <label class="field-label">Deep (s)<input class="field-input" type="number" name="DEEP_SLEEP" min="300" max="3600" value="${hb.intervalsSec.DEEP_SLEEP}" required /></label>
       </div>
       <button class="secondary-action" type="submit">${icon("timer-reset")}Save cadence</button>
     </form>
@@ -3418,7 +3432,7 @@ function logBodyMarkup() {
       <div><span>Spent</span><strong>${escapeHTML(formatAL(usage.spent))} AL</strong></div>
       <div><span>Wallet</span><strong>${escapeHTML(formatAL(state.agent.walletBalance))} AL</strong></div>
     </div>
-    <div class="log-toolbar"><span class="log-live"><span class="live-dot"><span></span>LIVE</span></span><span class="log-rate">${totalEvents} ${totalEvents === 1 ? "event" : "events"} · 1 AL / 26,000 provider tokens</span><button class="log-action" type="button" data-topup-open>${icon("plus")}Add AL</button><button class="log-action" type="button" data-clear-log>${icon("trash-2")}Clear</button></div>
+    <div class="log-toolbar"><span class="log-live"><span class="live-dot"><span></span>LIVE</span></span><span class="log-rate">${totalEvents} ${totalEvents === 1 ? "event" : "events"} · 1 AL / 26,000 provider tokens</span><button class="log-action" type="button" data-export-log title="Download the last 5 minutes of log as plaintext">${icon("download")}Last 5 min</button><button class="log-action" type="button" data-topup-open>${icon("plus")}Add AL</button><button class="log-action" type="button" data-clear-log>${icon("trash-2")}Clear</button></div>
     ${entries.length
       ? `<div class="log-list">${entries.map(traceEntryMarkup).join("")}</div>`
       : emptyState("scroll-text", "Nothing logged yet", "Heartbeats, activity, provider payloads, tool calls, and token charges will appear here.")}`;
@@ -3437,6 +3451,67 @@ function refreshLogSheet() {
 function showLog() {
   logSheetOpen = true;
   showSheet("LIVE TRACE & USAGE", "Log", "Autonomous activity, heartbeats, provider traffic, and every token charged.", `<details class="log-autonomy" open><summary>Autonomy controls</summary>${autonomyControlsMarkup()}</details><div id="log-sheet-body">${logBodyMarkup()}</div>`);
+}
+
+// Plaintext export of the most recent slice of the live log. Every entry keeps
+// its full timestamp and, when present, the prompt payloads sent to the model.
+function logTranscript(entries, { windowMs = 0 } = {}) {
+  const now = Date.now();
+  const cutoff = windowMs > 0 ? now - windowMs : -Infinity;
+  const lines = ["ALand log export", `Exported ${new Date(now).toISOString()}`];
+  if (windowMs > 0) lines.push(`Window: last ${Math.round(windowMs / 60000)} minute(s)`);
+  lines.push("");
+  const selected = entries
+    .filter((entry) => entry && Number.isFinite(Date.parse(entry.at)) && Date.parse(entry.at) >= cutoff)
+    .sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
+  if (!selected.length) {
+    lines.push("No log entries in this window.");
+    return `${lines.join("\n")}\n`;
+  }
+  for (const entry of selected) {
+    const at = new Date(entry.at);
+    const stamp = at.toLocaleString();
+    lines.push(`[${stamp}] (${entry.kind}) ${entry.title}`);
+    if (entry.detail) lines.push(`  ${entry.detail}`);
+    const meta = entry.meta || {};
+    if (meta.model) lines.push(`  model: ${meta.model}`);
+    if (meta.system) lines.push("  --- sent system prompt ---", indent(meta.system));
+    if (meta.user) lines.push("  --- sent user prompt ---", indent(meta.user));
+    if (meta.response) lines.push("  --- provider reply ---", indent(meta.response));
+    if (meta.args) lines.push(`  tool args: ${meta.args}`);
+    if (meta.result) lines.push(`  tool result: ${meta.result}`);
+    lines.push("");
+  }
+  return `${lines.join("\n").replace(/\n+$/, "")}\n`;
+}
+
+function indent(text) {
+  return String(text).split("\n").map((line) => `    ${line}`).join("\n");
+}
+
+function downloadText(filename, text) {
+  try {
+    const blob = new Blob([text], { type: "text/plain;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.download = filename;
+    document.body.appendChild(anchor);
+    anchor.click();
+    document.body.removeChild(anchor);
+    URL.revokeObjectURL(url);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function exportRecentLog() {
+  const entries = mergedLogEntries();
+  const text = logTranscript(entries, { windowMs: 5 * 60 * 1000 });
+  const stamp = new Date().toISOString().replace(/[:T]/g, "-").slice(0, 19);
+  const ok = downloadText(`aland-log-${stamp}.txt`, text);
+  showToast(ok ? "Last 5 minutes of log downloaded" : "Couldn't export the log here.");
 }
 
 function noteKindLabel(kind) {
@@ -3876,6 +3951,7 @@ document.addEventListener("click", (event) => {
     return;
   }
   if (target.matches("[data-topup-open]")) { showTopUpDialog("Add AL whenever you are ready. The log shows every charge."); return; }
+  if (target.matches("[data-export-log]")) { exportRecentLog(); return; }
   if (target.matches("[data-clear-log]")) { clearTrace(); showToast("Log cleared"); return; }
   if (target.id === "wake-button") { toggleStatus(); return; }
   if (target.matches("[data-autonomy]")) { handleAutonomyAction(target.dataset.autonomy); return; }

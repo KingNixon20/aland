@@ -112,7 +112,7 @@ function buildPhone(options = {}) {
     userId: "test",
     threadId: "default",
     agent: { name: "Theo", status: "AWAKE", walletBalance: 0, cashBalance: 0 },
-    heartbeat: { paused: false, intervalsSec: { AWAKE: 45, ASLEEP: 180, DEEP_SLEEP: 300 } },
+    heartbeat: { paused: false, intervalsSec: { AWAKE: 45, ASLEEP: 180, DEEP_SLEEP: 900 } },
     messages: [], aLog: [], traceLog: [], memories: [], inbox: [], visitMessages: [],
     room: { items: [] },
     phoneWorkspace: { installedApps: [], messagesThreads: [], calendarEvents: [], albumPhotos: [] },

@@ -171,9 +171,16 @@ class StaticPageTests(unittest.TestCase):
         # The red badge shows only unseen agent replies, never pending user notes.
         self.assertIn("const count = unreadAgentMessages().length;", app)
         self.assertNotIn("unreadUserMessages().length + unreadAgentMessages().length", app)
-        # The agent no longer marks a note READ up front; it waits for a reply.
-        self.assertNotIn("message.status = \"READ\";\n      message.readAt", agent)
-        self.assertIn("stays unread (awaiting a reply)", agent)
+        # The agent claims a note the moment its turn starts (readAt/status set
+        # and persisted) so a failed or timed-out turn can never replay it; a
+        # failure gets at most one automatic retry instead of a fresh unread.
+        self.assertIn("claimUserMessages", agent)
+        self.assertIn("retryCount", agent)
+        self.assertIn("MAX_MESSAGE_RETRIES", agent)
+        self.assertNotIn("delete message.readAt;\n        delete message.handledAt", agent)
+        # A paused turn posts a status message rather than dying silently.
+        self.assertIn("finalizeFailedTurn", agent)
+        self.assertIn("Paused while working on", agent)
         # Only a real reply (or an explicit empty turn) clears the pending flag.
         self.assertIn("delete message.unread", agent)
         # The chat sends the note flagged unread and shows an awaiting tick.

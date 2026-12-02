@@ -107,7 +107,7 @@ function buildPhone(options = {}) {
       lastConsolidationSignature: "", lastOutreachPromptAt: null,
       systemPromptSentAt: null, systemPromptSignature: "",
     },
-    heartbeat: { paused: false, intervalsSec: { AWAKE: 45, ASLEEP: 180, DEEP_SLEEP: 300 } },
+    heartbeat: { paused: false, intervalsSec: { AWAKE: 45, ASLEEP: 180, DEEP_SLEEP: 900 } },
     messages: [], aLog: [], traceLog: [], memories: [], inbox: [], visitMessages: [],
     room: { items: [] },
     phoneWorkspace: {

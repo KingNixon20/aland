@@ -57,6 +57,42 @@ class ChatStoreTests(unittest.TestCase):
         self.assertEqual(stored["messages"][0]["text"], "Edited")
         self.assertEqual(stored["messages"][0]["status"], "READ")
 
+    def test_retry_count_round_trips_and_defaults_to_zero(self):
+        # A claimed note records its automatic-retry count; a fresh message
+        # with no retryCount reads back without the field (default 0).
+        server.save_chat_messages({"messages": [
+            {"id": "r1", "role": "user", "text": "Make a plant sim",
+             "createdAt": "2026-01-01T00:00:01Z", "status": "READ",
+             "retryCount": 1},
+            {"id": "r2", "role": "user", "text": "Hello",
+             "createdAt": "2026-01-01T00:00:02Z", "status": "SENT"},
+        ]})
+        stored = {m["id"]: m for m in server.list_chat_messages()["messages"]}
+        self.assertEqual(stored["r1"].get("retryCount"), 1)
+        self.assertNotIn("retryCount", stored["r2"], "default 0 is omitted")
+
+        # An upsert bumps the retry count for the same message id.
+        server.save_chat_messages({"messages": [
+            {"id": "r1", "role": "user", "text": "Make a plant sim",
+             "createdAt": "2026-01-01T00:00:01Z", "status": "READ",
+             "retryCount": 2},
+        ]})
+        stored = {m["id"]: m for m in server.list_chat_messages()["messages"]}
+        self.assertEqual(stored["r1"].get("retryCount"), 2)
+
+    def test_retry_count_column_exists_and_is_idempotent(self):
+        # The schema exposes retry_count, and opening an older database adds
+        # the column without failing.
+        conn = server._chat_connection()
+        try:
+            columns = {row["name"] for row in conn.execute("PRAGMA table_info(chat_messages)")}
+        finally:
+            conn.close()
+        self.assertIn("retry_count", columns)
+        # Opening again (column already present) must not raise.
+        conn = server._chat_connection()
+        conn.close()
+
     def test_users_and_threads_are_isolated(self):
         message = lambda message_id, text: {
             "id": message_id, "role": "user", "text": text,

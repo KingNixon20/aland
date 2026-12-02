@@ -91,7 +91,7 @@
     {
       name: "add_goal",
       group: "goals",
-      description: "Create a new goal the agent works toward. Use steps to split a big task into smaller pieces. Set kind to \"ongoing\" for a never-ending objective, or \"finishable\" (default) for one that completes when every step is done.",
+      description: "Create a new goal the agent works toward. Use steps to split a big task into smaller pieces. Set kind to \"ongoing\" for a never-ending objective, or \"finishable\" (default) for one that completes when every step is done. Never restate an objective you already track: an active goal whose title is the same or near-identical is returned with alreadyExists and already has this id, so call edit_goal with that id instead of adding again.",
       parameters: {
         type: "object",
         additionalProperties: false,
@@ -107,7 +107,7 @@
     {
       name: "edit_goal",
       group: "goals",
-      description: "Update an existing goal: rename it, change the description, replace the step list, mark steps done (by id or exact title), switch kind, or set complete:true to finish a finishable goal.",
+      description: "Update an existing goal: rename it, change the description, replace the step list, mark steps done (by id or exact title), switch kind, or set complete:true to finish a finishable goal. Prefer this over add_goal when an active goal already covers the objective. A title that matches a different active goal is rejected.",
       parameters: {
         type: "object",
         additionalProperties: false,
