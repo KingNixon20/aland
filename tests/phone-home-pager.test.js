@@ -115,7 +115,7 @@ function buildPhone() {
       lastConsolidationSignature: "", lastOutreachPromptAt: null,
       systemPromptSentAt: null, systemPromptSignature: "",
     },
-    heartbeat: { paused: false, intervalsSec: { AWAKE: 45, ASLEEP: 180, DEEP_SLEEP: 300 } },
+    heartbeat: { paused: false, intervalsSec: { AWAKE: 45, ASLEEP: 180, DEEP_SLEEP: 900 } },
     messages: [], aLog: [], traceLog: [], memories: [], inbox: [], visitMessages: [],
     room: { items: [] },
     phoneWorkspace: {
@@ -159,7 +159,7 @@ function buildPhone() {
   context.dispatchEvent = () => {};
   vm.createContext(context);
   vm.runInContext(fs.readFileSync(path.join(__dirname, "..", "phone-os.js"), "utf8"), context, { filename: "phone-os.js" });
-  return { phone: context.ALandPhone, root, scheduled, dots, dotsWrap, pager, pagerListeners };
+  return { phone: context.ALandPhone, root, scheduled, dots, dotsWrap, pager, pagerListeners, listeners };
 }
 
 
@@ -224,4 +224,65 @@ test("the dots animate to the page the user scrolled to", () => {
   assert.equal(dots[0].classList.contains("is-active"), true);
   assert.equal(dots[1].classList.contains("is-active"), false);
   assert.equal(dotsWrap.getAttribute("aria-label"), "Home screen 1 of 2");
+});
+
+test("the home screen wallet widget shows an Add AC button", () => {
+  const { phone, root } = buildPhone();
+  phone.open();
+  const widget = root.innerHTML.slice(
+    root.innerHTML.indexOf("phone-widget-row"),
+    root.innerHTML.indexOf("phone-app-grid"),
+  );
+  assert.match(widget, /data-phone-wallet-add-ac/);
+  assert.match(widget, />Add AC</);
+  assert.match(widget, /data-phone-app="wallet"/);
+});
+
+test("the wallet widget is contained to the aLog card footprint in the stylesheet", () => {
+  const css = fs.readFileSync(path.join(__dirname, "..", "styles.css"), "utf8");
+  // Both widget cells share one vertical extent: the card's 1:1 footprint plus
+  // the label row. Without it the wallet card runs taller than aLog and spills
+  // down over the app icons below the widget row.
+  assert.match(css, /\.phone-widget \{[^}]*box-sizing: border-box/);
+  assert.match(css, /\.phone-widget \{[^}]*overflow: hidden/);
+  assert.match(css, /\.phone-widget \{[^}]*aspect-ratio: 1 \/ calc\(/);
+  assert.match(css, /\.phone-wallet \{[^}]*box-sizing: border-box/);
+  assert.match(css, /\.phone-wallet \{[^}]*height: 100%/);
+  assert.match(css, /\.phone-wallet \{[^}]*max-height: 100%/);
+  assert.match(css, /\.phone-wallet \{[^}]*overflow: hidden/);
+  // The sleeve is the lower frosted section: it must clip its own contents.
+  assert.match(css, /\.phone-wallet-sleeve \{[^}]*min-height: 0/);
+  assert.match(css, /\.phone-wallet-sleeve \{[^}]*overflow: hidden/);
+  assert.match(css, /\.phone-wallet-sleeve \{[^}]*padding: 8px 10px/);
+  // Compact balance readout and a single-line token note that ellipsizes.
+  assert.match(css, /\.phone-wallet-balance \{[^}]*font-size: clamp\(1\.25rem, 5\.5vw, 1\.65rem\)/);
+  assert.match(css, /\.phone-wallet-balance \{[^}]*line-height: 1\.05/);
+  assert.match(css, /\.phone-wallet-note \{[^}]*font-size: 10\.5px/);
+  assert.match(css, /\.phone-wallet-note \{[^}]*white-space: nowrap/);
+  assert.match(css, /\.phone-wallet-note \{[^}]*text-overflow: ellipsis/);
+  // The metallic card graphic stays compact so it never outgrows its slot.
+  assert.match(css, /\.phone-wallet-strip \{[^}]*max-height: 44%/);
+  assert.match(css, /\.phone-wallet-strip \{[^}]*flex: 0 1 auto/);
+});
+
+test("clicking Add AC on the home widget opens the wallet deposit sheet", () => {
+  const { phone, root, listeners, state } = buildPhone();
+  phone.open();
+  // Simulate a click on the Add AC button inside the wallet widget.
+  const handler = listeners.root.click;
+  handler({
+    target: {
+      closest: (name) => {
+        if (name === "[data-phone-wallet-add-ac]") return { dataset: {} };
+        return null;
+      },
+      matches: () => false,
+    },
+    preventDefault() {},
+    stopPropagation() {},
+  });
+  // The wallet app should now be open on the acash account with the deposit sheet.
+  const markup = root.querySelector("#phone-app-shell").innerHTML;
+  assert.match(markup, /data-wallet-deposit-form/);
+  assert.match(markup, /Add aCash/);
 });
