@@ -972,6 +972,7 @@
   function widgetRowMarkup() {
     const latest = latestActivity();
     const balance = balanceText();
+    const cash = cashText();
     return `<div class="phone-widget-row">
       <article class="phone-widget">
         <button class="${classes("phone-alog", latest ? "" : "is-idle")}" type="button" data-phone-app="alog" aria-label="Open aLog, ${latest ? escape(latest.summary) : "no activity logged yet"}">
@@ -990,15 +991,17 @@
         <span class="phone-widget-label">aLog</span>
       </article>
       <article class="phone-widget">
-        <button class="phone-wallet" type="button" data-phone-app="wallet" aria-label="Open wallet, ${escape(balance)} AL and ${escape(cashText())} aCash available">
-          <span class="phone-wallet-strip" aria-hidden="true"></span>
+        <button class="phone-wallet" type="button" data-phone-app="wallet" aria-label="Open wallet, ${escape(cash)} AC and ${escape(balance)} tokens available">
+          <span class="phone-wallet-strip" aria-hidden="true"><span class="phone-wallet-strip-label">Wallet</span></span>
           <span class="phone-wallet-sleeve">
             <span class="phone-wallet-head">
               <span class="phone-wallet-kicker">Token</span>
-              <span class="phone-wallet-buy">Buy</span>
+              <span class="phone-wallet-buy" type="button" role="button" tabindex="0" data-phone-wallet-add-ac aria-label="Add AC to wallet">Add AC</span>
             </span>
-            <strong class="phone-wallet-balance">${escape(balance)}</strong>
-            <span class="phone-wallet-note">AL available · <span data-wallet-widget-cash>${escape(cashText())} aCash</span></span>
+            <span class="phone-wallet-figures">
+              <strong class="phone-wallet-balance"><span data-wallet-ac>${escape(cash)}</span><em class="phone-wallet-unit">AC</em></strong>
+              <span class="phone-wallet-sub"><span data-wallet-tok>${escape(balance)}</span><em class="phone-wallet-unit">tok</em></span>
+            </span>
           </span>
         </button>
         <span class="phone-widget-label">Wallet</span>
@@ -5140,7 +5143,10 @@
     return Math.round((Number(value) || 0) * 1000) / 1000;
   }
 
-  function walletAl(value) {
+  // Formats an aCash amount. The unit shown in the UI is "AC"; the internal
+  // ledger and API still call it "AL" (the compute-allocation unit), so this
+  // helper only controls the human-facing number string.
+  function walletAc(value) {
     const number = walletRound(value);
     return Object.is(number, -0) ? "0.000" : number.toFixed(3);
   }
@@ -5178,7 +5184,7 @@
       conversionRate: 26000,
       accounts: {
         acash: {
-          balance: cash, currency: "AL", earned: 0, spent: 0, net: 0,
+          balance: cash, currency: "AC", earned: 0, spent: 0, net: 0,
           earned30: 0, spent30: 0, net30: 0, transactions: 0, transactions30: 0,
           topIncome: "", topExpense: "",
         },
@@ -5329,12 +5335,12 @@
   function walletAmountText(entry) {
     const sign = entry.direction === "credit" ? "+" : "-";
     if (entry.accountType === "tokens") return `${sign}${walletTokens(entry.amount)} tok`;
-    return `${sign}${walletAl(entry.amount)} AL`;
+    return `${sign}${walletAc(entry.amount)} AC`;
   }
 
   function walletRunningText(entry) {
     if (entry.accountType === "tokens") return `Bal: ${walletTokens(entry.balanceAfter)} tok`;
-    return `Bal: ${walletAl(entry.balanceAfter)} AL`;
+    return `Bal: ${walletAc(entry.balanceAfter)} AC`;
   }
 
   function walletCategoryAmounts(entries) {
@@ -5365,22 +5371,22 @@
         <span class="wallet-hero-kicker">Available balance</span>
         <span class="wallet-status-pill"><i aria-hidden="true"></i>Active Account</span>
       </div>
-      <div class="wallet-balance" data-wallet-cash><strong>${escape(walletAl(balance))}</strong><span>AL</span></div>
+      <div class="wallet-balance" data-wallet-cash><strong>${escape(walletAc(balance))}</strong><span>AC</span></div>
       <p class="wallet-hero-sub">aCash · earned in aBay, spent in aKea</p>
       <div class="wallet-metrics">
         <div class="wallet-metric">
           <span>Earned</span>
-          <strong class="is-credit">+${escape(walletAl(earned))}<small>AL</small></strong>
+          <strong class="is-credit">+${escape(walletAc(earned))}<small>AC</small></strong>
           <em>Last 30 days</em>
         </div>
         <div class="wallet-metric">
           <span>Spent</span>
-          <strong class="is-debit">-${escape(walletAl(spent))}<small>AL</small></strong>
+          <strong class="is-debit">-${escape(walletAc(spent))}<small>AC</small></strong>
           <em>Last 30 days</em>
         </div>
       </div>
       <div class="wallet-quick">
-        ${walletQuickButton("deposit", "plus", "Add AL", "Top up")}
+        ${walletQuickButton("deposit", "plus", "Add AC", "Top up")}
         ${walletQuickButton("convert", "arrow-left-right", "Convert", "To tokens")}
         ${walletQuickButton("statement", "file-text", "Statement", "Summary")}
       </div>
@@ -5488,7 +5494,7 @@
           </header>
           <div class="wallet-switch" role="tablist" aria-label="Wallet accounts">
             <button class="wallet-switch-tab${walletAccount === "acash" ? " is-active" : ""}" type="button" role="tab" aria-selected="${walletAccount === "acash"}" data-wallet-account="acash">
-              aCash <small>AL</small>
+              aCash <small>AC</small>
             </button>
             <button class="wallet-switch-tab${walletAccount === "tokens" ? " is-active" : ""}" type="button" role="tab" aria-selected="${walletAccount === "tokens"}" data-wallet-account="tokens">
               Tokens <small>tok</small>
@@ -5563,7 +5569,7 @@
       ["Reference", entry.referenceId || "—"],
       ["Memo", entry.subtitle || entry.title || "—"],
       ["Amount", walletAmountText(entry)],
-      ["Post-transaction balance", entry.accountType === "tokens" ? `${walletTokens(entry.balanceAfter)} tok` : `${walletAl(entry.balanceAfter)} AL`],
+      ["Post-transaction balance", entry.accountType === "tokens" ? `${walletTokens(entry.balanceAfter)} tok` : `${walletAc(entry.balanceAfter)} AC`],
     ];
     const body = `<div class="wallet-receipt ${credit ? "is-credit" : "is-debit"}">
       <div class="wallet-receipt-amount">
@@ -5584,13 +5590,13 @@
     const body = `<form class="wallet-form" data-wallet-deposit-form>
       <label class="wallet-field">
         <span>Amount</span>
-        <span class="wallet-input-row"><input name="amount" type="number" min="0.001" step="0.001" value="10" inputmode="decimal" required /><em>AL</em></span>
+        <span class="wallet-input-row"><input name="amount" type="number" min="0.001" step="0.001" value="10" inputmode="decimal" required /><em>AC</em></span>
       </label>
-      ${walletPresetButtons("deposit", [5, 10, 25, 50], "AL")}
-      <p class="wallet-form-note">${lucide("info")} This credits real aCash and writes a deposit to the ledger. Current balance: ${escape(walletAl(balance))} AL.</p>
+      ${walletPresetButtons("deposit", [5, 10, 25, 50], "AC")}
+      <p class="wallet-form-note">${lucide("info")} This credits real aCash and writes a deposit to the ledger. Current balance: ${escape(walletAc(balance))} AC.</p>
       <button class="wallet-primary" type="submit">${lucide("plus")} Add aCash</button>
     </form>`;
-    return walletSheetShell("Add aCash", "DEPOSIT", "Top up the liquid AL account", body);
+    return walletSheetShell("Add aCash", "DEPOSIT", "Top up the liquid AC account", body);
   }
 
   function walletConvertSheet() {
@@ -5599,11 +5605,11 @@
     const body = `<form class="wallet-form" data-wallet-convert-form>
       <label class="wallet-field">
         <span>aCash to convert</span>
-        <span class="wallet-input-row"><input name="amount" type="number" min="0.001" step="0.001" value="1" inputmode="decimal" required /><em>AL</em></span>
+        <span class="wallet-input-row"><input name="amount" type="number" min="0.001" step="0.001" value="1" inputmode="decimal" required /><em>AC</em></span>
       </label>
-      ${walletPresetButtons("convert", [1, 5, 10, 25], "AL")}
+      ${walletPresetButtons("convert", [1, 5, 10, 25], "AC")}
       <div class="wallet-rate-row"><span>Exchange rate</span><strong>1 AL = ${escape(walletTokens(rate))} tokens</strong></div>
-      <p class="wallet-form-note">${lucide("arrow-left-right")} A linked debit and credit are written to both accounts. Available: ${escape(walletAl(balance))} AL.</p>
+      <p class="wallet-form-note">${lucide("arrow-left-right")} A linked debit and credit are written to both accounts. Available: ${escape(walletAc(balance))} AC.</p>
       <button class="wallet-primary" type="submit">${lucide("arrow-left-right")} Convert to Tokens</button>
     </form>`;
     return walletSheetShell("Convert to Tokens", "EXCHANGE", "Move aCash into the compute pool", body);
@@ -5650,10 +5656,10 @@
     const data = walletAccountData("acash");
     const net = Number(data.net) || 0;
     const rows = [
-      ["Available aCash", `${walletAl(walletCashBalance())} AL`],
-      ["Total earned", `+${walletAl(data.earned)} AL`],
-      ["Total spent", `-${walletAl(data.spent)} AL`],
-      ["Net cash flow", `${net >= 0 ? "+" : "-"}${walletAl(Math.abs(net))} AL`],
+      ["Available aCash", `${walletAc(walletCashBalance())} AC`],
+      ["Total earned", `+${walletAc(data.earned)} AC`],
+      ["Total spent", `-${walletAc(data.spent)} AC`],
+      ["Net cash flow", `${net >= 0 ? "+" : "-"}${walletAc(Math.abs(net))} AC`],
       ["Top income source", data.topIncome ? walletCategoryMeta(data.topIncome).label : "—"],
       ["Top expense category", data.topExpense ? walletCategoryMeta(data.topExpense).label : "—"],
       ["Ledger entries", String(data.transactions || 0)],
@@ -5740,7 +5746,7 @@
         body: { amount, title: "Added aCash", subtitle: "Deposit into aCash" },
       });
       walletApplyBalances(data.balances);
-      walletPresentSheet(`${walletAl(amount)} AL added to aCash`);
+      walletPresentSheet(`${walletAc(amount)} AC added to aCash`);
       await loadWallet({ quiet: true });
     } catch (error) {
       if (typeof showToast === "function") showToast(error?.message || "Could not add aCash");
@@ -5764,7 +5770,7 @@
     try {
       const data = await walletRequest("/api/wallet/convert", { method: "POST", body: { amount } });
       walletApplyBalances(data.balances);
-      walletPresentSheet(`${walletAl(amount)} AL converted to ${walletTokens(data.tokens)} tokens`);
+      walletPresentSheet(`${walletAc(amount)} AC converted to ${walletTokens(data.tokens)} tokens`);
       await loadWallet({ quiet: true });
     } catch (error) {
       if (typeof showToast === "function") showToast(error?.message || "Could not convert aCash");
@@ -6954,13 +6960,14 @@
       else time.removeAttribute("datetime");
     }
 
+    const cash = cashText();
     const balance = balanceText();
-    const walletBalance = root.querySelector(".phone-wallet-balance");
-    if (walletBalance) walletBalance.textContent = balance;
-    const widgetCash = root.querySelector("[data-wallet-widget-cash]");
-    if (widgetCash) widgetCash.textContent = `${cashText()} aCash`;
+    const walletAc = root.querySelector("[data-wallet-ac]");
+    if (walletAc) walletAc.textContent = cash;
+    const walletTok = root.querySelector("[data-wallet-tok]");
+    if (walletTok) walletTok.textContent = balance;
     const walletButton = root.querySelector(".phone-wallet");
-    if (walletButton) walletButton.setAttribute("aria-label", `Open wallet, ${balance} AL and ${cashText()} aCash available`);
+    if (walletButton) walletButton.setAttribute("aria-label", `Open wallet, ${cash} AC and ${balance} tokens available`);
 
     const parts = dateParts();
     root.querySelectorAll(".phone-cal-day").forEach((node) => { node.textContent = parts.day; });
@@ -8764,6 +8771,22 @@
     const abayStoreEditTarget = event.target.closest("[data-abay-edit-store]");
     if (abayStoreEditTarget && phoneApp === "abay") {
       abayStartStoreEdit();
+      return;
+    }
+
+    // Home-screen wallet widget's "Add AC" button. It lives inside the
+    // widget tile (which carries data-phone-app="wallet"), so this handler
+    // must run before the generic app-launch path: open the wallet app on
+    // the aCash account and raise the deposit sheet in one go.
+    const walletAddAcTarget = event.target.closest("[data-phone-wallet-add-ac]");
+    if (walletAddAcTarget) {
+      event.preventDefault();
+      event.stopPropagation();
+      openApp("wallet");
+      walletAccount = "acash";
+      walletQuery = "";
+      walletFilter = "all";
+      walletOpenSheet("deposit");
       return;
     }
 

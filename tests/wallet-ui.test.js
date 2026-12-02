@@ -72,7 +72,7 @@ function buildPhone(stateOverrides = {}) {
       systemPromptSentAt: null, systemPromptSignature: "",
       ...(stateOverrides.agent || {}),
     },
-    heartbeat: { paused: false, intervalsSec: { AWAKE: 45, ASLEEP: 180, DEEP_SLEEP: 300 } },
+    heartbeat: { paused: false, intervalsSec: { AWAKE: 45, ASLEEP: 180, DEEP_SLEEP: 900 } },
     messages: [], aLog: [], traceLog: [], memories: [], inbox: [], visitMessages: [],
     room: { items: [] },
     phoneWorkspace: {
@@ -136,7 +136,7 @@ test("wallet opens with a dual-account switcher and zero-state aCash card", () =
   assert.match(markup, /Available balance/);
   assert.match(markup, /Active Account/);
   assert.match(markup, /0\.000/);
-  assert.match(markup, /Add AL/);
+  assert.match(markup, /Add AC/);
   assert.match(markup, /Convert/);
   assert.match(markup, /Statement/);
   assert.match(markup, /data-wallet-search/);

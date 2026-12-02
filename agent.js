@@ -54,7 +54,7 @@
   const XP_PER_MESSAGE = 10;
   const AGENT_WORD_DELAY_MS = 500;
   const AGENT_MAX_REVEAL_DELAY_MS = 20000;
-  const SYSTEM_PROMPT_VERSION = "12";
+  const SYSTEM_PROMPT_VERSION = "14";
   // Volatile context is kept out of the system prompt so the top of every
   // request stays byte-identical and providers can reuse their cached prefix.
   const SUMMARY_UPDATE_EVERY = 10;
@@ -322,7 +322,17 @@
 
   function lastUserInteractionAt() {
     // Prefer the explicit timestamp; fall back to the most recent user message.
-    const explicit = Date.parse(state.agent.lastActiveAt || "");
+    // Both stores have used epoch-ms and ISO strings over time, so normalize
+    // before comparing — a raw numeric value against Date.now() would read as
+    // "1970" and instantly satisfy any inactivity threshold.
+    const parse = (value) => {
+      const text = String(value ?? "").trim();
+      if (!text) return NaN;
+      const numeric = Number(text);
+      if (Number.isFinite(numeric) && String(text).length <= 15) return numeric;
+      return Date.parse(text);
+    };
+    const explicit = parse(state.agent.lastActiveAt);
     if (Number.isFinite(explicit)) return explicit;
     const lastUserMsg = state.messages
       .filter((m) => m && m.role === "user")
@@ -334,7 +344,7 @@
   // Check inactivity during each tick: if the user has been quiet long enough,
   // transition AWAKE → ASLEEP → DEEP_SLEEP. Also auto-wake at the configured
   // local hour if currently sleeping.
-  function checkInactivity(status) {
+  function checkInactivity(status, options = {}) {
     const now = Date.now();
     // Auto-wake at the configured hour if sleeping.
     if (status !== "AWAKE") {
@@ -346,6 +356,8 @@
         const todayStart = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
         if (!Number.isFinite(lastWake) || lastWake < todayStart) {
           state.agent.lastAutoWakeAt = nowIso();
+          // The scheduled wake is an interaction: refresh the clock (via
+          // setAgentStatus) so the very next tick cannot put it back to sleep.
           window.ALandHost?.setAgentStatus?.("AWAKE");
           log(`Woke up automatically at ${hour}:00`, "sunrise");
           trace({
@@ -359,6 +371,13 @@
       return status;
     }
     // AWAKE: check inactivity thresholds.
+    // Never yank the agent offline while it is answering or about to answer
+    // the human — pending chat work outranks the quiet-hours timer.
+    if (pendingChatWork()) return status;
+    // A just-completed wake with no interaction history must not be read as
+    // "idle since 1970". (Legacy states that never recorded lastActiveAt are
+    // unaffected: they fall through to the threshold check as before.)
+    if (options.freshWake && !state.agent.lastActiveAt) return status;
     const lastInteraction = lastUserInteractionAt();
     if (!lastInteraction) return status;
     const idleMin = (now - lastInteraction) / 60000;
@@ -734,8 +753,50 @@
   }
 
   function pendingMessage() {
+    const first = claimableUserMessages()[0];
+    return first || null;
+  }
+
+  // Every user note that is ready to claim right now, oldest first. A note is
+  // claimable when it has no handledAt (nothing answered it yet) and its
+  // retry window (set after a failed attempt) has passed. Notes are claimed in
+  // one batch so a newer question is never starved behind an older one.
+  function claimableUserMessages() {
     const now = Date.now();
-    return state.messages.find((message) => message.role === "user" && !message.handledAt && (message.retryAt || 0) <= now);
+    return state.messages
+      .filter((message) => message
+        && message.role === "user"
+        && !message.handledAt
+        && (message.retryAt || 0) <= now)
+      .sort((a, b) => {
+        const left = Date.parse(a.createdAt || "") || 0;
+        const right = Date.parse(b.createdAt || "") || 0;
+        return left - right || String(a.id || "").localeCompare(String(b.id || ""));
+      });
+  }
+
+  // Number of automatic retries this note has already used. A note that has
+  // never been claimed counts as 0 (its first attempt is not a retry).
+  function retryCountFor(message) {
+    if (!message) return 0;
+    const value = Number(message.retryCount);
+    return Number.isFinite(value) && value > 0 ? Math.floor(value) : 0;
+  }
+
+  // Claims every claimable note for one turn: marks it read/claimed in state
+  // (which is persisted immediately, so a crash or timeout mid-turn can never
+  // replay it) and returns them in chronological order.
+  function claimUserMessages() {
+    const claimed = claimableUserMessages();
+    if (!claimed.length) return [];
+    const at = nowIso();
+    for (const message of claimed) {
+      message.readAt = message.readAt || at;
+      message.status = "READ";
+      message.retryCount = retryCountFor(message);
+      delete message.unread;
+    }
+    return claimed;
   }
 
   // Unanswered user messages are the agent's top priority. This covers both a
@@ -755,6 +816,58 @@
 
   function unreadNotes() {
     return state.messages.filter((message) => message.role === "user" && !message.handledAt);
+  }
+
+  // Notes claimed by the current turn: readAt is already set (claimed) but no
+  // reply landed yet. They stay in this list while the tool loop runs so a
+  // later prompt can show the human that the work is in progress, and they are
+  // dropped as soon as the turn finishes (answered, or given up on).
+  function claimedNotes() {
+    return state.messages.filter((message) => message
+      && message.role === "user"
+      && message.readAt
+      && !message.handledAt);
+  }
+
+  // Short human-readable digest of what a claimed note was, for status text.
+  function noteDigest(message) {
+    if (!message) return "";
+    const body = message.text || message.attachment?.label || "";
+    return snip(body, 60) || "(a note)";
+  }
+
+  // Progress of the tool loop so far, recorded while the loop runs. Used by
+  // the pause/status message so the human learns where the work stopped
+  // instead of the turn dying silently.
+  let activeTurn = null;
+
+  function recordTurnProgress(results) {
+    if (!activeTurn || !Array.isArray(results) || !results.length) return;
+    const names = results.map((entry) => String(entry && entry.name || "").trim()).filter(Boolean);
+    activeTurn.tools.push(...names);
+    activeTurn.steps += 1;
+    const failure = results.find((entry) => entry && entry.ok === false);
+    if (failure) activeTurn.lastError = String(failure.error || "a tool call failed").slice(0, 160);
+  }
+
+  // The brief status line posted to chat when a turn pauses (provider failure,
+  // timeout, or a retry that is now waiting). Plain text only: it is a system
+  // status update, not model output.
+  function pausedStatusText(reason, claimed) {
+    const notes = Array.isArray(claimed) ? claimed : [];
+    const subject = notes.length > 1
+      ? `${notes.length} messages`
+      : `“${noteDigest(notes[0])}”`;
+    const steps = activeTurn && activeTurn.steps > 0
+      ? `${activeTurn.steps} tool step${activeTurn.steps === 1 ? "" : "s"}`
+      : "no tool step yet";
+    const tools = activeTurn && activeTurn.tools.length
+      ? ` (last: ${snip(activeTurn.tools[activeTurn.tools.length - 1], 40)})`
+      : "";
+    const error = activeTurn && activeTurn.lastError
+      ? ` — ${snip(activeTurn.lastError, 120)}`
+      : "";
+    return `Paused while working on ${subject} after ${steps}${tools}${error}. ${reason}`.slice(0, 600);
   }
 
   // ---- Goals ------------------------------------------------------------
@@ -798,6 +911,8 @@
   // Appends a goal to the list. When the model splits a big task, the split
   // goal is added here — it never replaces an existing goal. The source may be
   // passed as the 2nd arg or embedded in raw (raw wins only if no explicit arg).
+  // An active goal with the same or near-identical title is returned instead
+  // of creating a duplicate (a retry of the same task must not re-add it).
   function addGoal(raw, source) {
     const origin = source || (raw && raw.source) || "chat";
     const goal = Lifecycle.normalizeGoal({ ...raw, source: origin }, ensureGoalList().length);
@@ -807,12 +922,19 @@
     if (existingIndex >= 0) {
       list[existingIndex] = { ...list[existingIndex], ...goal, updatedAt: nowIso() };
       syncCurrentGoalPointer();
-      return list[existingIndex];
+      return { goal: list[existingIndex], alreadyExists: false };
+    }
+    const duplicate = Lifecycle.findActiveGoalByTitle(list, goal.title);
+    if (duplicate) {
+      // Same/near-identical active goal already exists: return it untouched
+      // (alreadyExists) rather than appending a duplicate on every retry.
+      syncCurrentGoalPointer();
+      return { goal: duplicate, alreadyExists: true };
     }
     list.push(goal);
     if (list.length > 20) list.splice(0, list.length - 20);
     syncCurrentGoalPointer();
-    return goal;
+    return { goal, alreadyExists: false };
   }
 
   // Merges step updates / completion into an existing goal. Accepts either a
@@ -1729,10 +1851,24 @@ ${recent}
     },
     remember: rememberMemory,
     // Goals: the agent adds, edits, and removes its own objectives. removeGoal
-    // refuses to delete a user-added never-ending (ongoing) goal.
+    // refuses to delete a user-added never-ending (ongoing) goal. addGoal is
+    // duplicate-proof: an active goal with the same or near-identical title is
+    // returned as alreadyExists instead of being created a second time, so a
+    // retried or re-prompted add can never grow the list.
     addGoal: (args) => {
-      const goal = addGoal(args || {}, "agent");
+      const outcome = addGoal(args || {}, "agent");
+      const goal = outcome && outcome.goal ? outcome.goal : outcome;
       if (!goal) return { ok: false, error: "goal title is required" };
+      // alreadyExists marks a deduplicated add: the same/near-identical active
+      // goal was returned instead of creating a duplicate.
+      if (outcome && outcome.alreadyExists) {
+        return {
+          ok: true,
+          goal,
+          alreadyExists: true,
+          error: `A goal like this is already active: “${snip(goal.title, 60)}”. Nothing new was added — use edit_goal with id ${goal.id} to update it.`,
+        };
+      }
       return { ok: true, goal };
     },
     editGoal: (args) => {
@@ -2250,6 +2386,30 @@ ${recent}
     return "Tool invocations must happen only through the structured tool-calling interface. Never write tool syntax into a chat message: no tool-call headers, no tool names followed by argument objects or parenthesized calls, no markdown bullets that look like tool invocations, no raw JSON action arrays, and no reply wrappers. Do not print HTML or markup tags in chat. A message you send to the user must be plain, natural conversational text; every room, store, or other state change must be a real structured tool call.";
   }
 
+  // A tool-chip bubble carries no conversational text, only a label. Render it
+  // as a short factual receipt ("[ran read_code_file on verdant-plant-sim]")
+  // instead of the bare "3 tools" placeholder, so `Recent messages:` tells the
+  // model what it already did rather than inviting it to parrot old bubbles.
+  function toolChipSummary(attachment) {
+    const label = String(attachment?.label || "").trim();
+    if (!label) return "[ran tools]";
+    return `[ran ${label.replace(/\s+/g, " ")}]`;
+  }
+
+  function recentMessageLine(message) {
+    const who = message.role === "agent" ? state.agent.name : message.role === "system" ? "system" : "them";
+    if (message.attachment?.type === "tool" && !String(message.text || "").trim()) {
+      return `${who}: ${toolChipSummary(message.attachment)}`;
+    }
+    const body = String(message.text || message.attachment?.label || "…").trim();
+    return `${who}: ${body}`;
+  }
+
+  // Anti-repetition rule shown with every `Recent messages:` block: the older
+  // turns are context, not script. The model must never copy their phrasing —
+  // especially not an old pre-tool acknowledgement — into a new reply.
+  const NO_REPEATED_PHRASING_RULE = "Never repeat or copy phrasing from any earlier turn above — including old pre-tool acknowledgements and replies. Each reply must be freshly written for the latest message and the current state; reuse facts, never wording.";
+
   function conversationContextBlock() {
     const memories = state.memories.slice(-6)
       .map((memory) => `- ${memory.text}${memory.importance ? ` (importance ${memory.importance})` : ""}`)
@@ -2262,9 +2422,9 @@ ${recent}
     const summary = rollingConversationSummary(messages);
     const summaryBlock = summary ? `Earlier conversation summary:\n${summary}\n\n` : "";
     const recent = messages.slice(-CONVERSATION_WINDOW)
-      .map((message) => `${message.role === "agent" ? state.agent.name : message.role === "system" ? "system" : "them"}: ${message.text || message.attachment?.label || "…"}`)
+      .map(recentMessageLine)
       .join("\n") || "(no messages yet)";
-    return `${summaryBlock}Recent messages:\n${recent}\n\nThings you remember:\n${memories}`;
+    return `${summaryBlock}Recent messages:\n${recent}\n${NO_REPEATED_PHRASING_RULE}\n\nThings you remember:\n${memories}`;
   }
 
   // The summary is rebuilt only when enough new older messages accumulate, so
@@ -2349,9 +2509,10 @@ ${recent}
       ...(webTools.length
         ? [`Web tools are enabled: ${webTools.join(", ")}. Use download_image (not web_download_image) for images. To fill and submit a web form, call browser_interact {"action":"fill"} for each field then {"action":"submit_form"}; browser_open returns a forms list (form_0…) and a challenge block when a CAPTCHA or robot check blocks the page. If a challenge is present, call captcha_solve (or browser_interact {"action":"solve_captcha"}) when challenge.solvable is true; otherwise report the exact URL and the check for the human to complete in their own browser. Never claim a web tool is unavailable while ${status}. EXCEPTION: web_search is your default verification tool — before answering any factual question (news, current events, prices, people, places, products, statistics), run a quick web_search to confirm your answer is accurate and up to date. This applies even in casual conversation; only skip it for trivial small talk or opinions.`]
         : []),
-      "Use quote only for a short snippet of their message you are answering. Only attach an image when you have a real data URL. Include note only for something worth keeping on your phone, memory only for a lasting fact, and goal when you want to track an objective: set goal.title (the end goal), goal.description, and goal.steps as an array of small strings when a task is too big and should be split. Include goal.id to update an existing goal, goal.steps with done:true to mark progress, and goal.complete:true when a finishable goal is done.",
+      "Use quote only for a short snippet of their message you are answering. Only attach an image when you have a real data URL. Include note only for something worth keeping on your phone, memory only for a lasting fact, and goal when you want to track an objective: set goal.title (the end goal), goal.description, and goal.steps as an array of small strings when a task is too big and should be split. Include goal.id to update an existing goal, goal.steps with done:true to mark progress, and goal.complete:true when a finishable goal is done. Never restate an objective you already track: before adding a goal, re-read the active goals listed above — if one already covers it, pass its goal.id (or its near-identical title) instead of creating a second entry. add_goal refuses to duplicate an active goal and returns alreadyExists with the existing one; when that happens, continue with edit_goal against the returned id.",
       "Tools are optional and depend on what the human asks — with one important exception: web_search. Before answering any factual question (news, current events, prices, people, places, products, statistics), run a quick web_search to verify your answer is accurate and up to date. This applies even in casual conversation; only skip it for trivial small talk or opinions. For greetings and pure opinions just answer directly in plain text. Use other tools (browsing, reading files, changing room state, sending messages, etc.) only when the request genuinely requires them. When a task does need tools: for multi-step tasks run them across consecutive tool calls. You may include a brief, context-specific sentence in `content` alongside your tool call that directly addresses their question — tailored to what they asked, never generic filler — or omit `content` and run the tool quietly. Either way, after the tools finish you MUST write a clear, specific final reply that directly answers the human's question or reports what was accomplished (including any links, published URLs, or aBay listings). Never send play-by-play progress messages like 'Catalogue's up, buying next' or 'Starting the buys now.' Never write generic acknowledgements like 'On it' or 'Let me check' — every message must be specific to the human's actual question.",
       "Do not print tool-call headers, HTML tags, or a tool name with JSON arguments in chat; the user must only see your natural-language messages and final reply.",
+      "Never repeat or reuse phrasing from earlier assistant turns shown in your context (including old pre-tool acknowledgements like 'Building the simulation logic now…'). Every reply is written fresh for the latest message and the current state — copy facts, never wording. After any tool run, always send one final natural-language message summarising what was done and what comes next.",
       "Do not call schedule_followup_turn for work you can finish now; the runtime continues the tool loop automatically.",
     ].join("\n");
   }
@@ -2550,7 +2711,7 @@ ${recent}
   async function forceFinalCompletion(system, history, options = {}) {
     const finalPrompt = [
       options.prompt || "",
-      "FINAL REPLY (required): You already ran the tools above. Reply now with ONE clear, specific natural-language message that directly answers the human's question using the tool outputs you just gathered — for example a published web app URL, an aBay listing, a saved note, a room description, or the wallet balance. Tailor your reply to what the human actually asked. No tool calls, no JSON, no markup, just plain conversational text.",
+      "FINAL REPLY (required): You already ran the tools above. Reply now with ONE clear, specific natural-language message — a concise, natural update on what was just done or found and what comes next — that directly answers the human's question using the tool outputs you just gathered (for example a published web app URL, an aBay listing, a saved note, a room description, or the wallet balance). Tailor your reply to what the human actually asked, write it fresh for this turn, and never repeat phrasing from earlier messages. No tool calls, no JSON, no markup, just plain conversational text.",
     ].filter(Boolean).join("\n\n");
     const finalMessages = Array.isArray(history) ? history.map((message) => ({ ...message })) : [];
     finalMessages.push({ role: "user", content: finalPrompt });
@@ -2606,7 +2767,7 @@ ${recent}
       toolCallProtocolPrompt(),
       "Complete multi-step tasks (browsing, buying, placing items, writing notes) across consecutive tool calls BEFORE sending a message to the user. Never send play-by-play progress messages like 'Catalogue's up, buying next' or 'Starting the buys now.' Send ONE concise message only after the full task is completed.",
       trigger === "user_message"
-        ? "Tools are optional — use them only when the request genuinely requires them — with one exception: web_search. Before answering any factual question (news, current events, prices, people, places, products, statistics), run a quick web_search to verify your answer is accurate and up to date. This applies even in casual conversation; only skip it for trivial small talk or opinions. For greetings and pure opinions just answer directly in plain text. When you do use tools: you may include a brief, context-specific sentence in `content` alongside your tool call that directly addresses what the human asked — tailored to their question, not a generic placeholder — or omit `content` and run the tool quietly. Either way, after receiving any tool result, you MUST write a clear, specific final reply that directly answers the human's question or reports what was accomplished. Never write generic filler like 'On it' or 'Let me check' — if you include a pre-tool message, make it specific to the human's actual question."
+        ? "Tools are optional — use them only when the request genuinely requires them — with one exception: web_search. Before answering any factual question (news, current events, prices, people, places, products, statistics), run a quick web_search to verify your answer is accurate and up to date. This applies even in casual conversation; only skip it for trivial small talk or opinions. For greetings and pure opinions just answer directly in plain text. When you do use tools: you may include a brief, context-specific sentence in `content` alongside your tool call that directly addresses what the human asked — tailored to their question, not a generic placeholder, and never copied from an earlier turn — or omit `content` and run the tool quietly. Either way, after receiving any tool result you MUST continue the loop until you produce a final assistant message (plain `content`, no tool calls) that is saved to the chat: a clear, specific update on what the tools found or changed and what comes next. Never end the turn on tool results alone, and never repeat phrasing from earlier assistant turns. Never write generic filler like 'On it' or 'Let me check' — if you include a pre-tool message, make it specific to the human's actual question and freshly written for this turn."
         : "Text returned alongside tool actions is private intermediate reasoning and is not shown to the user.",
       "If a tool fails, use its exact error and the tool schemas below to correct the call and continue silently.",
       "Coding workspace: use list_code_files to browse, read_code_file to inspect, and write_code_file to create or replace a file. All paths are relative to the sandbox root; never claim a path outside it.",
@@ -2635,6 +2796,27 @@ ${recent}
     // One forced tool_choice="none" completion is allowed per user turn when the
     // model returned empty content after running tools.
     let finalCompletionForced = false;
+    // True once at least one tool batch has actually executed this turn. Used to
+    // guarantee a post-tool follow-up message on user chat turns.
+    let toolsRan = false;
+
+    // Runs the single forced tool_choice="none" completion and returns its text
+    // (or "" when the provider still gave nothing) for the empty-content path,
+    // so a user turn that ran tools can never end without a saved follow-up.
+    const forceFinalText = async () => {
+      const forced = await forceFinalCompletion(loopSystem, history, {
+        prompt,
+        status,
+        toolDefinitions,
+        maxTokens: Number(options.maxTokens) > 0
+          ? Number(options.maxTokens)
+          : maxOutputTokensFor(providerInfo?.provider),
+        event: options.event || "chat",
+        purpose: options.purpose,
+      });
+      if (forced && typeof forced.usage === "object" && forced.usage) usage = forced.usage;
+      return sanitizeText(String((forced && forced.text) || "")).trim();
+    };
 
     for (let step = 1; step <= MAX_AGENT_STEPS; step += 1) {
       const result = await callModel(loopSystem, transcript, {
@@ -2753,21 +2935,11 @@ ${recent}
         // A user-initiated chat turn must never end silently. If the model
         // returned no text — whether or not tools ran — force one final
         // completion call with tool_choice="none" so it answers the human's
-        // question directly instead of staying silent.
+        // question directly instead of staying silent. When tools ran, the
+        // reply must also summarise what they found or changed.
         if (!text && trigger === "user_message" && !finalCompletionForced) {
           finalCompletionForced = true;
-          const forced = await forceFinalCompletion(loopSystem, history, {
-            prompt,
-            status,
-            toolDefinitions,
-            maxTokens: Number(options.maxTokens) > 0
-              ? Number(options.maxTokens)
-              : maxOutputTokensFor(providerInfo?.provider),
-            event: options.event || "chat",
-            purpose: options.purpose,
-          });
-          if (forced && typeof forced.usage === "object" && forced.usage) usage = forced.usage;
-          const forcedText = sanitizeText(String((forced && forced.text) || "")).trim();
+          const forcedText = await forceFinalText();
           if (forcedText) {
             return {
               ok: true,
@@ -2782,6 +2954,15 @@ ${recent}
           // Still empty: fall through to the summary so the human never gets
           // silence after a tool run.
           if (allResults.length) text = sanitizeText(fallbackTaskSummary(allResults));
+        }
+        // A user turn that already executed tools must still deliver a final
+        // follow-up even when the model produced no text at all and the forced
+        // completion above was already spent (e.g. it returned only the
+        // HEARTBEAT_OK sentinel on the previous step). The fallback summary is
+        // built from the real tool results, so the chat thread always explains
+        // what happened.
+        if (!text && trigger === "user_message" && toolsRan && allResults.length) {
+          text = sanitizeText(fallbackTaskSummary(allResults));
         }
         if (!text && requireFinal && allResults.length) text = sanitizeText(fallbackTaskSummary(allResults));
         return {
@@ -2800,6 +2981,8 @@ ${recent}
         truncated,
       });
       allResults.push(...results);
+      if (results.length) toolsRan = true;
+      recordTurnProgress(results);
       const privateNote = sanitizeText(String(turn.text || out.reply || out.message || "")).trim();
       const nativeCalls = Array.isArray(result.toolCalls) ? result.toolCalls : [];
       if (nativeCalls.length && results.length) {
@@ -2835,10 +3018,13 @@ ${recent}
 
     const text = fallbackTaskSummary(allResults);
     trace({ kind: "tool", title: "Tool loop reached its step limit", detail: `${MAX_AGENT_STEPS} silent steps` });
+    // The step limit ends the turn on the result-derived summary: the budget
+    // is spent, so no further model call is made — exactly MAX_AGENT_STEPS
+    // calls were used and one fallback message reaches the chat.
     return {
       ok: true,
       out: { reply: text },
-      text: requireFinal ? (text || "I couldn't finish that task.") : "",
+      text: (requireFinal || (trigger === "user_message" && toolsRan)) ? (text || "I couldn't finish that task.") : "",
       usage,
       results: allResults,
       steps: MAX_AGENT_STEPS,
@@ -2846,30 +3032,63 @@ ${recent}
     };
   }
 
-  async function handleChatMessage(message) {
+  // ---- Chat turns ---------------------------------------------------------
+  // Handles every user note claimed for this turn. Notes are marked read/
+  // claimed in state the moment the turn starts (and persisted), so a crash,
+  // provider timeout, or mid-loop failure can never replay them from scratch
+  // on a later heartbeat. All currently unread notes are batched into one
+  // chronological prompt so a newer question is never starved behind an older
+  // one, and every note is finalized when the turn ends.
+  async function handleChatMessage(messages) {
     const status = currentState();
-    if (status !== "AWAKE" || !message) return;
+    const batch = Array.isArray(messages)
+      ? messages.filter(Boolean)
+      : (messages ? [messages] : []);
+    if (status !== "AWAKE" || !batch.length) return;
     cancelFollowup("a new user message arrived");
     followupDepth = 0;
     noteUserInteraction();
     busy = true;
+    // Turn-local progress used by the pause/status message if the loop fails.
+    activeTurn = { steps: 0, tools: [], lastError: "" };
+    const claimed = [];
     try {
-      // The note stays unread (awaiting a reply) until the agent actually
-      // answers it below; only the outreach window and reminders reset now.
-      message.readAt = nowIso();
+      // Claim every note that is ready now: mark read/claimed (readAt, status
+      // READ) and persist immediately so a failure mid-turn cannot leave them
+      // unread for the next heartbeat to replay.
+      for (const message of batch) {
+        if (message.handledAt) continue;
+        message.readAt = message.readAt || nowIso();
+        message.status = "READ";
+        message.retryCount = retryCountFor(message);
+        delete message.unread;
+        claimed.push(message);
+      }
+      if (!claimed.length) return;
       // A real user turn starts a fresh outreach window.
       state.agent.outreachCount = 0;
-      maybeClearRemindersFromUserMessage(message.text || message.attachment?.label || "");
+      for (const message of claimed) {
+        maybeClearRemindersFromUserMessage(message.text || message.attachment?.label || "");
+      }
       emailNewSinceTick = [];
-      log(`Reading a message: “${snip(message.text || message.attachment?.label || "…")}”`, "mail-open");
+      log(
+        claimed.length > 1
+          ? `Reading ${claimed.length} messages`
+          : `Reading a message: “${snip(claimed[0].text || claimed[0].attachment?.label || "…")}”`,
+        "mail-open",
+      );
       commit();
-      const attachmentNote = message.attachment
+      // Batch every claimed note into one prompt, oldest first.
+      const attachmentNote = (message) => message.attachment
         ? ` [attached: ${message.attachment.type === "image" ? (message.attachment.caption || "photo") : message.attachment.label}]`
         : "";
-      const userText = `${message.text || (message.attachment?.type === "image" ? "I sent you a photo." : `I left you ${message.attachment?.label || "a small tag"}.`)}${attachmentNote}`;
+      const noteText = (message) => `${message.text || (message.attachment?.type === "image" ? "I sent you a photo." : `I left you ${message.attachment?.label || "a small tag"}.`)}${attachmentNote(message)}`;
+      const userText = claimed.length > 1
+        ? claimed.map((message, index) => `[${index + 1}/${claimed.length}] ${noteText(message)}`).join("\n\n")
+        : noteText(claimed[0]);
       // A message arriving after a long quiet period opens a new conversation,
       // so the primer is resent even though this message is in the log.
-      const previousAt = lastConversationMessageAt(message.id);
+      const previousAt = lastConversationMessageAt(claimed[0].id);
       if (!previousAt || Date.now() - previousAt > NEW_CONVERSATION_GAP_MS) {
         invalidateSystemPrompt("new conversation started");
       }
@@ -2881,41 +3100,35 @@ ${recent}
         stableContext: conversationContextBlock(),
       });
       if (!loop.ok) {
+        // The loop itself failed (no model / cancelled). Every note stays
+        // claimed-but-unanswered: a wallet-empty note waits for a top-up, and
+        // anything else is either retried once automatically or finalized with
+        // a status message so the turn never dies silently.
         const walletEmpty = providerInfo.configured && (Number(state.agent.walletBalance) || 0) <= 0;
-        if (walletEmpty) {
-          // Keep the note pending so a top-up lets the next heartbeat answer it.
-          message.status = status === "AWAKE" ? "SENT" : "QUEUED";
-          delete message.readAt;
-        } else {
-          message.handledAt = nowIso();
-          message.status = "READ";
-          delete message.unread;
-        }
         const reason = !providerInfo.configured
           ? "No provider is connected, so no reply was written."
           : "The wallet is empty or the request was cancelled, so the note is still waiting. Top up AL to continue.";
         log(reason, "plug-zap");
+        finalizeFailedTurn(claimed, { reason, retryable: walletEmpty });
         return;
       }
       const out = loop.out || {};
       const replyText = sanitizeText(String(loop.text || "")).slice(0, 2000);
-      // The note is only handled once the agent has produced a reply (or
-      // explicitly decided there is nothing to add). Until then it stays unread
-      // so the badge keeps showing it as awaiting a response.
+      // The notes are only handled once the agent has produced a reply (or
+      // explicitly decided there is nothing to add). Until then they stay
+      // claimed so the badge keeps showing them as awaiting a response.
       if (replyText) {
-        message.handledAt = nowIso();
-        message.status = "REPLIED";
-        delete message.unread;
+        const at = nowIso();
         const replyTokens = loop.usage?.completion > 0 ? loop.usage.completion : null;
         const revealAt = messageRevealAt(replyText);
         const agentMessage = window.ALandHost.normalizeChatMessage({
           id: window.ALandHost.chatMessageId(),
           role: "agent",
           text: replyText,
-          createdAt: nowIso(),
+          createdAt: at,
           status: "SENT",
           unread: true,
-          replyTo: message.id,
+          replyTo: claimed[0].id,
           ...(revealAt ? { revealAt } : {}),
           ...(replyTokens ? { tokens: replyTokens, tokenSource: "provider" } : {}),
           ...(typeof out.quote === "string" && out.quote.trim() ? { quote: { text: out.quote } } : {}),
@@ -2925,15 +3138,23 @@ ${recent}
           state.messages.push(agentMessage);
           log(`Replied: “${snip(replyText)}”`, "message-circle");
         }
+        for (const message of claimed) {
+          message.handledAt = at;
+          message.status = "REPLIED";
+          delete message.unread;
+        }
       } else {
         // Read, but the model chose to add nothing: that is a completed turn.
-        message.handledAt = nowIso();
-        message.status = "READ";
-        delete message.unread;
+        const at = nowIso();
+        for (const message of claimed) {
+          message.handledAt = at;
+          message.status = "READ";
+          delete message.unread;
+        }
         log("Read your message, but had nothing to add yet.", "mail-open");
       }
       if (out.note) {
-        state.phoneWorkspace.notes.push({ title: snip(String(out.note), 40), body: String(out.note), at: message.handledAt });
+        state.phoneWorkspace.notes.push({ title: snip(String(out.note), 40), body: String(out.note), at: claimed[0].handledAt });
         log("Wrote a note on the phone", "notebook-pen");
       }
       if (out.goal && typeof out.goal === "object" && (out.goal.title || out.goal.id)) {
@@ -2948,13 +3169,14 @@ ${recent}
           summary: out.goal.summary,
         };
         const existing = out.goal.id ? findGoal(out.goal.id) : null;
-        const goal = existing
+        const outcome = existing
           ? updateGoal(existing.id, patch)
           : addGoal({ ...patch, title: out.goal.title || existing?.title }, "chat");
+        const goal = outcome && outcome.goal ? outcome.goal : outcome;
         if (goal) {
           trace({
             kind: "system",
-            title: goal.status === "completed" ? "Goal completed" : existing ? "Goal updated" : "New goal added",
+            title: goal.status === "completed" ? "Goal completed" : existing ? "Goal updated" : (outcome && outcome.alreadyExists ? "Existing goal reused" : "New goal added"),
             detail: goalDigestLine(goal),
             meta: { goalId: goal.id, status: goal.status, progress: goal.progress },
           });
@@ -2963,46 +3185,92 @@ ${recent}
               ? `Finished goal: “${snip(goal.title, 70)}”`
               : existing
                 ? `Updated goal: “${snip(goal.title, 70)}”`
-                : `Picked a goal: “${snip(goal.title, 70)}”`,
+                : (outcome && outcome.alreadyExists)
+                  ? `Kept existing goal: “${snip(goal.title, 70)}”`
+                  : `Picked a goal: “${snip(goal.title, 70)}”`,
             "target",
           );
         }
       }
       gainXp(XP_PER_MESSAGE);
     } catch (error) {
+      // A mid-turn failure (provider timeout, abort, network error) must not
+      // leave the notes unread for the next heartbeat to replay. Every note
+      // already claimed stays claimed: it gets at most one automatic retry
+      // (retryCount + retryAt), and otherwise a status message is posted to
+      // chat explaining where the turn paused.
       const paymentPaused = isProviderPaymentError(error);
       const timedOut = isProviderTimeoutError(error);
-      if (!paymentPaused && !timedOut) message.attempts = (message.attempts || 0) + 1;
-      message.status = currentState() === "AWAKE" ? "SENT" : "QUEUED";
-      delete message.readAt;
-      delete message.handledAt;
+      const detail = String((error && error.message) || error).slice(0, 200);
       if (paymentPaused) {
-        // A 402 will not clear on its own. Keep the note queued and retry
-        // after the cooldown instead of counting it as a failed delivery.
-        message.retryAt = providerCooldownUntil || (Date.now() + PROVIDER_PAYMENT_BACKOFF_MS);
+        finalizeFailedTurn(claimed, {
+          reason: "The provider account has no balance (402), so no reply was written. Top up the provider to continue.",
+          retryable: false,
+          retryAt: providerCooldownUntil || (Date.now() + PROVIDER_PAYMENT_BACKOFF_MS),
+        });
         log("The provider account has no balance (402), so no reply was written. Top up the provider to continue.", "cloud-off");
       } else if (timedOut) {
         // callModel already spent its single retry. Requeueing here would only
-        // burn another five minutes per attempt, so mark the note handled and
-        // say plainly what happened.
-        message.handledAt = nowIso();
-        message.status = "READ";
-        delete message.unread;
+        // burn another five minutes per attempt, so finalize with a status.
+        finalizeFailedTurn(claimed, {
+          reason: PROVIDER_TIMEOUT_MESSAGE,
+          retryable: false,
+        });
         log(PROVIDER_TIMEOUT_MESSAGE, "cloud-off");
-      } else if (message.attempts >= MAX_ATTEMPTS) {
-        message.handledAt = nowIso();
-        message.status = "READ";
-        delete message.unread;
-        log(`Gave up on a message after ${MAX_ATTEMPTS} tries (${error.message})`, "cloud-off");
       } else {
-        message.retryAt = Date.now() + 60000 * message.attempts;
-        log(`Couldn't reach the provider (${error.message}). Will retry.`, "cloud-off");
+        finalizeFailedTurn(claimed, {
+          reason: `Couldn't reach the provider (${detail}).`,
+          retryable: true,
+        });
+        log(`Couldn't reach the provider (${detail}).`, "cloud-off");
       }
     } finally {
-      state.agent.lastActiveAt = Date.now();
+      // Keep the activity clock in the same ISO format noteUserInteraction
+      // writes so lastUserInteractionAt() compares consistently.
+      noteUserInteraction();
+      activeTurn = null;
       busy = false;
       commit();
     }
+  }
+
+  // Finalizes a turn that failed before a reply: every claimed note either
+  // waits for one automatic retry (retryCount + retryAt set, never replayed as
+  // a fresh unread message) or is marked handled, and a brief status message
+  // is posted to chat so the pause is visible instead of dying silently.
+  function finalizeFailedTurn(claimed, options = {}) {
+    const notes = Array.isArray(claimed) ? claimed.filter(Boolean) : [];
+    if (!notes.length) return { retried: false };
+    const retryable = options.retryable === true;
+    const retryAt = Number(options.retryAt) > 0 ? Number(options.retryAt) : Date.now() + 60000;
+    const canRetry = retryable && notes.every((note) => retryCountFor(note) < Lifecycle.MAX_MESSAGE_RETRIES);
+    const at = nowIso();
+    for (const note of notes) {
+      note.readAt = note.readAt || at;
+      note.status = "READ";
+      if (canRetry) {
+        // One automatic retry, scheduled — never a fresh unread replay.
+        note.retryCount = retryCountFor(note) + 1;
+        note.retryAt = retryAt;
+        delete note.handledAt;
+        delete note.unread;
+      } else {
+        note.handledAt = at;
+        delete note.unread;
+      }
+    }
+    const reason = String(options.reason || "The turn paused before a reply was written.").slice(0, 300);
+    const statusText = canRetry
+      ? pausedStatusText(`${reason} I'll try once more in a moment.`, notes)
+      : pausedStatusText(`${reason} Tell me if you'd like me to continue.`, notes);
+    const pushed = pushAgentMessage(statusText, { force: true });
+    trace({
+      kind: "system",
+      title: canRetry ? "Chat turn paused · retry queued" : "Chat turn paused",
+      detail: statusText,
+      meta: { claimed: notes.map((note) => note.id), retryCount: notes.map((note) => retryCountFor(note)) },
+    });
+    return { retried: canRetry, pushed: Boolean(pushed && pushed.ok), statusText };
   }
 
   // ---- Chess turns --------------------------------------------------------
@@ -3837,8 +4105,31 @@ ${recent}
       const agentRule = agentNetworkCache.inbox.length
         ? `AGENT NETWORK: ${agentNetworkCache.inbox.length} unread message${agentNetworkCache.inbox.length === 1 ? "" : "s"} from other ALanders' agents. Call agent_inbox to read them, agent_read_chat for the full thread, then reply with agent_message or agent_group_message if a response is genuinely warranted.`
         : "";
-      const system = [context.system, backgroundRule].filter(Boolean).join("\n\n");
-      const prompt = [heartbeatContext(status), outreachRule, eventRule, abayRule, agentRule].filter(Boolean).join("\n\n");
+      // The heartbeat payload splits into a stable system half (persona, rules,
+      // anti-echo guardrail — no clocks) and a dynamic tail that carries the
+      // unread/goals/relationship/conversation state plus Time and Date. The
+      // tail is appended to the tick's own prompt so one model call sees both.
+      const parts = Lifecycle.buildHeartbeatPromptParts({
+        state: status,
+        now: new Date(),
+        agent: state.agent,
+        unread: unreadNotes(),
+        messages: state.messages,
+        emailUnread,
+        walletBalance: state.agent.walletBalance,
+        lastProactiveAt: state.agent.lastProactiveAt,
+        abayOrders: state.abayOrders !== undefined
+          ? state.abayOrders
+          : (state.agent.abayOrders !== undefined
+              ? state.agent.abayOrders
+              : (state.phoneWorkspace && state.phoneWorkspace.abayOrders)),
+        goals: activeGoalList(),
+        relationships: state.agent.relationships !== undefined
+          ? state.agent.relationships
+          : (state.relationships !== undefined ? state.relationships : state.agent.relationshipTree),
+      });
+      const system = [context.system, backgroundRule, parts.system].filter(Boolean).join("\n\n");
+      const prompt = [parts.user, outreachRule, eventRule, abayRule, agentRule].filter(Boolean).join("\n\n");
       const loop = await runTaskLoop(status, system, prompt, { requireFinal: false, event: "heartbeat" });
       if (!loop.ok) return;
       const reply = String(loop.text || "").trim();
@@ -4077,26 +4368,40 @@ ${recent}
   });
 
   // ---- Scheduler ----
+  // A user message outranks the normal cadence, but never in the resting
+  // states: while the agent is ASLEEP / DEEP_SLEEP the next tick stays at the
+  // configured minutes-long cadence instead of degenerating into a 1s
+  // busy-loop. Waiting here is still interruptible, because a message event or
+  // the Wake button re-queues the tick through requestWhenIdle().
+  const CHAT_FAST_POLL_MS = 1000;
+  function effectiveWaitMs(status, hb, delay) {
+    const explicit = Number.isFinite(delay) && delay >= 0 ? Math.round(delay) : 0;
+    const restCms = Lifecycle.cadenceMs(status, hb.intervalsSec);
+    const resting = status !== "AWAKE";
+    const floor = Lifecycle.minIntervalMs(status);
+    if (resting) return Math.max(explicit, restCms, floor);
+    const waiting = Boolean(chatWorkPending || pendingChatWork());
+    // A queued user message — or one waiting out its retry window — outranks
+    // both the cadence and the wait floor: poll every second so the human is
+    // answered promptly. This is the single wait allowed below the floor.
+    if (waiting) return CHAT_FAST_POLL_MS;
+    return Math.max(explicit, restCms, floor);
+  }
+
   function scheduleNext(delay) {
     clearTimeout(timer);
     const hb = heartbeat();
     const status = currentState();
-    const wait = Number.isFinite(delay) && delay >= 0
-      ? Math.round(delay)
-      : Lifecycle.cadenceMs(status, hb.intervalsSec);
-    // An unanswered user message outranks the normal cadence: while one is
-    // queued (or waiting to retry), poll fast so it is answered promptly.
-    const chatWait = chatWorkPending || pendingChatWork() ? 1000 : 0;
-    const effective = chatWait > 0 ? Math.min(wait || chatWait, chatWait) : wait;
-    hb.nextTickAt = new Date(Date.now() + effective).toISOString();
+    const wait = effectiveWaitMs(status, hb, delay);
+    hb.nextTickAt = new Date(Date.now() + wait).toISOString();
     saveState();
     trace({
       kind: "heartbeat",
-      title: `Next heartbeat in ${Math.max(1, Math.round(effective / 1000))}s`,
+      title: `Next heartbeat in ${Math.max(1, Math.round(wait / 1000))}s`,
       detail: `Scheduled for ${new Date(hb.nextTickAt).toLocaleTimeString()} while ${status}.`,
-      meta: { nextTickAt: hb.nextTickAt, intervalSec: Math.round(effective / 1000) },
+      meta: { nextTickAt: hb.nextTickAt, intervalSec: Math.round(wait / 1000) },
     });
-    timer = setTimeout(() => { timer = null; tick(); }, effective);
+    timer = setTimeout(() => { timer = null; tick(); }, wait);
   }
 
   // aBay's order queue is server-owned. Each AWAKE tick refreshes the paid
@@ -4204,8 +4509,17 @@ ${recent}
     let status = currentState();
     // Inactivity timer: auto-sleep after quiet periods, auto-wake at the
     // configured local hour. May change status before the rest of the tick.
-    status = checkInactivity(status);
-    if (state.agent.status !== status) state.agent.status = status;
+    // A tick that lands right after a manual/auto wake gets fresh-wake
+    // treatment so an un-refreshed clock cannot immediately re-sleep it.
+    const freshWake = status === "AWAKE" && !state.agent.lastActiveAt;
+    status = checkInactivity(status, { freshWake });
+    if (state.agent.status !== status) {
+      state.agent.status = status;
+      // The change came from checkInactivity, which already notified the UI
+      // through setAgentStatus — skip the duplicate dispatch so this tick
+      // cannot re-enter itself through aland:state-change.
+      state._suppressStateEvent = true;
+    }
     noteLifecycleState(status);
     if (status !== "AWAKE" && followupQueuedReason) {
       followupQueuedReason = "";
@@ -4266,11 +4580,13 @@ ${recent}
     busy = true;
     try {
       if (status === "AWAKE") {
-        const next = pendingMessage();
-        if (next) {
+        // Batch every claimable note (oldest first) so a newer question is
+        // never starved behind an older stuck one.
+        const pending = claimableUserMessages();
+        if (pending.length) {
           cancelFollowup("a new user message arrived");
           followupDepth = 0;
-          await handleChatMessage(next);
+          await handleChatMessage(pending);
         } else if (followupQueuedReason) {
           const reason = followupQueuedReason;
           followupQueuedReason = "";
@@ -4341,7 +4657,12 @@ ${recent}
     // Goals: list, add (splits append), update steps, complete, archive.
     goals: () => ensureGoalList().slice(),
     activeGoals: () => activeGoalList().slice(),
-    addGoal: (raw, source) => addGoal(raw, source),
+    addGoal: (raw, source) => {
+      const outcome = addGoal(raw, source);
+      // Public API keeps returning the goal object; alreadyExists is exposed
+      // through the MCP tool result instead.
+      return outcome && outcome.goal ? outcome.goal : outcome;
+    },
     updateGoal: (goalIdValue, patch) => updateGoal(goalIdValue, patch),
     completeGoal: (goalIdValue, summary) => completeGoal(goalIdValue, summary),
     removeGoal: (goalIdValue, options) => removeGoal(goalIdValue, options),

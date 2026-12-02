@@ -231,8 +231,136 @@ async function runScenario(actions, options = {}) {
   await wait(options.waitMs || 200);
   return { state, traces, chatPrompts, hostCalls, apiCalls, chatCalls, billingCalls, context, getChatCalls: () => chatCalls };
 }
-// Agent messages that are tool indicator chips (empty text + tool attachment)
-// are not conversational replies — filter them out of text assertions.
+// Minimal inactivity-timer harness: a fixed clock and a status-change spy.
+async function buildInactivityHarness({ lastActiveAt, messages = [], sleepMin = 20, deepSleepMin = 60, now = Date.now() } = {}) {
+  const changes = [];
+  const traces = [];
+  const state = {
+    agent: {
+      name: "ALander", status: "AWAKE", level: 0, xp: 0, xpToNextLevel: 100,
+      walletBalance: 0, cashBalance: 0, lastActiveAt,
+      lastOutreachPromptAt: null, outreachCount: 0, lastProactiveAt: null,
+      remindedTopics: {}, currentGoal: null, lastConsolidationAt: null,
+      lastConsolidationSignature: "", systemPromptSentAt: null, systemPromptSignature: "",
+      inactivitySleepMin: sleepMin, inactivityDeepSleepMin: deepSleepMin, autoWakeHour: 8,
+    },
+    heartbeat: { paused: false, tickCount: 0, skippedTicks: 0, intervalsSec: {}, lastTickAt: null },
+    messages,
+    memories: [], aLog: [],
+    phoneWorkspace: { notes: [], drafts: [], contacts: [], messagesThreads: [], messagesReadAt: {}, calendarEvents: [], liveState: "", liveStateUpdatedAt: null, installedApps: [], akeaPurchases: [], akeaOwned: [], akeaPlacements: [], astoreProducts: [], wallpaper: { kind: "preset", preset: "sand", at: null }, albumPhotos: [] },
+    room: { moodLighting: "DAYLIGHT_SOFT", lampOn: true, wallColor: "#222227", floorColor: "#141417", floorTexture: "POLISHED", lightColor: "#ffd29d", ambientColor: null, items: [] },
+  };
+  const FixedDate = class extends Date {
+    constructor(...args) { super(...(args.length ? args : [now])); }
+    static now() { return now; }
+  };
+  const context = {
+    console, Math, JSON, clearTimeout, AbortController,
+    Date: FixedDate,
+    setTimeout: (fn, ms) => { const t = setTimeout(fn, ms); if (t && typeof t.unref === "function") t.unref(); return t; },
+    async fetch() { return { ok: true, status: 200, async json() { return {}; } }; },
+    state, saveState() {}, render() {}, showToast() {},
+    location: { origin: "https://aland.test" },
+    document: { addEventListener() {}, hidden: false },
+    ALandLifecycle: Lifecycle,
+    ALandMCP: MCP,
+    ALandPhoneMessages: require("../phone-messages.js"),
+    ALandTextGuard: TextGuard,
+    ALandTrace: { push: (entry) => traces.push(entry) },
+    ALandBilling: { charge: (tokens) => ({ billable: tokens, total: tokens, cost: 0 }) },
+    ALandHost: {
+      chatMessageId: () => "m-1",
+      normalizeChatMessage: (message, index) => ({ ...message, id: message.id || `m${index}` }),
+      getAkeaState: () => ({ installed: false, currency: "aCash", balance: 0, items: [] }),
+      buyAkeaItem: async () => ({ ok: false, error: "not needed" }),
+      decorateAkeaItem: async () => ({ ok: false, error: "not needed" }),
+      setPhoneWallpaper: async () => ({ ok: true }),
+      downloadImage: async () => ({ ok: false }),
+      setAgentStatus(next) {
+        // Mirrors window.ALandHost.setAgentStatus in app.js: normalize the
+        // state, record the change only when the status really moved, and
+        // treat a wake as a user interaction that refreshes the inactivity
+        // clock so the very next tick cannot immediately re-sleep the agent.
+        const resolved = Lifecycle.normalizeState(next);
+        const changed = state.agent.status !== resolved;
+        state.agent.status = resolved;
+        if (resolved === "AWAKE") state.agent.lastActiveAt = new Date().toISOString();
+        if (changed) changes.push(resolved);
+      },
+    },
+  };
+  context.window = context;
+  context.globalThis = context;
+  const listeners = {};
+  context.addEventListener = (type, listener) => { (listeners[type] = listeners[type] || []).push(listener); };
+  context.dispatchEvent = (event) => { for (const listener of listeners[event.type] || []) listener(event); };
+  vm.createContext(context);
+  vm.runInContext(fs.readFileSync(path.join(__dirname, "..", "agent.js"), "utf8"), context, { filename: "agent.js" });
+  // Let the module's initial refreshProvider().then(scheduleNext) settle, or a
+  // tick() right after build would be cancelled by that late schedule.
+  await wait(25);
+  return { context, state, changes, traces };
+}
+
+test("inactivity timer keeps the agent awake right after a fresh wake", async () => {
+  // Regression: waking did not refresh lastActiveAt, so the next heartbeat
+  // tick immediately dropped the agent back to sleep. The clock below is the
+  // stale pre-wake value; the wake itself refreshes it (as the real
+  // ALandHost.setAgentStatus does) before the tick runs.
+  const harness = await buildInactivityHarness({
+    lastActiveAt: new Date(Date.now() - 5 * 60 * 60 * 1000).toISOString(),
+  });
+  harness.context.ALandHost.setAgentStatus("AWAKE");
+  harness.context.ALandHeartbeat.tick();
+  await wait(150);
+  assert.equal(harness.state.agent.status, "AWAKE", "agent must stay awake after a fresh wake");
+  assert.deepEqual(harness.changes, [], "no auto-sleep may fire on the first tick");
+});
+
+test("inactivity timer still sleeps the agent after the quiet threshold", async () => {
+  const harness = await buildInactivityHarness({
+    lastActiveAt: new Date(Date.now() - 90 * 60 * 1000).toISOString(),
+    messages: [], // no pending chat work — the quiet clock may fire
+  });
+  harness.context.ALandHeartbeat.tick();
+  await wait(150);
+  assert.equal(harness.state.agent.status, "DEEP_SLEEP", "idle past the deep threshold sleeps the agent");
+  assert.ok(harness.changes.includes("DEEP_SLEEP"));
+  assert.ok(harness.traces.some((entry) => /deep-sleep after inactivity/i.test(entry.title || "")));
+});
+
+test("pending chat work outranks the inactivity timer", async () => {
+  const harness = await buildInactivityHarness({
+    lastActiveAt: new Date(Date.now() - 90 * 60 * 1000).toISOString(),
+    messages: [{
+      id: "user-1", role: "user", text: "Are you there?",
+      createdAt: new Date().toISOString(), status: "QUEUED", attempts: 0, retryAt: 0,
+    }],
+  });
+  harness.context.ALandHeartbeat.tick();
+  await wait(150);
+  assert.equal(harness.state.agent.status, "AWAKE", "an unanswered message must not be interrupted by auto-sleep");
+  assert.deepEqual(harness.changes, []);
+});
+
+test("legacy epoch-millisecond lastActiveAt is not read as 1970", async () => {
+  // Older builds wrote Date.now(); a naive numeric compare against Date.now()
+  // would treat it as epoch 0 and satisfy any inactivity threshold instantly.
+  const harness = await buildInactivityHarness({ lastActiveAt: Date.now() });
+  harness.context.ALandHeartbeat.tick();
+  await wait(150);
+  assert.equal(harness.state.agent.status, "AWAKE", "a recent epoch-ms timestamp counts as fresh interaction");
+  assert.deepEqual(harness.changes, []);
+});
+
+test("a manual wake with no recorded history stays awake", async () => {
+  const harness = await buildInactivityHarness({ lastActiveAt: null, messages: [] });
+  harness.context.ALandHeartbeat.tick();
+  await wait(150);
+  assert.equal(harness.state.agent.status, "AWAKE", "unknown history must not read as idle-since-1970");
+  assert.deepEqual(harness.changes, []);
+});
+
 function agentTexts(state) {
   return state.messages
     .filter((message) => message.role === "agent" && message.text)
@@ -635,11 +763,78 @@ test("HEARTBEAT_OK is silent and never reaches the chat stream", async () => {
   const prompt = `${chatPrompts[0].system || ""}\n${chatPrompts[0].user || ""}`;
   assert.match(prompt, /\[HEARTBEAT TICK\]/);
   assert.match(prompt, /\[INBOX & QUEUES\]/);
-  assert.match(prompt, /\[ACTIVE GOALS & RELATIONSHIPS\]/);
-  assert.match(prompt, /\[RECENT USER CONVERSATION \(LAST 3\)\]/);
-  assert.match(prompt, /\[INSTRUCTIONS\]/);
+  assert.match(prompt, /\[CURRENT GOALS\]/);
+  assert.match(prompt, /\[CURRENT RELATIONSHIP TREE\]/);
+  assert.match(prompt, /\[LATEST 3 MESSAGES \(USER CONVERSATION\)\]/);
+  assert.match(prompt, /\[ACTION RULES\]/);
   assert.match(prompt, /autonomous background heartbeat tick/i);
   assert.match(prompt, /Do NOT send a chat message/);
+});
+
+test("a heartbeat tick with a replied latest message stays silent and never re-answers", async () => {
+  const now = new Date();
+  const earlier = new Date(now.getTime() - 5 * 60000).toISOString();
+  const { state, traces, chatPrompts } = await runScenario([], {
+    messages: [
+      { id: "user-old", role: "user", text: "Please tidy the shelves", createdAt: earlier, handledAt: earlier, status: "REPLIED" },
+      { id: "agent-old", role: "agent", text: "Shelves are tidy now!", createdAt: earlier },
+      { id: "user-latest", role: "user", text: "Thanks, that looks lovely", createdAt: new Date(now.getTime() - 1000).toISOString(), handledAt: now.toISOString(), status: "REPLIED" },
+    ],
+    firstResponse: "HEARTBEAT_OK",
+    waitMs: 300,
+  });
+  // Nothing new to answer: the tick is silent and never echoes the old note.
+  assert.deepEqual(agentTexts(state), ["Shelves are tidy now!"]);
+  assert.ok(traces.some((entry) => entry.title === "Heartbeat OK"));
+  assert.equal(state.messages.length, 3, "no new message was pushed by the heartbeat");
+  const prompt = `${chatPrompts[0].system || ""}\n${chatPrompts[0].user || ""}`;
+  assert.match(prompt, /The latest user message is already marked \[replied\]\. Do NOT re-answer it, repeat prior replies, or take reactive chat action on it unless you have a genuine, non-repetitive autonomous step or active goal to advance\./);
+  assert.match(prompt, /No unreplied messages: there is no chat work this tick\./);
+  assert.match(prompt, /3\. User \(.+\) \[replied\]: "Thanks, that looks lovely"/);
+  assert.doesNotMatch(prompt, /1\. \[unreplied\]/);
+});
+
+test("a heartbeat tick with a new unreplied message triggers and reports Time, Date, goals, and relationships", async () => {
+  const now = new Date();
+  const earlier = new Date(now.getTime() - 5 * 60000).toISOString();
+  const { state, traces, chatPrompts } = await runScenario([], {
+    messages: [
+      { id: "user-old", role: "user", text: "Please tidy the shelves", createdAt: earlier, handledAt: earlier, status: "REPLIED" },
+      { id: "agent-old", role: "agent", text: "Shelves are tidy now!", createdAt: earlier },
+      { id: "user-new", role: "user", text: "Now buy a plant for the corner", createdAt: new Date(now.getTime() - 1000).toISOString() },
+    ],
+    firstResponse: "HEARTBEAT_OK",
+    waitMs: 300,
+  });
+  // A genuinely unreplied message is claimed and answered by a chat turn. The
+  // model's HEARTBEAT_OK sentinel is swallowed, so the history gains exactly
+  // one reply and never echoes the old message.
+  const texts = agentTexts(state);
+  assert.deepEqual(texts, ["Shelves are tidy now!", "HEARTBEAT_OK"]);
+  // The chat turn carries the newest message as unreplied work (no re-answer
+  // of the already-handled note), and the heartbeat payload with Time/Date,
+  // goals, and the relationship tree is sent by the autonomous tick.
+  const prompt = `${chatPrompts[0].system || ""}\n${chatPrompts[0].user || ""}`;
+  assert.match(prompt, /Now buy a plant for the corner/);
+  // The already-handled note stays in history as context only.
+  assert.match(prompt, /Please tidy the shelves/);
+  assert.ok(traces.some((entry) => entry.title === "New message from you"));
+  const heartbeat = Lifecycle.buildHeartbeatPrompt({
+    state: "AWAKE",
+    messages: state.messages,
+    unread: [],
+    relationships: [{ name: "User", role: "Partner" }],
+    goals: [{ title: "Keep the room calm", kind: "ongoing" }],
+  });
+  assert.match(heartbeat, /\[HEARTBEAT TICK\]/);
+  assert.match(heartbeat, /No unreplied messages: there is no chat work this tick\./);
+  assert.match(heartbeat, /The latest user message is already marked \[replied\]\. Do NOT re-answer it/);
+  assert.match(heartbeat, /3\. User \(.+\) \[replied\]: "Now buy a plant for the corner"/);
+  assert.match(heartbeat, /1\. User \(.+\) \[replied\]: "Please tidy the shelves"/);
+  assert.match(heartbeat, /^Time: .+ · .+$/m);
+  assert.match(heartbeat, /^Date: .+$/m);
+  assert.match(heartbeat, /\[CURRENT GOALS\]/);
+  assert.match(heartbeat, /\[CURRENT RELATIONSHIP TREE\]/);
 });
 
 test("a proactive check-in is allowed after the thirty-minute cooldown", async () => {

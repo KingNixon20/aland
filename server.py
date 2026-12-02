@@ -3303,6 +3303,8 @@ def _chat_row_to_message(row):
         message["revealAt"] = row[12]
     if row[13]:
         message["unread"] = True
+    if len(row) > 14 and row[14]:
+        message["retryCount"] = row[14]
     for key, raw in (("quote", row[10]), ("attachment", row[11])):
         if raw:
             try:
@@ -4213,6 +4215,7 @@ CREATE TABLE IF NOT EXISTS chat_messages (
     attachment_json TEXT,
     reveal_at TEXT,
     unread INTEGER NOT NULL DEFAULT 0,
+    retry_count INTEGER NOT NULL DEFAULT 0,
     saved_at TEXT NOT NULL,
     PRIMARY KEY (user_id, thread_id, id)
 );
@@ -4220,11 +4223,18 @@ CREATE INDEX IF NOT EXISTS idx_chat_messages_thread
     ON chat_messages (user_id, thread_id, created_at);
 """
 
+# Older databases were created before retry_count existed; add it in place so
+# an existing install upgrades without losing rows.
+CHAT_MIGRATIONS = (
+    "ALTER TABLE chat_messages ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0",
+)
+
 CHAT_UPSERT = """
 INSERT INTO chat_messages (
     id, user_id, thread_id, role, text, created_at, status, reply_to,
-    tokens, token_source, quote_json, attachment_json, reveal_at, unread, saved_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    tokens, token_source, quote_json, attachment_json, reveal_at, unread,
+    retry_count, saved_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(user_id, thread_id, id) DO UPDATE SET
     role = excluded.role,
     text = excluded.text,
@@ -4237,6 +4247,7 @@ ON CONFLICT(user_id, thread_id, id) DO UPDATE SET
     attachment_json = excluded.attachment_json,
     reveal_at = excluded.reveal_at,
     unread = excluded.unread,
+    retry_count = excluded.retry_count,
     saved_at = excluded.saved_at
 """
 
@@ -4254,6 +4265,14 @@ def _chat_connection():
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")
     conn.executescript(CHAT_SCHEMA)
+    # Add columns that newer code expects to an existing older table.
+    for statement in CHAT_MIGRATIONS:
+        try:
+            conn.execute(statement)
+        except sqlite3.OperationalError:
+            # Column already exists — the migration is idempotent.
+            pass
+    conn.commit()
     return conn
 
 
@@ -4296,6 +4315,9 @@ def _normalize_chat_row(message, user_id, thread_id, saved_at):
     reveal_at = message.get("revealAt") or message.get("reveal_at")
     reveal_at = str(reveal_at).strip()[:80] if reveal_at else None
     unread = 1 if message.get("unread") is True else 0
+    retry_count = message.get("retryCount")
+    if isinstance(retry_count, bool) or not isinstance(retry_count, int) or retry_count < 0:
+        retry_count = 0
     return (
         message_id,
         user_id,
@@ -4311,6 +4333,7 @@ def _normalize_chat_row(message, user_id, thread_id, saved_at):
         _json_column(attachment),
         reveal_at,
         unread,
+        retry_count,
         saved_at,
     )
 
@@ -4359,7 +4382,8 @@ def list_chat_messages(user_id=CHAT_DEFAULT_USER, thread_id=CHAT_DEFAULT_THREAD,
     try:
         rows = conn.execute(
             """SELECT id, role, text, created_at, status, reply_to, tokens,
-                      token_source, quote_json, attachment_json, reveal_at, unread
+                      token_source, quote_json, attachment_json, reveal_at, unread,
+                      retry_count
                FROM chat_messages
                WHERE user_id = ? AND thread_id = ?
                ORDER BY created_at DESC, id DESC
@@ -4392,6 +4416,8 @@ def list_chat_messages(user_id=CHAT_DEFAULT_USER, thread_id=CHAT_DEFAULT_THREAD,
             message["revealAt"] = row["reveal_at"]
         if row["unread"]:
             message["unread"] = True
+        if row["retry_count"]:
+            message["retryCount"] = row["retry_count"]
         for key, column in (("quote", "quote_json"), ("attachment", "attachment_json")):
             if row[column]:
                 try:

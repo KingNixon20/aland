@@ -247,25 +247,35 @@ test("the wallet widget is contained to the aLog card footprint in the styleshee
   assert.match(css, /\.phone-widget \{[^}]*overflow: hidden/);
   assert.match(css, /\.phone-widget \{[^}]*aspect-ratio: 1 \/ calc\(/);
   assert.match(css, /\.phone-wallet \{[^}]*box-sizing: border-box/);
-  assert.match(css, /\.phone-wallet \{[^}]*height: 100%/);
-  assert.match(css, /\.phone-wallet \{[^}]*max-height: 100%/);
+  // The wallet card shares aLog's slightly-shorter-than-square footprint
+  // (1 / 0.9) so both columns align and the row has no extra vertical room.
+  assert.match(css, /\.phone-alog \{[^}]*aspect-ratio: 1 \/ 0\.9/);
+  assert.match(css, /\.phone-wallet \{[^}]*aspect-ratio: 1 \/ 0\.9/);
   assert.match(css, /\.phone-wallet \{[^}]*overflow: hidden/);
   // The sleeve is the lower frosted section: it must clip its own contents.
   assert.match(css, /\.phone-wallet-sleeve \{[^}]*min-height: 0/);
   assert.match(css, /\.phone-wallet-sleeve \{[^}]*overflow: hidden/);
-  assert.match(css, /\.phone-wallet-sleeve \{[^}]*padding: 8px 10px/);
-  // Compact balance readout and a single-line token note that ellipsizes.
-  assert.match(css, /\.phone-wallet-balance \{[^}]*font-size: clamp\(1\.25rem, 5\.5vw, 1\.65rem\)/);
+  assert.match(css, /\.phone-wallet-sleeve \{[^}]*padding: 10px 12px/);
+  // Two stacked, unit-labelled figures: a large AC balance and a smaller tok
+  // balance, both tabular so digits line up.
+  assert.match(css, /\.phone-wallet-figures \{/);
+  assert.match(css, /\.phone-wallet-balance \{[^}]*font-size: clamp\(1\.35rem, 6\.2vw, 1\.85rem\)/);
   assert.match(css, /\.phone-wallet-balance \{[^}]*line-height: 1\.05/);
-  assert.match(css, /\.phone-wallet-note \{[^}]*font-size: 10\.5px/);
-  assert.match(css, /\.phone-wallet-note \{[^}]*white-space: nowrap/);
-  assert.match(css, /\.phone-wallet-note \{[^}]*text-overflow: ellipsis/);
-  // The metallic card graphic stays compact and sits *behind* the frosted
-  // sleeve as an absolute backdrop (matching the webapp wallet panel), never
-  // stacked above the numbers as a separate flex row.
+  assert.match(css, /\.phone-wallet-balance \{[^}]*font-variant-numeric: tabular-nums/);
+  assert.match(css, /\.phone-wallet-sub \{[^}]*font-variant-numeric: tabular-nums/);
+  assert.match(css, /\.phone-wallet-unit \{/);
+  // The metallic strip carries the WALLET lettering above the gold chip.
+  assert.match(css, /\.phone-wallet-strip-label \{/);
+  // The strip is a fixed-height top band; the sleeve starts below its exposed
+  // edge (margin-top: 20px) and overlaps the strip's lower ~30px so the
+  // WALLET label stays visible while the balance sits on the frosted card.
+  assert.match(css, /\.phone-wallet-strip \{[^}]*height: 50px/);
+  assert.match(css, /\.phone-wallet-sleeve \{[^}]*margin: 20px 12px 8px/);
+  // The metallic card graphic sits *behind* the frosted sleeve as an absolute
+  // backdrop (matching the webapp wallet panel), never stacked above the
+  // numbers as a separate flex row.
   assert.match(css, /\.phone-wallet-strip \{[^}]*position: absolute/);
   assert.match(css, /\.phone-wallet-strip \{[^}]*z-index: 0/);
-  assert.match(css, /\.phone-wallet-strip \{[^}]*max-height: 44%/);
   assert.match(css, /\.phone-wallet-sleeve \{[^}]*position: relative/);
   assert.match(css, /\.phone-wallet-sleeve \{[^}]*z-index: 1/);
 });

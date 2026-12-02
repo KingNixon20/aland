@@ -15,12 +15,25 @@ test("legacy statuses migrate into the three-state lifecycle", () => {
 
 test("cadence is state-specific and configurable within bounds", () => {
   assert.equal(lifecycle.cadenceMs("AWAKE"), 45000);
+  // ASLEEP defaults to its 180s cadence; the 300s floor only bites when the
+  // configured value is below it.
   assert.equal(lifecycle.cadenceMs("ASLEEP"), 180000);
-  assert.equal(lifecycle.cadenceMs("DEEP_SLEEP"), 300000);
-  assert.equal(lifecycle.cadenceMs("AWAKE", { AWAKE: 30 }), 30000);
+  assert.equal(lifecycle.cadenceMs("DEEP_SLEEP"), 900000);
+  assert.equal(lifecycle.cadenceMs("AWAKE", { AWAKE: 60 }), 60000);
   assert.equal(lifecycle.cadenceMs("ASLEEP", { ASLEEP: 99999 }), 3600000);
-  assert.equal(lifecycle.cadenceMs("AWAKE", { AWAKE: 1 }), 15000);
-  assert.deepEqual(lifecycle.normalizeIntervals(null), { AWAKE: 45, ASLEEP: 180, DEEP_SLEEP: 300 });
+  // A resting cadence can never be clamped below 5 minutes, and an awake one
+  // never below 30 seconds.
+  assert.equal(lifecycle.cadenceMs("AWAKE", { AWAKE: 1 }), 30000);
+  assert.equal(lifecycle.cadenceMs("ASLEEP", { ASLEEP: 1 }), 300000);
+  assert.equal(lifecycle.cadenceMs("DEEP_SLEEP", { DEEP_SLEEP: 1 }), 300000);
+  assert.equal(lifecycle.cadenceMs("DEEP_SLEEP", { DEEP_SLEEP: 0 }), 300000);
+  assert.equal(lifecycle.cadenceMs("DEEP_SLEEP", null), 900000);
+  assert.equal(lifecycle.cadenceMs("DREAMING", { DEEP_SLEEP: 900 }), 900000);
+  assert.deepEqual(lifecycle.normalizeIntervals(null), { AWAKE: 45, ASLEEP: 180, DEEP_SLEEP: 900 });
+  assert.equal(lifecycle.minIntervalMs("AWAKE"), 30000);
+  assert.equal(lifecycle.minIntervalMs("ASLEEP"), 300000);
+  assert.equal(lifecycle.minIntervalMs("DEEP_SLEEP"), 300000);
+  assert.equal(lifecycle.minIntervalMs("DREAMING"), 300000);
 });
 
 test("permissions bound the tool loop per state", () => {
@@ -116,7 +129,15 @@ test("normalizeHeartbeat repairs partial autonomy settings", () => {
   assert.equal(hb.paused, true);
   assert.equal(hb.intervalsSec.AWAKE, 60);
   assert.equal(hb.intervalsSec.ASLEEP, 180);
+  assert.equal(hb.intervalsSec.DEEP_SLEEP, 900);
   assert.equal(hb.tickCount, 0);
+
+  // Values below the sane floors are raised to them instead of being kept.
+  const clamped = lifecycle.normalizeHeartbeat({
+    intervalsSec: { AWAKE: 1, ASLEEP: 1, DEEP_SLEEP: 1 },
+  });
+  assert.deepEqual(clamped.intervalsSec, { AWAKE: 30, ASLEEP: 300, DEEP_SLEEP: 300 });
+  assert.equal(lifecycle.cadenceMs("DEEP_SLEEP", clamped.intervalsSec), 300000);
 });
 
 test("tick context is lightweight and state aware", () => {
@@ -164,32 +185,45 @@ test("heartbeat prompt is the compact status board", () => {
     },
     unread: [{ text: "pending note" }],
     messages: [
-      { role: "user", text: "Time to redecorate...", createdAt: "2026-11-29T00:51:00Z" },
-      { role: "agent", text: "Placed the pendant light and plant!", createdAt: "2026-11-29T00:58:00Z" },
-      { role: "user", text: "Looks great, focus on your shop for a bit.", createdAt: "2026-11-29T01:10:00Z" },
+      {
+        id: "m1", role: "user", text: "Time to redecorate...", createdAt: "2026-11-29T00:51:00Z",
+        handledAt: "2026-11-29T00:57:00Z", status: "REPLIED",
+      },
+      { id: "m2", role: "agent", text: "Placed the pendant light and plant!", createdAt: "2026-11-29T00:58:00Z" },
+      { id: "m3", role: "user", text: "Looks great, focus on your shop for a bit.", createdAt: "2026-11-29T01:10:00Z" },
       { role: "system", text: "not part of the conversation", createdAt: "2026-11-29T01:11:00Z" },
     ],
     emailUnread: [],
     abayOrders: [{ id: 102, name: "Geom Gradient Pack", paid: true }],
     relationships: [{ name: "User", role: "Partner/Creator", tone: "close, casual tone" }],
   });
-  assert.match(prompt, /^\[HEARTBEAT TICK\]/);
-  assert.match(prompt, /Time: .+ · .+/);
+  // Stable system prefix first (no clocks), then the dynamic tail.
+  assert.match(prompt, /^You are ALander, a small autonomous companion living in ALand\./);
+  assert.match(prompt, /\n\n\[HEARTBEAT TICK\]/);
   assert.match(prompt, /State: AWAKE \| Wallet: 11\.37 AL \| Last proactive message: 22m ago/);
   assert.match(prompt, /\[INBOX & QUEUES\]/);
   assert.match(prompt, /- Unread chat messages: 1/);
   assert.match(prompt, /- Pending aBay orders: 1 \(Order #102 - "Geom Gradient Pack", paid\)/);
   assert.match(prompt, /- Unread emails: 0/);
-  assert.match(prompt, /\[ACTIVE GOALS & RELATIONSHIPS\]/);
+  assert.match(prompt, /\[CURRENT GOALS\]/);
   assert.match(prompt, /- Goal: .*Grow aBay shop revenue to 100 AL/);
-  assert.match(prompt, /- Relationship tree: User \(Partner\/Creator — close, casual tone\)/);
-  assert.match(prompt, /\[RECENT USER CONVERSATION \(LAST 3\)\]/);
-  assert.match(prompt, /1\. User \(.+\): "Time to redecorate\.\.\."/);
-  assert.match(prompt, /2\. Agent \(.+\): "Placed the pendant light and plant!"/);
-  assert.match(prompt, /3\. User \(.+\): "Looks great, focus on your shop for a bit\."/);
+  assert.match(prompt, /\[CURRENT RELATIONSHIP TREE\]/);
+  assert.match(prompt, /User \(Partner\/Creator — close, casual tone\)/);
+  assert.match(prompt, /\[LATEST 3 MESSAGES \(USER CONVERSATION\)\]/);
+  // The oldest handled note is tagged replied, the newest unanswered note is
+  // tagged unreplied, and the window always ends on the newest message.
+  assert.match(prompt, /1\. User \(.+\) \[replied\]: "Time to redecorate\.\.\."$/m);
+  assert.match(prompt, /2\. Agent \(.+\) \[replied\]: "Placed the pendant light and plant!"/);
+  assert.match(prompt, /3\. User \(.+\) \[unreplied\]: "Looks great, focus on your shop for a bit\."$/m);
   assert.doesNotMatch(prompt, /not part of the conversation/);
-  assert.match(prompt, /\[INSTRUCTIONS\]/);
-  assert.match(prompt, /respond only with: HEARTBEAT_OK/);
+  assert.match(prompt, /\[ACTION RULES\]/);
+  // A new unreplied message triggers cleanly: answer it once, no re-answers.
+  assert.match(prompt, /Answer every \[unreplied\] user message listed above once\./);
+  assert.match(prompt, /Anti-echo guardrail/);
+  assert.doesNotMatch(prompt, /The latest user message is already marked \[replied\]/);
+  // Time and Date live only in the dynamic tail.
+  assert.match(prompt, /^Time: .+ · .+$/m);
+  assert.match(prompt, /^Date: .+$/m);
 });
 
 test("heartbeat prompt reports no conversation and no orders cleanly", () => {
@@ -198,6 +232,74 @@ test("heartbeat prompt reports no conversation and no orders cleanly", () => {
   assert.match(prompt, /- Pending aBay orders: 0/);
   assert.match(prompt, /\(no recent conversation\)/);
 });
+test("a replied latest message with no pending work instructs a no-op", () => {
+  const prompt = lifecycle.buildHeartbeatPrompt({
+    state: "AWAKE",
+    now: "2026-11-29T01:16:00Z",
+    unread: [],
+    messages: [
+      { id: "m1", role: "user", text: "What's the weather like?", createdAt: "2026-11-29T01:12:00Z", handledAt: "2026-11-29T01:13:00Z" },
+      { id: "m2", role: "agent", text: "Sunny and mild today.", createdAt: "2026-11-29T01:13:30Z", replyTo: "m1" },
+      { id: "m3", role: "user", text: "Thanks, that's helpful.", createdAt: "2026-11-29T01:14:00Z", handledAt: "2026-11-29T01:14:30Z" },
+    ],
+    relationships: [],
+    goals: [],
+  });
+  assert.match(prompt, /The latest user message is already marked \[replied\]\. Do NOT re-answer it, repeat prior replies, or take reactive chat action on it unless you have a genuine, non-repetitive autonomous step or active goal to advance\./);
+  assert.match(prompt, /No unreplied messages: there is no chat work this tick\./);
+  assert.doesNotMatch(prompt, /Answer every \[unreplied\] user message/);
+  assert.match(prompt, /3\. User \(.+\) \[replied\]: "Thanks, that's helpful\."$/m);
+  assert.match(prompt, /Anti-echo guardrail/);
+  assert.match(prompt, /\[CURRENT GOALS\]\nNone/);
+  assert.match(prompt, /\[CURRENT RELATIONSHIP TREE\]\nNone/);
+});
+
+test("an unanswered latest message triggers cleanly without the no-op rule", () => {
+  const prompt = lifecycle.buildHeartbeatPrompt({
+    state: "AWAKE",
+    now: "2026-11-29T01:16:00Z",
+    unread: [{ text: "A fresh note" }],
+    messages: [
+      { id: "m1", role: "user", text: "Hi there", createdAt: "2026-11-29T01:00:00Z", handledAt: "2026-11-29T01:01:00Z" },
+      { id: "m2", role: "agent", text: "Hello!", createdAt: "2026-11-29T01:01:30Z", replyTo: "m1" },
+      { id: "m3", role: "user", text: "Can you order a plant?", createdAt: "2026-11-29T01:15:00Z" },
+    ],
+    relationships: [{ name: "User", role: "Partner" }],
+    goals: [{ title: "Keep the room calm", kind: "ongoing" }],
+  });
+  assert.doesNotMatch(prompt, /The latest user message is already marked \[replied\]/);
+  assert.match(prompt, /Answer every \[unreplied\] user message listed above once\./);
+  assert.match(prompt, /3\. User \(.+\) \[unreplied\]: "Can you order a plant\?"$/m);
+  assert.match(prompt, /- Goal: .*Keep the room calm/);
+  assert.match(prompt, /User \(Partner\)/);
+  assert.match(prompt, /^Time: .+ · .+$/m);
+  assert.match(prompt, /^Date: .+$/m);
+});
+
+test("empty goals and relationship tree degrade to None instead of throwing", () => {
+  const empty = lifecycle.buildHeartbeatPrompt({ state: "AWAKE", now: "2026-11-29T01:16:00Z", goals: [], relationships: [], messages: [] });
+  assert.match(empty, /\[CURRENT GOALS\]\nNone/);
+  assert.match(empty, /\[CURRENT RELATIONSHIP TREE\]\nNone/);
+  assert.match(empty, /\(no recent conversation\)/);
+  assert.match(empty, /- Unread chat messages: 0/);
+  assert.match(empty, /- Unread\/unreplied user messages awaiting action: 0/);
+  assert.doesNotMatch(empty, /1\. \[unreplied\]/);
+
+  const nullish = lifecycle.buildHeartbeatPrompt({
+    state: "AWAKE",
+    now: "2026-11-29T01:16:00Z",
+    goals: null,
+    relationships: null,
+    messages: null,
+    unread: null,
+    emailUnread: null,
+  });
+  assert.match(nullish, /\[CURRENT GOALS\]\nNone/);
+  assert.match(nullish, /\[CURRENT RELATIONSHIP TREE\]\nNone/);
+  assert.match(nullish, /- Unread emails: 0/);
+  assert.match(nullish, /\(no recent conversation\)/);
+});
+
 
 test("outreach budget caps unanswered agent messages at two", () => {
   assert.deepEqual(lifecycle.outreachBudget([{ role: "user" }]), { sent: 0, remaining: 2, limit: 2 });
