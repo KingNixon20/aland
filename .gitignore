@@ -72,6 +72,10 @@ out/
 dist/
 build/
 
+# Local scratch & agent tooling — never committed.
+.tmp/
+.mimocode/
+
 # OS & Editor files
 .DS_Store
 Thumbs.db
