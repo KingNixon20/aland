@@ -260,9 +260,14 @@ test("the wallet widget is contained to the aLog card footprint in the styleshee
   assert.match(css, /\.phone-wallet-note \{[^}]*font-size: 10\.5px/);
   assert.match(css, /\.phone-wallet-note \{[^}]*white-space: nowrap/);
   assert.match(css, /\.phone-wallet-note \{[^}]*text-overflow: ellipsis/);
-  // The metallic card graphic stays compact so it never outgrows its slot.
+  // The metallic card graphic stays compact and sits *behind* the frosted
+  // sleeve as an absolute backdrop (matching the webapp wallet panel), never
+  // stacked above the numbers as a separate flex row.
+  assert.match(css, /\.phone-wallet-strip \{[^}]*position: absolute/);
+  assert.match(css, /\.phone-wallet-strip \{[^}]*z-index: 0/);
   assert.match(css, /\.phone-wallet-strip \{[^}]*max-height: 44%/);
-  assert.match(css, /\.phone-wallet-strip \{[^}]*flex: 0 1 auto/);
+  assert.match(css, /\.phone-wallet-sleeve \{[^}]*position: relative/);
+  assert.match(css, /\.phone-wallet-sleeve \{[^}]*z-index: 1/);
 });
 
 test("clicking Add AC on the home widget opens the wallet deposit sheet", () => {
