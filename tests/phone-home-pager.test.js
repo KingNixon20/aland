@@ -178,14 +178,53 @@ test("home screen pages horizontally between two swipeable pages", () => {
   assert.match(firstPage, /class="phone-app-grid"/);
 });
 
-test("the second home page is blank so there is somewhere to swipe to", () => {
+test("the second home page is an app page ready for more icons", () => {
   const { phone, root } = buildPhone();
   phone.open();
   const secondPage = root.innerHTML.slice(root.innerHTML.indexOf('data-phone-page="1"'));
   const pageEnd = secondPage.indexOf("phone-page-dots");
-  const blankPage = pageEnd >= 0 ? secondPage.slice(0, pageEnd) : secondPage;
-  assert.doesNotMatch(blankPage, /phone-app-grid/);
-  assert.doesNotMatch(blankPage, /data-phone-app=/);
+  const pageMarkup = pageEnd >= 0 ? secondPage.slice(0, pageEnd) : secondPage;
+  // Page 1 is a real apps page (empty grid is the drop target), not a dead shell.
+  assert.match(pageMarkup, /data-home-grid="1"/);
+  assert.match(pageMarkup, /phone-app-grid/);
+});
+
+test("default home layout packs apps with no gaps and at least two pages", () => {
+  const { phone, root } = buildPhone();
+  phone.open();
+  const pages = phone.homePages();
+  assert.ok(pages.length >= 2, "at least two pages");
+  assert.equal(phone.isHomeCustomLayout(), false);
+  // Tight packing: first page holds the default GRID_ORDER apps in order.
+  assert.deepEqual(
+    [...pages[0]],
+    ["abounty", "abay", "adate", "astore", "album", "andiework", "acall", "aemail", "abackups", "settings"],
+  );
+  assert.deepEqual([...pages[1]], []);
+  // Dots match the page count (2 by default).
+  assert.equal((root.innerHTML.match(/class="phone-page-dot[ "]/g) || []).length, 2);
+});
+
+test("custom layout can place apps across pages and updates the dots", () => {
+  const { phone, root } = buildPhone();
+  phone.open();
+  phone.setHomePages([
+    ["abounty", "abay"],
+    ["settings", "album"],
+    ["adate"],
+  ]);
+  assert.equal(phone.isHomeCustomLayout(), true);
+  const pages = phone.homePages();
+  assert.deepEqual(
+    pages.map((page) => [...page]),
+    [["abounty", "abay"], ["settings", "album"], ["adate"]],
+  );
+  // Dots are rebuilt for 3 pages; the mock keeps them on the dots host.
+  const dotsWrap = root.querySelector("[data-phone-page-dots]");
+  assert.equal(dotsWrap.getAttribute("aria-label"), "Home screen 1 of 3");
+  const pager = root.querySelector("[data-phone-pager]");
+  assert.match(pager.innerHTML, /data-phone-page="2"/);
+  assert.match(pager.innerHTML, /data-home-grid="2"/);
 });
 
 test("the page dots sit under the pager and above the dock", () => {
@@ -197,7 +236,7 @@ test("the page dots sit under the pager and above the dock", () => {
   assert.ok(pagerAt >= 0 && dotsAt > pagerAt, "dots should come after the pager");
   assert.ok(dockAt > dotsAt, "dots should sit above the dock");
   const dotsMarkup = root.innerHTML.slice(dotsAt, dockAt);
-  assert.equal((dotsMarkup.match(/class="phone-page-dot/g) || []).length, 2);
+  assert.equal((dotsMarkup.match(/class="phone-page-dot[ "]/g) || []).length, 2);
   assert.match(dotsMarkup, /class="phone-page-dot is-active"/);
   assert.equal(root.querySelector("[data-phone-page-dots]").getAttribute("aria-label"), "Home screen 1 of 2");
 });

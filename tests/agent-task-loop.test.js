@@ -361,11 +361,85 @@ test("a manual wake with no recorded history stays awake", async () => {
   assert.deepEqual(harness.changes, []);
 });
 
+test("inactivity ladder is ASLEEP first, then DEEP_SLEEP", async () => {
+  // Between the two thresholds the agent must light-sleep, not skip straight
+  // into deep sleep.
+  const harness = await buildInactivityHarness({
+    lastActiveAt: new Date(Date.now() - 30 * 60 * 1000).toISOString(),
+    sleepMin: 20,
+    deepSleepMin: 60,
+  });
+  harness.context.ALandHeartbeat.tick();
+  await wait(150);
+  assert.equal(harness.state.agent.status, "ASLEEP", "30 idle minutes is past sleep but before deep sleep");
+  assert.deepEqual(harness.changes, ["ASLEEP"]);
+});
+
+test("deep sleep never outlasts a crossed sleep timer", async () => {
+  // Saved state can have the two knobs swapped (sleep 120, deep 30). The
+  // ladder must stay ordered: never DEEP_SLEEP before ASLEEP.
+  const harness = await buildInactivityHarness({
+    lastActiveAt: new Date(Date.now() - 90 * 60 * 1000).toISOString(),
+    sleepMin: 120,
+    deepSleepMin: 30,
+  });
+  harness.context.ALandHeartbeat.tick();
+  await wait(150);
+  assert.equal(harness.state.agent.status, "AWAKE", "90 idle minutes is still under the 120-minute sleep timer");
+  assert.deepEqual(harness.changes, []);
+});
+
 function agentTexts(state) {
   return state.messages
     .filter((message) => message.role === "agent" && message.text)
     .map((message) => message.text);
 }
+
+test("a duplicate of the last agent reply is never sent", async () => {
+  const now = new Date().toISOString();
+  const { state, traces } = await runScenario([], {
+    reply: "All done — I found the shop and saved a note.",
+    messages: [
+      {
+        id: "agent-0", role: "agent", text: "All done — I found the shop and saved a note.",
+        createdAt: now, status: "SENT",
+      },
+      {
+        id: "user-1", role: "user", text: "Please do the thing",
+        createdAt: now, status: "QUEUED", attempts: 0, retryAt: 0,
+      },
+    ],
+  });
+  // Only the original line exists — the matching draft was dropped.
+  assert.deepEqual(agentTexts(state), ["All done — I found the shop and saved a note."]);
+  const user = state.messages.find((message) => message.id === "user-1");
+  assert.ok(user.handledAt, "the human message is still finalized");
+  assert.equal(user.status, "REPLIED", "already responded — never left pending");
+  assert.ok(traces.some((entry) => /duplicate reply/i.test(entry.title || "")));
+});
+
+test("send_message refuses a duplicate and tells the model it was already answered", async () => {
+  const now = new Date().toISOString();
+  const { state, context } = await runScenario([], {
+    messages: [
+      {
+        id: "agent-0", role: "agent", text: "On it — checking the shop.",
+        createdAt: now, status: "SENT",
+      },
+      {
+        id: "user-1", role: "user", text: "Anything new?",
+        createdAt: now, status: "READ", handledAt: now,
+      },
+    ],
+  });
+  const before = agentTexts(state).length;
+  const result = await context.ALandHeartbeat.__mcpInvoke("send_message", { text: "on it — checking the shop." });
+  assert.equal(result.ok, false);
+  assert.equal(result.duplicate, true);
+  assert.match(result.error, /already been responded to/i);
+  assert.equal(agentTexts(state).length, before, "the duplicate was not appended");
+});
+
 test("multi-step chat keeps intermediate steps silent and sends one final message", async () => {
   const { state, chatPrompts, chatCalls } = await runScenario(
     [{ name: "browse_akea", args: {} }],

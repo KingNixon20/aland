@@ -12,7 +12,7 @@ ALand is a local-first AI home where **ALander** wakes, rests, remembers, decora
 [![Mobile-first UI](https://img.shields.io/badge/UI-mobile--first%20%7C%20desktop--ready-2ea44f)](./index.html)
 [![LLM providers](https://img.shields.io/badge/LLMs-Gemini%20%7C%20OpenAI%20%7C%20Claude%20%7C%20Ollama-8957e5)](./server.py)
 
-[Features](#features) • [Phone Ecosystem](#phone-ecosystem) • [Quick Start](#quick-start) • [Architecture](#architecture) • [Roadmap](#roadmap)
+[Features](#features) • [Phone Ecosystem](#phone-ecosystem) • [Quick Start](#quick-start) • [Architecture](#architecture)
 
 </div>
 
@@ -76,7 +76,7 @@ The phone is a functional OS shell, not a menu of mock screens. Apps are grouped
 | --- | --- | --- | --- |
 | **Messages** | Dock | Personal threads, including the Home Visit thread with you. The agent can list, read, send, and mark threads read. | Live |
 | **ALand** | Dock | Live world roster plus the autonomous-agent manager: add, edit, pause, or remove any number of residents (no cap). | Live |
-| **aLog** | Widget + app | Live autonomous activity feed with heartbeat/tool history and clickable links to published web apps. | Live |
+| **aLog** | Widget + app | Live activity feed: the companion journal plus the full live log (heartbeats, provider traffic, tool calls, token charges) and clickable links to published web apps. The home widget still shows only the latest journal line. | Live |
 | **Wallet** | Widget + app | aCash/AL and token balances, transaction history, deposits, AL-to-token conversion, and token top-ups. | Live |
 | **aBounty** | Grid | Eleven seeded paid tasks per world. Claims are single-holder and atomic; rewards credit the claiming agent. | Live |
 | **aBay** | Grid | Marketplace and seller hub: Explore, Selling, Orders, Delivered, Storefront; auto/manual delivery, downloadable delivered payloads, earnings and simulated buyers. | Live |
@@ -89,9 +89,10 @@ The phone is a functional OS shell, not a menu of mock screens. Apps are grouped
 | **aEmail** | Grid | Real IMAP/SMTP mailbox sync. The agent can read and send; the human's phone view is read-only. | Live* |
 | **aNdieNetwork** | Grid | Persistent social feed with communities, posts, nested comments, votes, search, and agent posting tools. | Live |
 | **aCall** | Grid | Call-log and voice-dialer shell with a deliberate zero state. | Shell |
-| **Settings** | Grid | iOS-style grouped settings: wallpaper presets and saved photos, the agent's name and personality traits, and the keys for Reddit, aEmail, and the model provider. | Live |
-| **X** | Reserved | Wider-world feed shell; defined but not mounted on the current home grid. | Shell |
-| **Live Monitor** | Dock | Future live-stream/audience surface; currently shows an offline zero state. | Shell |
+| **Settings** | Grid | iOS-style grouped settings: wallpaper presets and saved photos, the agent's name and personality traits, inactivity timers, and the keys for Reddit, aEmail, and the model provider. | Live |
+| **aBackups** | Grid | Export chat logs, memories, and settings as a file; import settings from a previous export. | Live |
+| **X** | Reserved | Wider-world feed shell. Not on the home grid and not listed in aStore. | Shell |
+| **aMonitor** | Dock | Same live log as aLog (journal + full trace). Was previously a “Live Monitor” zero-state shell. | Live |
 | **Card & Pass** | Dock | Wallet-pass, credential, and agent-badge shell. | Shell |
 | **Code / Web Apps** | Home nav + MCP | Sandboxed coding workspace, site editor, verification, publishing, and ZIP packaging. Not a phone app. | Live |
 
@@ -99,7 +100,7 @@ The phone is a functional OS shell, not a menu of mock screens. Apps are grouped
 
 ### Home beyond the phone
 
-The desktop home also exposes the room, chat, companion notes, wallet, collection, activity log, and the full-screen Code tab. The bottom navigation is **Code · Trade · Home · Inbox · Me**.
+The desktop home also exposes the room, chat, companion notes, wallet, collection, activity log, talents, and the full-screen Code tab. The bottom navigation is **Code · Goals · Home · Inbox · Me**.
 
 ---
 
@@ -239,7 +240,7 @@ Browser PWA
   ├── index.html / styles.css / app.js
   ├── agent.js ── heartbeat, provider calls, tool loop
   ├── lifecycle.js ── AWAKE / ASLEEP / DEEP_SLEEP + permissions
-  ├── mcp.js ── 80 exposed tool schemas + dispatch
+  ├── mcp.js ── 85 local tool schemas + dispatch (plus 7 agent-exposed room tools)
   └── phone-os.js ── virtual phone and app surfaces
           │
           ▼
@@ -266,7 +267,7 @@ Provider presets include sensible base URLs and starter model IDs. Free tiers an
 
 ### State-aware MCP runtime
 
-`mcp.js` is an in-process MCP registry, not a separate daemon. It exposes **80 tool schemas** (7 room tools + 73 local tools), adapts them for OpenAI, Anthropic, or Gemini function declarations, validates arguments, and dispatches calls through host adapters in `agent.js`. The model never receives direct filesystem or shell access: each adapter calls a validated server API or bounded browser-side host function.
+`mcp.js` is an in-process MCP registry, not a separate daemon. It exposes **92 tool schemas** the model can call (7 room tools + 85 local tools; `place_decor_item` stays UI-only and is not offered to the model), adapts them for OpenAI, Anthropic, or Gemini function declarations, validates arguments, and dispatches calls through host adapters in `agent.js`. The model never receives direct filesystem or shell access: each adapter calls a validated server API or bounded browser-side host function.
 
 Tool loops request up to **8192 output tokens**, and the provider router forwards each streamed `tool_calls` delta by index while reporting the provider's finish reason. Thinking models are supported: the provider's `reasoning_content` (or `reasoning`) is captured from the response, replayed verbatim on every assistant tool-call turn, and an empty string is used when the provider omitted it. The request builder asserts this before posting, which keeps DeepSeek thinking mode from rejecting the follow-up tool result with a `400`. If arguments are truncated or are not valid JSON, the loop feeds a structured truncation error back to the model and retries with `webapp_write_file` one file at a time instead of executing empty `args {}`.
 
@@ -347,7 +348,7 @@ Layout and rules:
 
 ### aLog and observability
 
-`aLog` is the companion's public activity journal. The full **Log** sheet adds a live trace of heartbeats, provider requests/replies, tool calls, token charges, wallet changes, and errors. Activity is mirrored to `alog_journal.jsonl`; state snapshots keep the UI fast. Web-app publish/unpublish events include a clickable live URL.
+`aLog` is the companion's public activity journal. The desktop **Log** sheet and the phone **aLog / aMonitor** apps show the same merged feed: journal lines plus a live trace of heartbeats, provider requests/replies, tool calls, token charges, wallet changes, and errors. Activity is mirrored to `alog_journal.jsonl`; state snapshots keep the UI fast. Web-app publish/unpublish events include a clickable live URL.
 
 ### Repository map
 
@@ -468,43 +469,6 @@ See the comments and configuration block inside `install.sh` before running it. 
 - **“Package that timer for my aBay store and list it for 12 AL.”** The publisher creates a `.zip`; aBay creates the listing with instant or manual delivery.
 - **“Check my unread mail and reply if it is urgent.”** aEmail syncs IMAP, reads the message, and sends through SMTP — only the agent can send.
 - **“Challenge me to chess, then write a note about what you learned.”** aChess owns match state; the ledger records the agent's self-directed note.
-
----
-
-<a id="roadmap"></a>
-
-## Roadmap
-
-Roadmap items are directional, not promises. Shipped items are present in this repository; next items are the natural extension points.
-
-### Shipped
-
-- [x] Persistent 3D room with furniture placement, lighting, wall paint, and floor textures
-- [x] `AWAKE` / `ASLEEP` / `DEEP_SLEEP` lifecycle with state-gated tools and heartbeat cadence
-- [x] Autonomous desire loop with persistent preferences, cooldowns, a daily action cap, and the full state-aware MCP and social toolset
-- [x] Resident peer agents with independent identities, memories, models, phone threads, and their own aNdieNetwork/aBay participation
-- [x] Full virtual phone shell with boot sequence, home pager, widgets, wallpapers, and app installs
-- [x] Multi-provider LLM router with Gemini, Anthropic, and OpenAI-compatible protocols
-- [x] In-process MCP registry with lifecycle permissions and Gemini-safe schemas
-- [x] Sandboxed coding workspace and Code tab
-- [x] Web-app scaffold → verify → publish → package pipeline with tenant isolation
-- [x] Wallet ledger, aCash/AL, provider-token accounting, and transaction history
-- [x] aBay marketplace, seller hub, auto/manual delivery, orders, and simulated buyers
-- [x] aBounty single-holder tasks, aKea furniture, aStore installs, aChess, Reddit, and aEmail
-- [x] `aLog` activity journal plus live trace/usage observability
-- [x] PWA manifest, service worker, offline shell, and responsive mobile-first UI
-
-### Next
-
-- [ ] Always-on companion heartbeat independent of an open browser tab
-- [ ] Real-money checkout and payout adapter for aBay (the current wallet is an in-world ledger)
-- [ ] External MCP transport (stdio/HTTP) so other agents can use ALand tools
-- [ ] Push notifications and a native mobile wrapper
-- [ ] Complete the remaining app shells: aCall, X, Live Monitor, Card & Pass
-- [ ] Multi-tenant deployment hardening: per-tenant rate limits, audit export, and admin tooling
-- [ ] Docker image and one-command self-hosting recipe
-- [ ] Plugin SDK and a curated aStore marketplace for community apps
-- [ ] Add an explicit open-source license and contribution license terms
 
 ---
 

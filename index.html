@@ -460,14 +460,17 @@
             <span class="code-eyebrow">CODING WORKSPACE</span>
             <span class="code-heading-line"><strong>Scratchpad</strong><span class="code-chip"><i data-lucide="shield-check"></i>Sandboxed</span></span>
           </span>
+          <button class="code-icon-btn" id="code-toggle-files" type="button" aria-label="Collapse file browser" title="Collapse file browser" aria-pressed="false"><i data-lucide="panel-left-close"></i></button>
+          <button class="code-icon-btn" id="code-toggle-chat" type="button" aria-label="Open agent coding chat" title="Agent coding chat" aria-pressed="false"><i data-lucide="message-square-code"></i></button>
           <button class="code-new" id="code-new" type="button"><i data-lucide="file-plus-2"></i><span>New</span></button>
         </header>
-        <div class="code-body">
-          <aside class="code-sidebar" aria-label="Workspace files">
+        <div class="code-body" id="code-body">
+          <aside class="code-sidebar" id="code-sidebar" aria-label="Workspace files">
             <div class="code-sidebar-head"><span>Files</span><span id="code-count">0</span></div>
             <div class="code-file-list" id="code-file-list"></div>
             <p class="code-note"><i data-lucide="lock-keyhole"></i><span>Every write stays inside this workspace.</span></p>
           </aside>
+          <div class="code-resizer" id="code-resizer" role="separator" aria-orientation="vertical" aria-label="Resize file browser" tabindex="0"></div>
           <main class="code-main">
             <div class="code-toolbar">
               <span class="code-path" id="code-path">No file selected</span>
@@ -489,6 +492,18 @@
               <span class="code-message" id="code-message" aria-live="polite"></span>
             </div>
           </main>
+          <aside class="code-chat" id="code-chat" aria-label="Agent coding chat" hidden>
+            <header class="code-chat-head">
+              <span class="code-chat-title"><i data-lucide="message-square-code"></i><strong>Agent · Code</strong><small>Separate from Home chat</small></span>
+              <button class="code-icon-btn" id="code-chat-close" type="button" aria-label="Close agent coding chat"><i data-lucide="x"></i></button>
+            </header>
+            <div class="code-chat-log" id="code-chat-log" role="log" aria-live="polite"></div>
+            <form class="code-chat-form" id="code-chat-form">
+              <textarea id="code-chat-input" rows="2" maxlength="2000" placeholder="Ask about this workspace…" aria-label="Message the agent about the coding workspace"></textarea>
+              <button class="code-chat-send" id="code-chat-send" type="submit" aria-label="Send to agent"><i data-lucide="arrow-up"></i></button>
+            </form>
+            <p class="code-chat-hint">Edits land in the workspace and stay editable here.</p>
+          </aside>
         </div>
         <div class="code-dialog" id="code-dialog" hidden>
           <form class="code-dialog-card" id="code-new-form" aria-label="Create a file">

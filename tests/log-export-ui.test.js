@@ -28,7 +28,7 @@ function makeElement() {
     href: "",
     download: "",
     dataset: {},
-    style: { setProperty() {}, removeProperty() {} },
+    style: { setProperty() {}, removeProperty() {}, getPropertyValue() { return ""; } },
     classList: {
       add(...names) { names.forEach((name) => classes.add(name)); },
       remove(...names) { names.forEach((name) => classes.delete(name)); },
