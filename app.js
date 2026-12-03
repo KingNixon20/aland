@@ -68,6 +68,8 @@ const DEFAULT_STATE = {
     talents: [],
     collections: [],
     traits: [],
+    profileSvg: "",
+    profileSvgDataUri: "",
     decor: { theme: "default_charcoal", items: [] },
     lastActiveAt: null,
     lastConsolidationAt: null,
@@ -1557,6 +1559,28 @@ window.ALandHost = {
       photo: { id: photo.id, title: photo.title, sourceUrl: photo.sourceUrl, at: photo.at },
     };
   },
+  setProfileSvg({ svgCode } = {}) {
+    const code = typeof svgCode === "string" ? svgCode.trim() : "";
+    if (!code.startsWith("<svg") || !code.endsWith("</svg>")) {
+      return { ok: false, error: "svg_code must start with <svg and end with </svg>" };
+    }
+    const dataUri = `data:image/svg+xml;utf8,${encodeURIComponent(code)}`;
+    state.agent.profileSvg = code;
+    state.agent.profileSvgDataUri = dataUri;
+    saveState();
+    render();
+    pushTrace({
+      kind: "system",
+      title: "Profile picture updated",
+      detail: `Set a ${code.length}-character SVG avatar as the profile picture.`,
+      meta: { tool: "set_profile_svg" },
+    });
+    return {
+      ok: true,
+      message: "Profile picture set — your SVG avatar is saved as your profile picture.",
+      bytes: code.length,
+    };
+  },
   async addAlbumPhoto(settings = {}) {
     const raw = typeof settings.dataUrl === "string" ? settings.dataUrl.trim() : "";
     if (!/^data:image\/(png|jpe?g|webp|gif);base64,/i.test(raw)) {
@@ -2740,6 +2764,15 @@ function refreshVisitSurfaces() {
   refreshVisitSheet();
 }
 
+// The agent's saved SVG avatar renders only through an <img> so the
+// LLM-authored markup can never execute as live DOM.
+function agentAvatarMarkup() {
+  const uri = state.agent?.profileSvgDataUri;
+  return typeof uri === "string" && uri.startsWith("data:image/svg+xml;utf8,")
+    ? `<img class="agent-avatar-img" src="${uri}" alt="">`
+    : '<i data-lucide="sparkles"></i>';
+}
+
 function render() {
   const { agent } = state;
   applyTheme(state.preferences?.theme);
@@ -2780,6 +2813,10 @@ function render() {
     : "Self-directed moments will appear here.";
   document.querySelector("#notes-count").textContent = `${notes.length} ${notes.length === 1 ? "note" : "notes"}`;
   document.querySelector("#today-label").textContent = new Intl.DateTimeFormat(undefined, { weekday: "short", month: "short", day: "numeric" }).format(new Date());
+  const avatarMarkup = agentAvatarMarkup();
+  for (const node of document.querySelectorAll(".avatar-agent, .chat-avatar")) {
+    if (node.innerHTML !== avatarMarkup) node.innerHTML = avatarMarkup;
+  }
   document.querySelector(".avatar-agent").setAttribute("aria-label", agent.name);
   renderRoomDecor();
   refreshVisitSurfaces();

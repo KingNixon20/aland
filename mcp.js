@@ -279,6 +279,19 @@
       },
     },
     {
+      name: "set_profile_svg",
+      group: "profile",
+      description: "Set your own profile picture from raw SVG code (no external images or APIs). Pass one complete, valid SVG document as svg_code: a single <svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 256 256\">…</svg> block that draws a stylized 256x256 vector avatar matching your personality.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        required: ["svg_code"],
+        properties: {
+          svg_code: { type: "string", maxLength: 40000 },
+        },
+      },
+    },
+    {
       name: "time_now",
       group: "time",
       description: "Read the current local date and time.",
@@ -1328,6 +1341,8 @@
         });
       case "open_phone_app":
         return host.openPhoneApp({ app: textOf(args, "app", 40) });
+      case "set_profile_svg":
+        return host.setProfileSvg({ svgCode: args.svg_code === undefined ? "" : String(args.svg_code) });
       case "time_now":
         return host.timeNow();
       case "list_calendar_events":

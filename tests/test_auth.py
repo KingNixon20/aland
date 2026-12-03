@@ -146,6 +146,24 @@ class AuthStoreTests(unittest.TestCase):
         self.assertEqual(len(server.list_user_chat_messages(alice["id"], "HOME_CHAT")["messages"]), 2)
         self.assertEqual(len(server.list_user_chat_messages(alice["id"], "PHONE_MESSAGES", "thread-2")["messages"]), 1)
 
+    def test_profile_svg_mirrors_to_the_profile_db_and_recovers(self):
+        alice = self._user("alice", "alice@example.com")
+        svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">\n  <circle cx="128" cy="128" r="120"/>\n</svg>'
+        server.write_user_state(alice["id"], {
+            "threadId": "default",
+            "agent": {"name": "ALander", "status": "AWAKE", "profileSvg": svg},
+            "room": {"items": []},
+            "messages": [],
+        })
+        self.assertEqual(server.get_profile(alice["id"])["profile_svg"], svg)
+        # The state file is the primary store; the profile DB restores the
+        # avatar when the state file is missing.
+        server.user_state_file(alice["id"]).unlink()
+        restored = server.read_user_state(alice["id"])["agent"]
+        self.assertEqual(restored["profileSvg"], svg)
+        self.assertTrue(restored["profileSvgDataUri"].startswith("data:image/svg+xml;utf8,"))
+        self.assertIn("circle", restored["profileSvgDataUri"])
+
     def test_state_save_mirrors_journal_memories_and_phone_files(self):
         user = self._user()
         server.write_user_state(user["id"], {

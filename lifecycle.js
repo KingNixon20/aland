@@ -91,6 +91,7 @@
     akea: ["browse_akea", "buy_akea_item", "decorate_room"],
     journal: ["log_activity"],
     memory: ["remember", "recall_memories", "update_memory", "forget_memory"],
+    profile: ["set_profile_svg"],
     goals: ["add_goal", "edit_goal", "remove_goal"],
     workspace: ["read_live_state", "write_live_state"],
     ledger: ["read_agent_notes", "write_agent_note"],
@@ -125,7 +126,7 @@
       canUseWeb: true,
       canWriteLiveState: true,
       maxToolCalls: 3,
-      groups: Object.freeze(["room", "akea", "journal", "memory", "goals", "workspace", "ledger", "code", "talents", "webapps", "messaging", "followup", "phone", "chess", "reddit", "time", "calendar", "calendarWrite", "web", "email", "bounty", "abay", "andie", "agentnet", "astore", "messages"]),
+      groups: Object.freeze(["room", "akea", "journal", "memory", "profile", "goals", "workspace", "ledger", "code", "talents", "webapps", "messaging", "followup", "phone", "chess", "reddit", "time", "calendar", "calendarWrite", "web", "email", "bounty", "abay", "andie", "agentnet", "astore", "messages"]),
     }),
     ASLEEP: Object.freeze({
       allowLlm: true,
@@ -135,7 +136,7 @@
       canUseWeb: false,
       canWriteLiveState: false,
       maxToolCalls: 1,
-      groups: Object.freeze(["journal", "memory", "goals", "talents", "time", "calendar"]),
+      groups: Object.freeze(["journal", "memory", "profile", "goals", "talents", "time", "calendar"]),
     }),
     DEEP_SLEEP: Object.freeze({
       allowLlm: true,
@@ -145,7 +146,7 @@
       canUseWeb: false,
       canWriteLiveState: true,
       maxToolCalls: 2,
-      groups: Object.freeze(["journal", "memory", "goals", "workspace", "talents", "time", "calendar"]),
+      groups: Object.freeze(["journal", "memory", "profile", "goals", "workspace", "talents", "time", "calendar"]),
     }),
   });
 
