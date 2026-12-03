@@ -145,7 +145,7 @@ function buildPhone() {
   context.dispatchEvent = () => {};
   vm.createContext(context);
   vm.runInContext(fs.readFileSync(path.join(__dirname, "..", "phone-os.js"), "utf8"), context, { filename: "phone-os.js" });
-  return { phone: context.ALandPhone, root, scheduled };
+  return { phone: context.ALandPhone, root, scheduled, state, context };
 }
 
 test("opening the phone covers the home screen with a boot screen", () => {
@@ -218,4 +218,52 @@ test("launch queues an app while the phone is closed and opens it after boot", (
   bootTimer.fn();
   assert.equal(phone.currentApp(), "aemail");
   assert.equal(root.classList.contains("is-app"), true);
+});
+
+test("the aLog widget still shows only the latest activity journal entry", () => {
+  const { phone, root, state } = buildPhone();
+  state.aLog.push({ at: "2026-01-01T12:00:00.000Z", summary: "Watered the plant", icon: "sparkles" });
+  state.traceLog.push({ at: "2026-01-01T12:01:00.000Z", kind: "heartbeat", title: "Heartbeat #1 · AWAKE", detail: "Tick started." });
+  phone.open();
+  assert.match(root.innerHTML, /Watered the plant/);
+  assert.doesNotMatch(root.innerHTML, /Heartbeat #1/);
+  assert.match(root.innerHTML, /phone-widget-label">aLog/);
+});
+
+test("the Live Activity app shows the activity journal and the full log", () => {
+  const { phone, root, state } = buildPhone();
+  state.aLog.push({ at: "2026-01-01T12:00:00.000Z", summary: "Watered the plant", icon: "sparkles" });
+  state.traceLog.push(
+    { at: "2026-01-01T12:01:00.000Z", kind: "heartbeat", title: "Heartbeat #1 · AWAKE", detail: "Tick started." },
+    { at: "2026-01-01T12:02:00.000Z", kind: "tool", title: "Tool call", detail: "remember args" },
+  );
+  phone.open();
+  phone.openApp("alog");
+  assert.equal(phone.currentApp(), "alog");
+  const shell = root.querySelector("#phone-app-shell");
+  assert.match(shell.innerHTML, /Live Activity/);
+  assert.match(shell.innerHTML, /Watered the plant/);
+  assert.match(shell.innerHTML, /Heartbeat #1 · AWAKE/);
+  assert.match(shell.innerHTML, /Tool call/);
+  assert.match(shell.innerHTML, /data-kind="heartbeat"/);
+  assert.match(shell.innerHTML, /data-kind="tool"/);
+  // Newest first: the tool call is the latest event.
+  const toolAt = shell.innerHTML.indexOf("Tool call");
+  const plantAt = shell.innerHTML.indexOf("Watered the plant");
+  assert.ok(toolAt >= 0 && plantAt >= 0 && toolAt < plantAt);
+});
+
+test("aMonitor shows the same live log as aLog", () => {
+  const { phone, root, state } = buildPhone();
+  state.aLog.push({ at: "2026-01-01T12:00:00.000Z", summary: "Watered the plant", icon: "sparkles" });
+  state.traceLog.push({ at: "2026-01-01T12:01:00.000Z", kind: "heartbeat", title: "Heartbeat #1 · AWAKE", detail: "Tick started." });
+  phone.open();
+  phone.openApp("live");
+  assert.equal(phone.currentApp(), "live");
+  const shell = root.querySelector("#phone-app-shell");
+  assert.match(shell.innerHTML, /aMonitor/);
+  assert.match(shell.innerHTML, /Watered the plant/);
+  assert.match(shell.innerHTML, /Heartbeat #1 · AWAKE/);
+  assert.match(shell.innerHTML, /data-kind="heartbeat"/);
+  assert.match(shell.innerHTML, /data-app="live"/);
 });

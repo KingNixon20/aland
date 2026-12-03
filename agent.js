@@ -311,8 +311,11 @@
   }
 
   function inactivityDeepSleepMinutes() {
+    // Deep sleep must always outlast the light-sleep timer so the ladder is
+    // strictly AWAKE → ASLEEP → DEEP_SLEEP even if saved state has them crossed.
     const v = Number(state.agent.inactivityDeepSleepMin);
-    return Number.isFinite(v) && v > 0 ? v : 60;
+    const deep = Number.isFinite(v) && v > 0 ? v : 60;
+    return Math.max(deep, inactivitySleepMinutes() + 1);
   }
 
   function autoWakeHour() {
@@ -1102,9 +1105,46 @@
   }
 
   // ---- MCP host adapter: every side effect goes through the app state ----
+  // A reply that matches the last agent chat line is never sent. Comparison is
+  // case- and whitespace-insensitive so "On it." and "on it" both count.
+  function agentReplyKey(text) {
+    return sanitizeText(String(text || ""))
+      .toLowerCase()
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+
+  function lastAgentReplyText() {
+    for (let index = state.messages.length - 1; index >= 0; index -= 1) {
+      const message = state.messages[index];
+      if (!message || message.role !== "agent") continue;
+      if (message.attachment?.type === "tool") continue;
+      const text = sanitizeText(String(message.text || "")).trim();
+      if (text) return text;
+    }
+    return "";
+  }
+
+  function isDuplicateAgentReply(text) {
+    const body = agentReplyKey(text);
+    if (!body) return false;
+    return body === agentReplyKey(lastAgentReplyText());
+  }
+
+  const DUPLICATE_REPLY_ERROR = "That message has already been responded to. Do not send it again. The latest user message is already answered — only write a new reply if you have something genuinely different to add.";
+
   function pushAgentMessage(text, options = {}) {
     const body = sanitizeText(text);
     if (!body) return { ok: false, error: "message text is required" };
+    if (isDuplicateAgentReply(body)) {
+      trace({
+        kind: "chat",
+        title: "Duplicate reply blocked",
+        detail: "The draft matched the last agent message and was not sent.",
+      });
+      log("Skipped a duplicate reply", "message-circle");
+      return { ok: false, duplicate: true, error: DUPLICATE_REPLY_ERROR };
+    }
     if (options.force !== true && autonomousMessageBudget !== null) {
       if (autonomousMessageBudget <= 0) {
         return { ok: false, error: "outreach limit reached: two unanswered messages were already sent" };
@@ -1139,6 +1179,7 @@
   function emitPreToolAck(text) {
     const body = sanitizeText(text);
     if (!body) return null;
+    if (isDuplicateAgentReply(body)) return null;
     const revealAt = messageRevealAt(body);
     const normalized = window.ALandHost.normalizeChatMessage({
       id: window.ALandHost.chatMessageId(),
@@ -2408,7 +2449,7 @@ ${recent}
   // Anti-repetition rule shown with every `Recent messages:` block: the older
   // turns are context, not script. The model must never copy their phrasing —
   // especially not an old pre-tool acknowledgement — into a new reply.
-  const NO_REPEATED_PHRASING_RULE = "Never repeat or copy phrasing from any earlier turn above — including old pre-tool acknowledgements and replies. Each reply must be freshly written for the latest message and the current state; reuse facts, never wording.";
+  const NO_REPEATED_PHRASING_RULE = "Never repeat or copy phrasing from any earlier turn above — including old pre-tool acknowledgements and replies. Each reply must be freshly written for the latest message and the current state; reuse facts, never wording. If your draft reply is the same as the last assistant message, that message has already been responded to: do not send it — drop the draft and stop.";
 
   function conversationContextBlock() {
     const memories = state.memories.slice(-6)
@@ -3117,7 +3158,22 @@ ${recent}
       // The notes are only handled once the agent has produced a reply (or
       // explicitly decided there is nothing to add). Until then they stay
       // claimed so the badge keeps showing them as awaiting a response.
-      if (replyText) {
+      if (replyText && isDuplicateAgentReply(replyText)) {
+        // Never resend the last agent line. The human message is still treated
+        // as answered so the turn cannot replay itself on the next heartbeat.
+        const at = nowIso();
+        for (const message of claimed) {
+          message.handledAt = at;
+          message.status = "REPLIED";
+          delete message.unread;
+        }
+        trace({
+          kind: "chat",
+          title: "Duplicate reply blocked",
+          detail: "The final reply matched the last agent message and was deleted instead of sent.",
+        });
+        log("Skipped a duplicate reply — already answered", "message-circle");
+      } else if (replyText) {
         const at = nowIso();
         const replyTokens = loop.usage?.completion > 0 ? loop.usage.completion : null;
         const revealAt = messageRevealAt(replyText);
@@ -4643,6 +4699,81 @@ ${recent}
       }
     }
   }
+
+  // ---- Coding-space chat (separate from the Home conversation) ----
+  // The Code page has its own agent thread. Turns stay out of state.messages so
+  // the regular companion chat is untouched; file tools still write into the
+  // shared sandbox so edits are immediately visible and editable in the editor.
+  function codeChatHistory() {
+    return Array.isArray(state.codeChat) ? state.codeChat : [];
+  }
+
+  function codeChatPromptBlock() {
+    const entries = codeChatHistory()
+      .slice(-12)
+      .map((entry) => {
+        const who = entry.role === "user" ? "Human" : entry.role === "agent" ? "You" : "Workspace";
+        const body = entry.path && !entry.text ? `updated ${entry.path}` : entry.text || "";
+        return `${who}: ${body}`;
+      })
+      .join("\n") || "(no coding chat yet)";
+    return entries;
+  }
+
+  async function sendCodeChat(text) {
+    const body = sanitizeText(String(text || "")).slice(0, 2000);
+    if (!body) return { ok: false, error: "message text is required" };
+    if (!providerInfo.configured) {
+      return { ok: false, error: "No provider is connected. Open Me → Provider settings first." };
+    }
+    if (busy) return { ok: false, error: "The agent is busy — try again in a moment." };
+    busy = true;
+    try {
+      const files = await codingRequest("/api/code/files").catch(() => null);
+      const fileList = Array.isArray(files?.files) && files.files.length
+        ? files.files.slice(0, 40).map((file) => `- ${file.path}`).join("\n")
+        : "(workspace is empty)";
+      const active = codeChatHistory().filter((entry) => entry.role === "user" || entry.role === "agent").slice(-6);
+      const historyBlock = active.length
+        ? active.map((entry) => `${entry.role === "user" ? "Human" : "Assistant"}: ${entry.text || ""}`).join("\n")
+        : "";
+      const system = [
+        `You are ${state.agent.name || "ALander"} in the dedicated coding workspace chat. This thread is ONLY about code and files in the sandbox — not the Home conversation, room, wallet, or phone.`,
+        "Use list_code_files, read_code_file, and write_code_file to inspect and edit the workspace. Prefer small, complete file writes. After edits, say briefly what changed and which path to open.",
+        "You may edit any file in the sandbox; the human can edit the same file in the Code editor. Do not invent paths outside the workspace.",
+        toolCallProtocolPrompt(),
+      ].join("\n\n");
+      const prompt = [
+        `Workspace files:\n${fileList}`,
+        historyBlock ? `Recent coding chat:\n${historyBlock}` : "",
+        `Human (coding chat): ${body}`,
+        "Reply with ONE concise final message (plain text, no JSON) describing what you did or found. Include paths as plain text when relevant.",
+      ].filter(Boolean).join("\n\n");
+      const loop = await runTaskLoop("AWAKE", system, prompt, {
+        trigger: "background",
+        event: "chat",
+        purpose: "code_chat",
+        requireFinal: true,
+        maxTokens: 2048,
+      });
+      if (!loop.ok) {
+        return { ok: false, error: loop.error === "no-model" ? "The provider did not reply." : (loop.error || "The turn failed.") };
+      }
+      const reply = sanitizeText(String(loop.text || "")).slice(0, 2000)
+        || "Updated the workspace — open the files panel to see the changes.";
+      return { ok: true, text: reply, usage: loop.usage };
+    } catch (error) {
+      return { ok: false, error: String(error && error.message || error).slice(0, 240) };
+    } finally {
+      busy = false;
+      commit();
+    }
+  }
+
+  window.ALandCodeChat = {
+    send: sendCodeChat,
+    history: () => codeChatHistory().slice(),
+  };
 
   window.ALandHeartbeat = {
     tick: () => request(0),

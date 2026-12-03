@@ -104,6 +104,7 @@ const DEFAULT_STATE = {
   memories: [],
   visitMessages: [],
   messages: [],
+  codeChat: [],
   room: null,
   phoneWorkspace: { notes: [], drafts: [], contacts: [], messagesThreads: [], messagesReadAt: {}, calendarEvents: [], liveState: "", liveStateUpdatedAt: null, installedApps: [], akeaPurchases: [], akeaOwned: [], akeaPlacements: [], astoreProducts: [], wallpaper: { kind: "preset", preset: "sand", at: null }, albumPhotos: [] },
   preferences: { widgetVisible: true, ambientSound: false, theme: "dark" },
@@ -564,6 +565,9 @@ function loadState() {
         };
       })(),
       inbox: Array.isArray(saved.inbox) ? saved.inbox : [],
+      codeChat: (Array.isArray(saved.codeChat) ? saved.codeChat : [])
+        .filter((entry) => entry && typeof entry === "object")
+        .slice(-200),
       abayOrders: (Array.isArray(saved.abayOrders) ? saved.abayOrders : [])
         .filter((order) => order && typeof order === "object")
         .slice(-50),
@@ -1079,6 +1083,7 @@ window.ALandTrace = {
     if (logSheetOpen) refreshLogSheet();
   },
   entries: () => state.traceLog,
+  merged: mergedLogEntries,
   clear: clearTrace,
 };
 
@@ -3317,10 +3322,248 @@ function closeCodeScreen() {
 
 // The agent writes through the same server API. Refresh the visible workspace
 // when it does, unless the human has unsaved edits in the editor.
-window.addEventListener("aland:code-updated", () => {
-  if (!codeScreenOpen || codeLoading || codeIsDirty()) return;
+window.addEventListener("aland:code-updated", (event) => {
+  const path = event?.detail?.path || "";
+  if (path) {
+    pushCodeChatEntry({
+      role: "activity",
+      text: `Agent updated ${path}`,
+      path,
+    });
+  }
+  if (!codeScreenOpen || codeLoading || codeIsDirty()) {
+    renderCodeChat();
+    return;
+  }
   void loadCodeFiles(codeActivePath);
 });
+
+// ---- Code layout: resizable + collapsible file browser, live agent chat ----
+const CODE_LAYOUT_KEY = "aland.codeLayout";
+let codeSidebarCollapsed = false;
+let codeChatOpen = false;
+let codeChatBusy = false;
+
+function codeLayoutDefaults() {
+  return { sidebarWidth: 202, sidebarCollapsed: false, chatOpen: false };
+}
+
+function loadCodeLayout() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(CODE_LAYOUT_KEY) || "null");
+    if (!raw || typeof raw !== "object") return codeLayoutDefaults();
+    const width = Number(raw.sidebarWidth);
+    return {
+      sidebarWidth: Number.isFinite(width) ? Math.min(360, Math.max(140, width)) : 202,
+      sidebarCollapsed: raw.sidebarCollapsed === true,
+      chatOpen: raw.chatOpen === true,
+    };
+  } catch {
+    return codeLayoutDefaults();
+  }
+}
+
+function saveCodeLayout() {
+  try {
+    const body = document.querySelector("#code-body");
+    const width = Number(body?.style.getPropertyValue("--code-sidebar-w").replace("px", "")) || 202;
+    localStorage.setItem(CODE_LAYOUT_KEY, JSON.stringify({
+      sidebarWidth: width,
+      sidebarCollapsed: codeSidebarCollapsed,
+      chatOpen: codeChatOpen,
+    }));
+  } catch { /* optional */ }
+}
+
+function applyCodeLayout() {
+  const body = document.querySelector("#code-body");
+  const chat = document.querySelector("#code-chat");
+  const filesBtn = document.querySelector("#code-toggle-files");
+  const chatBtn = document.querySelector("#code-toggle-chat");
+  if (!body) return;
+  const layout = loadCodeLayout();
+  if (!body.style.getPropertyValue("--code-sidebar-w")) {
+    body.style.setProperty("--code-sidebar-w", `${layout.sidebarWidth}px`);
+  }
+  body.classList.toggle("files-collapsed", codeSidebarCollapsed);
+  body.classList.toggle("with-chat", codeChatOpen);
+  if (chat) chat.hidden = !codeChatOpen;
+  if (filesBtn) {
+    filesBtn.setAttribute("aria-pressed", codeSidebarCollapsed ? "true" : "false");
+    filesBtn.setAttribute("aria-label", codeSidebarCollapsed ? "Expand file browser" : "Collapse file browser");
+    filesBtn.setAttribute("title", codeSidebarCollapsed ? "Expand file browser" : "Collapse file browser");
+  }
+  if (chatBtn) {
+    chatBtn.setAttribute("aria-pressed", codeChatOpen ? "true" : "false");
+    chatBtn.setAttribute("aria-label", codeChatOpen ? "Close agent coding chat" : "Open agent coding chat");
+  }
+  renderCodeChat();
+}
+
+function codeChatTime(iso) {
+  const date = iso ? new Date(iso) : new Date();
+  if (Number.isNaN(date.getTime())) return "";
+  return date.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+}
+
+function codeChatEntries() {
+  return Array.isArray(state.codeChat) ? state.codeChat : [];
+}
+
+function pushCodeChatEntry(entry) {
+  const normalized = {
+    id: entry.id || `code-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    role: entry.role === "user" || entry.role === "agent" || entry.role === "activity" ? entry.role : "activity",
+    text: String(entry.text || "").slice(0, 4000),
+    path: String(entry.path || "").slice(0, 200),
+    at: entry.at || new Date().toISOString(),
+  };
+  if (!normalized.text && !normalized.path) return null;
+  state.codeChat = [...codeChatEntries(), normalized].slice(-200);
+  saveState();
+  renderCodeChat();
+  return normalized;
+}
+
+function renderCodeChat() {
+  const log = document.querySelector("#code-chat-log");
+  if (!log) return;
+  const entries = codeChatEntries();
+  if (!entries.length) {
+    log.innerHTML = `<div class="code-chat-empty">This chat is only for the coding workspace. Ask the agent to inspect, create, or edit files here — replies and edits stay out of the Home conversation.</div>`;
+    return;
+  }
+  log.innerHTML = entries.map((entry) => {
+    const roleClass = entry.role === "user" ? "is-user" : entry.role === "agent" ? "is-agent" : "is-activity";
+    const label = entry.role === "user" ? "You" : entry.role === "agent" ? "Agent" : "Workspace";
+    const fileButton = entry.path
+      ? `<button type="button" class="code-chat-file" data-code-file="${escapeHTML(entry.path)}">${escapeHTML(entry.path)}</button>`
+      : "";
+    return `<article class="code-chat-msg ${roleClass}">
+      <strong>${escapeHTML(label)}</strong>
+      ${entry.text ? `<p>${escapeHTML(entry.text)}</p>` : ""}
+      ${fileButton}
+      <time datetime="${escapeHTML(entry.at)}">${escapeHTML(codeChatTime(entry.at))}</time>
+    </article>`;
+  }).join("");
+  log.scrollTop = log.scrollHeight;
+  refreshIcons();
+}
+
+function setCodeChatBusy(busy) {
+  codeChatBusy = Boolean(busy);
+  const send = document.querySelector("#code-chat-send");
+  const input = document.querySelector("#code-chat-input");
+  if (send) send.disabled = codeChatBusy;
+  if (input) input.readOnly = codeChatBusy;
+}
+
+async function sendCodeChatMessage(text) {
+  const body = String(text || "").trim();
+  if (!body || codeChatBusy) return false;
+  pushCodeChatEntry({ role: "user", text: body });
+  setCodeChatBusy(true);
+  try {
+    const result = await window.ALandCodeChat?.send?.(body);
+    if (result?.ok === false) {
+      pushCodeChatEntry({ role: "activity", text: result.error || "The agent could not work on that." });
+      return false;
+    }
+    if (result?.text) {
+      pushCodeChatEntry({ role: "agent", text: result.text });
+    }
+    // File writes may have landed; refresh unless the human is mid-edit.
+    if (codeScreenOpen && !codeIsDirty()) void loadCodeFiles(codeActivePath);
+    return true;
+  } catch (error) {
+    pushCodeChatEntry({ role: "activity", text: error.message || "Could not reach the agent." });
+    return false;
+  } finally {
+    setCodeChatBusy(false);
+  }
+}
+
+function bindCodeLayoutControls() {
+  const body = document.querySelector("#code-body");
+  const resizer = document.querySelector("#code-resizer");
+  const filesBtn = document.querySelector("#code-toggle-files");
+  const chatBtn = document.querySelector("#code-toggle-chat");
+  const chatClose = document.querySelector("#code-chat-close");
+  const chatForm = document.querySelector("#code-chat-form");
+  const chatInput = document.querySelector("#code-chat-input");
+
+  const layout = loadCodeLayout();
+  codeSidebarCollapsed = layout.sidebarCollapsed;
+  codeChatOpen = layout.chatOpen;
+  if (body && layout.sidebarWidth) body.style.setProperty("--code-sidebar-w", `${layout.sidebarWidth}px`);
+  applyCodeLayout();
+
+  if (filesBtn) {
+    filesBtn.addEventListener("click", () => {
+      codeSidebarCollapsed = !codeSidebarCollapsed;
+      applyCodeLayout();
+      saveCodeLayout();
+    });
+  }
+  const setChatOpen = (open) => {
+    codeChatOpen = Boolean(open);
+    applyCodeLayout();
+    saveCodeLayout();
+    if (codeChatOpen) chatInput?.focus({ preventScroll: true });
+  };
+  if (chatBtn) chatBtn.addEventListener("click", () => setChatOpen(!codeChatOpen));
+  if (chatClose) chatClose.addEventListener("click", () => setChatOpen(false));
+
+  if (chatForm) {
+    chatForm.addEventListener("submit", (event) => {
+      event.preventDefault();
+      const value = chatInput ? chatInput.value : "";
+      if (!value.trim()) return;
+      if (chatInput) chatInput.value = "";
+      void sendCodeChatMessage(value);
+    });
+  }
+
+  if (resizer && body) {
+    let dragging = false;
+    const onMove = (event) => {
+      if (!dragging) return;
+      const rect = body.getBoundingClientRect();
+      const x = (event.touches ? event.touches[0].clientX : event.clientX) - rect.left;
+      const width = Math.min(360, Math.max(140, x));
+      body.style.setProperty("--code-sidebar-w", `${width}px`);
+    };
+    const onUp = () => {
+      if (!dragging) return;
+      dragging = false;
+      resizer.classList.remove("is-dragging");
+      saveCodeLayout();
+    };
+    resizer.addEventListener("pointerdown", (event) => {
+      dragging = true;
+      resizer.classList.add("is-dragging");
+      resizer.setPointerCapture?.(event.pointerId);
+    });
+    resizer.addEventListener("pointermove", onMove);
+    resizer.addEventListener("pointerup", onUp);
+    resizer.addEventListener("pointercancel", onUp);
+    resizer.addEventListener("keydown", (event) => {
+      if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+      event.preventDefault();
+      const current = Number(getComputedStyle(body).getPropertyValue("--code-sidebar-w").replace("px", "")) || 202;
+      const delta = event.key === "ArrowLeft" ? -12 : 12;
+      const width = Math.min(360, Math.max(140, current + delta));
+      body.style.setProperty("--code-sidebar-w", `${width}px`);
+      saveCodeLayout();
+    });
+  }
+}
+
+if (document.readyState === "loading") {
+  document.addEventListener("DOMContentLoaded", () => bindCodeLayoutControls());
+} else {
+  bindCodeLayoutControls();
+}
 
 
 function emptyState(iconName, title, copy) {

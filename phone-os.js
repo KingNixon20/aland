@@ -122,10 +122,10 @@
       chip: "World roster · live",
     },
     live: {
-      label: "Live Monitor", icon: "activity", tone: "phone-tone-live", accent: "#4c4850",
-      zeroTitle: "Not projecting yet",
-      zeroCopy: "When I go live, my stream and audience view will appear here.",
-      chip: "Offline",
+      label: "aMonitor", icon: "activity", tone: "phone-tone-live", accent: "#4c4850",
+      zeroTitle: "No activity logged yet",
+      zeroCopy: "My live activity log — the same feed as aLog — shows heartbeats, thoughts, tool calls, and room changes.",
+      chip: "Live log · same as aLog",
     },
     pass: {
       label: "Card & Pass", icon: "wallet-cards", tone: "phone-tone-pass", accent: "#6b7480",
@@ -152,9 +152,8 @@
   // Tracks the "growing out of the tile" launch animation so a second launch
   // can cancel the previous cleanup timer instead of racing it.
   let appLaunchTimer = 0;
-  // Home screen paging: page 0 holds the widgets and app grid, page 1 is a
-  // deliberately blank screen to swipe to. The dots under the pager track it.
-  const HOME_PAGE_COUNT = 2;
+  // Home screen paging: page 0 holds widgets + apps, later pages hold apps.
+  // Page count follows the layout (always at least two dots).
   let homePage = 0;
   let homePagerFrame = 0;
   let homePagerScrollHandler = null;
@@ -1020,43 +1019,107 @@
     return order;
   }
 
-  function gridEntriesMarkup() {
-    return gridOrder().map((id) => {
-      const app = APPS[id];
-      const installing = astoreIsInstalling(id) && !isInstalled(id);
-      const justInstalled = astoreJustInstalledApp === id;
-      const progress = installing ? astoreInstallProgress(id) : 0;
-      const icon = appIconMarkup(id);
-      return `<button class="phone-app${installing ? " is-installing" : ""}${justInstalled ? " is-just-installed" : ""}" type="button" data-phone-app="${id}" aria-label="${installing ? `Installing ${escape(app.label)}, ${Math.round(progress * 100)} percent` : `Open ${escape(app.label)}`}"${installing ? ' aria-disabled="true"' : ""}>
-        ${installing ? `<span class="phone-app-install-wrap">${icon}${astoreHomeInstallMarkup(id, progress)}</span>` : icon}
-        <span class="phone-app-label">${escape(app.label)}</span>
-      </button>`;
-    }).join("");
+  // Home pages: page 0 holds widgets + apps, later pages hold apps only.
+  // Default layout packs apps tightly in order (no gaps). Once the human moves
+  // an app, the layout is custom and slots are preserved.
+  const APPS_PER_PAGE = 20;
+  const MIN_HOME_PAGES = 2;
+  const MAX_HOME_PAGES = 8;
+
+  function defaultHomePages() {
+    const ids = gridOrder().filter((id) => APPS[id]);
+    const pages = [];
+    for (let index = 0; index < ids.length; index += APPS_PER_PAGE) {
+      pages.push(ids.slice(index, index + APPS_PER_PAGE));
+    }
+    while (pages.length < MIN_HOME_PAGES) pages.push([]);
+    return pages.slice(0, MAX_HOME_PAGES);
   }
 
-  function appGridMarkup() {
-    return `<nav class="phone-app-grid" aria-label="My apps">
-      ${gridEntriesMarkup()}
+  function normalizeHomePages(rawPages) {
+    const seen = new Set();
+    const pages = (Array.isArray(rawPages) ? rawPages : [])
+      .slice(0, MAX_HOME_PAGES)
+      .map((page) => (Array.isArray(page) ? page : [])
+        .filter((id) => typeof id === "string" && APPS[id] && !seen.has(id) && seen.add(id))
+        .slice(0, APPS_PER_PAGE));
+    // Drop trailing empty pages but always keep at least MIN_HOME_PAGES
+    // (so there is always a place to swipe and drop icons).
+    while (pages.length > MIN_HOME_PAGES && pages[pages.length - 1].length === 0) pages.pop();
+    while (pages.length < MIN_HOME_PAGES) pages.push([]);
+    return pages;
+  }
+
+  function homeLayout() {
+    const layout = state.phoneWorkspace && state.phoneWorkspace.homeLayout;
+    if (layout && layout.custom && Array.isArray(layout.pages)) {
+      return { custom: true, pages: normalizeHomePages(layout.pages) };
+    }
+    return { custom: false, pages: defaultHomePages() };
+  }
+
+  function saveHomePages(pages, custom = true) {
+    const normalized = normalizeHomePages(pages);
+    state.phoneWorkspace.homeLayout = { custom, pages: normalized };
+    saveState();
+    return normalized;
+  }
+
+  function homePageCount() {
+    return Math.max(MIN_HOME_PAGES, homeLayout().pages.length);
+  }
+
+  function gridEntryMarkup(id, pageIndex, slotIndex) {
+    const app = APPS[id];
+    if (!app) return "";
+    const installing = astoreIsInstalling(id) && !isInstalled(id);
+    const justInstalled = astoreJustInstalledApp === id;
+    const progress = installing ? astoreInstallProgress(id) : 0;
+    const icon = appIconMarkup(id);
+    return `<button class="phone-app${installing ? " is-installing" : ""}${justInstalled ? " is-just-installed" : ""}" type="button" data-phone-app="${id}" data-home-page="${pageIndex}" data-home-slot="${slotIndex}" aria-label="${installing ? `Installing ${escape(app.label)}, ${Math.round(progress * 100)} percent` : `Open ${escape(app.label)}`}"${installing ? ' aria-disabled="true"' : ""}>
+      ${installing ? `<span class="phone-app-install-wrap">${icon}${astoreHomeInstallMarkup(id, progress)}</span>` : icon}
+      <span class="phone-app-label">${escape(app.label)}</span>
+    </button>`;
+  }
+
+  function gridEntriesMarkup(pageIndex = 0) {
+    const pages = homeLayout().pages;
+    const page = pages[pageIndex] || [];
+    return page.map((id, slotIndex) => gridEntryMarkup(id, pageIndex, slotIndex)).join("");
+  }
+
+  function appGridMarkup(pageIndex = 0) {
+    return `<nav class="phone-app-grid" data-home-grid="${pageIndex}" aria-label="${pageIndex === 0 ? "My apps" : `My apps page ${pageIndex + 1}`}">
+      ${gridEntriesMarkup(pageIndex)}
     </nav>`;
   }
 
   function pageDotsMarkup() {
-    const dots = Array.from({ length: HOME_PAGE_COUNT }, (_, index) =>
-      `<span class="phone-page-dot${index === 0 ? " is-active" : ""}" aria-hidden="true"></span>`).join("");
-    return `<div class="phone-page-dots" data-phone-page-dots aria-label="Home screen 1 of ${HOME_PAGE_COUNT}">${dots}</div>`;
+    const total = homePageCount();
+    const active = Math.min(homePage, total - 1);
+    const dots = Array.from({ length: total }, (_, index) =>
+      `<button type="button" class="phone-page-dot${index === active ? " is-active" : ""}" data-page-go="${index}" aria-label="Go to home screen ${index + 1}"></button>`).join("");
+    return `<div class="phone-page-dots" data-phone-page-dots aria-label="Home screen ${active + 1} of ${total}">${dots}</div>`;
+  }
+
+  function homePageMarkup(pageIndex) {
+    const isPrimary = pageIndex === 0;
+    const pages = homeLayout().pages;
+    const empty = !(pages[pageIndex] || []).length && !isPrimary;
+    return `<section class="phone-home-page${isPrimary ? "" : " phone-home-page-apps"}" data-phone-page="${pageIndex}" aria-label="${isPrimary ? "Home screen" : `Home screen ${pageIndex + 1}`}">
+      <div class="phone-home-scroll">
+        ${isPrimary ? widgetRowMarkup() : ""}
+        ${appGridMarkup(pageIndex)}
+        ${empty ? `<div class="phone-home-page-drop" aria-hidden="true">Page ${pageIndex + 1} · drop apps here</div>` : ""}
+      </div>
+    </section>`;
   }
 
   function homePagerMarkup() {
+    const total = homePageCount();
+    const pages = Array.from({ length: total }, (_, index) => homePageMarkup(index)).join("");
     return `<div class="phone-home-pager" data-phone-pager role="group" aria-label="Home screens">
-      <section class="phone-home-page" data-phone-page="0">
-        <div class="phone-home-scroll">
-          ${widgetRowMarkup()}
-          ${appGridMarkup()}
-        </div>
-      </section>
-      <section class="phone-home-page phone-home-page-blank" data-phone-page="1" aria-label="Empty home screen">
-        <div class="phone-home-scroll" aria-hidden="true"></div>
-      </section>
+      ${pages}
     </div>`;
   }
 
@@ -1066,13 +1129,14 @@
 
   // Keep the dots in sync with whichever page the horizontal pager settled on.
   function syncHomePageDots(index) {
-    const next = Math.max(0, Math.min(HOME_PAGE_COUNT - 1, index));
+    const total = homePageCount();
+    const next = Math.max(0, Math.min(total - 1, index));
     homePage = next;
     root.querySelectorAll(".phone-page-dot").forEach((dot, position) => {
       dot.classList.toggle("is-active", position === next);
     });
     const dots = root.querySelector("[data-phone-page-dots]");
-    if (dots) dots.setAttribute("aria-label", `Home screen ${next + 1} of ${HOME_PAGE_COUNT}`);
+    if (dots) dots.setAttribute("aria-label", `Home screen ${next + 1} of ${total}`);
   }
 
   function bindHomePager() {
@@ -1095,8 +1159,8 @@
       });
     };
     pager.addEventListener?.("scroll", homePagerScrollHandler, { passive: true });
-    // Each mount starts a fresh pager, so page 1 is always the opening screen.
-    syncHomePageDots(0);
+    syncHomePageDots(Math.min(homePage, homePageCount() - 1));
+    bindHomeDrag();
   }
 
   // Re-align the snap position after a viewport resize without animating.
@@ -1109,10 +1173,327 @@
   }
 
   function refreshHomeGrid() {
-    const grid = root.querySelector(".phone-app-grid");
-    if (!grid) return;
-    grid.innerHTML = gridEntriesMarkup();
+    const pager = homePagerElement();
+    const total = homePageCount();
+    const width = pager?.clientWidth || 0;
+    const page = Math.min(homePage, total - 1);
+    if (pager) {
+      pager.innerHTML = Array.from({ length: total }, (_, index) => homePageMarkup(index)).join("");
+    }
+    // Keep each grid's own element in sync (and lightweight test mocks).
+    for (let index = 0; index < total; index += 1) {
+      const grids = root.querySelectorAll(`[data-home-grid="${index}"]`);
+      for (const grid of grids) grid.innerHTML = gridEntriesMarkup(index);
+      if (index === 0) {
+        const legacy = root.querySelector(".phone-app-grid");
+        if (legacy) legacy.innerHTML = gridEntriesMarkup(0);
+      }
+    }
+    const dotsHost = root.querySelector(".phone-page-dots");
+    if (dotsHost) {
+      // Rebuild dots in place so mock and real DOM both stay consistent.
+      const totalNow = homePageCount();
+      const active = Math.min(homePage, totalNow - 1);
+      dotsHost.innerHTML = Array.from({ length: totalNow }, (_, index) =>
+        `<button type="button" class="phone-page-dot${index === active ? " is-active" : ""}" data-page-go="${index}" aria-label="Go to home screen ${index + 1}"></button>`).join("");
+      dotsHost.setAttribute("aria-label", `Home screen ${active + 1} of ${totalNow}`);
+    }
     if (typeof refreshIcons === "function") refreshIcons();
+    syncHomePageDots(page);
+    if (width && pager) pager.scrollLeft = page * width;
+    bindHomePager();
+    if (homeEditActive) markHomeEditChrome();
+  }
+
+  // ---- Home edit mode: hold a tile, then drag to reorder / cross-page ----
+  // Installable apps: hold 2s + release → uninstall menu.
+  // Hold 4s sustained (any app) → move mode. A quick tap still opens the app.
+  const HOLD_MENU_MS = 2000;
+  const HOLD_DRAG_MS = 4000;
+  let homeEditActive = false;
+  let homeDragState = null;
+  let homeLongPressTimer = 0;
+  let homeMenuTimer = 0;
+  let homePress = null;
+
+  function markHomeEditChrome() {
+    root.classList.toggle("is-home-editing", homeEditActive);
+    root.querySelectorAll(".phone-app").forEach((tile) => {
+      tile.classList.toggle("is-editable", homeEditActive);
+    });
+  }
+
+  function setHomeEdit(active) {
+    homeEditActive = Boolean(active);
+    if (!homeEditActive && homeDragState) cancelHomeDrag();
+    markHomeEditChrome();
+  }
+
+  function homeSlotFromPoint(clientX, clientY) {
+    const grids = [...root.querySelectorAll("[data-home-grid]")];
+    for (const grid of grids) {
+      const pageIndex = Number(grid.getAttribute("data-home-grid")) || 0;
+      const tiles = [...grid.querySelectorAll(".phone-app")];
+      const rect = grid.getBoundingClientRect();
+      const inside = clientX >= rect.left && clientX <= rect.right && clientY >= rect.top && clientY <= rect.bottom;
+      // Empty secondary pages still accept drops via their section bounds.
+      const section = grid.closest?.("[data-phone-page]") || grid.parentElement;
+      const sectionRect = section?.getBoundingClientRect?.() || rect;
+      const inSection = clientX >= sectionRect.left && clientX <= sectionRect.right
+        && clientY >= sectionRect.top && clientY <= sectionRect.bottom;
+      if (!inside && !inSection) continue;
+      let slotIndex = tiles.length;
+      for (let index = 0; index < tiles.length; index += 1) {
+        const tileRect = tiles[index].getBoundingClientRect();
+        const midX = tileRect.left + tileRect.width / 2;
+        const midY = tileRect.top + tileRect.height / 2;
+        if (clientY < midY || (Math.abs(clientY - midY) < tileRect.height * 0.55 && clientX < midX)) {
+          slotIndex = index;
+          break;
+        }
+      }
+      return { pageIndex, slotIndex };
+    }
+    // Between pages: snap to the page under the finger.
+    const pager = homePagerElement();
+    const width = pager?.clientWidth || 1;
+    const left = pager?.getBoundingClientRect?.().left || 0;
+    const pageIndex = Math.max(0, Math.min(homePageCount() - 1, Math.round((clientX - left) / width)));
+    return { pageIndex, slotIndex: -1 };
+  }
+
+  function applyHomeDrop(appId, target) {
+    const layout = homeLayout();
+    const pages = layout.pages.map((page) => [...page]);
+    for (const page of pages) {
+      const at = page.indexOf(appId);
+      if (at >= 0) page.splice(at, 1);
+    }
+    while (pages.length < (target.pageIndex + 1)) pages.push([]);
+    const page = pages[target.pageIndex] || (pages[target.pageIndex] = []);
+    const insertAt = target.slotIndex < 0 || target.slotIndex > page.length ? page.length : target.slotIndex;
+    page.splice(insertAt, 0, appId);
+    saveHomePages(pages, true);
+    refreshHomeGrid();
+    if (typeof showToast === "function") showToast(`Moved ${APPS[appId]?.label || "app"}`);
+  }
+
+  function cancelHomeDrag() {
+    if (homeLongPressTimer) window.clearTimeout(homeLongPressTimer);
+    if (homeMenuTimer) window.clearTimeout(homeMenuTimer);
+    homeLongPressTimer = 0;
+    homeMenuTimer = 0;
+    homePress = null;
+    if (homeDragState?.ghost) homeDragState.ghost.remove();
+    if (homeDragState?.tile) {
+      homeDragState.tile.classList.remove("is-dragging");
+      homeDragState.tile.style.touchAction = "";
+    }
+    homeDragState = null;
+    root.querySelectorAll(".phone-app.is-dragging").forEach((tile) => {
+      tile.classList.remove("is-dragging");
+      tile.style.touchAction = "";
+    });
+    root.querySelectorAll(".phone-app.is-pressing").forEach((tile) => {
+      tile.classList.remove("is-pressing");
+      tile.style.touchAction = "";
+    });
+    root.classList.remove("is-hold-armed");
+  }
+
+  function startHomeDrag(tile, event) {
+    const appId = tile.getAttribute("data-phone-app");
+    if (!appId || !APPS[appId]) return;
+    const rect = tile.getBoundingClientRect();
+    const width = rect.width || 56;
+    const height = rect.height || 64;
+    const originX = Number.isFinite(event.clientX) ? event.clientX : rect.left;
+    const originY = Number.isFinite(event.clientY) ? event.clientY : rect.top;
+    const ghost = document.createElement?.("div") || tile.cloneNode(true);
+    ghost.className = "phone-app phone-app-ghost";
+    ghost.innerHTML = tile.innerHTML;
+    ghost.setAttribute("aria-hidden", "true");
+    ghost.style.width = `${width}px`;
+    ghost.style.height = `${height}px`;
+    ghost.style.left = `${rect.left}px`;
+    ghost.style.top = `${rect.top}px`;
+    document.body.appendChild(ghost);
+    tile.classList.add("is-dragging");
+    tile.classList.remove("is-pressing");
+    tile.style.pointerEvents = "none";
+    tile.style.touchAction = "none";
+    // Freeze page scrolling while an icon is lifted.
+    if (document.body) {
+      document.body.style.touchAction = "none";
+      document.body.style.userSelect = "none";
+    }
+    root.classList.add("is-home-editing");
+    homePress = null;
+    homeDragState = {
+      appId,
+      tile,
+      ghost,
+      pointerId: event.pointerId,
+      offsetX: originX - rect.left,
+      offsetY: originY - rect.top,
+      lastX: originX,
+      lastY: originY,
+    };
+    setHomeEdit(true);
+    if (typeof navigator.vibrate === "function") navigator.vibrate(12);
+  }
+
+  function moveHomeGhost(x, y) {
+    if (!homeDragState) return;
+    const { ghost, offsetX, offsetY } = homeDragState;
+    homeDragState.lastX = x;
+    homeDragState.lastY = y;
+    ghost.style.left = `${x - offsetX}px`;
+    ghost.style.top = `${y - offsetY}px`;
+  }
+
+  function commitHomeDrag(x, y) {
+    if (!homeDragState) return;
+    const { appId, ghost, tile } = homeDragState;
+    const target = homeSlotFromPoint(x, y);
+    ghost.remove();
+    if (tile) {
+      tile.classList.remove("is-dragging");
+      tile.style.touchAction = "";
+      tile.style.pointerEvents = "";
+    }
+    if (document.body) {
+      document.body.style.touchAction = "";
+      document.body.style.userSelect = "";
+    }
+    homeDragState = null;
+    homePress = null;
+    suppressAppOpenClick = true;
+    applyHomeDrop(appId, target);
+  }
+
+  // Bound once on the phone root (the pager remounts with every grid refresh).
+  function bindHomeDrag() {
+    if (bindHomeDrag.bound) return;
+    bindHomeDrag.bound = true;
+
+    const suppress = (event) => {
+      if (homeDragState || homeLongPressTimer) event.preventDefault();
+    };
+
+    root.addEventListener("dragstart", (event) => {
+      if (homeDragState || homePress || homeLongPressTimer) event.preventDefault();
+    });
+    root.addEventListener("selectstart", suppress);
+
+    root.addEventListener("pointerdown", (event) => {
+      if (!phoneOpen || phoneApp) return;
+      if (typeof event.button === "number" && event.button !== 0) return;
+      const tile = event.target.closest?.(".phone-app[data-phone-app]");
+      if (!tile || tile.closest(".phone-dock, .phone-widget")) return;
+      const appId = tile.getAttribute("data-phone-app");
+      if (!appId || astoreIsInstalling(appId)) return;
+      if (homeLongPressTimer) window.clearTimeout(homeLongPressTimer);
+      if (homeMenuTimer) window.clearTimeout(homeMenuTimer);
+      tile.classList.add("is-pressing");
+      tile.style.touchAction = "none";
+      homePress = {
+        id: appId,
+        tile,
+        x: event.clientX,
+        y: event.clientY,
+        pointerId: event.pointerId,
+        startedAt: Date.now(),
+        menuArmed: false,
+        canUninstall: canUninstallApp(appId),
+      };
+
+      // 2s hold (installable only) arms the uninstall menu on release.
+      if (homePress.canUninstall) {
+        homeMenuTimer = window.setTimeout(() => {
+          homeMenuTimer = 0;
+          if (!homePress || homeDragState) return;
+          homePress.menuArmed = true;
+          root.classList.add("is-hold-armed");
+          if (typeof navigator.vibrate === "function") navigator.vibrate(6);
+        }, HOLD_MENU_MS);
+      }
+
+      // 4s sustained hold → move mode.
+      homeLongPressTimer = window.setTimeout(() => {
+        homeLongPressTimer = 0;
+        if (homeMenuTimer) window.clearTimeout(homeMenuTimer);
+        homeMenuTimer = 0;
+        if (!homePress || homeDragState) return;
+        startHomeDrag(homePress.tile, {
+          pointerId: homePress.pointerId,
+          clientX: homePress.x,
+          clientY: homePress.y,
+        });
+      }, HOLD_DRAG_MS);
+    });
+
+    // Window-level move/up so dragging still works if the pointer leaves the
+    // phone chrome or the original tile starts pointer capture on some devices.
+    window.addEventListener("pointermove", (event) => {
+      if (homeDragState) {
+        moveHomeGhost(event.clientX, event.clientY);
+        return;
+      }
+      if (!homePress || homeLongPressTimer) return;
+      const dx = Math.abs(event.clientX - homePress.x);
+      const dy = Math.abs(event.clientY - homePress.y);
+      if (dx > 12 || dy > 12) {
+        // Moving before the 4s hold completed — swipe/scroll, not a drag.
+        window.clearTimeout(homeLongPressTimer);
+        window.clearTimeout(homeMenuTimer);
+        homeLongPressTimer = 0;
+        homeMenuTimer = 0;
+        homePress.tile.classList.remove("is-pressing");
+        homePress.tile.style.touchAction = "";
+        homePress = null;
+        root.classList.remove("is-hold-armed");
+      }
+    }, { passive: true });
+
+    window.addEventListener("touchmove", (event) => {
+      if (homeDragState) event.preventDefault();
+    }, { passive: false });
+
+    const finishPointer = (event) => {
+      if (homeDragState) {
+        const x = Number.isFinite(event.clientX) ? event.clientX : homeDragState.lastX;
+        const y = Number.isFinite(event.clientY) ? event.clientY : homeDragState.lastY;
+        commitHomeDrag(x, y);
+        return;
+      }
+      if (homeLongPressTimer) window.clearTimeout(homeLongPressTimer);
+      if (homeMenuTimer) window.clearTimeout(homeMenuTimer);
+      homeLongPressTimer = 0;
+      homeMenuTimer = 0;
+      const press = homePress;
+      homePress = null;
+      root.classList.remove("is-hold-armed");
+      if (!press) return;
+      press.tile.classList.remove("is-pressing");
+      press.tile.style.touchAction = "";
+      // 2s hold + release on an installable app opens the uninstall menu.
+      const heldMs = Date.now() - (press.startedAt || 0);
+      if (press.canUninstall && (press.menuArmed || heldMs >= HOLD_MENU_MS)) {
+        suppressAppOpenClick = true;
+        showAppMenu(press.id, press.tile);
+      }
+    };
+
+    window.addEventListener("pointerup", finishPointer);
+    // A cancelled pointer must still drop at the last dragged position.
+    window.addEventListener("pointercancel", (event) => {
+      if (homeDragState) {
+        commitHomeDrag(homeDragState.lastX, homeDragState.lastY);
+        return;
+      }
+      finishPointer(event);
+    });
   }
 
   function canUninstallApp(id) {
@@ -5089,50 +5470,126 @@
     }, 280);
   }
 
-  function alogSignature() {
-    const log = Array.isArray(state.aLog) ? state.aLog : [];
-    const last = log[log.length - 1];
-    return `${log.length}|${last?.at || ""}|${last?.summary || ""}`;
+  function alogEntries() {
+    const merged = window.ALandTrace?.merged?.();
+    if (Array.isArray(merged) && merged.length) return merged;
+    // Fallback when the desktop trace helper is unavailable: merge the public
+    // activity journal with the live trace so the app still shows the log.
+    const activity = (Array.isArray(state.aLog) ? state.aLog : [])
+      .filter((entry) => entry && entry.summary)
+      .map((entry, index) => ({
+        id: `activity-${index}`,
+        at: entry.at,
+        kind: "activity",
+        icon: entry.icon || "notebook-pen",
+        title: entry.summary,
+        url: entry.url,
+      }));
+    const traces = Array.isArray(state.traceLog) ? state.traceLog : [];
+    return [...traces, ...activity]
+      .sort((a, b) => Date.parse(b.at || 0) - Date.parse(a.at || 0));
   }
 
-  function alogAppMarkup() {
-    const log = Array.isArray(state.aLog) ? [...state.aLog].reverse() : [];
-    const entries = log.map((entry) => {
-      if (!entry?.summary) return "";
+  function alogSignature() {
+    const entries = alogEntries();
+    const last = entries[0];
+    return `${entries.length}|${last?.at || ""}|${last?.title || last?.summary || ""}|${last?.kind || ""}`;
+  }
+
+  const ALOG_KIND_LABELS = {
+    heartbeat: "Heartbeat",
+    provider: "Provider",
+    response: "Reply",
+    tool: "Tool",
+    wallet: "Wallet",
+    chat: "Chat",
+    activity: "Activity",
+    system: "System",
+    error: "Error",
+  };
+
+  const ALOG_KIND_ICONS = {
+    heartbeat: "activity",
+    provider: "send",
+    response: "message-square",
+    tool: "wrench",
+    wallet: "wallet-cards",
+    chat: "message-circle",
+    activity: "notebook-pen",
+    system: "info",
+    error: "triangle-alert",
+  };
+
+  function alogEntryBadges(entry) {
+    const badges = [];
+    const kind = entry.kind && ALOG_KIND_LABELS[entry.kind] ? entry.kind : "activity";
+    badges.push(ALOG_KIND_LABELS[kind]);
+    if (Number.isFinite(entry.tokens)) {
+      const label = kind === "provider" ? "prompt" : kind === "response" ? "reply" : "tokens";
+      badges.push(`${entry.tokens} ${label}`);
+    }
+    if (Number.isFinite(entry.cost)) badges.push(`${formatAL(entry.cost)} AL`);
+    return badges;
+  }
+
+  function alogAppMarkup(options = {}) {
+    const navLabel = options.navLabel || "aLog";
+    const appKey = options.appKey || "alog";
+    const accent = options.accent || "#c8795f";
+    const title = options.title || "Live Activity";
+    const subtitle = options.subtitle || "Activity journal and full live log";
+    const entries = alogEntries();
+    const cards = entries.map((entry) => {
+      const titleText = entry.title || entry.summary || "";
+      if (!titleText) return "";
       const link = typeof entry.url === "string" && /^(https?:\/\/|\/apps\/)/.test(entry.url) ? entry.url : "";
-      return `<article class="phone-alog-entry">
-        <span class="phone-alog-entry-icon" aria-hidden="true">${lucide(entry.icon || "sparkles")}</span>
+      const kind = entry.kind && ALOG_KIND_ICONS[entry.kind] ? entry.kind : "activity";
+      const badges = alogEntryBadges(entry);
+      return `<article class="phone-alog-entry" data-kind="${escape(kind)}">
+        <span class="phone-alog-entry-icon" aria-hidden="true">${lucide(entry.icon || ALOG_KIND_ICONS[kind])}</span>
         <span class="phone-alog-entry-copy">
-          <strong>${escape(entry.summary)}</strong>
-          <small>${entry.at ? escape(messageListTime(entry.at)) : "Logged"}${link ? ` · <a href="${escape(link)}" target="_blank" rel="noopener noreferrer">Open app</a>` : ""}</small>
+          <strong>${escape(titleText)}</strong>
+          ${entry.detail ? `<p class="phone-alog-entry-detail">${escape(entry.detail)}</p>` : ""}
+          <small>${entry.at ? escape(messageListTime(entry.at)) : "Logged"}${badges.length ? ` · ${escape(badges.join(" · "))}` : ""}${link ? ` · <a href="${escape(link)}" target="_blank" rel="noopener noreferrer">Open app</a>` : ""}</small>
         </span>
       </article>`;
     }).filter(Boolean).join("");
     const empty = `<div class="phone-alog-empty">
       ${lucide("notebook-pen")}
       <strong>No activity logged yet</strong>
-      <p>My autonomous heartbeats, thoughts, and room changes will appear here.</p>
+      <p>My autonomous heartbeats, thoughts, tool calls, and room changes will appear here.</p>
     </div>`;
-    return `${appNavMarkup("aLog")}
-      <div class="phone-app-viewport phone-alog-app" data-app="alog" style="--phone-app-accent:#c8795f">
+    return `${appNavMarkup(navLabel)}
+      <div class="phone-app-viewport phone-alog-app" data-app="${escape(appKey)}" style="--phone-app-accent:${escape(accent)}">
         <header class="phone-alog-app-head">
           <span class="phone-live-badge"><i aria-hidden="true"></i>LIVE</span>
-          <span class="phone-alog-app-title"><strong>Agent Live</strong><small>Synced from my autonomous activity log</small></span>
-          <span class="phone-alog-app-count">${log.length}</span>
+          <span class="phone-alog-app-title"><strong>${escape(title)}</strong><small>${escape(subtitle)}</small></span>
+          <span class="phone-alog-app-count">${entries.length}</span>
         </header>
         <div class="phone-alog-app-list">
-          ${entries || empty}
+          ${cards || empty}
         </div>
       </div>`;
   }
 
+  // aLog and aMonitor are the same live feed — one shared renderer, two entry points.
+  function aMonitorAppMarkup() {
+    return alogAppMarkup({
+      navLabel: "aMonitor",
+      appKey: "live",
+      accent: "#4c4850",
+      title: "aMonitor",
+      subtitle: "Same live log as aLog · journal and full trace",
+    });
+  }
+
   function renderAlogApp() {
-    if (phoneApp !== "alog") return;
+    if (phoneApp !== "alog" && phoneApp !== "live") return;
     const appShell = root.querySelector("#phone-app-shell");
     if (!appShell) return;
     const list = appShell.querySelector(".phone-alog-app-list");
     const scroll = list ? list.scrollTop : 0;
-    appShell.innerHTML = alogAppMarkup();
+    appShell.innerHTML = phoneApp === "live" ? aMonitorAppMarkup() : alogAppMarkup();
     alogRenderSignature = alogSignature();
     if (typeof refreshIcons === "function") refreshIcons();
     const nextList = appShell.querySelector(".phone-alog-app-list");
@@ -5976,12 +6433,12 @@
   // aStore lists phone applications only. Room catalog, furniture, and
   // decoration live in the aKea app (and the agent's MCP tools), not here.
   const ASTORE_BUILTIN_APPS = [
-    "alog", "abounty", "abay", "adate", "album", "andiework", "acall", "aemail", "x", "wallet",
+    "alog", "abounty", "abay", "adate", "album", "andiework", "acall", "aemail", "wallet",
   ];
   const ASTORE_APP_CATEGORIES = {
     akea: "Home & Living", achess: "Games", reddit: "Social", alog: "Everyday", abounty: "Work", abay: "Work", adate: "Everyday",
     album: "Everyday", andiework: "Social", acall: "Everyday", aemail: "Social",
-    x: "Social", wallet: "Utilities",
+    wallet: "Utilities",
   };
   const ASTORE_APP_CATALOG = [
     {
@@ -6982,7 +7439,7 @@
     if (phoneApp === "messages" && messagesSignature() !== messagesRenderSignature) {
       renderMessagesApp(messagesView);
     }
-    if (phoneApp === "alog" && alogSignature() !== alogRenderSignature) {
+    if ((phoneApp === "alog" || phoneApp === "live") && alogSignature() !== alogRenderSignature) {
       renderAlogApp();
     }
     if (phoneApp === "adate" && calendarSignature() !== calendarRenderSignature) {
@@ -7022,6 +7479,34 @@
   let settingsEmail = null;
   let settingsProvider = null;
   let settingsRenderSignature = "";
+
+  // Inactivity timer: keep deep sleep strictly longer than the light-sleep
+  // threshold so the ladder is always AWAKE → ASLEEP → DEEP_SLEEP.
+  const INACTIVITY_SLEEP_OPTIONS = [5, 10, 15, 20, 30, 45, 60, 90, 120];
+  const INACTIVITY_DEEP_OPTIONS = [30, 45, 60, 90, 120, 180, 240, 480];
+
+  function applyInactivityTimerChange(kind, rawValue) {
+    const value = Math.round(Number(rawValue));
+    if (!Number.isFinite(value)) return null;
+    let sleepMin = Number(state.agent.inactivitySleepMin) || 20;
+    let deepMin = Number(state.agent.inactivityDeepSleepMin) || 60;
+    if (kind === "sleep") {
+      sleepMin = Math.max(1, value);
+      if (deepMin <= sleepMin) {
+        deepMin = INACTIVITY_DEEP_OPTIONS.find((option) => option > sleepMin) || sleepMin + 1;
+      }
+    } else if (kind === "deep") {
+      deepMin = Math.max(1, value);
+      if (deepMin <= sleepMin) {
+        sleepMin = [...INACTIVITY_SLEEP_OPTIONS].reverse().find((option) => option < deepMin) || 1;
+      }
+    } else {
+      return null;
+    }
+    state.agent.inactivitySleepMin = sleepMin;
+    state.agent.inactivityDeepSleepMin = deepMin;
+    return { sleepMin, deepMin };
+  }
 
   function settingsTraitList() {
     return window.ALandTraits?.LIST || [];
@@ -7098,11 +7583,11 @@
       }).join("")
       : `<div class="settings-empty">${lucide("sparkles")}<span>Personality traits are unavailable right now.</span></div>`;
     const sleepMin = Number(state.agent.inactivitySleepMin) || 20;
-    const deepSleepMin = Number(state.agent.inactivityDeepSleepMin) || 60;
+    const deepSleepMin = Math.max(Number(state.agent.inactivityDeepSleepMin) || 60, sleepMin + 1);
     const wakeHour = Number(state.agent.autoWakeHour) || 8;
-    const sleepOptions = [5, 10, 15, 20, 30, 45, 60, 90, 120]
+    const sleepOptions = INACTIVITY_SLEEP_OPTIONS
       .map((m) => `<option value="${m}"${m === sleepMin ? " selected" : ""}>${m} min</option>`).join("");
-    const deepOptions = [30, 45, 60, 90, 120, 180, 240, 480]
+    const deepOptions = INACTIVITY_DEEP_OPTIONS
       .map((m) => `<option value="${m}"${m === deepSleepMin ? " selected" : ""}>${m >= 60 ? `${Math.round(m / 60)} hr${m % 60 ? ` ${m % 60} min` : ""}` : `${m} min`}</option>`).join("");
     const wakeOptions = Array.from({ length: 24 }, (_, h) =>
       `<option value="${h}"${h === wakeHour ? " selected" : ""}>${String(h).padStart(2, "0")}:00</option>`).join("");
@@ -7895,8 +8380,9 @@
     if (id === "messages") {
       appShell.innerHTML = messagesShellMarkup("list");
       messagesRenderSignature = messagesSignature();
-    } else if (id === "alog") {
-      appShell.innerHTML = alogAppMarkup();
+    } else if (id === "alog" || id === "live") {
+      // aLog and aMonitor are the same live feed.
+      appShell.innerHTML = id === "live" ? aMonitorAppMarkup() : alogAppMarkup();
       alogRenderSignature = alogSignature();
     } else if (id === "wallet") {
       walletResetView();
@@ -8089,42 +8575,25 @@
   }
 
 
+  // Uninstall menu is owned by the home hold gestures (2s + release).
+  // Keep pointer bookkeeping so a stray timer cannot open the menu early.
   root.addEventListener("pointerdown", (event) => {
     if (!phoneOpen || phoneApp) return;
-    if (typeof event.button === "number" && event.button !== 0) return;
     const tile = event.target.closest(".phone-app[data-phone-app]");
     if (!tile) return;
-    const id = tile.dataset.phoneApp;
-    if (!canUninstallApp(id)) return;
     window.clearTimeout(appLongPressTimer);
-    appPressStart = { x: event.clientX, y: event.clientY, id, tile };
-    tile.classList.add("is-pressing");
-    appLongPressTimer = window.setTimeout(() => {
-      appLongPressTimer = 0;
-      const press = appPressStart;
-      appPressStart = null;
-      if (!press || !phoneOpen || phoneApp) return;
-      press.tile.classList.remove("is-pressing");
-      suppressAppOpenClick = true;
-      if (typeof navigator.vibrate === "function") navigator.vibrate(8);
-      showAppMenu(press.id, press.tile);
-    }, 500);
+    appLongPressTimer = 0;
+    appPressStart = null;
   });
 
-  root.addEventListener("pointermove", (event) => {
-    if (!appLongPressTimer || !appPressStart) return;
-    if (Math.hypot(event.clientX - appPressStart.x, event.clientY - appPressStart.y) > 10) {
-      window.clearTimeout(appLongPressTimer);
-      appLongPressTimer = 0;
-      appPressStart.tile.classList.remove("is-pressing");
-      appPressStart = null;
-    }
+  root.addEventListener("pointermove", () => {
+    if (!appLongPressTimer && appPressStart) appPressStart = null;
   });
 
   function cancelAppLongPress() {
     window.clearTimeout(appLongPressTimer);
     appLongPressTimer = 0;
-    if (appPressStart) appPressStart.tile.classList.remove("is-pressing");
+    if (appPressStart?.tile) appPressStart.tile.classList.remove("is-pressing");
     appPressStart = null;
   }
 
@@ -8173,16 +8642,20 @@
       if (settingsEmailDisconnect) { settingsDisconnectEmail(); return; }
       const inactivitySleep = event.target.closest("[data-settings-inactivity-sleep]");
       if (inactivitySleep) {
-        state.agent.inactivitySleepMin = Math.max(1, Number(inactivitySleep.value) || 20);
+        const applied = applyInactivityTimerChange("sleep", inactivitySleep.value);
         saveState();
-        if (typeof showToast === "function") showToast(`Sleep timer set to ${state.agent.inactivitySleepMin} min`);
+        if (applied && typeof showToast === "function") {
+          showToast(`Sleep timer set to ${applied.sleepMin} min`);
+        }
         return;
       }
       const inactivityDeep = event.target.closest("[data-settings-inactivity-deep]");
       if (inactivityDeep) {
-        state.agent.inactivityDeepSleepMin = Math.max(1, Number(inactivityDeep.value) || 60);
+        const applied = applyInactivityTimerChange("deep", inactivityDeep.value);
         saveState();
-        if (typeof showToast === "function") showToast(`Deep sleep timer set to ${state.agent.inactivityDeepSleepMin} min`);
+        if (applied && typeof showToast === "function") {
+          showToast(`Deep sleep timer set to ${applied.deepMin} min`);
+        }
         return;
       }
       const inactivityWake = event.target.closest("[data-settings-inactivity-wake]");
@@ -8855,12 +9328,34 @@
       return;
     }
 
+    const pageGo = event.target.closest?.("[data-page-go]");
+    if (pageGo) {
+      const index = Number(pageGo.getAttribute("data-page-go"));
+      const pager = homePagerElement();
+      const width = pager?.clientWidth || 0;
+      if (pager && width) {
+        homePage = Math.max(0, Math.min(homePageCount() - 1, index));
+        if (typeof pager.scrollTo === "function") {
+          pager.scrollTo({ left: homePage * width, behavior: reduceMotion ? "auto" : "smooth" });
+        } else {
+          pager.scrollLeft = homePage * width;
+        }
+        syncHomePageDots(homePage);
+      }
+      return;
+    }
+
     const appTarget = event.target.closest("[data-phone-app]");
     if (appTarget) {
       if (appMenuState) return;
       if (suppressAppOpenClick) {
         suppressAppOpenClick = false;
         event.preventDefault();
+        return;
+      }
+      if (homeDragState || homeEditActive) {
+        event.preventDefault();
+        if (homeEditActive && !homeDragState) setHomeEdit(false);
         return;
       }
       openApp(appTarget.dataset.phoneApp, { source: appTarget });
@@ -8995,16 +9490,20 @@
     if (phoneApp === "settings") {
       const inactivitySleep = event.target.closest("[data-settings-inactivity-sleep]");
       if (inactivitySleep) {
-        state.agent.inactivitySleepMin = Math.max(1, Number(inactivitySleep.value) || 20);
+        const applied = applyInactivityTimerChange("sleep", inactivitySleep.value);
         saveState();
-        if (typeof showToast === "function") showToast(`Sleep timer set to ${state.agent.inactivitySleepMin} min`);
+        if (applied && typeof showToast === "function") {
+          showToast(`Sleep timer set to ${applied.sleepMin} min`);
+        }
         return;
       }
       const inactivityDeep = event.target.closest("[data-settings-inactivity-deep]");
       if (inactivityDeep) {
-        state.agent.inactivityDeepSleepMin = Math.max(1, Number(inactivityDeep.value) || 60);
+        const applied = applyInactivityTimerChange("deep", inactivityDeep.value);
         saveState();
-        if (typeof showToast === "function") showToast(`Deep sleep timer set to ${state.agent.inactivityDeepSleepMin} min`);
+        if (applied && typeof showToast === "function") {
+          showToast(`Deep sleep timer set to ${applied.deepMin} min`);
+        }
         return;
       }
       const inactivityWake = event.target.closest("[data-settings-inactivity-wake]");
@@ -9219,7 +9718,8 @@
     const width = pager.clientWidth || 0;
     if (!width) return;
     const step = event.key === "ArrowRight" ? 1 : -1;
-    const next = Math.max(0, Math.min(HOME_PAGE_COUNT - 1, homePage + step));
+    const total = homePageCount();
+    const next = Math.max(0, Math.min(total - 1, homePage + step));
     if (next === homePage) return;
     event.preventDefault();
     if (typeof pager.scrollTo === "function") {
@@ -9325,6 +9825,13 @@
     currentApp: () => phoneApp,
     isInstalling: (id) => astoreIsInstalling(id),
     installProgress: (id) => astoreInstallProgress(id),
+    homePages: () => homeLayout().pages,
+    setHomePages: (pages, custom = true) => {
+      saveHomePages(pages, custom);
+      refreshHomeGrid();
+      return homeLayout().pages;
+    },
+    isHomeCustomLayout: () => homeLayout().custom === true,
     // Test-only: lets UI tests inject the talent catalog without a server.
     __setTalentBooksForTest(list) {
       talentBooks = Array.isArray(list) ? list : [];
