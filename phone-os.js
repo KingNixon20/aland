@@ -523,6 +523,15 @@
     return state.agent?.name || "ALander";
   }
 
+  // The saved SVG avatar renders only through an <img> so the LLM-authored
+  // markup can never execute as live DOM.
+  function agentAvatarMarkup() {
+    const uri = state.agent?.profileSvgDataUri;
+    return typeof uri === "string" && uri.startsWith("data:image/svg+xml;utf8,")
+      ? `<img class="agent-avatar-img" src="${uri}" alt="">`
+      : lucide("sparkles");
+  }
+
   function currentState() {
     const status = typeof roomStateOf === "function"
       ? roomStateOf()
@@ -956,7 +965,7 @@
     const info = currentState();
     return `<header class="phone-os-top">
       <div class="phone-agent-id">
-        <span class="phone-agent-avatar" role="img" aria-label="${escape(agentName())}">${lucide("sparkles")}</span>
+        <span class="phone-agent-avatar" role="img" aria-label="${escape(agentName())}">${agentAvatarMarkup()}</span>
         <span class="phone-state-pill" data-state="${escape(info.status)}" aria-live="polite">
           <i class="phone-state-dot" aria-hidden="true"></i>
           <span class="phone-state-label">${escape(info.label)}</span>

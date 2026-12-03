@@ -78,6 +78,28 @@ class GitIgnoreTests(unittest.TestCase):
                     "%s should be ignored" % sample,
                 )
 
+    def test_profile_pictures_are_ignored(self):
+        # The agent's SVG avatar and any raster profile-picture exports must
+        # never be committable, wherever they appear.
+        samples = [
+            "data/users/u1/profile.svg",
+            "data/users/u1/avatar.svg",
+            # Stray copies, exports, or leftover test fixtures anywhere.
+            "profile.svg",
+            "profile-picture.svg",
+            "profile_picture.png",
+            "avatar.svg",
+            "avatar.png",
+            "docs/icons/theo.profile.svg",
+            "tests/fixtures/agent.avatar.svg",
+        ]
+        for sample in samples:
+            with self.subTest(sample=sample):
+                self.assertTrue(
+                    git("check-ignore", "-q", "--", sample, cwd=ROOT).returncode == 0,
+                    "%s should be ignored" % sample,
+                )
+
     def test_repo_root_agent_output_directories_are_ignored(self):
         # A custom --data root, stray copy, or leftover fixture at the repo
         # root must not become committable just because it sits outside data/.
@@ -178,6 +200,10 @@ class PreCommitHookTests(unittest.TestCase):
             "data/users/u1/home_chat.jsonl",
             "data/users/u1/preferences.md",
             "data/users/u1/state.json",
+            # Agent profile pictures (SVG avatars and exports).
+            "profile.svg",
+            "avatar.svg",
+            "docs/icons/theo.profile.svg",
         ]
         for rel in blocked:
             path = self.repo / rel

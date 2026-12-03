@@ -58,6 +58,18 @@ heartbeat_log.jsonl
 .pytests.log
 *.pytests.log
 
+# Agent profile pictures (SVG avatars + raster exports) — never committed.
+# The live copy lives inside data/users/<user_id>/state.json and the
+# agent_profiles SQLite table (both ignored above); these names also catch
+# a stray export, a copy at the repo root, or a leftover test fixture.
+profile.svg
+profile-picture.*
+profile_picture.*
+avatar.svg
+avatar.*
+*.profile.svg
+*.avatar.svg
+
 # Python
 __pycache__/
 *.py[cod]

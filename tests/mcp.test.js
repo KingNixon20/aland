@@ -32,6 +32,7 @@ function fakeHost(overrides = {}) {
     sendMessage(args) { this.calls.push(["send_message", args]); return { ok: true, message: { text: args.text } }; },
     scheduleFollowupTurn(args) { this.calls.push(["schedule_followup_turn", args]); return { ok: true, reason: args.reason, delaySeconds: args.delaySeconds ?? 5 }; },
     setPhoneWallpaper(args) { this.calls.push(["set_phone_wallpaper", args]); return { ok: true, preset: args.preset || "", photo: args.imageUrl || args.searchQuery ? { id: "photo-1", title: "A photo" } : null }; },
+    setProfileSvg(args) { this.calls.push(["set_profile_svg", args]); return { ok: true, message: "Profile picture set — your SVG avatar is saved as your profile picture.", bytes: String(args.svgCode || "").length }; },
     openPhoneApp(args) { this.calls.push(["open_phone_app", args]); return { ok: true, app: args.app, label: "aKea" }; },
     installPhoneApp(args) { this.calls.push(["astore_install_app", args]); return { ok: true, appId: args.app_id, name: "aChess", installed: ["achess"] }; },
     chessGetBoard(args) { this.calls.push(["chess_get_board", args]); return { ok: true, gameId: args.game_id || "game-1", found: true, fen: "start", turn: "AGENT", legalMoves: [{ uci: "e7e5", san: "e5" }] }; },
@@ -77,6 +78,7 @@ test("the MCP registry exposes all lifecycle tool groups", () => {
     "schedule_followup_turn",
     "set_phone_wallpaper",
     "open_phone_app",
+    "set_profile_svg",
     "time_now", "list_calendar_events", "add_calendar_event", "remove_calendar_event",
     "fetch_web_page", "search_web", "browse_akea", "buy_akea_item", "decorate_room",
     "aemail_list_messages", "aemail_read_message", "aemail_send_email",
@@ -91,7 +93,7 @@ test("the MCP registry exposes all lifecycle tool groups", () => {
   }
   assert.deepEqual(mcp.toolsForState("ASLEEP").map((tool) => tool.name), [
     "log_activity", "remember", "recall_memories", "update_memory", "forget_memory", "add_goal", "edit_goal", "remove_goal",
-    "list_talents", "read_talent", "time_now", "list_calendar_events",
+    "list_talents", "read_talent", "set_profile_svg", "time_now", "list_calendar_events",
   ]);
   assert.equal(mcp.toolsForState("AWAKE").length, mcp.TOOL_DEFINITIONS.length);
 });
@@ -419,6 +421,26 @@ test("open_phone_app is a stable AWAKE-only tool with a JSON app argument", asyn
   const invalid = await mcp.invoke(host, "open_phone_app", {}, { state: "AWAKE" });
   assert.equal(invalid.ok, false);
   assert.match(invalid.error, /app is required/);
+});
+
+
+test("set_profile_svg requires svg_code and dispatches to the host in every state", async () => {
+  const tool = mcp.TOOL_DEFINITIONS.find((entry) => entry.name === "set_profile_svg");
+  assert.ok(tool);
+  assert.equal(tool.group, "profile");
+  assert.deepEqual(tool.parameters.required, ["svg_code"]);
+  assert.equal(tool.parameters.properties.svg_code.type, "string");
+  const svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">\n  <circle cx="128" cy="128" r="120"/>\n</svg>';
+  const host = fakeHost();
+  for (const state of ["AWAKE", "ASLEEP", "DEEP_SLEEP"]) {
+    const result = await mcp.invoke(host, "set_profile_svg", { svg_code: svg }, { state });
+    assert.equal(result.ok, true, state);
+    assert.deepEqual(host.calls.at(-1), ["set_profile_svg", { svgCode: svg }]);
+    assert.match(result.result.message, /Profile picture set/);
+  }
+  const missing = await mcp.invoke(host, "set_profile_svg", {}, { state: "AWAKE" });
+  assert.equal(missing.ok, false);
+  assert.match(missing.error, /svg_code is required/);
 });
 
 

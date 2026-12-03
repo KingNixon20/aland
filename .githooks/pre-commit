@@ -34,6 +34,9 @@ for path in $files; do
     alog_journal.jsonl|*/alog_journal.jsonl|memories.jsonl|*/memories.jsonl) add_blocked=1 ;;
     heartbeat_log.jsonl|*/heartbeat_log.jsonl) add_blocked=1 ;;
     .pytests.log|*/.pytests.log|*.pytests.log|*/*.pytests.log) add_blocked=1 ;;
+    # Agent profile pictures (SVG avatars and raster exports).
+    profile.svg|*/profile.svg|profile-picture.*|*/profile-picture.*|profile_picture.*|*/profile_picture.*) add_blocked=1 ;;
+    avatar.svg|*/avatar.svg|avatar.*|*/avatar.*|*.profile.svg|*/*.profile.svg|*.avatar.svg|*/*.avatar.svg) add_blocked=1 ;;
     *) add_blocked=0 ;;
   esac
   if [ "$add_blocked" -eq 1 ]; then

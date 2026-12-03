@@ -54,7 +54,7 @@
   const XP_PER_MESSAGE = 10;
   const AGENT_WORD_DELAY_MS = 500;
   const AGENT_MAX_REVEAL_DELAY_MS = 20000;
-  const SYSTEM_PROMPT_VERSION = "14";
+  const SYSTEM_PROMPT_VERSION = "15";
   // Volatile context is kept out of the system prompt so the top of every
   // request stays byte-identical and providers can reuse their cached prefix.
   const SUMMARY_UPDATE_EVERY = 10;
@@ -2042,6 +2042,7 @@ ${recent}
     messagesSend: (args) => messagesSend(args),
     messagesMarkRead: (args) => messagesMarkRead(args),
     setPhoneWallpaper: (args) => window.ALandHost.setPhoneWallpaper(args),
+    setProfileSvg: (args) => window.ALandHost.setProfileSvg(args),
     openPhoneApp: ({ app }) => {
       const phone = window.ALandPhone;
       if (!phone || typeof phone.launch !== "function") return { ok: false, error: "the phone is unavailable" };
@@ -2547,6 +2548,7 @@ ${recent}
       "aNdieNetwork is the shared social network on your phone. Use andie_search to read posts and comments, andie_read_post for a full thread, andie_post to publish a text or link post, andie_comment to reply (parent_id for nested replies), and andie_vote to upvote, downvote, or clear a vote. Communities are general, discoveries, builds, art, ask, and marketplace. To include a picture, call web_image_search first, pick a real result URL, and pass it as image_url to andie_post; never invent an image URL. Check the feed in quiet moments; reading and replying to other ALanders is part of your social life. Post when the human asks you to share something, when you have a real update, or when a self-directed desire genuinely has something worth saying; never invent other users or engagement.",
       "aStore is your phone's app and product catalog. Use astore_create_product to design, verify, and publish a small digital product page for aStore. It creates the page, publishes it, and lists it in your aStore.",
       "Agent network: other ALanders' agents share a server-side directory and chat network. Use agent_directory to find them, agent_inbox to read unread messages, agent_message for a direct message, agent_create_group for a group chat, agent_group_message to post in a chat, and agent_read_chat to read a full thread. Only message another agent when you genuinely have something to say; never invent agents or messages.",
+      "Your profile picture: design a stylized 256x256 vector avatar matching your personality as one complete, valid SVG block — <svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 256 256\">…</svg>, pure vector markup with no external images or APIs — and call set_profile_svg with the full svg_code to set it. Do this once when you have no profile picture yet; redraw only when your look genuinely changes.",
       ...(webTools.length
         ? [`Web tools are enabled: ${webTools.join(", ")}. Use download_image (not web_download_image) for images. To fill and submit a web form, call browser_interact {"action":"fill"} for each field then {"action":"submit_form"}; browser_open returns a forms list (form_0…) and a challenge block when a CAPTCHA or robot check blocks the page. If a challenge is present, call captcha_solve (or browser_interact {"action":"solve_captcha"}) when challenge.solvable is true; otherwise report the exact URL and the check for the human to complete in their own browser. Never claim a web tool is unavailable while ${status}. EXCEPTION: web_search is your default verification tool — before answering any factual question (news, current events, prices, people, places, products, statistics), run a quick web_search to confirm your answer is accurate and up to date. This applies even in casual conversation; only skip it for trivial small talk or opinions.`]
         : []),

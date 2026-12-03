@@ -385,6 +385,7 @@ CREATE TABLE IF NOT EXISTS agent_profiles (
     endpoint_config_json TEXT,
     traits_json TEXT NOT NULL DEFAULT '[]',
     onboarding_completed INTEGER NOT NULL DEFAULT 0,
+    profile_svg TEXT,
     updated_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS chat_records (
@@ -674,6 +675,7 @@ def _auth_connection():
     conn.executescript(AUTH_SCHEMA)
     _ensure_column(conn, "agent_profiles", "traits_json", "TEXT NOT NULL DEFAULT '[]'")
     _ensure_column(conn, "agent_profiles", "onboarding_completed", "INTEGER NOT NULL DEFAULT 0")
+    _ensure_column(conn, "agent_profiles", "profile_svg", "TEXT")
     _ensure_column(conn, "agent_email_configs", "username", "TEXT NOT NULL DEFAULT ''")
     return conn
 
@@ -2323,6 +2325,7 @@ def read_user_state(user_id):
     room = read_json(user_room_file(user_id))
     if isinstance(room, dict):
         profile = get_profile(user_id) or {}
+        profile_svg = str(profile.get("profile_svg") or "")
         return {
             "userId": user_id,
             "threadId": "default",
@@ -2333,6 +2336,8 @@ def read_user_state(user_id):
                 "cashBalance": profile.get("acash_balance") or 0,
                 "walletBalance": profile.get("token_balance") or 0,
                 "status": profile.get("heartbeat_state") or "DEEP_SLEEP",
+                "profileSvg": profile_svg,
+                "profileSvgDataUri": "data:image/svg+xml;utf8," + quote(profile_svg, safe="") if profile_svg else "",
             },
             "room": room,
             "messages": [],
@@ -2367,16 +2372,18 @@ def sync_agent_profile(user_id, state):
     status = str(agent.get("status") or "DEEP_SLEEP").upper()
     if status not in ("AWAKE", "ASLEEP", "DEEP_SLEEP"):
         status = "DEEP_SLEEP"
+    profile_svg = str(agent.get("profileSvg") or "")[:200000]
     conn = _auth_connection()
     try:
         with conn:
             conn.execute(
                 """UPDATE agent_profiles SET
                        agent_name = ?, level = ?, xp = ?, acash_balance = ?, token_balance = ?,
-                       provider_tokens_used = ?, heartbeat_state = ?, room_state_json = ?, updated_at = ?
+                       provider_tokens_used = ?, heartbeat_state = ?, room_state_json = ?,
+                       profile_svg = ?, updated_at = ?
                    WHERE user_id = ?""",
                 (name, level, xp, cash, tokens, provider_tokens, status,
-                 json.dumps(room, separators=(",", ":")), now, user_id),
+                 json.dumps(room, separators=(",", ":")), profile_svg, now, user_id),
             )
     finally:
         conn.close()
