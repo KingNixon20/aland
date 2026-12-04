@@ -121,17 +121,19 @@ class StaticPageTests(unittest.TestCase):
         app = (ROOT / "app.js").read_text()
         for marker in ("def free_web_search", "def free_image_search", "class BrowserManager",
                        "def browser_open", "def browser_interact", "def download_web_image",
-                       "def browser_solve_captcha", "def detect_challenge",
+                       "def browser_solve_captcha", "def browser_screenshot", "def _screenshot_async",
+                       "def detect_challenge",
                        "def solve_captcha_token", "def challenge_summary",
                        "def _static_submit_form", "def _submit_form_async",
                        "browser_state.json", "MAX_IMAGE_BYTES", "SNAPSHOT_TEXT_LIMIT"):
             self.assertIn(marker, service)
         for marker in ("web_tools_service", "/api/web/image-search", "/api/web/browser/open",
                        "/api/web/browser/interact", "/api/web/browser/captcha",
-                       "/api/web/download-image", "reset_user_web_data"):
+                       "/api/web/browser/screenshot", "/api/web/download-image", "reset_user_web_data"):
             self.assertIn(marker, server_py)
         for marker in ("web_search", "web_image_search", "browser_open", "browser_interact",
-                       "captcha_solve", "browserCaptchaSolve", "download_image",
+                       "captcha_solve", "browserCaptchaSolve", "browser_screenshot", "browserScreenshot",
+                       "download_image",
                        "aemail_send_email"):
             self.assertIn(marker, mcp)
         self.assertIn("addAlbumPhoto", app)

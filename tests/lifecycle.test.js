@@ -202,6 +202,7 @@ test("heartbeat prompt is the compact status board", () => {
   });
   // Stable system prefix first (no clocks), then the dynamic tail.
   assert.match(prompt, /^You are ALander, a small autonomous companion living in ALand\./);
+  assert.match(prompt, /The phone is yours/, "the heartbeat system prefix pins phone ownership to the agent");
   assert.match(prompt, /\n\n\[HEARTBEAT TICK\]/);
   assert.match(prompt, /State: AWAKE \| Wallet: 11\.37 AL \| Last proactive message: 22m ago/);
   assert.match(prompt, /\[INBOX & QUEUES\]/);
@@ -234,6 +235,46 @@ test("heartbeat prompt reports no conversation and no orders cleanly", () => {
   assert.match(prompt, /State: ASLEEP \| Wallet: unknown \| Last proactive message: never/);
   assert.match(prompt, /- Pending aBay orders: 0/);
   assert.match(prompt, /\(no recent conversation\)/);
+});
+
+test("heartbeat prompt carries a bounded earlier-conversation summary when provided", () => {
+  const base = {
+    state: "AWAKE",
+    now: "2026-11-29T01:16:00Z",
+    messages: [
+      { id: "m1", role: "user", text: "Latest question", createdAt: "2026-11-29T01:15:00Z" },
+    ],
+  };
+  const withSummary = lifecycle.buildHeartbeatPrompt({
+    ...base,
+    conversationSummary: "- human: We planned the shop restock\n- you: I ordered the supplies",
+  });
+  assert.match(withSummary, /\[EARLIER CONVERSATION SUMMARY \(history only/);
+  assert.match(withSummary, /- human: We planned the shop restock/);
+  assert.match(withSummary, /- you: I ordered the supplies/);
+  // The digest sits with the conversation block, before the action rules.
+  assert.ok(
+    withSummary.indexOf("EARLIER CONVERSATION SUMMARY") < withSummary.indexOf("[ACTION RULES]"),
+    "the summary joins the conversation block",
+  );
+  // A large digest stays bounded instead of dumping the full log.
+  const long = lifecycle.buildHeartbeatPrompt({
+    ...base,
+    conversationSummary: Array.from({ length: 60 }, (_, index) => `- human: ancient line ${index}`).join("\n"),
+  });
+  assert.ok((long.match(/ancient line/g) || []).length <= 24, "summary lines are capped");
+
+  assert.doesNotMatch(lifecycle.buildHeartbeatPrompt(base), /EARLIER CONVERSATION SUMMARY/);
+  assert.doesNotMatch(
+    lifecycle.buildHeartbeatPrompt({ ...base, conversationSummary: "   " }),
+    /EARLIER CONVERSATION SUMMARY/,
+  );
+});
+
+test("deep sleep guidance in the tick context allows conversation summarisation", () => {
+  const context = lifecycle.buildTickContext({ state: "DEEP_SLEEP", now: "2026-11-29T01:16:00Z", agentName: "ALander" });
+  assert.match(context.system, /summarize the conversation with your human/);
+  assert.match(context.user, /Focus on consolidating memories and summarising the conversation with your human/);
 });
 test("a replied latest message with no pending work instructs a no-op", () => {
   const prompt = lifecycle.buildHeartbeatPrompt({

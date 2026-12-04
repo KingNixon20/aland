@@ -704,6 +704,89 @@ class ProviderRequestTests(unittest.TestCase):
         self.assertIsNone(server.extract_provider_usage({"protocol": "gemini"}, {"candidates": []}))
 
 
+class ProviderVisionTests(unittest.TestCase):
+    """Inline images (browser screenshots) reach each provider wire format."""
+
+    DATA_URL = "data:image/png;base64,AAAA"
+    MESSAGES = [
+        {"role": "tool", "tool_call_id": "call_1", "name": "browser_screenshot",
+         "content": '{"ok":true}', "images": [DATA_URL]},
+        {"role": "user", "content": "what does the page look like?", "images": [DATA_URL]},
+    ]
+
+    def test_openai_messages_use_image_url_content_parts(self):
+        cfg = server.resolve_provider_config({"provider": "deepseek", "apiKey": "k"})
+        _url, _headers, payload = server.build_provider_request(
+            cfg, "sys", "u", messages=self.MESSAGES)
+        tool = next(message for message in payload["messages"] if message["role"] == "tool")
+        # Tool turns stay text-only; their images replay as the next user turn.
+        self.assertEqual(tool["content"], '{"ok":true}')
+        self.assertNotIn("images", tool)
+        user_turns = [message for message in payload["messages"] if message["role"] == "user"]
+        self.assertEqual(user_turns[0]["content"][0]["type"], "text")
+        self.assertEqual(
+            user_turns[0]["content"][1],
+            {"type": "image_url", "image_url": {"url": self.DATA_URL}},
+        )
+        self.assertEqual(user_turns[1]["content"][0], {
+            "type": "text", "text": "what does the page look like?",
+        })
+        self.assertEqual(
+            user_turns[1]["content"][1],
+            {"type": "image_url", "image_url": {"url": self.DATA_URL}},
+        )
+
+    def test_anthropic_tool_results_and_user_turns_carry_image_blocks(self):
+        cfg = server.resolve_provider_config({
+            "provider": "custom", "kind": "anthropic", "baseUrl": "https://example.com",
+            "model": "claude", "requiresKey": "false",
+        })
+        _url, _headers, payload = server.build_provider_request(
+            cfg, "sys", "u", messages=self.MESSAGES)
+        # Tool results and the following user turn merge into one user message.
+        turn = payload["messages"][0]
+        self.assertEqual(turn["role"], "user")
+        result = turn["content"][0]
+        self.assertEqual(result["type"], "tool_result")
+        self.assertEqual(result["content"][0], {"type": "text", "text": '{"ok":true}'})
+        self.assertEqual(result["content"][1], {
+            "type": "image",
+            "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"},
+        })
+        self.assertEqual(turn["content"][1], {"type": "text", "text": "what does the page look like?"})
+        self.assertEqual(turn["content"][2]["type"], "image")
+        self.assertEqual(turn["content"][2]["source"]["data"], "AAAA")
+
+    def test_gemini_tool_results_and_user_turns_carry_inline_data(self):
+        cfg = server.resolve_provider_config({"provider": "gemini", "apiKey": "k"})
+        _url, _headers, payload = server.build_provider_request(
+            cfg, "sys", "u", messages=self.MESSAGES)
+        parts = payload["contents"][0]["parts"]
+        self.assertIn("functionResponse", parts[0])
+        self.assertEqual(parts[1], {
+            "inline_data": {"mime_type": "image/png", "data": "AAAA"},
+        })
+        self.assertEqual(parts[2], {"text": "what does the page look like?"})
+        self.assertEqual(parts[3], {
+            "inline_data": {"mime_type": "image/png", "data": "AAAA"},
+        })
+
+    def test_non_image_payloads_are_untouched(self):
+        cfg = server.resolve_provider_config({"provider": "deepseek", "apiKey": "k"})
+        _url, _headers, payload = server.build_provider_request(
+            cfg, "sys", "u", messages=[{"role": "user", "content": "hi"}])
+        self.assertEqual(payload["messages"][1], {"role": "user", "content": "hi"})
+
+    def test_junk_and_oversized_images_are_dropped(self):
+        self.assertIsNone(server._split_data_image("data:text/html;base64,AAAA"))
+        self.assertIsNone(server._split_data_image("https://example.com/a.png"))
+        self.assertIsNone(server._split_data_image("data:image/png;base64,"))
+        keep = server._message_images({"images": ["data:image/jpg;base64,BBBB", "nope"]})
+        self.assertEqual(keep, [("image/jpeg", "BBBB")])
+        many = server._message_images({"images": [self.DATA_URL] * 9})
+        self.assertEqual(len(many), 4)
+
+
 class ProviderKeyArchiveTests(unittest.TestCase):
     def test_switching_providers_keeps_each_provider_key(self):
         gemini = server.resolve_provider_config({"provider": "gemini", "apiKey": "gem-key"})

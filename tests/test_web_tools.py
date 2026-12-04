@@ -437,5 +437,89 @@ class StaticChallengeTests(unittest.TestCase):
         self.assertIn("no CAPTCHA or robot check was detected", str(context.exception))
 
 
+class ScreenshotTests(unittest.TestCase):
+    """browser_screenshot captures the open page as a viewable image."""
+
+    PNG = (b"\x89PNG\r\n\x1a\n" + b"\x00\x00\x00\rIHDR"
+           + (320).to_bytes(4, "big") + (200).to_bytes(4, "big") + b"\x08\x02\x00\x00\x00")
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        web.configure(self.temp.name)
+        self.user_id = "shot-user"
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def test_requires_the_playwright_browser(self):
+        with mock.patch.object(web, "async_playwright", None):
+            with self.assertRaises(web.DependencyMissing) as context:
+                web.browser_screenshot(self.user_id)
+        self.assertIn("Playwright", str(context.exception))
+
+    def test_requires_an_open_page(self):
+        with mock.patch.object(web, "async_playwright", object()), \
+             mock.patch.object(web._BROWSER, "has_session", return_value=False):
+            with self.assertRaises(web.WebToolsError) as context:
+                web.browser_screenshot(self.user_id)
+        self.assertIn("browser_open", str(context.exception))
+
+    def test_capture_returns_a_data_url_and_saves_a_copy(self):
+        import asyncio
+
+        calls = {}
+        png = self.PNG
+
+        class FakePage:
+            url = "https://example.com/gallery"
+
+            async def title(self):
+                return "Gallery"
+
+            async def screenshot(self, **kwargs):
+                calls.update(kwargs)
+                return png
+
+        async def fake_session(_user_id):
+            return {"page": FakePage()}
+
+        with mock.patch.object(web._BROWSER, "_get_session", side_effect=fake_session):
+            result = asyncio.run(web._screenshot_async(self.user_id, False))
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["dataUrl"].startswith("data:image/png;base64,"))
+        self.assertEqual((result["width"], result["height"]), (320, 200))
+        self.assertEqual(result["url"], "https://example.com/gallery")
+        self.assertEqual(result["title"], "Gallery")
+        self.assertFalse(result["fullPage"])
+        self.assertFalse(calls.get("full_page"))
+        saved = Path(self.temp.name) / "users" / self.user_id / result["localPath"]
+        self.assertTrue(saved.is_file())
+        self.assertEqual(saved.read_bytes(), self.PNG)
+
+    def test_full_page_flag_reaches_the_capture(self):
+        import asyncio
+
+        calls = {}
+        png = self.PNG
+
+        class FakePage:
+            url = "https://example.com/"
+
+            async def title(self):
+                return "Long"
+
+            async def screenshot(self, **kwargs):
+                calls.update(kwargs)
+                return png
+
+        async def fake_session(_user_id):
+            return {"page": FakePage()}
+
+        with mock.patch.object(web._BROWSER, "_get_session", side_effect=fake_session):
+            result = asyncio.run(web._screenshot_async(self.user_id, True))
+        self.assertTrue(result["fullPage"])
+        self.assertTrue(calls.get("full_page"))
+
+
 if __name__ == "__main__":
     unittest.main()

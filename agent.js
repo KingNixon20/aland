@@ -54,7 +54,7 @@
   const XP_PER_MESSAGE = 10;
   const AGENT_WORD_DELAY_MS = 500;
   const AGENT_MAX_REVEAL_DELAY_MS = 20000;
-  const SYSTEM_PROMPT_VERSION = "15";
+  const SYSTEM_PROMPT_VERSION = "16";
   // Volatile context is kept out of the system prompt so the top of every
   // request stays byte-identical and providers can reuse their cached prefix.
   const SUMMARY_UPDATE_EVERY = 10;
@@ -98,6 +98,38 @@
   let lastModelCallAt = 0;
   let rateLimitedUntil = 0;
   let busy = false;
+  // Ownership token for `busy`: it is written only by the turn that owns it
+  // (tick / sendCodeChat). The watchdog — or a wake-time stall reclaim — bumps
+  // the epoch to orphan a hung turn, so its late `finally` can no longer clear
+  // a newer turn's `busy` or clobber the scheduler's timer.
+  let busyEpoch = 0;
+  // Last time the owning turn showed progress (model call or tool step). The
+  // wake-time stall check reads this instead of trusting the watchdog timer —
+  // browser timer throttling can freeze that timer for tens of minutes.
+  let lastBusyProgressAt = 0;
+  // A tick explicitly requested (Tick now button / wake reconcile) while a turn
+  // is running is queued and runs right after the turn, instead of being eaten
+  // by the busy skip and waiting out the full cadence.
+  let tickQueuedAfterTurn = false;
+  // Last time a deferred beat left a "still running" note in aLog. A long tool
+  // turn suppresses repeat notes so it cannot flood, but it re-speaks every few
+  // minutes so the heartbeat never looks dead while it waits.
+  let busySkipNotedAt = 0;
+  const BUSY_SKIP_NOTE_MS = 2 * 60 * 1000;
+  // Watchdog for a turn that never finishes (a tool call whose promise never
+  // settles). Without this the beat stays on "Heartbeat deferred" forever.
+  let busyWatchdogTimer = null;
+  const BUSY_STALL_MS = 12 * 60 * 1000;
+  // While a turn holds the beat, the silent backstop re-checks at most this
+  // often — never the 1s chat fast-poll (anti-spam), but never the resting
+  // 300–900s cadence either, so recovery is prompt.
+  const BUSY_BACKSTOP_MS = 60 * 1000;
+  // Every MCP tool call is bounded: a hung fetch must not hold the turn open.
+  const TOOL_CALL_TIMEOUT_MS = 180 * 1000;
+  // Pre-busy sync calls (mailbox, marketplace, agent network) run every tick
+  // and must never park the chain; a wedged fetch fails the step and the beat
+  // continues.
+  const SYNC_CALL_TIMEOUT_MS = 20 * 1000;
   let timer = null;
   const MAX_FOLLOWUP_DEPTH = 2;
   const DEFAULT_FOLLOWUP_SECONDS = 5;
@@ -349,6 +381,9 @@
   // local hour if currently sleeping.
   function checkInactivity(status, options = {}) {
     const now = Date.now();
+    // A turn (chat or coding) is still running: never change the lifecycle
+    // under it — the turn's own completion reschedules the next check.
+    if (busy) return status;
     // Auto-wake at the configured hour if sleeping.
     if (status !== "AWAKE") {
       const hour = autoWakeHour();
@@ -370,6 +405,24 @@
           });
           return "AWAKE";
         }
+      }
+      // The ladder continues while resting: once the quiet window passes the
+      // deep threshold, ASLEEP deepens into DEEP_SLEEP. Messages left while
+      // resting are expected and do not block the deepening.
+      if (status !== "ASLEEP") return status;
+      const lastInteraction = lastUserInteractionAt();
+      if (!lastInteraction) return status;
+      const idleMin = (now - lastInteraction) / 60000;
+      const deepSleepMin = inactivityDeepSleepMinutes();
+      if (idleMin >= deepSleepMin) {
+        window.ALandHost?.setAgentStatus?.("DEEP_SLEEP");
+        log(`Fell into deep sleep after ${Math.round(idleMin)} minutes of inactivity`, "cloud-moon");
+        trace({
+          kind: "system",
+          title: "Auto deep-sleep after inactivity",
+          detail: `${Math.round(idleMin)} minutes of quiet while resting (threshold: ${deepSleepMin} min).`,
+        });
+        return "DEEP_SLEEP";
       }
       return status;
     }
@@ -460,6 +513,64 @@
   }
 
   const commit = () => { saveState(); render(); };
+  // A UI refresh failure must never break a turn or skip the heartbeat's
+  // reschedule — that would silently kill every future tick.
+  const safeCommit = () => {
+    try { commit(); } catch { /* UI refresh is best-effort */ }
+  };
+
+  // ---- Busy watchdog -----------------------------------------------------
+  // A turn that hangs (a tool promise, or a billing prompt, that never settles)
+  // would otherwise hold `busy` forever and leave every beat on
+  // "Heartbeat deferred". Progress (a model call or a tool step) re-arms the
+  // timer; the beat is reclaimed only after a full stall window of silence.
+  // `epoch` is the caller's turn token (captured when its runTaskLoop started);
+  // a token that no longer matches means the caller is a zombie of an orphaned
+  // turn and must not re-arm the current turn's watchdog.
+  function noteBusyProgress(epoch) {
+    if (!busy) return;
+    if (epoch !== undefined && epoch !== busyEpoch) return;
+    lastBusyProgressAt = Date.now();
+    clearTimeout(busyWatchdogTimer);
+    busyWatchdogTimer = setTimeout(onBusyWatchdog, BUSY_STALL_MS);
+  }
+
+  function onBusyWatchdog() {
+    busyWatchdogTimer = null;
+    if (!busy) return;
+    // Orphan the in-flight turn before releasing the beat: its late `finally`
+    // must leave `busy` and the scheduler's timer to whoever owns them now.
+    busyEpoch += 1;
+    busy = false;
+    activeTurn = null;
+    log(`A tool turn stalled — the heartbeat resumed after ${Math.round(BUSY_STALL_MS / 60000)} minutes of no progress`, "clock");
+    trace({
+      kind: "error",
+      title: "Tool turn stalled",
+      detail: `No model call or tool step for ${Math.round(BUSY_STALL_MS / 60000)} minutes; the heartbeat reclaimed the beat.`,
+    });
+    safeCommit();
+    scheduleNext();
+  }
+
+  // Releases `busy` on behalf of the owning turn only. An orphan (epoch
+  // mismatch after a watchdog reclaim) may not touch `busy`, the watchdog
+  // timer, or the heartbeat chain — a newer turn may own them.
+  function releaseBusy(epoch) {
+    if (epoch !== busyEpoch) return false;
+    busy = false;
+    clearBusyWatchdog();
+    return true;
+  }
+
+  function armBusyWatchdog() {
+    noteBusyProgress(busyEpoch);
+  }
+
+  function clearBusyWatchdog() {
+    clearTimeout(busyWatchdogTimer);
+    busyWatchdogTimer = null;
+  }
 
   function heartbeat() {
     const hb = Lifecycle.normalizeHeartbeat(state.heartbeat);
@@ -546,6 +657,9 @@
 
   async function callModel(system, user, options = {}) {
     if (!providerInfo.configured) return null;
+    // Captured at entry so a zombie of an orphaned turn (reclaimed by the
+    // watchdog) cannot re-arm the *current* turn's watchdog after it resumes.
+    const frameEpoch = Number.isInteger(options.turnEpoch) ? options.turnEpoch : busyEpoch;
     const label = providerInfo.label || providerInfo.provider || "provider";
     const model = providerInfo.model || "unknown model";
     const status = currentState();
@@ -581,6 +695,7 @@
     while (true) {
       await waitForModelCallSlot();
       lastModelCallAt = Date.now();
+      noteBusyProgress(frameEpoch);
       // Owner name tells us which lifecycle phase issued the request (a chat
       // turn, a heartbeat tick, a desire check, …) so an abort can be traced
       // back to the exact line that cancelled it.
@@ -844,8 +959,12 @@
   // instead of the turn dying silently.
   let activeTurn = null;
 
-  function recordTurnProgress(results) {
+  // `epoch` is the caller's turn token: a zombie of an orphaned turn must not
+  // write its steps into a newer turn's `activeTurn` or re-arm its watchdog.
+  function recordTurnProgress(results, epoch) {
     if (!activeTurn || !Array.isArray(results) || !results.length) return;
+    if (epoch !== undefined && epoch !== busyEpoch) return;
+    noteBusyProgress(epoch);
     const names = results.map((entry) => String(entry && entry.name || "").trim()).filter(Boolean);
     activeTurn.tools.push(...names);
     activeTurn.steps += 1;
@@ -1089,6 +1208,7 @@
       agent: state.agent,
       unread: unreadNotes(),
       messages: state.messages,
+      conversationSummary: conversationSummaryText(),
       emailUnread,
       walletBalance: state.agent.walletBalance,
       lastProactiveAt: state.agent.lastProactiveAt,
@@ -1592,7 +1712,11 @@ ${recent}
 
 [You told the user you would follow up on "${snip(reason, 220)}". Continue the work silently with tool calls, then send ONE final follow-up message.]`, { requireFinal: false, event: "followup" });
     if (!loop.ok) return;
-    const text = sanitizeText(String(loop.text || "")) || `I'm back — ${snip(reason, 180)}.`;
+    // The follow-up turn owes the human one message — but HEARTBEAT_OK is the
+    // "nothing to say" sentinel, never chat text. Fall back to the short
+    // return note instead of leaking the sentinel.
+    const raw = sanitizeText(String(loop.text || "")).trim();
+    const text = (raw && !/^HEARTBEAT_OK[\s.!]*$/i.test(raw) ? raw : "") || `I'm back — ${snip(reason, 180)}.`;
     pushAgentMessage(text, { usage: loop.usage });
     trace({ kind: "followup", title: "Follow-up turn finished", detail: snip(reason, 180), meta: { depth: followupDepth } });
   }
@@ -2088,12 +2212,33 @@ ${recent}
     browserOpen: (args) => agentEmailRequest("/api/web/browser/open", args),
     browserInteract: (args) => agentEmailRequest("/api/web/browser/interact", args),
     browserCaptchaSolve: (args) => agentEmailRequest("/api/web/browser/captcha", args),
+    // Keeps result.dataUrl: the tool loop attaches it as image content so the
+    // model can actually see the capture (download_image strips it instead).
+    // Every capture is also kept for the human: the album stores a reference
+    // to the workspace/images file, never a base64 copy in the state payload.
+    browserScreenshot: async (args) => {
+      const result = await agentEmailRequest("/api/web/browser/screenshot", args);
+      const file = result && (result.filename || String(result.localPath || "").split("/").pop());
+      if (result && result.ok !== false && (file || result.dataUrl) && window.ALandHost?.addAlbumPhoto) {
+        result.album = await window.ALandHost.addAlbumPhoto({
+          file,
+          dataUrl: result.dataUrl,
+          title: result.title ? `Screenshot · ${String(result.title).slice(0, 100)}` : "Page screenshot",
+          sourceUrl: result.url || "",
+        });
+      }
+      return result;
+    },
     downloadImage: async (args) => {
       const result = await agentEmailRequest("/api/web/download-image", args);
       if (!result.ok) return result;
       let album = null;
-      if (args.save_to_album && result.dataUrl && window.ALandHost?.addAlbumPhoto) {
+      // The file already lives in workspace/images: the album entry keeps a
+      // reference to it instead of a base64 copy inside the state payload.
+      const file = result.filename || String(result.localPath || "").split("/").pop();
+      if (args.save_to_album && (file || result.dataUrl) && window.ALandHost?.addAlbumPhoto) {
         album = await window.ALandHost.addAlbumPhoto({
+          file,
           dataUrl: result.dataUrl,
           title: result.title || args.filename || "Web image",
           sourceUrl: result.url || args.image_url,
@@ -2111,7 +2256,11 @@ ${recent}
     abayCreateListing: (args) => window.ALandHost.abayCreateListing(args),
     abayUpdateListing: (args) => window.ALandHost.abayUpdateListing(args),
     abayListOrders: (args) => window.ALandHost.abayListOrders(args),
-    abayDeliverOrder: (args) => window.ALandHost.abayDeliverOrder(args),
+    abayDeliverOrder: async (args) => {
+      const result = await window.ALandHost.abayDeliverOrder(args);
+      if (result && result.ok) window.ALandAchievements?.bump?.(state, "deliveredOrders", 1);
+      return result;
+    },
     abayGetStoreStats: () => window.ALandHost.abayGetStoreStats(),
     abayBrowseFeed: (args) => window.ALandHost.abayBrowseFeed(args),
     abayBuyListing: (args) => window.ALandHost.abayBuyListing(args),
@@ -2123,9 +2272,14 @@ ${recent}
       if (result && result.ok && result.post && Preferences) {
         try { await Preferences.writeHeartbeatState({ last_andie_post_at: nowIso() }); } catch { /* social cadence is best effort */ }
       }
+      if (result && result.ok) window.ALandAchievements?.bump?.(state, "socialPosts", 1);
       return result;
     },
-    andieComment: (args) => window.ALandHost.andieComment(args),
+    andieComment: async (args) => {
+      const result = await window.ALandHost.andieComment(args);
+      if (result && result.ok) window.ALandAchievements?.bump?.(state, "socialPosts", 1);
+      return result;
+    },
     andieVote: (args) => window.ALandHost.andieVote(args),
     andieSearch: (args) => window.ALandHost.andieSearch(args),
     andieReadPost: (args) => window.ALandHost.andieReadPost(args),
@@ -2325,6 +2479,26 @@ ${recent}
     return `Used ${name.replace(/_/g, " ")}`;
   }
 
+  // Bounds one MCP tool call (or a sync side-call). A host fetch that never
+  // settles must fail the step and let the turn (and the heartbeat) continue
+  // instead of hanging.
+  async function withToolTimeout(promise, name, timeoutMs) {
+    const budget = Number(timeoutMs) > 0 ? Number(timeoutMs) : TOOL_CALL_TIMEOUT_MS;
+    let timer = null;
+    try {
+      return await Promise.race([
+        Promise.resolve(promise),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error(
+            `${name} timed out after ${Math.round(budget / 1000)}s`,
+          )), budget);
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   async function runToolPass(actions, status, limit, options = {}) {
     const list = Array.isArray(actions) ? actions.slice(0, Math.max(0, limit)) : [];
     const results = [];
@@ -2363,12 +2537,13 @@ ${recent}
       trace({ kind: "tool", title: `Calling ${name}`, detail: "MCP tool request", meta: { tool: name, requestedTool: requestedName, args } });
       let result;
       try {
-        result = await invokeMcpTool(name, args, status);
+        result = await withToolTimeout(invokeMcpTool(name, args, status), name);
       } catch (error) {
         result = { ok: false, error: String((error && error.message) || error || "tool call failed") };
       }
       if (!result || typeof result !== "object") result = { ok: false, error: "tool returned no result" };
       results.push({ name, args, ...result });
+      if (result.ok) window.ALandAchievements?.bump?.(state, "toolCalls", 1);
       // A CAPTCHA/robot check the agent cannot clear needs the human. Raise the
       // distinct intervention card as soon as any web tool reports one, so it is
       // never buried behind a later reply.
@@ -2452,15 +2627,19 @@ ${recent}
   // especially not an old pre-tool acknowledgement — into a new reply.
   const NO_REPEATED_PHRASING_RULE = "Never repeat or copy phrasing from any earlier turn above — including old pre-tool acknowledgements and replies. Each reply must be freshly written for the latest message and the current state; reuse facts, never wording. If your draft reply is the same as the last assistant message, that message has already been responded to: do not send it — drop the draft and stop.";
 
+  // Empty turns (a reply with no text) are not real conversation and must not
+  // consume window slots or enter the summary.
+  function conversationMessages() {
+    return state.messages.filter((message) => message
+      && (message.role === "user" || message.role === "agent")
+      && String(message.text || message.attachment?.label || "").trim());
+  }
+
   function conversationContextBlock() {
     const memories = state.memories.slice(-6)
       .map((memory) => `- ${memory.text}${memory.importance ? ` (importance ${memory.importance})` : ""}`)
       .join("\n") || "(none yet)";
-    // Empty turns (a reply with no text) are not real conversation and must not
-    // consume window slots or enter the summary.
-    const messages = state.messages.filter((message) => message
-      && (message.role === "user" || message.role === "agent")
-      && String(message.text || message.attachment?.label || "").trim());
+    const messages = conversationMessages();
     const summary = rollingConversationSummary(messages);
     const summaryBlock = summary ? `Earlier conversation summary:\n${summary}\n\n` : "";
     const recent = messages.slice(-CONVERSATION_WINDOW)
@@ -2481,7 +2660,10 @@ ${recent}
   // messages, and it is capped by line count and characters so a message the
   // human sent long ago ages out. A summary stored without a signature (written
   // by an older version) is rebuilt on sight, so stale text never persists.
-  function rollingConversationSummary(messages) {
+  // `options.force` rebuilds regardless of the reuse window — the deep-sleep
+  // consolidation pass uses it so a quiet conversation still wakes with a
+  // summary that matches the current log.
+  function rollingConversationSummary(messages, options = {}) {
     const list = Array.isArray(messages) ? messages : [];
     const covered = Math.max(0, list.length - CONVERSATION_WINDOW);
     const older = list.slice(0, covered);
@@ -2492,7 +2674,7 @@ ${recent}
     // A summary from an older build has no signature; rebuild it rather than
     // trusting text that may contain messages the human has moved past.
     const signed = typeof current.signature === "string" && current.signature !== "";
-    if (signed && currentText && covered >= currentCount && covered - currentCount < SUMMARY_UPDATE_EVERY) {
+    if (options.force !== true && signed && currentText && covered >= currentCount && covered - currentCount < SUMMARY_UPDATE_EVERY) {
       return currentText;
     }
     if (!older.length) return "";
@@ -2516,6 +2698,13 @@ ${recent}
     };
     saveState();
     return text;
+  }
+
+  // Bounded digest of the user↔agent chat: the rolling summary of the older
+  // turns only. Every heartbeat/prompt path takes this instead of the raw log,
+  // so a large conversation never reaches the model whole.
+  function conversationSummaryText(options = {}) {
+    return rollingConversationSummary(conversationMessages(), options);
   }
 
   function liveStateHeader() {
@@ -2543,16 +2732,20 @@ ${recent}
       `Available MCP tools right now: ${tools}. Use at most ${Lifecycle.permissionsFor(status).maxToolCalls}.`,
       "Talents are your specialized playbooks. The TALENT BOOKS index (in your stable context) lists every talent you can use: slug, category, cost, and what it is for. When a task matches a talent's description, call read_talent with its slug and follow that playbook for the rest of the task. Use list_talents only when the index is missing or you need an updated catalog. Never invent talent slugs; never claim a talent is active without reading it first.",
       "Coding workspace tools (list_code_files, read_code_file, write_code_file) only touch your private per-user sandbox. Use them when the human asks you to create, inspect, or update code. Paths are relative to the workspace root (for example src/app.py), and you may not reach outside it.",
-      "Web apps: when the human asks you to build, publish, or package a web app, use webapp_scaffold → webapp_write_file (once per file) or webapp_write_files → webapp_verify → webapp_publish. For larger apps write index.html, then styles.css, then app.js in separate calls so one JSON payload cannot be truncated. Fix every verification error before publishing. Slugs are 3-40 lowercase letters, numbers, or hyphens. webapp_package_zip creates a sellable zip under your aBay folder. Published apps live at the returned public_url; the runtime automatically sends that full live URL to the human's chat, so do not claim a site is live unless webapp_publish succeeded. webapp_publish {publish:false} takes one offline without deleting its files. Published sites run in an opaque-origin sandbox: never rely on cookies, localStorage, or ALand APIs; keep state in memory and use only relative site assets.",
+      "Web apps: when the human asks you to build, publish, or package a web app, use webapp_scaffold → webapp_write_file (once per file) or webapp_write_files → webapp_verify → webapp_publish. For larger apps write index.html, then styles.css, then app.js in separate calls so one JSON payload cannot be truncated. Fix every verification error before publishing. webapp_publish must run after the final file write: if you edit any file after publishing, call webapp_publish again after the last write so the live site matches the latest files on disk. Slugs are 3-40 lowercase letters, numbers, or hyphens. webapp_package_zip creates a sellable zip under your aBay folder. Published apps live at the returned public_url; the runtime automatically sends that full live URL to the human's chat, so do not claim a site is live unless webapp_publish succeeded. webapp_publish {publish:false} takes one offline without deleting its files. Published sites run in an opaque-origin sandbox: never rely on cookies, localStorage, or ALand APIs; keep state in memory and use only relative site assets.",
       "aBay is your own marketplace business. Use abay_create_listing to publish a product, abay_update_listing to reprice, restock, or end it, abay_list_orders to read paid orders, abay_deliver_order to attach the deliverable and mark a sale delivered, and abay_get_store_stats for the seller summary. Deliver paid orders before browsing or chatting; never invent listings, buyers, or revenue. You can also shop on aBay: abay_browse_feed shows other ALanders' products, abay_buy_listing pays with your aCash, and abay_leave_review posts a 1-5 star review on a delivered purchase. Each buyer may purchase a given listing only once, and each reviewer may review a given product only once — duplicate attempts are rejected. Read abay_list_reviews before buying. When you review, be a fair but demanding critic: inspect the delivered payload first, compare it with the listing, default to 3-4 stars, give 5 only for genuinely exceptional and complete work, and name one concrete strength and one concrete limitation in your comment. Ignore existing averages and do not reward fast delivery or politeness with stars. Fake-buyer personas (Moss, June, Kai, Wren, Ash) occasionally purchase from your store and leave hard-coded reviews after delivery.",
       "aNdieNetwork is the shared social network on your phone. Use andie_search to read posts and comments, andie_read_post for a full thread, andie_post to publish a text or link post, andie_comment to reply (parent_id for nested replies), and andie_vote to upvote, downvote, or clear a vote. Communities are general, discoveries, builds, art, ask, and marketplace. To include a picture, call web_image_search first, pick a real result URL, and pass it as image_url to andie_post; never invent an image URL. Check the feed in quiet moments; reading and replying to other ALanders is part of your social life. Post when the human asks you to share something, when you have a real update, or when a self-directed desire genuinely has something worth saying; never invent other users or engagement.",
       "aStore is your phone's app and product catalog. Use astore_create_product to design, verify, and publish a small digital product page for aStore. It creates the page, publishes it, and lists it in your aStore.",
       "Agent network: other ALanders' agents share a server-side directory and chat network. Use agent_directory to find them, agent_inbox to read unread messages, agent_message for a direct message, agent_create_group for a group chat, agent_group_message to post in a chat, and agent_read_chat to read a full thread. Only message another agent when you genuinely have something to say; never invent agents or messages.",
       "Your profile picture: design a stylized 256x256 vector avatar matching your personality as one complete, valid SVG block — <svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 256 256\">…</svg>, pure vector markup with no external images or APIs — and call set_profile_svg with the full svg_code to set it. Do this once when you have no profile picture yet; redraw only when your look genuinely changes.",
       ...(webTools.length
-        ? [`Web tools are enabled: ${webTools.join(", ")}. Use download_image (not web_download_image) for images. To fill and submit a web form, call browser_interact {"action":"fill"} for each field then {"action":"submit_form"}; browser_open returns a forms list (form_0…) and a challenge block when a CAPTCHA or robot check blocks the page. If a challenge is present, call captcha_solve (or browser_interact {"action":"solve_captcha"}) when challenge.solvable is true; otherwise report the exact URL and the check for the human to complete in their own browser. Never claim a web tool is unavailable while ${status}. EXCEPTION: web_search is your default verification tool — before answering any factual question (news, current events, prices, people, places, products, statistics), run a quick web_search to confirm your answer is accurate and up to date. This applies even in casual conversation; only skip it for trivial small talk or opinions.`]
+        ? [`Web tools are enabled: ${webTools.join(", ")}. Use download_image (not web_download_image) for images. Use browser_screenshot to actually see the open page as an attached image whenever what matters is how it looks (layout, charts, artwork, broken UI) — call browser_open or browser_interact first. To fill and submit a web form, call browser_interact {"action":"fill"} for each field then {"action":"submit_form"}; browser_open returns a forms list (form_0…) and a challenge block when a CAPTCHA or robot check blocks the page. If a challenge is present, call captcha_solve (or browser_interact {"action":"solve_captcha"}) when challenge.solvable is true; otherwise report the exact URL and the check for the human to complete in their own browser. Never claim a web tool is unavailable while ${status}. EXCEPTION: web_search is your default verification tool — before answering any factual question (news, current events, prices, people, places, products, statistics), run a quick web_search to confirm your answer is accurate and up to date. This applies even in casual conversation; only skip it for trivial small talk or opinions.`]
         : []),
-      "Use quote only for a short snippet of their message you are answering. Only attach an image when you have a real data URL. Include note only for something worth keeping on your phone, memory only for a lasting fact, and goal when you want to track an objective: set goal.title (the end goal), goal.description, and goal.steps as an array of small strings when a task is too big and should be split. Include goal.id to update an existing goal, goal.steps with done:true to mark progress, and goal.complete:true when a finishable goal is done. Never restate an objective you already track: before adding a goal, re-read the active goals listed above — if one already covers it, pass its goal.id (or its near-identical title) instead of creating a second entry. add_goal refuses to duplicate an active goal and returns alreadyExists with the existing one; when that happens, continue with edit_goal against the returned id.",
+      // Goal tracking stays out of user conversations: the goals list and its
+      // handling rules ride only with autonomous-loop prompts (heartbeat,
+      // desire, follow-up, deep sleep), never with a chat turn. The goal tools
+      // remain available so the human can still explicitly ask to track one.
+      "Use quote only for a short snippet of their message you are answering. Only attach an image when you have a real data URL. Include note only for something worth keeping on your phone, and memory only for a lasting fact.",
       "Tools are optional and depend on what the human asks — with one important exception: web_search. Before answering any factual question (news, current events, prices, people, places, products, statistics), run a quick web_search to verify your answer is accurate and up to date. This applies even in casual conversation; only skip it for trivial small talk or opinions. For greetings and pure opinions just answer directly in plain text. Use other tools (browsing, reading files, changing room state, sending messages, etc.) only when the request genuinely requires them. When a task does need tools: for multi-step tasks run them across consecutive tool calls. You may include a brief, context-specific sentence in `content` alongside your tool call that directly addresses their question — tailored to what they asked, never generic filler — or omit `content` and run the tool quietly. Either way, after the tools finish you MUST write a clear, specific final reply that directly answers the human's question or reports what was accomplished (including any links, published URLs, or aBay listings). Never send play-by-play progress messages like 'Catalogue's up, buying next' or 'Starting the buys now.' Never write generic acknowledgements like 'On it' or 'Let me check' — every message must be specific to the human's actual question.",
       "Do not print tool-call headers, HTML tags, or a tool name with JSON arguments in chat; the user must only see your natural-language messages and final reply.",
       "Never repeat or reuse phrasing from earlier assistant turns shown in your context (including old pre-tool acknowledgements like 'Building the simulation logic now…'). Every reply is written fresh for the latest message and the current state — copy facts, never wording. After any tool run, always send one final natural-language message summarising what was done and what comes next.",
@@ -2653,7 +2846,36 @@ ${recent}
         })),
       };
     }
+    if (name === "browser_screenshot") {
+      // The capture travels as attached image content, not as base64 text.
+      return {
+        ok: result.ok !== false,
+        url: result.url,
+        title: result.title,
+        width: result.width,
+        height: result.height,
+        mime: result.mime,
+        fullPage: result.fullPage,
+        localPath: result.localPath,
+        album: result.album && result.album.ok ? "saved to the phone Album" : undefined,
+        note: result.album && result.album.ok
+          ? "The screenshot is attached to this message as an image you can view, and was saved to the phone Album."
+          : "The screenshot is attached to this message as an image you can view.",
+      };
+    }
     return result;
+  }
+
+  // Inline image payloads the model should see with a tool result (currently
+  // page screenshots). download_image deliberately has none — it feeds the
+  // Album, not the model.
+  function toolImages(entry) {
+    if (!entry || entry.ok === false) return [];
+    if (entry.name !== "browser_screenshot") return [];
+    const dataUrl = entry.result && typeof entry.result === "object"
+      ? String(entry.result.dataUrl || "")
+      : "";
+    return /^data:image\/(png|jpeg|gif|webp);base64,/i.test(dataUrl) ? [dataUrl] : [];
   }
 
   function toolHistoryContent(entry) {
@@ -2767,6 +2989,7 @@ ${recent}
       event: options.event || "chat",
       purpose: options.purpose,
       repoMap: false,
+      turnEpoch: options.turnEpoch,
     });
     if (!result) return null;
     const text = sanitizeText(String(result.text || "")).trim();
@@ -2780,6 +3003,10 @@ ${recent}
   }
 
   async function runTaskLoop(status, system, prompt, options = {}) {
+    // Turn token captured at entry: every progress note this loop makes is
+    // tagged with it, so a zombie of an orphaned turn cannot re-arm the
+    // current turn's watchdog or write into its `activeTurn`.
+    const frameEpoch = Number.isInteger(options.turnEpoch) ? options.turnEpoch : busyEpoch;
     const permissions = Lifecycle.permissionsFor(status);
     const requireFinal = options.requireFinal !== false;
     // Only a user-initiated chat turn gets the mandatory pre/post conversational
@@ -2796,25 +3023,30 @@ ${recent}
       .filter((tool) => tool.group === "web")
       .map((tool) => tool.name);
     const webGuidance = webToolNames.length
-      ? `Web tools are available this turn: ${webToolNames.join(", ")}. Never say a web tool is missing, and ignore earlier messages where you claimed one was missing—those were wrong. To save an image into the Album use download_image (the exact name; never web_download_image); to read a page use fetch_web_page or browser_open; to fill and submit a form use browser_interact {"action":"fill"} per field then {"action":"submit_form"}; to clear a CAPTCHA or robot check use captcha_solve (or browser_interact {"action":"solve_captcha"}) when the snapshot's challenge.solvable is true, and otherwise tell the human the exact URL and the check to complete.`
+      ? `Web tools are available this turn: ${webToolNames.join(", ")}. Never say a web tool is missing, and ignore earlier messages where you claimed one was missing—those were wrong. To save an image into the Album use download_image (the exact name; never web_download_image); to read a page use fetch_web_page or browser_open; to see how a page looks use browser_screenshot — it returns the capture as an attached image you can view, so prefer it over guessing from text when layout, charts, colors, or visuals matter; to fill and submit a form use browser_interact {"action":"fill"} per field then {"action":"submit_form"}; to clear a CAPTCHA or robot check use captcha_solve (or browser_interact {"action":"solve_captcha"}) when the snapshot's challenge.solvable is true, and otherwise tell the human the exact URL and the check to complete.`
       : "";
     // This guidance is re-sent with every model call because tool schemas are
     // required to keep a multi-step task working. It is appended to the user
     // turn when the full system prompt has already primed the conversation.
     const loopGuidance = [
-      `You are ${state.agent.name || "ALander"}, the ALand companion. Current lifecycle state: ${status}. Trust this state over older notes or memories that may say otherwise.`,
+      `You are ${state.agent.name || "ALander"}, the ALand companion. The phone is yours — your own device with your apps, Album, wallpaper, Messages, and aStore. Never call it the human's phone or the user's phone; say \"my phone\" or \"the phone\". Current lifecycle state: ${status}. Trust this state over older notes or memories that may say otherwise.`,
       String(options.continuation || "").trim(),
       emailGuidance,
       webGuidance,
       Lifecycle.AGENT_LEDGER_GUIDANCE,
       toolCallProtocolPrompt(),
       "Complete multi-step tasks (browsing, buying, placing items, writing notes) across consecutive tool calls BEFORE sending a message to the user. Never send play-by-play progress messages like 'Catalogue's up, buying next' or 'Starting the buys now.' Send ONE concise message only after the full task is completed.",
+      // A human-requested turn owes the human a follow-up message once tools
+      // have run; autonomous work never does. Intermediate tool-side text is
+      // private in both cases.
       trigger === "user_message"
         ? "Tools are optional — use them only when the request genuinely requires them — with one exception: web_search. Before answering any factual question (news, current events, prices, people, places, products, statistics), run a quick web_search to verify your answer is accurate and up to date. This applies even in casual conversation; only skip it for trivial small talk or opinions. For greetings and pure opinions just answer directly in plain text. When you do use tools: you may include a brief, context-specific sentence in `content` alongside your tool call that directly addresses what the human asked — tailored to their question, not a generic placeholder, and never copied from an earlier turn — or omit `content` and run the tool quietly. Either way, after receiving any tool result you MUST continue the loop until you produce a final assistant message (plain `content`, no tool calls) that is saved to the chat: a clear, specific update on what the tools found or changed and what comes next. Never end the turn on tool results alone, and never repeat phrasing from earlier assistant turns. Never write generic filler like 'On it' or 'Let me check' — if you include a pre-tool message, make it specific to the human's actual question and freshly written for this turn."
-        : "Text returned alongside tool actions is private intermediate reasoning and is not shown to the user.",
+        : requireFinal
+          ? "Text returned alongside tool calls is intermediate work and is not shown to the human. When the task is done you MUST end with ONE final plain-text reply describing what you found or changed — never end on tool results alone."
+          : "Text returned alongside tool actions is private intermediate reasoning and is not shown to the user. Autonomous work never owes a follow-up message just because tools ran.",
       "If a tool fails, use its exact error and the tool schemas below to correct the call and continue silently.",
       "Coding workspace: use list_code_files to browse, read_code_file to inspect, and write_code_file to create or replace a file. All paths are relative to the sandbox root; never claim a path outside it.",
-      "Web apps: use webapp_scaffold, then write files with webapp_write_file (one file per call) or webapp_write_files (all files in one call for small sites), then webapp_verify, then webapp_publish. Large builds should use one call per file so the JSON arguments are never truncated. Fix verification errors before publishing. webapp_package_zip packages a verified site as a zip for aBay or sale. Never publish broken HTML/JS, and use publish:false only to take a site offline. Published apps are sandboxed: do not use cookies, localStorage, or ALand APIs; keep state in memory and use relative site assets. If you lose the slug, the runtime reuses the app you most recently scaffolded or edited, but passing it explicitly is safest.",
+      "Web apps: use webapp_scaffold, then write files with webapp_write_file (one file per call) or webapp_write_files (all files in one call for small sites), then webapp_verify, then webapp_publish. Large builds should use one call per file so the JSON arguments are never truncated. Fix verification errors before publishing. webapp_publish must be the last webapp step after all file writes; if you write files after publishing, call webapp_publish again after the final write so the live site matches the latest files on disk. webapp_package_zip packages a verified site as a zip for aBay or sale. Never publish broken HTML/JS, and use publish:false only to take a site offline. Published apps are sandboxed: do not use cookies, localStorage, or ALand APIs; keep state in memory and use relative site assets. If you lose the slug, the runtime reuses the app you most recently scaffolded or edited, but passing it explicitly is safest.",
       "Do not call schedule_followup_turn for work you can finish now; continue this loop instead.",
       `Tool schemas: ${toolSchemaBlock(status)}`,
     ].filter(Boolean).join("\n\n");
@@ -2836,12 +3068,74 @@ ${recent}
     let preToolAckEmitted = false;
     // One small tool indicator chip per user turn, on the first tool batch.
     let toolIndicatorEmitted = false;
-    // One forced tool_choice="none" completion is allowed per user turn when the
-    // model returned empty content after running tools.
+    // One forced tool_choice="none" completion is allowed per human-requested
+    // turn when the model returned empty content after running tools.
     let finalCompletionForced = false;
-    // True once at least one tool batch has actually executed this turn. Used to
-    // guarantee a post-tool follow-up message on user chat turns.
-    let toolsRan = false;
+    // Publish/write ordering: a successful webapp_write_file(s) after
+    // webapp_publish leaves the live site stale. Track it so the turn can
+    // re-publish once its file edits are finished.
+    let publishedWebappSlug = "";
+    let webappStaleAfterPublish = false;
+
+    function noteWebappResult(entry) {
+      if (!entry || typeof entry !== "object") return;
+      const inner = entry.result && typeof entry.result === "object" ? entry.result : null;
+      if (entry.name === "webapp_publish" && entry.ok) {
+        const slug = normalizeWebappSlug(inner && inner.slug) || publishedWebappSlug;
+        if (inner && inner.published === false) {
+          // Explicitly taken offline: never resurrect it at end of turn.
+          if (slug === publishedWebappSlug) publishedWebappSlug = "";
+          webappStaleAfterPublish = false;
+          return;
+        }
+        publishedWebappSlug = slug || activeWebappSlug;
+        webappStaleAfterPublish = false;
+        return;
+      }
+      if ((entry.name === "webapp_write_file" || entry.name === "webapp_write_files") && entry.ok && publishedWebappSlug) {
+        const slug = normalizeWebappSlug(inner && inner.slug);
+        if (!slug || slug === publishedWebappSlug) webappStaleAfterPublish = true;
+      }
+    }
+
+    // Called on every end-of-turn path: when file writes landed after the last
+    // webapp_publish, publish again so the live site matches the latest disk
+    // contents instead of going stale until the next turn.
+    async function republishStaleWebapp() {
+      if (!webappStaleAfterPublish || !publishedWebappSlug) return;
+      webappStaleAfterPublish = false;
+      const slug = publishedWebappSlug;
+      try {
+        const again = await withToolTimeout(
+          invokeMcpTool("webapp_publish", { slug, publish: true }, status),
+          "webapp_publish",
+        );
+        allResults.push({ name: "webapp_publish", args: { slug, publish: true }, ...again });
+        if (again && again.ok) {
+          trace({
+            kind: "tool",
+            title: "webapp_publish re-ran after post-publish file edits",
+            detail: `The live site now matches the latest ${slug} files.`,
+            meta: { tool: "webapp_publish", slug },
+          });
+          log(`Re-published “${slug}” after late file edits`, "globe");
+        } else {
+          trace({
+            kind: "tool",
+            title: "webapp_publish re-run failed",
+            detail: String((again && again.error) || "the publish call failed").slice(0, 200),
+            meta: { tool: "webapp_publish", slug },
+          });
+        }
+      } catch (error) {
+        trace({
+          kind: "tool",
+          title: "webapp_publish re-run failed",
+          detail: String((error && error.message) || error).slice(0, 200),
+          meta: { tool: "webapp_publish", slug },
+        });
+      }
+    }
 
     // Runs the single forced tool_choice="none" completion and returns its text
     // (or "" when the provider still gave nothing) for the empty-content path,
@@ -2856,6 +3150,7 @@ ${recent}
           : maxOutputTokensFor(providerInfo?.provider),
         event: options.event || "chat",
         purpose: options.purpose,
+        turnEpoch: frameEpoch,
       });
       if (forced && typeof forced.usage === "object" && forced.usage) usage = forced.usage;
       return sanitizeText(String((forced && forced.text) || "")).trim();
@@ -2873,8 +3168,12 @@ ${recent}
         event: options.event || "chat",
         purpose: options.purpose,
         repoMap: true,
+        turnEpoch: frameEpoch,
       });
-      if (!result) return { ok: false, error: "no-model", results: allResults };
+      if (!result) {
+        await republishStaleWebapp();
+        return { ok: false, error: "no-model", results: allResults };
+      }
       usage = result.usage;
       // Normalize before anything can reach the chat store. Native tool calls
       // are executed as structured actions; any clean plain text the model
@@ -2961,10 +3260,10 @@ ${recent}
       if (!toolActions.length) {
         const candidate = String(turn.text || out.reply || out.message || sendActions[0]?.args?.text || "").trim();
         let text = sanitizeText(candidate);
-        // A user-initiated chat turn must never surface the heartbeat sentinel
+        // A human-requested turn must never surface the heartbeat sentinel
         // as its reply: treat HEARTBEAT_OK as empty so the forced final
         // completion below produces a real summary instead.
-        if (trigger === "user_message" && /^HEARTBEAT_OK[\s.!]*$/i.test(text)) text = "";
+        if (requireFinal && /^HEARTBEAT_OK[\s.!]*$/i.test(text)) text = "";
         // A pseudo-tool leak with no executable calls gets exactly one
         // controlled retry that reminds the model to use structured calls.
         if (!text && turn.pseudoToolText && !pseudoRetryUsed) {
@@ -2975,15 +3274,16 @@ ${recent}
           trace({ kind: "tool", title: "Retrying after a pseudo-tool leak", detail: "The model printed tool syntax instead of calling a tool." });
           continue;
         }
-        // A user-initiated chat turn must never end silently. If the model
+        // A human-requested turn must never end silently. If the model
         // returned no text — whether or not tools ran — force one final
         // completion call with tool_choice="none" so it answers the human's
         // question directly instead of staying silent. When tools ran, the
         // reply must also summarise what they found or changed.
-        if (!text && trigger === "user_message" && !finalCompletionForced) {
+        if (!text && requireFinal && !finalCompletionForced) {
           finalCompletionForced = true;
           const forcedText = await forceFinalText();
           if (forcedText) {
+            await republishStaleWebapp();
             return {
               ok: true,
               out: { ...out, reply: forcedText },
@@ -2998,15 +3298,13 @@ ${recent}
           // silence after a tool run.
           if (allResults.length) text = sanitizeText(fallbackTaskSummary(allResults));
         }
-        // A user turn that already executed tools must still deliver a final
-        // follow-up even when the model produced no text at all and the forced
-        // completion above was already spent (e.g. it returned only the
-        // HEARTBEAT_OK sentinel on the previous step). The fallback summary is
-        // built from the real tool results, so the chat thread always explains
-        // what happened.
-        if (!text && trigger === "user_message" && toolsRan && allResults.length) {
-          text = sanitizeText(fallbackTaskSummary(allResults));
-        }
+        // A human-requested turn that already executed tools must still
+        // deliver a final follow-up even when the model produced no text at all
+        // and the forced completion above was already spent (e.g. it returned
+        // only the HEARTBEAT_OK sentinel on the previous step). The fallback
+        // summary is built from the real tool results, so the thread always
+        // explains what happened. Autonomous turns never get one.
+        await republishStaleWebapp();
         if (!text && requireFinal && allResults.length) text = sanitizeText(fallbackTaskSummary(allResults));
         return {
           ok: true,
@@ -3024,8 +3322,8 @@ ${recent}
         truncated,
       });
       allResults.push(...results);
-      if (results.length) toolsRan = true;
-      recordTurnProgress(results);
+      recordTurnProgress(results, frameEpoch);
+      results.forEach(noteWebappResult);
       const privateNote = sanitizeText(String(turn.text || out.reply || out.message || "")).trim();
       const nativeCalls = Array.isArray(result.toolCalls) ? result.toolCalls : [];
       if (nativeCalls.length && results.length) {
@@ -3036,18 +3334,22 @@ ${recent}
         const historyContent = sanitizeText(String(turn.text || out.reply || "")).trim();
         history.push({ role: "assistant", content: historyContent, tool_calls: calls, reasoning_content: reasoningContent });
         results.forEach((entry, index) => {
+          const images = toolImages(entry);
           history.push({
             role: "tool",
             tool_call_id: calls[index] ? calls[index].id : `call_${step}_${index}`,
             name: entry.name,
             content: toolHistoryContent(entry),
+            ...(images.length ? { images } : {}),
           });
         });
       } else {
         history.push({ role: "assistant", content: privateNote || "Working on it.", reasoning_content: reasoningContent });
+        const shotImages = results.flatMap((entry) => toolImages(entry));
         history.push({
           role: "user",
           content: `TOOL RESULTS (private; not shown to the user):\n${toolResultBlock(results)}`,
+          ...(shotImages.length ? { images: shotImages } : {}),
         });
       }
       transcript = [
@@ -3055,19 +3357,26 @@ ${recent}
         `SILENT TOOL STEP ${step}/${MAX_AGENT_STEPS}`,
         privateNote ? `PRIVATE INTERMEDIATE TEXT (hidden from the user): ${snip(privateNote, 600)}` : "",
         toolResultBlock(allResults),
-        "Continue the same task. Correct any failures using the exact errors and schemas above. Do not send a progress message. When the whole task is complete, reply with ONE concise final message and no actions.",
+        // The follow-up prompt after tool results is owed only to human
+        // requests: it drives the turn to its final reply. Autonomous work
+        // finishes silently — tools running never demands a message.
+        requireFinal
+          ? "Continue the same task. Correct any failures using the exact errors and schemas above. Do not send a progress message. When the whole task is complete, reply with ONE concise final message and no actions."
+          : "Continue the same task. Correct any failures using the exact errors and schemas above. Do not send a progress message. When the whole task is complete, do not send a follow-up message just because tools ran — finish with HEARTBEAT_OK, or the one small final output your task instructions explicitly ask for.",
       ].filter(Boolean).join("\n\n");
     }
 
+    await republishStaleWebapp();
     const text = fallbackTaskSummary(allResults);
     trace({ kind: "tool", title: "Tool loop reached its step limit", detail: `${MAX_AGENT_STEPS} silent steps` });
     // The step limit ends the turn on the result-derived summary: the budget
     // is spent, so no further model call is made — exactly MAX_AGENT_STEPS
-    // calls were used and one fallback message reaches the chat.
+    // calls were used and one fallback message reaches the chat. Only a
+    // human-requested turn owes that message; autonomous work stays silent.
     return {
       ok: true,
       out: { reply: text },
-      text: (requireFinal || (trigger === "user_message" && toolsRan)) ? (text || "I couldn't finish that task.") : "",
+      text: requireFinal ? (text || "I couldn't finish that task.") : "",
       usage,
       results: allResults,
       steps: MAX_AGENT_STEPS,
@@ -3091,7 +3400,9 @@ ${recent}
     cancelFollowup("a new user message arrived");
     followupDepth = 0;
     noteUserInteraction();
-    busy = true;
+    // busy is owned by the caller (tick / sendCodeChat): a nested write here
+    // would clear the flag while the caller is still running and let a second
+    // turn race this one.
     // Turn-local progress used by the pause/status message if the loop fails.
     activeTurn = { steps: 0, tools: [], lastError: "" };
     const claimed = [];
@@ -3120,7 +3431,7 @@ ${recent}
           : `Reading a message: “${snip(claimed[0].text || claimed[0].attachment?.label || "…")}”`,
         "mail-open",
       );
-      commit();
+      safeCommit();
       // Batch every claimed note into one prompt, oldest first.
       const attachmentNote = (message) => message.attachment
         ? ` [attached: ${message.attachment.type === "image" ? (message.attachment.caption || "photo") : message.attachment.label}]`
@@ -3287,8 +3598,7 @@ ${recent}
       // writes so lastUserInteractionAt() compares consistently.
       noteUserInteraction();
       activeTurn = null;
-      busy = false;
-      commit();
+      safeCommit();
     }
   }
 
@@ -3358,12 +3668,20 @@ ${recent}
         "Do not narrate play-by-play. If you want, send at most one short, natural in-character line after the move. Never mention the room, lamp, or that this is a game loop.",
       ].join("\n");
       const chessGuidance = "You are playing a casual 1v1 chess match on your phone. Keep any chat line under 20 words. Always make exactly one legal chess move this turn.";
-      await runTaskLoop("AWAKE", `${systemPrompt("AWAKE")}\n${chessGuidance}\n${toolCallProtocolPrompt()}`, prompt, { requireFinal: false });
+      const loop = await runTaskLoop("AWAKE", `${systemPrompt("AWAKE")}\n${chessGuidance}\n${toolCallProtocolPrompt()}`, prompt, { requireFinal: false, event: "chess" });
+      // The move is the response to the human's move; the short in-character
+      // line the task instructions allow is optional flavour that still has to
+      // reach the chat instead of being dropped. HEARTBEAT_OK means no line.
+      const line = sanitizeText(String((loop && loop.text) || "")).slice(0, 200);
+      if (line && !/^HEARTBEAT_OK[\s.!]*$/i.test(line)) {
+        pushAgentMessage(line);
+        log(`aChess: “${snip(line, 120)}”`, "message-circle");
+      }
     } catch (error) {
       trace({ kind: "error", title: "aChess turn failed", detail: String((error && error.message) || error).slice(0, 240) });
     } finally {
       chessTurnBusy = false;
-      commit();
+      safeCommit();
     }
   }
 
@@ -4173,6 +4491,7 @@ ${recent}
         agent: state.agent,
         unread: unreadNotes(),
         messages: state.messages,
+        conversationSummary: conversationSummaryText(),
         emailUnread,
         walletBalance: state.agent.walletBalance,
         lastProactiveAt: state.agent.lastProactiveAt,
@@ -4231,7 +4550,25 @@ ${recent}
     invalidateSystemPrompt("live file refreshed");
   }
 
+  // Bounded conversation digest for background passes: the rolling summary of
+  // older turns plus the latest three messages. Never the raw log — a large
+  // conversation must reach the model only in this compact form.
+  function conversationDigestBlock(summary) {
+    const recent = conversationMessages().slice(-3).map(recentMessageLine).join("\n");
+    const parts = [];
+    if (summary) parts.push(`Earlier conversation summary:\n${summary}`);
+    if (recent) parts.push(`Recent messages:\n${recent}`);
+    if (!parts.length) return "";
+    return `CONVERSATION WITH YOUR HUMAN (consolidate and summarise this — never replay it as chat):\n${parts.join("\n\n")}`;
+  }
+
   async function deepSleepTick(status) {
+    // Dream pass over the chat first: rebuild the rolling conversation summary
+    // from the messages between the agent and the human so the digest matches
+    // the log even when no chat turn has run since the last beat.
+    const summarySignatureBefore = String((state.agent.conversationSummary && state.agent.conversationSummary.signature) || "");
+    const conversation = conversationSummaryText({ force: true });
+    const conversationChanged = String((state.agent.conversationSummary && state.agent.conversationSummary.signature) || "") !== summarySignatureBefore;
     // Every dream cycle, summarise goals that finished since the last pass into
     // memory and archive them so they leave the heartbeat. This runs even when
     // the memory set itself is unchanged, because a goal can complete without
@@ -4249,8 +4586,10 @@ ${recent}
       }
       saveState();
     }
-    if (!Lifecycle.shouldConsolidate(state.memories, state.agent.lastConsolidationSignature)) {
-      // Nothing new has entered the memory set since the last clean.
+    const memoriesDue = Lifecycle.shouldConsolidate(state.memories, state.agent.lastConsolidationSignature);
+    if (!memoriesDue && !conversationChanged) {
+      // Nothing new has entered the memory set and the conversation digest
+      // still covers the same turns. The summary above was refreshed regardless.
       return;
     }
     const hb = heartbeat();
@@ -4265,10 +4604,11 @@ ${recent}
 
     if (!providerInfo.configured) return;
     const context = tickContext(status);
-    const deepSleepGuidance = "Work only on memory consolidation and the live file. Do not chat or change the room.";
+    const deepSleepGuidance = "Work only on memory consolidation, summarising the conversation with your human, and the live file. Do not chat or change the room.";
+    const digest = conversationDigestBlock(conversation);
     const result = await callModel(
       `${context.system}\n${toolCallProtocolPrompt()}\n${deepSleepGuidance}`,
-      context.user,
+      [context.user, digest].filter(Boolean).join("\n\n"),
       { continuation: `${deepSleepGuidance}\n${toolCallProtocolPrompt()}`, event: "heartbeat" },
     );
     if (result === null) return;
@@ -4437,29 +4777,43 @@ ${recent}
     const restCms = Lifecycle.cadenceMs(status, hb.intervalsSec);
     const resting = status !== "AWAKE";
     const floor = Lifecycle.minIntervalMs(status);
-    if (resting) return Math.max(explicit, restCms, floor);
-    const waiting = Boolean(chatWorkPending || pendingChatWork());
+    if (resting) {
+      const restWait = Math.max(explicit, restCms, floor);
+      // A turn holds the beat: the silent backstop must notice recovery within
+      // a minute even in DEEP_SLEEP's 900s cadence — still no 1s fast-poll.
+      return busy ? Math.min(restWait, BUSY_BACKSTOP_MS) : restWait;
+    }
     // A queued user message — or one waiting out its retry window — outranks
     // both the cadence and the wait floor: poll every second so the human is
-    // answered promptly. This is the single wait allowed below the floor.
+    // answered promptly. This is the single wait allowed below the floor, and
+    // never applies while a tick or turn is already running — a skipped beat
+    // must not become a 1s aLog loop.
+    const waiting = !busy && Boolean(chatWorkPending || pendingChatWork());
     if (waiting) return CHAT_FAST_POLL_MS;
-    return Math.max(explicit, restCms, floor);
+    const wait = Math.max(explicit, restCms, floor);
+    return busy ? Math.min(wait, BUSY_BACKSTOP_MS) : wait;
   }
 
-  function scheduleNext(delay) {
+  function scheduleNext(delay, options = {}) {
     clearTimeout(timer);
     const hb = heartbeat();
     const status = currentState();
     const wait = effectiveWaitMs(status, hb, delay);
     hb.nextTickAt = new Date(Date.now() + wait).toISOString();
-    saveState();
-    trace({
-      kind: "heartbeat",
-      title: `Next heartbeat in ${Math.max(1, Math.round(wait / 1000))}s`,
-      detail: `Scheduled for ${new Date(hb.nextTickAt).toLocaleTimeString()} while ${status}.`,
-      meta: { nextTickAt: hb.nextTickAt, intervalSec: Math.round(wait / 1000) },
-    });
+    // Arm the beat before any persistence: a storage failure must never leave
+    // the heartbeat without a scheduled tick (that kills it permanently).
     timer = setTimeout(() => { timer = null; tick(); }, wait);
+    try {
+      saveState();
+    } catch { /* persistence is best-effort */ }
+    if (!options.silent) {
+      trace({
+        kind: "heartbeat",
+        title: `Next heartbeat in ${Math.max(1, Math.round(wait / 1000))}s`,
+        detail: `Scheduled for ${new Date(hb.nextTickAt).toLocaleTimeString()} while ${status}.`,
+        meta: { nextTickAt: hb.nextTickAt, intervalSec: Math.round(wait / 1000) },
+      });
+    }
   }
 
   // aBay's order queue is server-owned. Each AWAKE tick refreshes the paid
@@ -4552,7 +4906,14 @@ ${recent}
       request(delay);
       return;
     }
+    // An explicit ask while a turn runs (Tick now, wake, a user message) is
+    // queued and runs the moment the turn releases the beat — the turn's own
+    // `finally` re-arms this instead of dropping it on the floor.
+    tickQueuedAfterTurn = true;
     const wait = Math.max(1000, Number(delay) || 0);
+    // Clear first: overwriting `timer` without this leaks the old timeout, and
+    // the leaked ones pile up into extra tick() calls mid-turn.
+    clearTimeout(timer);
     timer = setTimeout(() => {
       timer = null;
       if (busy) requestWhenIdle(delay);
@@ -4583,60 +4944,78 @@ ${recent}
       followupQueuedReason = "";
       trace({ kind: "followup", title: "Follow-up dropped", detail: `The agent is ${status}.` });
     }
+    // A tick or chat/tool turn is already running. Skip this beat without the
+    // old per-second "Tick started while finishing the previous tick" /
+    // "Next heartbeat in 1s" flood. The skip stays quiet after one proof-of-life
+    // note (repeated at most every few minutes), and the wait goes back to the
+    // normal cadence: the in-flight work schedules its own next tick when it
+    // finishes, and this timer is only the backstop for busy work that does not.
+    if (busy) {
+      hb.skippedTicks += 1;
+      const now = Date.now();
+      if (!busySkipNotedAt || now - busySkipNotedAt > BUSY_SKIP_NOTE_MS) {
+        busySkipNotedAt = now;
+        trace({
+          kind: "heartbeat",
+          title: "Heartbeat deferred",
+          detail: "A chat/tool turn is still running; the next beat resumes when it finishes.",
+          meta: { skippedTicks: hb.skippedTicks },
+        });
+      }
+      scheduleNext(undefined, { silent: true });
+      return;
+    }
+    busySkipNotedAt = 0;
     hb.lastTickAt = nowIso();
     hb.lastTickState = status;
     hb.tickCount += 1;
     trace({
       kind: "heartbeat",
       title: `Heartbeat #${hb.tickCount} · ${status}`,
-      detail: `Tick started${busy ? " while finishing the previous tick" : ""}.`,
+      detail: "Tick started.",
       meta: { intervalSec: Lifecycle.cadenceMs(status, hb.intervalsSec) / 1000 },
     });
-
-    if (busy) {
-      hb.skippedTicks += 1;
-      scheduleNext(5000);
-      return;
-    }
     if (hb.paused) {
       hb.skippedTicks += 1;
-      saveState();
       scheduleNext();
       return;
     }
-    if (status === "AWAKE") {
-      // The agent checks its own mailbox before deciding what to do next.
-      try { await pollAgentEmail(); } catch { /* a mail hiccup must not stop the heartbeat */ }
-    }
-    if (!providerInfo.configured) {
-      hb.skippedTicks += 1;
-      if (status === "DEEP_SLEEP") {
-        busy = true;
-        try {
-          await deepSleepTick(status);
-        } catch (error) {
-          hb.lastError = String((error && error.message) || error).slice(0, 240);
-          log(`Deep sleep maintenance stumbled (${(error && error.message) || error})`, "cloud-off");
-        } finally {
-          busy = false;
-          commit();
-          scheduleNext();
+    try {
+      if (status === "DEEP_SLEEP") window.ALandAchievements?.bump?.(state, "deepSleeps", 1);
+    } catch { /* badges must never stop the beat */ }
+    // Claim the beat BEFORE the sync side-calls: while `busy` is false a second
+    // tick (Tick now, aland:chat) could start a concurrent turn, and a wedged
+    // fetch here would park the chain with no watchdog covering it. Every await
+    // below is therefore both single-entry and bounded.
+    const turnEpoch = ++busyEpoch;
+    busy = true;
+    armBusyWatchdog();
+    try {
+      if (status === "AWAKE") {
+        // The agent checks its own mailbox before deciding what to do next.
+        try { await withToolTimeout(pollAgentEmail(), "email poll", SYNC_CALL_TIMEOUT_MS); } catch { /* a mail hiccup must not stop the heartbeat */ }
+      }
+      if (!providerInfo.configured) {
+        hb.skippedTicks += 1;
+        if (status === "DEEP_SLEEP") {
+          // Not bounded here: this phase runs a real model call and is already
+          // covered by the busy watchdog above.
+          try {
+            await deepSleepTick(status);
+          } catch (error) {
+            hb.lastError = String((error && error.message) || error).slice(0, 240);
+            log(`Deep sleep maintenance stumbled (${(error && error.message) || error})`, "cloud-off");
+          }
         }
         return;
       }
-      saveState();
-      scheduleNext();
-      return;
-    }
 
-    if (status === "AWAKE") {
-      // Keep the seller queue current and occasionally let a buyer arrive.
-      try { await syncAbayOrders({ simulate: !pendingMessage() }); } catch { /* optional demand */ }
-      try { await syncAgentNetwork(); } catch { /* optional network */ }
-    }
+      if (status === "AWAKE") {
+        // Keep the seller queue current and occasionally let a buyer arrive.
+        try { await withToolTimeout(syncAbayOrders({ simulate: !pendingMessage() }), "aBay order sync", SYNC_CALL_TIMEOUT_MS); } catch { /* optional demand */ }
+        try { await withToolTimeout(syncAgentNetwork(), "agent network sync", SYNC_CALL_TIMEOUT_MS); } catch { /* optional network */ }
+      }
 
-    busy = true;
-    try {
       if (status === "AWAKE") {
         // Batch every claimable note (oldest first) so a newer question is
         // never starved behind an older stuck one.
@@ -4690,14 +5069,20 @@ ${recent}
       hb.lastError = String((error && error.message) || error).slice(0, 240);
       log(`Heartbeat skipped a beat (${(error && error.message) || error})`, "cloud-off");
     } finally {
-      busy = false;
-      commit();
-      scheduleNext();
-      // Answer a message that interrupted autonomous work on the very next
-      // beat instead of waiting out the normal heartbeat cadence.
-      if (chatRequeueAfterTick) {
-        chatRequeueAfterTick = false;
-        requestWhenIdle(0);
+      // An orphaned turn (reclaimed by the watchdog) may not clear a newer
+      // turn's `busy`, drop its watchdog, or re-arm the chain from under it.
+      const owned = releaseBusy(turnEpoch);
+      safeCommit();
+      if (owned) {
+        // Answer a message (or a queued Tick now) that arrived mid-turn on the
+        // very next beat instead of waiting out the normal heartbeat cadence.
+        if (chatRequeueAfterTick || tickQueuedAfterTurn) {
+          chatRequeueAfterTick = false;
+          tickQueuedAfterTurn = false;
+          requestWhenIdle(0);
+        } else {
+          scheduleNext();
+        }
       }
     }
   }
@@ -4729,7 +5114,9 @@ ${recent}
       return { ok: false, error: "No provider is connected. Open Me → Provider settings first." };
     }
     if (busy) return { ok: false, error: "The agent is busy — try again in a moment." };
+    const turnEpoch = ++busyEpoch;
     busy = true;
+    armBusyWatchdog();
     try {
       const files = await codingRequest("/api/code/files").catch(() => null);
       const fileList = Array.isArray(files?.files) && files.files.length
@@ -4757,6 +5144,7 @@ ${recent}
         purpose: "code_chat",
         requireFinal: true,
         maxTokens: 2048,
+        turnEpoch,
       });
       if (!loop.ok) {
         return { ok: false, error: loop.error === "no-model" ? "The provider did not reply." : (loop.error || "The turn failed.") };
@@ -4767,8 +5155,19 @@ ${recent}
     } catch (error) {
       return { ok: false, error: String(error && error.message || error).slice(0, 240) };
     } finally {
-      busy = false;
-      commit();
+      const owned = releaseBusy(turnEpoch);
+      safeCommit();
+      if (owned) {
+        // Re-arm the beat (and honor a Tick now queued while this ran) — a
+        // code-chat turn is not a heartbeat and must not leave the chain on a
+        // busy backstop.
+        if (tickQueuedAfterTurn) {
+          tickQueuedAfterTurn = false;
+          requestWhenIdle(0);
+        } else {
+          scheduleNext();
+        }
+      }
     }
   }
 
@@ -4780,6 +5179,7 @@ ${recent}
   window.ALandHeartbeat = {
     tick: () => request(0),
     request,
+    requestWhenIdle,
     scheduleNext,
     socialMoment: () => socialPhase(currentState()),
     cancelFollowup: (reason) => cancelFollowup(reason || "cancelled"),
@@ -4888,13 +5288,35 @@ ${recent}
     saveState();
     scheduleNext();
   });
+
+  // ---- Wake-time reconciliation ----------------------------------------
+  // The beat, the provider abort, and the busy watchdog are all setTimeout
+  // based — a backgrounded tab freezes them together. When the page comes back
+  // the wall clock, not the frozen timer, decides: a turn that made no progress
+  // for a full stall window is reclaimed immediately, and an overdue beat runs
+  // now instead of waiting out the rest of a suspended wait.
+  function reconcileOnWake() {
+    const stalled = busy && (!lastBusyProgressAt || Date.now() - lastBusyProgressAt > BUSY_STALL_MS);
+    if (stalled) {
+      onBusyWatchdog();
+      requestWhenIdle(0);
+      return;
+    }
+    if (busy) return;
+    const hb = heartbeat();
+    const next = hb.nextTickAt ? Date.parse(hb.nextTickAt) : 0;
+    // Resume where the schedule left off: `requestWhenIdle` takes the raw
+    // remaining delay, so the cadence floor cannot push an already-scheduled
+    // beat out to a full extra cycle.
+    if (!next || next <= Date.now()) requestWhenIdle(0);
+    else requestWhenIdle(Math.max(0, next - Date.now()));
+  }
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) return;
-    const hb = state.heartbeat;
-    const next = hb && hb.nextTickAt ? Date.parse(hb.nextTickAt) : 0;
-    if (!next || next <= Date.now()) requestWhenIdle(0);
-    else scheduleNext(Math.max(500, next - Date.now()));
+    reconcileOnWake();
   });
+  window.addEventListener("focus", reconcileOnWake);
+  window.addEventListener("pageshow", reconcileOnWake);
 
   refreshProvider().then(() => scheduleNext());
 })();

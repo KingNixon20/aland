@@ -5,8 +5,10 @@ const TRACE_KINDS = ["heartbeat", "provider", "response", "tool", "wallet", "cha
 const AGENT_NOTE_KINDS = ["browse", "meeting", "discovery", "promise", "action", "other"];
 // Kept before loadState(): it normalizes saved wallpaper and album data at boot.
 const WALLPAPER_PRESETS = Object.freeze(["sand", "dusk", "meadow", "midnight"]);
-const ALBUM_PHOTO_LIMIT = 8;
-const ALBUM_DATA_LIMIT = 1200000;
+// The Album keeps the newest ALBUM_PHOTO_LIMIT photos within ALBUM_DATA_LIMIT
+// characters of image data; anything older rolls off when a new photo lands.
+const ALBUM_PHOTO_LIMIT = 100;
+const ALBUM_DATA_LIMIT = 15000000;
 
 /**
  * Mirrors the Home Visit schema. Visit notes live only in `state.visitMessages`
@@ -110,6 +112,10 @@ const DEFAULT_STATE = {
   room: null,
   phoneWorkspace: { notes: [], drafts: [], contacts: [], messagesThreads: [], messagesReadAt: {}, calendarEvents: [], liveState: "", liveStateUpdatedAt: null, installedApps: [], akeaPurchases: [], akeaOwned: [], akeaPlacements: [], astoreProducts: [], wallpaper: { kind: "preset", preset: "sand", at: null }, albumPhotos: [] },
   preferences: { widgetVisible: true, ambientSound: false, theme: "dark" },
+  achievements: {
+    unlocked: {},
+    stats: { toolCalls: 0, deliveredOrders: 0, socialPosts: 0, deepSleeps: 0 },
+  },
 };
 
 let state = loadState();
@@ -401,11 +407,18 @@ function normalizeAlbumPhotos(list) {
   if (!Array.isArray(list)) return [];
   return list.map((entry) => {
     if (!entry || typeof entry !== "object") return null;
+    // Photos are either server files (referenced by name) or legacy inline
+    // data URLs kept for entries saved before files existed. The state payload
+    // only ever carries the file reference form.
+    const rawFile = String(entry.file || "").trim();
+    const file = rawFile && /^[A-Za-z0-9._-]+$/.test(rawFile) ? rawFile.slice(0, 120) : "";
     const dataUrl = typeof entry.dataUrl === "string" ? entry.dataUrl.trim() : "";
-    if (!/^data:image\/(png|jpe?g|webp|gif);base64,/i.test(dataUrl) || dataUrl.length > ALBUM_DATA_LIMIT) return null;
+    if (!file && (!/^data:image\/(png|jpe?g|webp|gif);base64,/i.test(dataUrl) || dataUrl.length > ALBUM_DATA_LIMIT)) return null;
     return {
       id: typeof entry.id === "string" && entry.id.trim() ? entry.id.trim().slice(0, 80) : albumPhotoId(),
-      dataUrl,
+      ...(file
+        ? { file, src: `/api/images/${file}` }
+        : { dataUrl }),
       title: typeof entry.title === "string" ? entry.title.trim().slice(0, 120) : "Saved photo",
       caption: typeof entry.caption === "string" ? entry.caption.trim().slice(0, 240) : "",
       sourceUrl: typeof entry.sourceUrl === "string" ? entry.sourceUrl.slice(0, 800) : "",
@@ -420,11 +433,13 @@ function trimAlbumPhotos(photos) {
   let total = 0;
   for (let index = list.length - 1; index >= 0; index -= 1) {
     const photo = list[index];
-    if (!photo || !photo.dataUrl) continue;
+    if (!photo || (!photo.dataUrl && !photo.file)) continue;
     if (kept.length >= ALBUM_PHOTO_LIMIT) break;
-    if (total + photo.dataUrl.length > ALBUM_DATA_LIMIT) continue;
+    // File-backed photos cost no state budget; only legacy inline bytes count.
+    const weight = photo.dataUrl ? photo.dataUrl.length : 0;
+    if (total + weight > ALBUM_DATA_LIMIT) continue;
     kept.unshift(photo);
-    total += photo.dataUrl.length;
+    total += weight;
   }
   return kept;
 }
@@ -471,6 +486,25 @@ function compressWallpaperImage(dataUrl) {
     image.onerror = () => resolve(dataUrl);
     image.src = dataUrl;
   });
+}
+
+// Persists client-only image bytes as a workspace/images file so the album can
+// keep a reference instead of the base64 blob inside the state payload.
+// Returns null when the server is unreachable so the caller can fall back to
+// inline storage.
+async function uploadAlbumImage(dataUrl) {
+  try {
+    const res = await fetch("/api/images", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ dataUrl }),
+    });
+    if (!res.ok) return null;
+    const payload = await res.json().catch(() => ({}));
+    return payload && payload.ok && payload.file ? payload : null;
+  } catch {
+    return null;
+  }
 }
 
 function reconcileAkeaState(target) {
@@ -635,6 +669,11 @@ function loadState() {
     if (!next.phoneWorkspace.liveStateUpdatedAt) next.phoneWorkspace.liveStateUpdatedAt = null;
     if (!Array.isArray(next.agent.talents)) next.agent.talents = [];
     if (!Array.isArray(next.agent.collections)) next.agent.collections = [];
+    next.achievements = window.ALandAchievements
+      ? window.ALandAchievements.normalize(saved.achievements)
+      : (saved.achievements && typeof saved.achievements === "object" && !Array.isArray(saved.achievements)
+        ? saved.achievements
+        : { unlocked: {}, stats: {} });
     next.agent.traits = window.ALandTraits?.normalize
       ? window.ALandTraits.normalize(next.agent.traits)
       : (Array.isArray(next.agent.traits) ? next.agent.traits.slice(0, 4) : []);
@@ -652,6 +691,10 @@ function loadState() {
       next.agent.conversationSummary = {
         text: summary.text.slice(0, 1200),
         count: Math.max(0, Math.round(Number(summary.count) || 0)),
+        // The signature identifies the exact turn range the summary covers.
+        // Dropping it would make every reload look like an unsigned (stale)
+        // summary and force an unnecessary rebuild.
+        signature: typeof summary.signature === "string" ? summary.signature.slice(0, 120) : "",
         at: typeof summary.at === "string" && !Number.isNaN(Date.parse(summary.at)) ? summary.at : null,
       };
     }
@@ -714,7 +757,12 @@ function loadState() {
 
 function saveState() {
   state.savedAt = Date.now();
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+  // localStorage is only the instant cache — sync.js keeps the durable copy on
+  // the server. A full cache (the Album alone may hold many MB) must never
+  // break a save or the turn that triggered it.
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+  } catch { /* cache only */ }
   window.queueSync?.();
 }
 
@@ -1375,7 +1423,11 @@ window.ALandHost = {
     window.dispatchEvent(new CustomEvent("aland:heartbeat-control", { detail: { paused: Boolean(paused) } }));
   },
   requestHeartbeat(delay = 0) {
-    window.ALandHeartbeat?.request(delay);
+    // Queue behind any in-flight turn instead of firing into the busy skip:
+    // "Tick now" then runs the moment the turn releases the beat.
+    const hb = window.ALandHeartbeat;
+    if (hb?.requestWhenIdle) hb.requestWhenIdle(delay);
+    else hb?.request?.(delay);
   },
   refreshUnread() {
     updateChatUnreadBadge();
@@ -1526,25 +1578,15 @@ window.ALandHost = {
     if (!response.ok) return { ok: false, error: payload.error || `image download returned ${response.status}` };
     if (!payload.dataUrl) return { ok: false, error: "the image download returned no picture" };
 
-    const dataUrl = await compressWallpaperImage(payload.dataUrl);
-    if (dataUrl.length > ALBUM_DATA_LIMIT) {
-      return { ok: false, error: "that image is too large to save to the phone album" };
-    }
     const title = String(settings.title || payload.title || searchQuery || "Downloaded wallpaper").replace(/^File:\s*/i, "").slice(0, 120);
-    const photo = {
-      id: albumPhotoId(),
-      dataUrl,
+    const saved = await window.ALandHost.addAlbumPhoto({
+      dataUrl: payload.dataUrl,
       title,
       caption: String(settings.caption || "").slice(0, 240),
       sourceUrl: typeof payload.url === "string" ? payload.url.slice(0, 800) : imageUrl,
-      at,
-    };
-    const photos = trimAlbumPhotos([...(state.phoneWorkspace.albumPhotos || []), photo]);
-    if (!photos.some((entry) => entry.id === photo.id)) {
-      return { ok: false, error: "the album is full or the image could not be kept" };
-    }
-    state.phoneWorkspace.albumPhotos = photos;
-    state.phoneWorkspace.wallpaper = { kind: "image", photoId: photo.id, at };
+    });
+    if (!saved.ok) return saved;
+    state.phoneWorkspace.wallpaper = { kind: "image", photoId: saved.photo.id, at };
     saveState();
     render();
     window.ALandPhone?.refresh?.();
@@ -1556,7 +1598,7 @@ window.ALandHost = {
     return {
       ok: true,
       wallpaper: state.phoneWorkspace.wallpaper,
-      photo: { id: photo.id, title: photo.title, sourceUrl: photo.sourceUrl, at: photo.at },
+      photo: saved.photo,
     };
   },
   setProfileSvg({ svgCode } = {}) {
@@ -1582,20 +1624,43 @@ window.ALandHost = {
     };
   },
   async addAlbumPhoto(settings = {}) {
-    const raw = typeof settings.dataUrl === "string" ? settings.dataUrl.trim() : "";
-    if (!/^data:image\/(png|jpe?g|webp|gif);base64,/i.test(raw)) {
-      return { ok: false, error: "the downloaded file was not a supported image" };
-    }
-    const dataUrl = await compressWallpaperImage(raw);
     const at = new Date().toISOString();
-    const photo = {
-      id: albumPhotoId(),
-      dataUrl,
-      title: String(settings.title || "Web image").trim().slice(0, 120) || "Web image",
-      caption: String(settings.caption || "").trim().slice(0, 240),
-      sourceUrl: typeof settings.sourceUrl === "string" ? settings.sourceUrl.slice(0, 800) : "",
-      at,
-    };
+    const title = String(settings.title || "Web image").trim().slice(0, 120) || "Web image";
+    const caption = String(settings.caption || "").trim().slice(0, 240);
+    const sourceUrl = typeof settings.sourceUrl === "string" ? settings.sourceUrl.slice(0, 800) : "";
+    // Preferred form: the image already lives in workspace/images (agent
+    // downloads and screenshots), so the album stores only a file reference.
+    const rawFile = String(settings.file || settings.localPath || "").split("/").pop().trim();
+    let photo;
+    if (rawFile && /^[A-Za-z0-9._-]+$/.test(rawFile)) {
+      photo = {
+        id: albumPhotoId(),
+        file: rawFile.slice(0, 120),
+        src: `/api/images/${rawFile.slice(0, 120)}`,
+        title, caption, sourceUrl, at,
+      };
+    } else {
+      const raw = typeof settings.dataUrl === "string" ? settings.dataUrl.trim() : "";
+      if (!/^data:image\/(png|jpe?g|webp|gif);base64,/i.test(raw)) {
+        return { ok: false, error: "the downloaded file was not a supported image" };
+      }
+      // Client-only bytes: compress, then upload as a file so state stays
+      // small. Offline, fall back to inline storage of the compressed form.
+      const dataUrl = await compressWallpaperImage(raw);
+      const uploaded = await uploadAlbumImage(dataUrl);
+      if (uploaded) {
+        photo = {
+          id: albumPhotoId(),
+          file: uploaded.file,
+          src: uploaded.src || `/api/images/${uploaded.file}`,
+          title, caption, sourceUrl, at,
+        };
+      } else if (dataUrl.length <= ALBUM_DATA_LIMIT) {
+        photo = { id: albumPhotoId(), dataUrl, title, caption, sourceUrl, at };
+      } else {
+        return { ok: false, error: "that image is too large to save to the phone album" };
+      }
+    }
     const photos = trimAlbumPhotos([...(state.phoneWorkspace.albumPhotos || []), photo]);
     if (!photos.some((entry) => entry.id === photo.id)) {
       return { ok: false, error: "the album is full or the image is too large" };
@@ -1604,7 +1669,7 @@ window.ALandHost = {
     saveState();
     render();
     window.ALandPhone?.refresh?.();
-    pushTrace({ kind: "phone", title: `Album · Saved “${photo.title}”`, detail: "The agent downloaded an image from the web into the Album app." });
+    pushTrace({ kind: "phone", title: `Album · Saved “${photo.title}”`, detail: "The agent saved an image into the Album app." });
     return { ok: true, photo: { id: photo.id, title: photo.title, at: photo.at }, count: photos.length };
   },
   getCashBalance() {
@@ -2774,6 +2839,9 @@ function agentAvatarMarkup() {
 }
 
 function render() {
+  // First: new badge unlocks credit aCash and must land before the wallet
+  // labels below read the balance.
+  syncAchievements();
   const { agent } = state;
   applyTheme(state.preferences?.theme);
   const percent = agent.xpToNextLevel > 0 ? Math.min(100, Math.round((agent.xp / agent.xpToNextLevel) * 100)) : 0;
@@ -2822,6 +2890,13 @@ function render() {
   refreshVisitSurfaces();
   window.ALandChat?.refresh();
   window.ALandPhone?.refresh();
+  const achCountNode = document.querySelector("#ach-count");
+  if (achCountNode) {
+    const unlocked = state.achievements && state.achievements.unlocked
+      ? Object.keys(state.achievements.unlocked).length
+      : 0;
+    achCountNode.textContent = String(unlocked);
+  }
   refreshIcons();
 }
 
@@ -3977,6 +4052,96 @@ async function showTalent() {
   }
 }
 
+// ---- Achievements: milestone badges earned from chat, room, and heartbeat life ----
+function syncAchievements() {
+  const module = window.ALandAchievements;
+  if (!module || !state) return [];
+  let fresh = [];
+  try {
+    fresh = module.evaluate(state);
+  } catch {
+    return [];
+  }
+  if (!fresh.length) return fresh;
+  const reward = Number.isFinite(Number(module.CASH_REWARD)) ? Number(module.CASH_REWARD) : 50;
+  for (const entry of fresh) {
+    if (reward > 0) {
+      state.agent.cashBalance = roundCash((Number(state.agent.cashBalance) || 0) + reward);
+      walletLedgerRequest({
+        accountType: "acash",
+        direction: "credit",
+        amount: reward,
+        balanceAfter: roundCash(state.agent.cashBalance),
+        category: "deposit",
+        title: `Achievement — ${entry.title}`,
+        subtitle: "Milestone reward",
+        referenceId: `achievement:${entry.id}`,
+        adjust: true,
+      });
+    }
+    state.aLog.push({
+      summary: `Achievement unlocked: ${entry.title}${reward > 0 ? ` (+${reward} aCash)` : ""}`,
+      icon: "trophy",
+      at: entry.at || new Date().toISOString(),
+    });
+  }
+  if (state.aLog.length > 200) state.aLog.splice(0, state.aLog.length - 200);
+  saveState();
+  const bonus = reward > 0 ? ` · +${reward * fresh.length} aCash` : "";
+  showToast(fresh.length === 1
+    ? `Achievement unlocked: ${fresh[0].title}${bonus}`
+    : `${fresh.length} achievements unlocked!${bonus}`);
+  return fresh;
+}
+
+function achievementItemMarkup(entry, stats, record) {
+  const module = window.ALandAchievements;
+  const progress = module ? module.progressFor(entry, stats) : { current: 0, target: entry.target || 1, pct: 0, earned: false };
+  const unlockedAt = record && typeof record.at === "string" && record.at ? record.at : "";
+  const unlocked = Boolean(unlockedAt);
+  const current = Math.min(progress.current, progress.target);
+  const meta = unlocked
+    ? `Unlocked ${new Date(unlockedAt).toLocaleDateString()}`
+    : `${current}/${progress.target}`;
+  return `<div class="ach-item ${unlocked ? "is-unlocked" : "is-locked"} tier-${escapeHTML(entry.tier)}" role="listitem"
+      data-ach="${escapeHTML(entry.id)}"
+      aria-label="${escapeHTML(entry.title)} · ${unlocked ? "unlocked" : "locked"} · ${escapeHTML(entry.description)}">
+    <span class="ach-medal" aria-hidden="true">${icon(entry.icon)}</span>
+    <strong class="ach-name">${escapeHTML(entry.title)}</strong>
+    <small class="ach-desc">${escapeHTML(entry.description)}</small>
+    <span class="ach-progress" aria-hidden="true"><span class="ach-progress-fill" style="width:${unlocked ? 100 : progress.pct}%"></span></span>
+    <small class="ach-meta">${escapeHTML(meta)}</small>
+  </div>`;
+}
+
+function showAchievements() {
+  const module = window.ALandAchievements;
+  if (!module) {
+    showSheet("MILESTONES & BADGES", "Achievements", "", emptyState("trophy", "Nothing to show yet", "The achievement catalog is not loaded."));
+    return;
+  }
+  syncAchievements();
+  const stats = module.statsFor(state);
+  const unlockedMap = (state.achievements && state.achievements.unlocked) || {};
+  const totals = module.summary(state);
+  const summaryLine = `${totals.unlocked} of ${totals.total} unlocked · ${totals.byTier.bronze} bronze · ${totals.byTier.silver} silver · ${totals.byTier.gold} gold · ${totals.byTier.prism} prism`;
+  const sections = module.CATEGORIES.map((category) => {
+    const entries = module.LIST.filter((entry) => entry.category === category);
+    if (!entries.length) return "";
+    const earned = entries.filter((entry) => Boolean(unlockedMap[entry.id])).length;
+    return `<h3 class="sheet-section-title">${escapeHTML(category)} <span class="ach-section-count">${earned}/${entries.length}</span></h3>
+      <div class="ach-grid" role="list" aria-label="${escapeHTML(category)} achievements">
+        ${entries.map((entry) => achievementItemMarkup(entry, stats, unlockedMap[entry.id])).join("")}
+      </div>`;
+  }).join("");
+  showSheet(
+    "MILESTONES & BADGES",
+    "Achievements",
+    "Every badge you can earn — each unlock pays 50 aCash into the wallet. Unlocked ones shine with the date they were earned; locked ones stay greyed out with live progress.",
+    `<p class="ach-summary">${escapeHTML(summaryLine)}</p>${sections}`,
+  );
+}
+
 function updateTalentCardCount(entries) {
   const node = document.querySelector("#talent-count");
   if (!node) return;
@@ -4127,7 +4292,10 @@ function handleAutonomyAction(action) {
   }
   if (action === "tick") {
     window.ALandHost.requestHeartbeat(0);
-    showToast("Heartbeat tick requested");
+    const busy = window.ALandHeartbeat?.status?.().busy;
+    showToast(busy
+      ? "Tick deferred — a turn is still running; the beat resumes when it finishes"
+      : "Heartbeat tick requested");
     return;
   }
   const states = { wake: "AWAKE", sleep: "ASLEEP", deep_sleep: "DEEP_SLEEP" };
@@ -4186,6 +4354,8 @@ function stopMicrophone() {
 
 document.addEventListener("click", (event) => {
   if (event.target.matches("#message-input")) { window.ALandChat?.open(); return; }
+  // The level strip in the top-left opens the achievements page.
+  if (event.target.closest(".level-line")) { showAchievements(); return; }
   const topupAmount = event.target.closest("[data-topup-amount]");
   if (topupAmount) {
     const input = document.querySelector("#topup-amount");

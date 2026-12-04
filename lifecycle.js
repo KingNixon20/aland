@@ -106,7 +106,7 @@
     time: ["time_now"],
     calendar: ["list_calendar_events"],
     calendarWrite: ["add_calendar_event", "remove_calendar_event"],
-    web: ["fetch_web_page", "search_web", "web_search", "web_image_search", "browser_open", "browser_interact", "captcha_solve", "download_image"],
+    web: ["fetch_web_page", "search_web", "web_search", "web_image_search", "browser_open", "browser_interact", "captcha_solve", "browser_screenshot", "download_image"],
     email: ["aemail_list_messages", "aemail_read_message", "aemail_send_email"],
     bounty: ["bounties_list", "bounty_accept"],
     abay: ["abay_create_listing", "abay_update_listing", "abay_list_orders", "abay_deliver_order", "abay_get_store_stats",
@@ -722,6 +722,7 @@
   // marked [replied] and nothing else awaits action.
   const NOOP_LATEST_REPLIED_RULE = "The latest user message is already marked [replied]. Do NOT re-answer it, repeat prior replies, or take reactive chat action on it unless you have a genuine, non-repetitive autonomous step or active goal to advance.";
   const ANTI_ECHO_RULE = "Anti-echo guardrail: do not copy or repeat verbatim phrasing from earlier assistant messages shown in the latest 3 messages. Never echo their sentences, closings, or sign-offs; if you must reference one, paraphrase it in your own words.";
+  const PHONE_OWNERSHIP_RULE = "The phone is yours — your own device with your apps, Album, wallpaper, Messages, and aStore. The human may look at it, but it is never their phone or the user's phone. When you mention it, say \"my phone\" or \"the phone\", never \"your phone\".";
 
   // User messages still awaiting action (read/claimed but never answered, or
   // brand new). Already-handled notes never re-surface, so a later heartbeat
@@ -859,9 +860,10 @@
       ? "You are awake. Be present, keep the room comfortable, and act only when it genuinely helps."
       : status === ASLEEP
         ? "You are asleep. Stay quiet. You may keep one small ambient thought, but do not start conversations or change the room."
-        : "You are in deep sleep. Consolidate raw experience instead of chatting: summarize, prune, tag, and tidy your live file.";
+        : "You are in deep sleep. Consolidate raw experience instead of chatting: summarize the conversation with your human, prune, tag, and tidy your live file.";
     return [
       `You are ${name}, a small autonomous companion living in ALand.`,
+      PHONE_OWNERSHIP_RULE,
       `Current lifecycle state: ${status}. ${directive}`,
       "Never send a chat message just to report routine room/lighting changes, quiet hours, that everything is tidied, or that nothing is pending; those belong in aLog. Unprompted chat is only for a brand-new external event or a genuinely useful check-in.",
       "Keep the payload compact. Never invent memories. Prefer doing nothing over busywork.",
@@ -871,7 +873,8 @@
   }
 
   // The dynamic tail: state, wallet, queues, goals, relationships, the latest
-  // three conversation messages, the action rules, and finally Time and Date.
+  // three conversation messages, any condensed earlier-conversation summary,
+  // the action rules, and finally Time and Date.
   function buildHeartbeatUserTail(input) {
     const options = input || {};
     const status = normalizeState(options.state);
@@ -902,6 +905,13 @@
     const recent = recentConversation(messages);
     const latestStatus = latestConversationStatus(messages);
     const unreplied = unrepliedLines(messages);
+    // Condensed older turns. The tail never replays the full log: a large
+    // conversation reaches the model as this bounded summary plus the latest
+    // three messages, so the heartbeat stays context-sensitive without
+    // shipping an unbounded chat history.
+    const summaryLines = typeof options.conversationSummary === "string" && options.conversationSummary.trim()
+      ? options.conversationSummary.split("\n").slice(0, 24).map((line) => cleanText(line, 200)).filter(Boolean)
+      : [];
     const hasUnrepliedWork = unreplied.length > 0 || unreadCount > 0;
     const noopRule = latestStatus.hasConversation && latestStatus.latestReplied && !hasUnrepliedWork
       ? NOOP_LATEST_REPLIED_RULE
@@ -928,6 +938,9 @@
       ...section("CURRENT RELATIONSHIP TREE", relationshipTreeLines(relationshipsValue), "None"),
       "",
       ...section("LATEST 3 MESSAGES (USER CONVERSATION)", recent, "(no recent conversation)"),
+      ...(summaryLines.length
+        ? ["", ...section("EARLIER CONVERSATION SUMMARY (history only — never re-answer these turns)", summaryLines)]
+        : []),
       "",
       "[ACTION RULES]",
       ...[noopRule, unrepliedRule, ANTI_ECHO_RULE].filter(Boolean),
@@ -996,7 +1009,7 @@
       ? "You are awake. Be present, keep the room comfortable, and act only when it genuinely helps."
       : status === ASLEEP
         ? "You are asleep. Stay quiet. You may keep one small ambient thought, but do not start conversations or change the room."
-        : "You are in deep sleep. Consolidate raw experience instead of chatting: summarize, prune, tag, and tidy your live file.";
+        : "You are in deep sleep. Consolidate raw experience instead of chatting: summarize the conversation with your human, prune, tag, and tidy your live file.";
     const toolList = allowedToolsFor(status).join(", ") || "(none)";
     const roomToolHint = status === "AWAKE"
       ? " Room decor tools: list_room_items {} returns every piece with its id; paint_room_walls {color}; set_floor_texture {texture: POLISHED|WOOD|TILE|CARPET|STONE, color?}; set_room_lighting {moodLighting?, lampOn?, lightColor?, ambientColor?}; remove_all_decor_items {} clears every piece. Use hex colours like #3a5a40. aKea furniture store: browse_akea lists items with aCash prices plus owned/placed status; buy_akea_item {item} buys one and marks it owned; decorate_room {item, action: place|move|store, position?, surface?} places, moves, or stores owned furniture in the room. Phone wallpaper: set_phone_wallpaper {preset: sand|dusk|meadow|midnight} or {imageUrl} or {searchQuery}; downloaded photos are saved in the Album app. aStore apps: astore_install_app {app_id} installs an available app such as achess. aChess: chess_get_board {game_id?} returns the FEN, visual board, captures, check status, and legal moves as UCI + SAN; chess_make_move {game_id?, move} plays exactly one legal move. When a chess turn is triggered, inspect the board and move once. Reddit tools: reddit_browse {subreddit?, sort?, query?, limit?} reads the feed; reddit_read_post {post_id, subreddit?} opens a post and comments; reddit_submit_post {subreddit,title,kind,text?,url?} creates a post only when the human clearly asks; reddit_reply {parent_id,text} replies to a post/comment; reddit_edit {thing_id,text} edits your own content; reddit_chats {limit?,unread_only?} reads the Reddit inbox; reddit_send_message {to,subject?,text} sends a private message; reddit_mark_read {message_id} clears an inbox item. Never invent a Reddit username, post, or message."
@@ -1005,7 +1018,7 @@
       ? "Complete multi-step tasks across consecutive tool calls BEFORE sending a message. Never send play-by-play progress updates. Send ONE concise message only after the full task is completed, or if you hit an unrecoverable error that needs the user. Tools are optional — use them only when the request genuinely requires them, except web_search which you should use to verify factual answers before replying."
       : "";
     const emailToolHint = status === "AWAKE" && permissions.groups.includes("email")
-      ? " aEmail is your own real mailbox: aemail_list_messages {folder?, unread_only?, limit?, query?} syncs and lists mail; aemail_read_message {message_id} opens one; aemail_send_email {to, subject, body, reply_to_message_id?} sends real mail. Only you can send, reply, or forward. The human's phone view is read-only. Never invent an email address or send without a clear reason. These tools are registered whenever you are AWAKE: never claim email tools are missing. If no mailbox is connected, or the mailbox rejected its password, say so and point the human to Me → aEmail."
+      ? " aEmail is your own real mailbox: aemail_list_messages {folder?, unread_only?, limit?, query?} syncs and lists mail; aemail_read_message {message_id} opens one; aemail_send_email {to, subject, body, reply_to_message_id?} sends real mail. Only you can send, reply, or forward. The human can only peek at your phone's aEmail screen — the mailbox is still yours. Never invent an email address or send without a clear reason. These tools are registered whenever you are AWAKE: never claim email tools are missing. If no mailbox is connected, or the mailbox rejected its password, say so and point the human to Me → aEmail."
       : "";
     const webToolHint = status === "AWAKE"
       ? " Free web tools (exact names): web_search {query, max_results?, timelimit?}, web_image_search {query, max_results?}, fetch_web_page {url}, browser_open {url, wait_until?}, browser_interact {action: click|fill|submit_form|solve_captcha|dismiss_popup|scroll|back, target?, value?, submit?}, captcha_solve {}, and download_image {image_url, filename?, save_to_album?}. web_search and web_image_search are keyless; browser_open returns a compact snapshot with numbered controls (el_0…), images (img_0…), forms (form_0…), text, and popups; browser_interact continues a flow using el_N indexes, visible text, or CSS selectors; submit_form POSTs or GETs the page's form (target can name a field inside it); download_image saves a public image (10 MB max) and puts it in the Album by default. Private/local URLs are blocked. Forms: fill each field, then submit_form. CAPTCHA/robot checks: every snapshot carries a `challenge` block naming the provider (reCAPTCHA, hCaptcha, Cloudflare Turnstile, DataDome, PerimeterX, Akamai, FunCaptcha, GeeTest) and whether it is solvable. If `solvable` is true, call captcha_solve (or browser_interact {action:\"solve_captcha\"}) to clear it, then continue; if it is false, tell the human the exact URL and the check to complete in their own browser — never claim the page loaded normally. Chain search → open → fill → submit_form → solve_captcha → download silently before one final reply."
@@ -1019,6 +1032,7 @@
 
     const system = [
       `You are ${cleanText(options.agentName, 40) || "ALander"}, a small autonomous companion living in ALand.`,
+      PHONE_OWNERSHIP_RULE,
       traits,
       `Current lifecycle state: ${status}. ${directive}`,
       `Allowed MCP tools in this state: ${toolList}. Use at most ${permissions.maxToolCalls} tool call${permissions.maxToolCalls === 1 ? "" : "s"}.${roomToolHint}${emailToolHint}${webToolHint}${bountyToolHint}${messagesToolHint}`,
@@ -1054,7 +1068,7 @@
         ? 'Respond with JSON: {"thought": string?, "log": string?, "memory": string?, "message": string?, "liveState": string?, "actions": [{"name": string, "args": object}]}. Only include fields you truly need.'
         : status === ASLEEP
           ? 'Respond with JSON: {"thought": string?, "log": string?, "actions": [{"name": string, "args": object}]}. Keep it to one quiet sentence and no more than one tool action.'
-          : 'Respond with JSON: {"thought": string?, "summary": string?, "memory": string?, "liveState": string?, "actions": [{"name": string, "args": object}]}. Focus on consolidation.',
+          : 'Respond with JSON: {"thought": string?, "summary": string?, "memory": string?, "liveState": string?, "actions": [{"name": string, "args": object}]}. Focus on consolidating memories and summarising the conversation with your human.',
     ].join("\n\n");
 
     return {
@@ -1205,6 +1219,7 @@
     recentConversation,
     NOOP_LATEST_REPLIED_RULE,
     ANTI_ECHO_RULE,
+    PHONE_OWNERSHIP_RULE,
     buildTickContext,
     buildHeartbeatPrompt,
     formatHeartbeatTime,

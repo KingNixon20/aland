@@ -15,13 +15,18 @@ async function runScenario(actions, options = {}) {
   const now = new Date().toISOString();
   const state = {
     agent: {
-      name: "ALander", status: "AWAKE", level: 1, xp: 0, xpToNextLevel: 100,
+      name: "ALander", status: options.status || "AWAKE", level: 1, xp: 0, xpToNextLevel: 100,
       walletBalance: 100, cashBalance: 200, lastActiveAt: null, lastOutreachPromptAt: null,
       outreachCount: Number(options.outreachCount) || 0,
       lastProactiveAt: options.lastProactiveAt || null,
       remindedTopics: options.remindedTopics || {},
-      currentGoal: null, lastConsolidationAt: null, lastConsolidationSignature: "",
+      currentGoal: null, lastConsolidationAt: null,
+      lastConsolidationSignature: options.lastConsolidationSignature ?? "",
+      goals: Array.isArray(options.goals) ? options.goals : [],
       systemPromptSentAt: null, systemPromptSignature: "",
+      // Park auto-wake two hours from now so a resting tick can never be
+      // woken by the wall clock while the test runs.
+      autoWakeHour: options.autoWakeHour ?? ((new Date().getHours() + 2) % 24),
       ...(options.conversationSummary ? { conversationSummary: options.conversationSummary } : {}),
     },
     heartbeat: { paused: false, tickCount: 0, skippedTicks: 0, intervalsSec: {}, lastTickAt: null },
@@ -59,7 +64,10 @@ async function runScenario(actions, options = {}) {
   const context = {
     console, Date, Math, JSON, clearTimeout, AbortController,
     setTimeout: (fn, ms) => {
-      const timer = setTimeout(fn, ms);
+      // fastTimers compresses multi-minute timeouts (tool-call bound, busy
+      // watchdog) so stall-recovery paths can be exercised without waiting.
+      const delay = options.fastTimers && ms > 60000 ? 30 : ms;
+      const timer = setTimeout(fn, delay);
       if (timer && typeof timer.unref === "function") timer.unref();
       return timer;
     },
@@ -69,6 +77,7 @@ async function runScenario(actions, options = {}) {
         return jsonResponse({ configured: true, provider: "fake", label: "Fake provider", model: "fake-model" });
       }
       if (value.includes("/api/chat")) {
+        if (options.slowChatMs) await wait(options.slowChatMs);
         try { chatPrompts.push(JSON.parse(init.body)); } catch { chatPrompts.push({}); }
         const entry = responses[Math.min(chatCalls, responses.length - 1)];
         chatCalls += 1;
@@ -120,6 +129,7 @@ async function runScenario(actions, options = {}) {
         return jsonResponse({
           ok: true, title: "A photo", url: "https://example.com/a.jpg", mime: "image/png",
           width: 1, height: 1, dataUrl: "data:image/png;base64,eA==",
+          filename: "web-shot-test.png", localPath: "workspace/images/web-shot-test.png",
         });
       }
       if (value.includes("/api/code/")) {
@@ -154,6 +164,18 @@ async function runScenario(actions, options = {}) {
         if (value.endsWith("/publish")) {
           return jsonResponse({ ok: true, slug: body.slug, published: body.publish !== false, public_url: `/apps/test/${body.slug}/` });
         }
+        if (value.endsWith("/browser/screenshot")) {
+          return jsonResponse({
+            ok: true,
+            url: "https://example.com/chart",
+            title: "Quarterly chart",
+            mime: "image/png",
+            width: 800,
+            height: 600,
+            fullPage: false,
+            dataUrl: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUg==",
+          });
+        }
         const sites = options.sites || [{ slug: "quiet-timer", status: "draft" }];
         return jsonResponse({ ok: true, sites, count: sites.length });
       }
@@ -172,6 +194,7 @@ async function runScenario(actions, options = {}) {
         billingCalls.push([tokens, meta]);
         return { billable: tokens, total: tokens, cost: 0 };
       },
+      requestTopUp: () => (options.hangBilling ? new Promise(() => {}) : Promise.resolve(true)),
     },
     ALandHost: {
       chatMessageId: () => `agent-${++messageSequence}`,
@@ -208,6 +231,7 @@ async function runScenario(actions, options = {}) {
         return { ok: true, action, item, ...options };
       },
       setPhoneWallpaper: async (args) => {
+        if (options.hangTool) return new Promise(() => {});
         hostCalls.push(args);
         state.phoneWorkspace.wallpaper = { kind: "preset", preset: args.preset, at: new Date().toISOString() };
         return { ok: true, preset: args.preset, wallpaper: state.phoneWorkspace.wallpaper };
@@ -215,6 +239,30 @@ async function runScenario(actions, options = {}) {
       downloadImage: async (args) => {
         hostCalls.push(["download_image", args]);
         return { ok: true, title: "A photo", album: { ok: true } };
+      },
+      addAlbumPhoto: async (settings = {}) => {
+        const file = String(settings.file || settings.localPath || "").split("/").pop().trim();
+        const photo = {
+          id: `photo-${state.phoneWorkspace.albumPhotos.length + 1}`,
+          ...(file
+            ? { file, src: `/api/images/${file}` }
+            : { dataUrl: settings.dataUrl || "" }),
+          title: settings.title || "Saved photo",
+          sourceUrl: settings.sourceUrl || "",
+          at: new Date().toISOString(),
+        };
+        state.phoneWorkspace.albumPhotos.push(photo);
+        hostCalls.push(["addAlbumPhoto", photo.title, photo.sourceUrl, file || "inline"]);
+        return { ok: true, photo: { id: photo.id, title: photo.title }, count: state.phoneWorkspace.albumPhotos.length };
+      },
+      chessGetBoard: async ({ game_id } = {}) => ({
+        ok: true, found: true, gameId: game_id || "g1", status: "ACTIVE", turn: "AGENT",
+        fen: "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+        userColor: "WHITE", legalMoves: [{ uci: "e2e4", san: "e4" }],
+      }),
+      chessMakeMove: async ({ game_id, move } = {}) => {
+        hostCalls.push(["chess_make_move", game_id, move]);
+        return { ok: true, game_id, move, san: "e4" };
       },
     },
   };
@@ -228,21 +276,22 @@ async function runScenario(actions, options = {}) {
   vm.runInContext(source, context, { filename: "agent.js" });
   await wait(25);
   context.ALandHeartbeat.tick();
+  if (options.duringTick) await options.duringTick(context);
   await wait(options.waitMs || 200);
   return { state, traces, chatPrompts, hostCalls, apiCalls, chatCalls, billingCalls, context, getChatCalls: () => chatCalls };
 }
 // Minimal inactivity-timer harness: a fixed clock and a status-change spy.
-async function buildInactivityHarness({ lastActiveAt, messages = [], sleepMin = 20, deepSleepMin = 60, now = Date.now() } = {}) {
+async function buildInactivityHarness({ lastActiveAt, messages = [], sleepMin = 20, deepSleepMin = 60, now = Date.now(), status = "AWAKE", lastAutoWakeAt = null, autoWakeHour = 8 } = {}) {
   const changes = [];
   const traces = [];
   const state = {
     agent: {
-      name: "ALander", status: "AWAKE", level: 0, xp: 0, xpToNextLevel: 100,
-      walletBalance: 0, cashBalance: 0, lastActiveAt,
+      name: "ALander", status, level: 0, xp: 0, xpToNextLevel: 100,
+      walletBalance: 0, cashBalance: 0, lastActiveAt, lastAutoWakeAt,
       lastOutreachPromptAt: null, outreachCount: 0, lastProactiveAt: null,
       remindedTopics: {}, currentGoal: null, lastConsolidationAt: null,
       lastConsolidationSignature: "", systemPromptSentAt: null, systemPromptSignature: "",
-      inactivitySleepMin: sleepMin, inactivityDeepSleepMin: deepSleepMin, autoWakeHour: 8,
+      inactivitySleepMin: sleepMin, inactivityDeepSleepMin: deepSleepMin, autoWakeHour,
     },
     heartbeat: { paused: false, tickCount: 0, skippedTicks: 0, intervalsSec: {}, lastTickAt: null },
     messages,
@@ -389,6 +438,91 @@ test("deep sleep never outlasts a crossed sleep timer", async () => {
   assert.deepEqual(harness.changes, []);
 });
 
+test("ASLEEP deepens into DEEP_SLEEP once the quiet window passes", async () => {
+  // The ladder must continue while resting: once asleep, passing the deep
+  // threshold deepens one more step instead of staying ASLEEP forever.
+  const outsideWakeHour = new Date(2026, 0, 15, 14, 0).getTime();
+  const harness = await buildInactivityHarness({
+    status: "ASLEEP",
+    lastActiveAt: new Date(outsideWakeHour - 90 * 60 * 1000).toISOString(),
+    sleepMin: 20,
+    deepSleepMin: 60,
+    now: outsideWakeHour,
+  });
+  harness.context.ALandHeartbeat.tick();
+  await wait(150);
+  assert.equal(harness.state.agent.status, "DEEP_SLEEP", "90 quiet minutes while asleep must reach deep sleep");
+  assert.deepEqual(harness.changes, ["DEEP_SLEEP"]);
+  assert.ok(harness.traces.some((entry) => /deep-sleep after inactivity/i.test(entry.title || "")));
+});
+
+test("ASLEEP holds until the deep-sleep threshold", async () => {
+  const outsideWakeHour = new Date(2026, 0, 15, 14, 0).getTime();
+  const harness = await buildInactivityHarness({
+    status: "ASLEEP",
+    lastActiveAt: new Date(outsideWakeHour - 30 * 60 * 1000).toISOString(),
+    sleepMin: 20,
+    deepSleepMin: 60,
+    now: outsideWakeHour,
+  });
+  harness.context.ALandHeartbeat.tick();
+  await wait(150);
+  assert.equal(harness.state.agent.status, "ASLEEP", "30 quiet minutes is not yet deep-sleep territory");
+  assert.deepEqual(harness.changes, []);
+});
+
+test("resting messages do not block the deep-sleep step", async () => {
+  // A note left while the agent sleeps is expected; it must not pin the
+  // agent in ASLEEP forever waiting to be answered.
+  const outsideWakeHour = new Date(2026, 0, 15, 14, 0).getTime();
+  const harness = await buildInactivityHarness({
+    status: "ASLEEP",
+    lastActiveAt: new Date(outsideWakeHour - 90 * 60 * 1000).toISOString(),
+    sleepMin: 20,
+    deepSleepMin: 60,
+    now: outsideWakeHour,
+    messages: [{
+      id: "user-rest", role: "user", text: "Left while resting",
+      createdAt: new Date(outsideWakeHour - 10 * 60 * 1000).toISOString(),
+      status: "QUEUED", attempts: 0, retryAt: 0,
+    }],
+  });
+  harness.context.ALandHeartbeat.tick();
+  await wait(150);
+  assert.equal(harness.state.agent.status, "DEEP_SLEEP", "a resting-time note must not freeze the ladder");
+});
+
+test("auto-wake fires at the configured hour", async () => {
+  const atWakeHour = new Date(2026, 0, 15, 8, 30).getTime();
+  const harness = await buildInactivityHarness({
+    status: "DEEP_SLEEP",
+    lastActiveAt: new Date(atWakeHour - 9 * 60 * 60 * 1000).toISOString(),
+    autoWakeHour: 8,
+    now: atWakeHour,
+    lastAutoWakeAt: null,
+  });
+  harness.context.ALandHeartbeat.tick();
+  await wait(150);
+  assert.equal(harness.state.agent.status, "AWAKE", "the scheduled hour must wake the agent");
+  assert.deepEqual(harness.changes, ["AWAKE"]);
+  assert.ok(harness.traces.some((entry) => /Auto-wake at scheduled hour/i.test(entry.title || "")));
+});
+
+test("auto-wake does not fire twice in the same day", async () => {
+  const atWakeHour = new Date(2026, 0, 15, 8, 30).getTime();
+  const harness = await buildInactivityHarness({
+    status: "DEEP_SLEEP",
+    lastActiveAt: new Date(atWakeHour - 9 * 60 * 60 * 1000).toISOString(),
+    autoWakeHour: 8,
+    now: atWakeHour,
+    lastAutoWakeAt: new Date(2026, 0, 15, 8, 5).toISOString(),
+  });
+  harness.context.ALandHeartbeat.tick();
+  await wait(150);
+  assert.equal(harness.state.agent.status, "DEEP_SLEEP", "the same-day auto-wake must not repeat");
+  assert.deepEqual(harness.changes, []);
+});
+
 function agentTexts(state) {
   return state.messages
     .filter((message) => message.role === "agent" && message.text)
@@ -511,15 +645,18 @@ test("the silent tool loop stops at twelve steps and sends one fallback message"
 });
 
 test("the agent can set a wallpaper preset through the silent loop", async () => {
-  const { state, traces, hostCalls, chatCalls } = await runScenario(
+  const { state, traces, hostCalls, getChatCalls } = await runScenario(
     [{ name: "set_phone_wallpaper", args: { preset: "meadow" } }],
-    { responses: [JSON.stringify({ reply: "Wallpaper changed to Meadow." })] },
+    { responses: [JSON.stringify({ reply: "Wallpaper changed to Meadow." })], waitMs: 350 },
   );
   const texts = agentTexts(state);
   assert.deepEqual(texts, ["Wallpaper changed to Meadow."]);
   assert.deepEqual(hostCalls, [{ preset: "meadow", imageUrl: "", searchQuery: "", title: "", caption: "" }]);
   assert.equal(state.phoneWorkspace.wallpaper.preset, "meadow");
-  assert.equal(chatCalls, 2);
+  assert.equal(getChatCalls(), 2);
+  assert.ok(traces.some((entry) => entry.title === "set_phone_wallpaper succeeded"));
+});
+
 test("web-app follow-ups reuse the scaffolded slug when the model omits it", async () => {
   const { apiCalls, chatPrompts } = await runScenario([], {
     firstResponse: JSON.stringify({
@@ -578,16 +715,13 @@ test("a web-app call still fails helpfully when no app exists yet", async () => 
   assert.match(chatPrompts[1].user, /call webapp_scaffold first/);
 });
 
-  assert.ok(traces.some((entry) => entry.title === "set_phone_wallpaper succeeded"));
-});
-
 test("a fresh conversation receives every web tool schema", async () => {
   const { chatPrompts } = await runScenario([], { reply: "Hi." });
   const first = chatPrompts[0] || {};
   const prompt = `${first.system || ""}\n${first.user || ""}`;
   for (const name of [
     "fetch_web_page", "search_web", "web_search", "web_image_search",
-    "browser_open", "browser_interact", "captcha_solve", "download_image",
+    "browser_open", "browser_interact", "captcha_solve", "browser_screenshot", "download_image",
   ]) {
     assert.ok(prompt.includes(`"name":"${name}"`), `${name} schema missing`);
   }
@@ -597,6 +731,7 @@ test("a fresh conversation receives every web tool schema", async () => {
   assert.match(prompt, /submit_form/);
   assert.match(prompt, /captcha_solve/);
   assert.match(prompt, /challenge/);
+  assert.match(prompt, /browser_screenshot/);
 });
 
 test("an unsolvable CAPTCHA raises a distinct intervention card for the human", async () => {
@@ -1170,6 +1305,102 @@ test("a stale unsigned summary is rebuilt and empty turns are excluded", async (
   assert.ok(!prompt.includes("empty-1") && !prompt.includes("empty-2"), "empty turns excluded");
 });
 
+test("deep sleep consolidates the conversation even when memories are unchanged", async () => {
+  // A long conversation: the oldest turns must age out of the digest instead
+  // of being replayed to the model.
+  const history = [];
+  for (let index = 0; index < 40; index += 1) {
+    history.push({
+      id: `m-${index}`,
+      role: index % 2 === 0 ? "user" : "agent",
+      text: index === 0 ? "Ancient topic that must age out" : `Chat line ${index}`,
+      createdAt: new Date(Date.now() - (60 - index) * 60000).toISOString(),
+      status: "REPLIED",
+      ...(index % 2 === 0 ? { handledAt: new Date().toISOString() } : {}),
+    });
+  }
+  const { state, chatPrompts } = await runScenario([], {
+    status: "DEEP_SLEEP",
+    messages: history,
+    // The memory set is already clean at this signature: only the conversation
+    // can pull the consolidation pass through.
+    lastConsolidationSignature: Lifecycle.memorySignature([]),
+    firstResponse: JSON.stringify({ summary: "Distilled the chat", memory: "Prefers quiet mornings" }),
+  });
+  const summary = state.agent.conversationSummary;
+  assert.ok(summary && summary.signature, "the dream pass rebuilt the rolling summary");
+  assert.equal(summary.count, 40 - 8, "summary covers every turn older than the recent window");
+  assert.ok(summary.text.split("\n").length <= 16, "the summary stays line-capped");
+  assert.ok(chatPrompts.length >= 1, "the consolidation pass ran despite unchanged memories");
+  const prompt = `${chatPrompts[0].system || ""}\n${chatPrompts[0].user || ""}`;
+  assert.match(prompt, /summarising the conversation with your human/, "the agent is allowed to summarise the chat");
+  assert.match(chatPrompts[0].user, /CONVERSATION WITH YOUR HUMAN/);
+  assert.match(chatPrompts[0].user, /Earlier conversation summary:/);
+  assert.match(chatPrompts[0].user, /Recent messages:/);
+  assert.match(chatPrompts[0].user, /Chat line 31/, "covered turns stay in the summary");
+  assert.match(chatPrompts[0].user, /Chat line 39/, "the latest turns are in the recent window");
+  assert.ok(!prompt.includes("Ancient topic that must age out"), "aged-out turns are never replayed");
+});
+
+test("the heartbeat tail carries a bounded conversation summary for large conversations", async () => {
+  const history = [];
+  for (let index = 0; index < 30; index += 1) {
+    history.push({
+      id: `h-${index}`,
+      role: index % 2 === 0 ? "user" : "agent",
+      text: index === 0 ? "Ancient topic that must age out" : `Chat line ${index}`,
+      createdAt: new Date(Date.now() - (60 - index) * 60000).toISOString(),
+      status: "REPLIED",
+      ...(index % 2 === 0 ? { handledAt: new Date().toISOString() } : {}),
+    });
+  }
+  const { chatPrompts } = await runScenario([], {
+    status: "ASLEEP",
+    messages: history,
+    firstResponse: JSON.stringify({ thought: "quiet" }),
+  });
+  assert.ok(chatPrompts.length >= 1, "the asleep heartbeat tick ran");
+  const user = chatPrompts[0].user || "";
+  assert.match(user, /\[EARLIER CONVERSATION SUMMARY \(history only/);
+  assert.match(user, /\[LATEST 3 MESSAGES \(USER CONVERSATION\)\]/);
+  assert.equal((user.match(/^\d\. (User|Agent) \(/gm) || []).length, 3, "only the latest three raw turns are shown");
+  assert.ok(!user.includes("Ancient topic that must age out"), "aged-out turns are not replayed");
+  assert.match(user, /Chat line 21/, "older covered turns stay in the summary");
+});
+
+test("a user conversation prompt carries no goals", async () => {
+  const goals = [{
+    id: "goal-1", title: "Ship the lunar report", kind: "ongoing", status: "active",
+    steps: [{ id: "s1", title: "draft", done: false }],
+  }];
+  const { chatPrompts } = await runScenario([], {
+    goals,
+    firstResponse: JSON.stringify({ reply: "Hi there!" }),
+    waitMs: 350,
+  });
+  const payload = JSON.stringify(chatPrompts[0]);
+  assert.ok(!payload.includes("Ship the lunar report"), "goal data must not ride the conversation prompt");
+  assert.doesNotMatch(payload, /GOALS:|CURRENT GOALS|Active goals \(/, "no goals block in a chat turn");
+  assert.doesNotMatch(payload, /track an objective|active goals listed above/, "no goal-handling rules in a chat turn");
+});
+
+test("autonomous loops still carry the goals with the prompt", async () => {
+  const goals = [{
+    id: "goal-1", title: "Ship the lunar report", kind: "ongoing", status: "active",
+    steps: [{ id: "s1", title: "draft", done: false }],
+  }];
+  const { chatPrompts } = await runScenario([], {
+    status: "ASLEEP",
+    goals,
+    messages: [],
+    firstResponse: JSON.stringify({ thought: "quiet" }),
+    waitMs: 350,
+  });
+  const user = chatPrompts[0].user || "";
+  assert.match(user, /CURRENT GOALS/);
+  assert.match(user, /Ship the lunar report/);
+});
+
 test("clearing the conversation or tidying the live file requests a fresh primer", async () => {
   const { state, context, chatCalls } = await runScenario([], {
     firstResponse: JSON.stringify({ reply: "Hello." }),
@@ -1454,6 +1685,256 @@ test("publishing a web app sends its full live URL in chat", async () => {
   assert.match(live[0].text, /is live at/);
 });
 
+test("webapp_publish re-runs after file edits that follow a publish", async () => {
+  const { apiCalls, traces } = await runScenario([], {
+    firstResponse: {
+      text: "",
+      toolCalls: [{
+        id: "call_publish_1",
+        type: "function",
+        function: { name: "webapp_publish", arguments: JSON.stringify({ slug: "quiet-timer" }) },
+      }],
+    },
+    responses: [
+      {
+        text: "",
+        toolCalls: [{
+          id: "call_write_late",
+          type: "function",
+          function: {
+            name: "webapp_write_file",
+            arguments: JSON.stringify({ slug: "quiet-timer", path: "index.html", content: "<!doctype html><title>Live</title>" }),
+          },
+        }],
+      },
+      JSON.stringify({ reply: "Published the latest edits." }),
+    ],
+    waitMs: 600,
+  });
+  const publishes = apiCalls.filter((call) => call.path.endsWith("/publish"));
+  assert.ok(publishes.length >= 2,
+    `expected a re-publish after the late write, saw ${publishes.length} publish call(s)`);
+  const writes = apiCalls.filter((call) => call.path.endsWith("/files"));
+  assert.ok(writes.length >= 1, "the late file write should have run");
+  const buildCalls = apiCalls.filter((call) => /\/webapps\/(files|publish)$/.test(call.path));
+  assert.ok(buildCalls.at(-1).path.endsWith("/publish"),
+    "webapp_publish must be the last build step after post-publish edits");
+  assert.ok(traces.some((entry) => /re-ran after post-publish file edits/.test(entry.title || "")),
+    "the re-publish should be visible in the trace");
+});
+
+test("a file write before webapp_publish does not trigger an extra publish", async () => {
+  const { apiCalls } = await runScenario([], {
+    firstResponse: {
+      text: "",
+      toolCalls: [
+        {
+          id: "call_write_1",
+          type: "function",
+          function: {
+            name: "webapp_write_file",
+            arguments: JSON.stringify({ slug: "quiet-timer", path: "index.html", content: "<!doctype html><title>Draft</title>" }),
+          },
+        },
+        {
+          id: "call_publish_1",
+          type: "function",
+          function: { name: "webapp_publish", arguments: JSON.stringify({ slug: "quiet-timer" }) },
+        },
+      ],
+    },
+    responses: [JSON.stringify({ reply: "Done." })],
+    waitMs: 450,
+  });
+  const publishes = apiCalls.filter((call) => call.path.endsWith("/publish"));
+  assert.equal(publishes.length, 1, "publishing after the write is already correct — no re-publish");
+});
+
+test("publish:false is never resurrected by post-publish file edits", async () => {
+  const { apiCalls } = await runScenario([], {
+    firstResponse: {
+      text: "",
+      toolCalls: [{
+        id: "call_unpublish",
+        type: "function",
+        function: { name: "webapp_publish", arguments: JSON.stringify({ slug: "quiet-timer", publish: false }) },
+      }],
+    },
+    responses: [
+      {
+        text: "",
+        toolCalls: [{
+          id: "call_write_after",
+          type: "function",
+          function: {
+            name: "webapp_write_file",
+            arguments: JSON.stringify({ slug: "quiet-timer", path: "app.js", content: "console.log(1)" }),
+          },
+        }],
+      },
+      JSON.stringify({ reply: "Took it offline." }),
+    ],
+    waitMs: 550,
+  });
+  const publishes = apiCalls.filter((call) => call.path.endsWith("/publish"));
+  assert.equal(publishes.length, 1, "an offline app must not be re-published automatically");
+});
+
+test("webapp build instructions require publish after the final file write", async () => {
+  const { chatPrompts } = await runScenario([], { reply: "ok" });
+  for (const prompt of chatPrompts) {
+    const text = `${prompt.system || ""}\n${prompt.user || ""}`;
+    assert.match(text, /publish again after the (final|last) (file )?write/);
+  }
+});
+
+test("heartbeat skips stay silent while a chat/tool turn is running", async () => {
+  const { state, traces, context } = await runScenario([], {
+    firstResponse: { text: "", toolCalls: [{
+      id: "call_silent",
+      type: "function",
+      function: { name: "remember", arguments: JSON.stringify({ text: "working" }) },
+    }] },
+    responses: [JSON.stringify({ reply: "Finished." })],
+    slowChatMs: 450,
+    duringTick: async (ctx) => {
+      await wait(80);
+      for (let i = 0; i < 5; i += 1) {
+        ctx.ALandHeartbeat.request(0);
+        await wait(25);
+      }
+    },
+    waitMs: 800,
+  });
+  assert.ok(state.heartbeat.skippedTicks >= 3,
+    `extra ticks during the turn must count as skipped (got ${state.heartbeat.skippedTicks})`);
+  const busyLogs = traces.filter((entry) => /while finishing the previous tick/.test(entry.detail || ""));
+  assert.equal(busyLogs.length, 0, "no 'Tick started while finishing the previous tick' spam");
+  // The very first schedule may use the 1s chat fast-poll to pick up the
+  // queued note; everything after the turn's own heartbeat must not.
+  const firstTickIndex = traces.findIndex((entry) => /^Heartbeat #/.test(entry.title || ""));
+  const oneSecondSchedules = traces.slice(firstTickIndex)
+    .filter((entry) => /^Next heartbeat in 1s$/.test(entry.title || ""));
+  assert.equal(oneSecondSchedules.length, 0,
+    "a skipped tick must not reschedule at the 1s chat fast-poll");
+  // One proof-of-life note, then silence — never a flood.
+  const defers = traces.filter((entry) => entry.title === "Heartbeat deferred");
+  assert.equal(defers.length, 1, "exactly one deferred-beat note during the turn");
+  assert.match(defers[0].detail, /still running/);
+  assert.ok(context.ALandHeartbeat.status().busy === false, "the turn should have finished");
+  // The chain must still accept work after the deferrals.
+  const before = traces.filter((entry) => /^Heartbeat #/.test(entry.title || "")).length;
+  context.ALandHeartbeat.request(0);
+  await wait(150);
+  const after = traces.filter((entry) => /^Heartbeat #/.test(entry.title || "")).length;
+  assert.ok(after > before, "a tick after the turn must run (chain alive)");
+});
+
+test("a hung tool call is timed out so the turn still ends", async () => {
+  const { state, traces, context } = await runScenario([], {
+    firstResponse: {
+      text: "",
+      toolCalls: [{
+        id: "call_hang",
+        type: "function",
+        function: { name: "set_phone_wallpaper", arguments: JSON.stringify({ preset: "sand" }) },
+      }],
+    },
+    responses: [JSON.stringify({ reply: "Wallpaper is set." })],
+    hangTool: true,
+    fastTimers: true,
+    waitMs: 500,
+  });
+  assert.equal(context.ALandHeartbeat.status().busy, false,
+    "a hung tool must not hold the turn open");
+  const agentTexts = state.messages.filter((message) => message.role === "agent" && message.text);
+  assert.ok(agentTexts.length >= 1, "the turn should still produce its final reply");
+  const next = Date.parse(state.heartbeat.nextTickAt || "");
+  assert.ok(Number.isFinite(next) && next > Date.now() - 80,
+    "the heartbeat must stay armed after a timed-out tool");
+  assert.ok(traces.some((entry) => /timed out/i.test(entry.detail || entry.title || "")),
+    "the tool timeout should be visible in the trace");
+});
+
+test("browser_screenshot attaches the capture as an image the model can view", async () => {
+  const { apiCalls, chatPrompts, state } = await runScenario([], {
+    firstResponse: {
+      text: "",
+      toolCalls: [{
+        id: "call_shot",
+        type: "function",
+        function: { name: "browser_screenshot", arguments: JSON.stringify({ full_page: true }) },
+      }],
+    },
+    responses: [JSON.stringify({ reply: "The page shows a quarterly chart going up." })],
+    waitMs: 500,
+  });
+  const shot = apiCalls.find((call) => call.path.endsWith("/browser/screenshot"));
+  assert.ok(shot, "browser_screenshot should reach the server");
+  assert.equal(shot.body.full_page, true);
+  // The next model call carries the capture as inline image content.
+  const followUp = chatPrompts[1];
+  const toolMessage = (followUp.messages || []).find((message) => message.role === "tool");
+  assert.ok(toolMessage, "the tool result should be replayed to the provider");
+  assert.ok(Array.isArray(toolMessage.images) && toolMessage.images.length === 1,
+    "the screenshot must ride along as attached image content");
+  assert.match(toolMessage.images[0], /^data:image\/png;base64,/);
+  // The text transcript stays compact — no base64 dump for the model to parse.
+  assert.ok(!String(toolMessage.content).includes("base64"),
+    "tool text must not embed the raw capture");
+  assert.match(String(toolMessage.content), /attached to this message as an image/);
+  const reply = state.messages.find((message) => message.role === "agent" && message.text);
+  assert.match(reply.text, /quarterly chart/);
+});
+
+test("every page screenshot is also saved to the phone Album", async () => {
+  const { hostCalls, state, chatPrompts } = await runScenario([], {
+    firstResponse: {
+      text: "",
+      toolCalls: [{
+        id: "call_shot2",
+        type: "function",
+        function: { name: "browser_screenshot", arguments: JSON.stringify({}) },
+      }],
+    },
+    responses: [JSON.stringify({ reply: "Done." })],
+    waitMs: 500,
+  });
+  const saved = hostCalls.find((call) => call[0] === "addAlbumPhoto");
+  assert.ok(saved, "the capture must be added to the Album");
+  assert.match(saved[1], /^Screenshot · /, "the album entry is labelled as a screenshot");
+  assert.equal(saved[3], "web-shot-test.png", "the album entry references the workspace file");
+  const photos = state.phoneWorkspace.albumPhotos;
+  assert.equal(photos.length, 1, "the screenshot appears in the Album app");
+  assert.equal(photos[0].file, "web-shot-test.png", "the album keeps only a file reference");
+  assert.equal(photos[0].src, "/api/images/web-shot-test.png");
+  assert.equal(photos[0].dataUrl, undefined, "no base64 copy lands in the state payload");
+  const toolMessage = (chatPrompts[1].messages || []).find((message) => message.role === "tool");
+  assert.match(String(toolMessage.content), /saved to the phone Album/);
+});
+
+test("the busy watchdog reclaims the beat when a turn hangs before any tool", async () => {
+  const { state, traces, context } = await runScenario([], {
+    firstResponse: JSON.stringify({ reply: "hi" }),
+    hangBilling: true,
+    fastTimers: true,
+    waitMs: 500,
+  });
+  assert.equal(context.ALandHeartbeat.status().busy, false,
+    "the watchdog must clear busy after the stall window");
+  assert.ok(traces.some((entry) => entry.title === "Tool turn stalled"),
+    "the stall should be visible in the trace");
+  const next = Date.parse(state.heartbeat.nextTickAt || "");
+  assert.ok(Number.isFinite(next) && next > Date.now() - 80,
+    "the watchdog must re-arm the heartbeat");
+  // The beat is live again: a forced tick runs.
+  const before = traces.filter((entry) => /^Heartbeat #/.test(entry.title || "")).length;
+  context.ALandHeartbeat.request(0);
+  await wait(150);
+  const after = traces.filter((entry) => /^Heartbeat #/.test(entry.title || "")).length;
+  assert.ok(after > before, "the heartbeat must tick again after the watchdog");
+});
+
 test("aBay review guidance asks agents to be strict critics", async () => {
   const { chatPrompts } = await runScenario([], { reply: "ok" });
   const system = chatPrompts[0].system || "";
@@ -1559,6 +2040,89 @@ test("a background heartbeat turn stays silent even when it runs tools", async (
     "background heartbeats must not emit pre-tool chat bubbles");
   const chip = state.messages.find((message) => message.attachment?.type === "tool");
   assert.ok(!chip, "background heartbeats must not emit a tool indicator chip");
+});
+
+test("autonomous tool turns are told to finish silently, not to write a follow-up", async () => {
+  const { state, chatPrompts } = await runScenario([], {
+    messages: [],
+    firstResponse: {
+      text: "",
+      toolCalls: [{
+        id: "call_auto",
+        type: "function",
+        function: { name: "log_activity", arguments: JSON.stringify({ summary: "auto chore" }) },
+      }],
+    },
+    // The post-tool model reply is empty: autonomous work must not be forced
+    // into a follow-up message just because tools ran.
+    responses: [""],
+    waitMs: 400,
+  });
+  assert.deepEqual(agentTexts(state), [], "no follow-up message after autonomous tools");
+  const step = chatPrompts.find((prompt) => /SILENT TOOL STEP/.test(prompt.user || ""));
+  assert.ok(step, "tool results were still fed back so the task could finish");
+  assert.match(step.user, /do not send a follow-up message just because tools ran/);
+  assert.doesNotMatch(step.user, /reply with ONE concise final message/);
+});
+
+test("a human-requested tool turn still demands the post-tool follow-up", async () => {
+  const { chatPrompts } = await runScenario([{ name: "remember", args: { text: "checked" } }], {
+    responses: [JSON.stringify({ reply: "All done." })],
+    waitMs: 350,
+  });
+  const step = chatPrompts.find((prompt) => /SILENT TOOL STEP/.test(prompt.user || ""));
+  assert.ok(step, "tool results were fed back to the model");
+  assert.match(step.user, /reply with ONE concise final message and no actions/);
+  assert.doesNotMatch(step.user, /do not send a follow-up message just because tools ran/);
+});
+
+test("a code-chat turn is a human request: it forces a model follow-up after tools", async () => {
+  const { context, chatPrompts } = await runScenario([], {
+    messages: [],
+    firstResponse: JSON.stringify({ reply: "HEARTBEAT_OK" }),
+    responses: [
+      {
+        text: "",
+        toolCalls: [{
+          id: "call_write",
+          type: "function",
+          function: { name: "remember", arguments: JSON.stringify({ text: "code chat work" }) },
+        }],
+      },
+      "",
+      JSON.stringify({ reply: "README is updated." }),
+    ],
+    waitMs: 300,
+  });
+  const result = await context.ALandCodeChat.send("please update the readme");
+  await wait(400);
+  assert.equal(result.ok, true);
+  assert.equal(result.text, "README is updated.", "the human gets the model's follow-up, not silence");
+  assert.ok(chatPrompts.some((prompt) => prompt.tool_choice === "none"),
+    "empty content after tools forced a tool_choice none completion");
+});
+
+test("the chess turn after the human's move delivers its optional chat line", async () => {
+  const { state, context, hostCalls } = await runScenario([], {
+    messages: [],
+    firstResponse: JSON.stringify({ reply: "HEARTBEAT_OK" }),
+    responses: [
+      {
+        text: "",
+        toolCalls: [{
+          id: "call_move",
+          type: "function",
+          function: { name: "chess_make_move", arguments: JSON.stringify({ game_id: "g1", move: "e2e4" }) },
+        }],
+      },
+      JSON.stringify({ reply: "Well played." }),
+    ],
+    waitMs: 300,
+  });
+  context.dispatchEvent({ type: "aland:chess-agent-turn", detail: { gameId: "g1" } });
+  await wait(600);
+  assert.ok(hostCalls.some((call) => call[0] === "chess_make_move"), "the move was played");
+  assert.deepEqual(agentTexts(state), ["Well played."], "the in-character line reaches the chat");
 });
 
 test("a user chat turn never surfaces HEARTBEAT_OK as its reply", async () => {

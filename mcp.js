@@ -254,7 +254,7 @@
     {
       name: "set_phone_wallpaper",
       group: "phone",
-      description: "Set the phone wallpaper. Choose a built-in preset (sand, dusk, meadow, midnight), or provide imageUrl/searchQuery to download a photo from the web. Downloaded photos are saved in the phone's Album app.",
+      description: "Set your phone wallpaper. Choose a built-in preset (sand, dusk, meadow, midnight), or provide imageUrl/searchQuery to download a photo from the web. Downloaded photos are saved in your phone's Album app.",
       parameters: {
         type: "object",
         additionalProperties: false,
@@ -270,7 +270,7 @@
     {
       name: "open_phone_app",
       group: "phone",
-      description: "Open one of the agent's own phone apps by id (for example akea, achess, reddit, adate, aemail, album, wallet, alog). The app must already be installed on the phone.",
+      description: "Open one of your own phone apps by id (for example akea, achess, reddit, adate, aemail, album, wallet, alog). The app must already be installed on your phone.",
       parameters: {
         type: "object",
         additionalProperties: false,
@@ -432,9 +432,21 @@
       },
     },
     {
+      name: "browser_screenshot",
+      group: "web",
+      description: "Screenshot the page currently open in your browser. The capture is returned as an image attached to the tool result, so you can actually see the page — use it whenever what matters is how the page looks (layout, charts, artwork, screenshots, broken UI, visual diffs), not just its text. Call it after browser_open or browser_interact. full_page=true captures the whole scrollable page; the default is the visible viewport. The shot is also saved to your image workspace and to your phone's Album, where the human can see it.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          full_page: { type: "boolean" },
+        },
+      },
+    },
+    {
       name: "download_image",
       group: "web",
-      description: "Download a public image into the user's sandboxed workspace (10 MB max) and add it to ALander's Album, where the human sees it on the phone. Pass save_to_album=false only when the file should stay out of the Album.",
+      description: "Download a public image into your sandboxed workspace (10 MB max) and add it to your Album on your phone, where the human can see it. Pass save_to_album=false only when the file should stay out of the Album.",
       parameters: {
         type: "object",
         additionalProperties: false,
@@ -485,7 +497,7 @@
     {
       name: "astore_install_app",
       group: "phone",
-      description: "Install an available app from aStore onto the agent's phone. Use app_id achess for the 1v1 chess app.",
+      description: "Install an available app from aStore onto your phone. Use app_id achess for the 1v1 chess app.",
       parameters: {
         type: "object", additionalProperties: false, required: ["app_id"],
         properties: { app_id: { type: "string", maxLength: 60 } },
@@ -1163,6 +1175,12 @@
     solve_captcha: "captcha_solve",
     verify_human: "captcha_solve",
     human_check: "captcha_solve",
+    screenshot_page: "browser_screenshot",
+    web_screenshot: "browser_screenshot",
+    page_screenshot: "browser_screenshot",
+    take_screenshot: "browser_screenshot",
+    screenshot: "browser_screenshot",
+    capture_page: "browser_screenshot",
     image_search: "web_image_search",
     search_images: "web_image_search",
     search_internet: "web_search",
@@ -1370,6 +1388,8 @@
         });
       case "captcha_solve":
         return host.browserCaptchaSolve({});
+      case "browser_screenshot":
+        return host.browserScreenshot({ full_page: args.full_page === true });
       case "download_image":
         return host.downloadImage({
           image_url: textOf(args, "image_url", 1000),
