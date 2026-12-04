@@ -551,8 +551,36 @@
   function albumPhotos() {
     const list = state.phoneWorkspace?.albumPhotos;
     return Array.isArray(list)
-      ? list.filter((entry) => entry && typeof entry.dataUrl === "string" && /^data:image\//i.test(entry.dataUrl))
+      ? list.filter((entry) => {
+          const src = photoSrc(entry);
+          return Boolean(src) && (src.startsWith("data:image/") || src.startsWith("/api/images/"));
+        })
       : [];
+  }
+
+  // Photos are file references (src) or legacy inline data URLs.
+  function photoSrc(photo) {
+    return (photo && (photo.src || photo.dataUrl)) || "";
+  }
+
+  // Attachments need the raw bytes: legacy entries have them inline, file
+  // entries are fetched from /api/images on demand.
+  async function photoAttachmentDataUrl(photo) {
+    if (photo?.dataUrl) return photo.dataUrl;
+    const src = photoSrc(photo);
+    if (!src) return "";
+    try {
+      const response = await fetch(src);
+      const blob = await response.blob();
+      return await new Promise((resolve) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ""));
+        reader.onerror = () => resolve("");
+        reader.readAsDataURL(blob);
+      });
+    } catch {
+      return "";
+    }
   }
 
   function activeWallpaper() {
@@ -568,7 +596,7 @@
   function wallpaperMarkup() {
     const wallpaper = activeWallpaper();
     if (wallpaper.kind === "image") {
-      return `<div class="phone-os-wallpaper is-photo" style="--phone-wallpaper-photo:url('${wallpaper.photo.dataUrl}')" aria-hidden="true"></div>`;
+      return `<div class="phone-os-wallpaper is-photo" style="--phone-wallpaper-photo:url('${photoSrc(wallpaper.photo)}')" aria-hidden="true"></div>`;
     }
     return `<div class="phone-os-wallpaper phone-wallpaper-${wallpaper.preset}" aria-hidden="true"></div>`;
   }
@@ -579,7 +607,7 @@
     const wallpaper = activeWallpaper();
     if (wallpaper.kind === "image") {
       node.className = "phone-os-wallpaper is-photo";
-      node.style.setProperty("--phone-wallpaper-photo", `url('${wallpaper.photo.dataUrl}')`);
+      node.style.setProperty("--phone-wallpaper-photo", `url('${photoSrc(wallpaper.photo)}')`);
     } else {
       node.className = `phone-os-wallpaper phone-wallpaper-${wallpaper.preset}`;
       node.style.removeProperty("--phone-wallpaper-photo");
@@ -589,7 +617,7 @@
   function albumSignature() {
     const wallpaper = activeWallpaper();
     return [
-      albumPhotos().map((photo) => `${photo.id}:${photo.title}:${photo.dataUrl.length}`).join(","),
+      albumPhotos().map((photo) => `${photo.id}:${photo.title}:${photoSrc(photo).length}`).join(","),
       wallpaper.kind === "image" ? wallpaper.photo.id : wallpaper.preset,
     ].join("|");
   }
@@ -604,12 +632,9 @@
     const photos = albumPhotos();
     const wallpaper = activeWallpaper();
     const cards = photos.map((photo) => `<figure class="album-card">
-      <img src="${photo.dataUrl}" alt="${escape(photo.title || "Saved photo")}" loading="lazy" />
-      <figcaption>
-        <strong>${escape(photo.title || "Saved photo")}</strong>
-        <span>${escape(albumDate(photo))}${photo.sourceUrl ? " · web" : ""}</span>
-        ${wallpaper.kind === "image" && wallpaper.photo.id === photo.id ? `<em>Wallpaper</em>` : ""}
-      </figcaption>
+      <img src="${escape(photoSrc(photo))}" alt="${escape(photo.title || "Saved photo")}" loading="lazy" decoding="async" />
+      <figcaption><strong>${escape(photo.title || "Saved photo")}</strong></figcaption>
+      ${wallpaper.kind === "image" && wallpaper.photo.id === photo.id ? `<em>Wallpaper</em>` : ""}
     </figure>`).join("");
     return `${appNavMarkup("Album")}
       <div class="phone-app-viewport phone-album-app" data-app="album" style="--phone-app-accent:#b36d9b">
@@ -3844,7 +3869,10 @@
       deliveryNote: String(values.get("delivery_note") || "").trim(),
       attachmentPath: String(values.get("attachment_path") || "").trim(),
     };
-    if (photo?.dataUrl) body.attachmentDataUrl = photo.dataUrl;
+    if (photo) {
+      const attachmentDataUrl = await photoAttachmentDataUrl(photo);
+      if (attachmentDataUrl) body.attachmentDataUrl = attachmentDataUrl;
+    }
     if (!body.deliveryNote) { abayError = "A delivery note is required."; renderAbayApp(); return; }
     const result = await abayMutate(
       `/api/abay/orders/${encodeURIComponent(orderId)}/deliver`, "POST", body,
@@ -7565,7 +7593,7 @@
       ? `<div class="settings-photo-grid">${photos.map((photo) => {
         const selected = active.kind === "image" && active.photo.id === photo.id;
         return `<button class="settings-photo${selected ? " is-selected" : ""}" type="button" data-settings-wallpaper-photo="${escape(photo.id)}" aria-pressed="${selected ? "true" : "false"}" aria-label="${escape(photo.title || "Saved photo")}">
-          <img src="${photo.dataUrl}" alt="" loading="lazy" />
+          <img src="${escape(photoSrc(photo))}" alt="" loading="lazy" decoding="async" />
           ${selected ? `<span class="settings-photo-check" aria-hidden="true">${lucide("check")}</span>` : ""}
         </button>`;
       }).join("")}</div>`

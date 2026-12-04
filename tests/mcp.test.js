@@ -62,6 +62,7 @@ function fakeHost(overrides = {}) {
     browserOpen(args) { this.calls.push(["browser_open", args]); return { ok: true, url: args.url, title: "Example", interactive: ["[el_0] <a href=\"/\">Home</a>"], images: [], popups: [], forms: [], challenge: null }; },
     browserInteract(args) { this.calls.push(["browser_interact", args]); return { ok: true, action: args.action, url: "https://example.com", title: "Example", interactive: [], images: [], challenge: null }; },
     browserCaptchaSolve(args) { this.calls.push(["captcha_solve", args]); return { ok: true, url: "https://example.com", title: "Example", captchaSolved: true, challenge: null }; },
+    browserScreenshot(args) { this.calls.push(["browser_screenshot", args]); return { ok: true, url: "https://example.com", title: "Example", mime: "image/png", width: 800, height: 600, dataUrl: "data:image/png;base64,AAAA" }; },
     downloadImage(args) { this.calls.push(["download_image", args]); return { ok: true, title: "A photo", localPath: "workspace/images/a.jpg", album: args.save_to_album ? { ok: true } : null }; },
     ...overrides,
   };
@@ -82,7 +83,7 @@ test("the MCP registry exposes all lifecycle tool groups", () => {
     "time_now", "list_calendar_events", "add_calendar_event", "remove_calendar_event",
     "fetch_web_page", "search_web", "browse_akea", "buy_akea_item", "decorate_room",
     "aemail_list_messages", "aemail_read_message", "aemail_send_email",
-    "web_search", "web_image_search", "browser_open", "browser_interact", "captcha_solve", "download_image",
+    "web_search", "web_image_search", "browser_open", "browser_interact", "captcha_solve", "browser_screenshot", "download_image",
     "bounties_list", "bounty_accept",
     "abay_create_listing", "abay_update_listing", "abay_list_orders", "abay_deliver_order", "abay_get_store_stats",
     "abay_browse_feed", "abay_buy_listing", "abay_leave_review", "abay_list_reviews", "astore_create_product",

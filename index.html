@@ -17,7 +17,7 @@
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;450;500;550;600;650;700&family=Space+Grotesk:wght@400;500;600;700&display=swap" rel="stylesheet" />
-    <link rel="stylesheet" href="styles.css?v=22" />
+    <link rel="stylesheet" href="styles.css?v=25" />
     <script src="loader.js?v=2" defer></script>
     <script src="https://unpkg.com/lucide@0.468.0/dist/umd/lucide.min.js" defer></script>
     <script src="room-schema.js?v=2" defer></script>
@@ -25,15 +25,16 @@
     <script src="calendar-schema.js" defer></script>
     <script src="tokenizer.js" defer></script>
     <script src="traits.js" defer></script>
+    <script src="achievements.js?v=1" defer></script>
     <script src="phone-messages.js?v=2" defer></script>
     <script src="lifecycle.js?v=9" defer></script>
     <script src="mcp.js?v=8" defer></script>
     <script src="text-guard.js?v=2" defer></script>
-    <script src="app.js?v=14" defer></script>
-    <script src="phone-os.js?v=19" defer></script>
+    <script src="app.js?v=15" defer></script>
+    <script src="phone-os.js?v=20" defer></script>
     <script src="chat.js" defer></script>
     <script src="preferences.js?v=2" defer></script>
-    <script src="agent.js?v=15" defer></script>
+    <script src="agent.js?v=16" defer></script>
     <script src="auth.js?v=23" defer></script>
     <script src="setup.js?v=22" defer></script>
     <script src="sync.js" defer></script>
@@ -254,7 +255,7 @@
         <header class="topbar">
           <button class="home-identity" data-view="home" aria-label="Go to home">
             <span class="avatar-stack" aria-hidden="true"><span class="avatar avatar-you"><i data-lucide="user-round"></i></span><span class="avatar avatar-agent"><i data-lucide="sparkles"></i></span></span>
-            <span class="identity-copy"><span class="home-title">Your Home</span><span class="level-line"><span id="level-label">Lv.0</span><span class="xp-track"><span id="xp-fill"></span></span><span id="xp-label">0%</span><i data-lucide="chevron-right"></i></span></span>
+            <span class="identity-copy"><span class="home-title">Your Home</span><span class="level-line" title="Open achievements"><span id="level-label">Lv.0</span><span class="xp-track"><span id="xp-fill"></span></span><span id="xp-label">0%</span><span class="ach-chip" aria-hidden="true"><i data-lucide="trophy"></i><span id="ach-count">0</span></span><i data-lucide="chevron-right"></i></span></span>
           </button>
           <button class="decor-shortcut logout-shortcut" data-signout aria-label="Log out"><i data-lucide="log-out"></i><span>Log Out</span></button>
         </header>
@@ -363,6 +364,7 @@
             </button>
           </div>
           <div class="dashboard-endnote"><span class="endnote-star">✳</span> A little room to grow.</div>
+          <a class="dev-home-link" href="/dev">dev</a>
         </section>
 
       </div>

@@ -2,6 +2,7 @@
 
 Run: python3 tests/test_web_endpoints.py
 """
+import base64
 import json
 import sys
 import tempfile
@@ -157,6 +158,53 @@ class WebEndpointTests(unittest.TestCase):
         server.reset_user_account(self.user_id)
         self.assertFalse((user_dir / "browser_state.json").exists())
         self.assertFalse((user_dir / "workspace").exists())
+
+    def raw_request(self, path, method="GET", body=None):
+        data = json.dumps(body).encode() if body is not None else None
+        headers = {"content-type": "application/json"} if data else {}
+        request = urllib.request.Request(self.base + path, data=data, method=method, headers=headers)
+        try:
+            with self.opener.open(request, timeout=10) as response:
+                return response.status, response.read(), dict(response.headers)
+        except urllib.error.HTTPError as error:
+            return error.code, error.read(), dict(error.headers)
+
+    def test_album_image_saves_and_serves_file_backed_photos(self):
+        tiny_png = "data:image/png;base64,iVBORw0KGgo="
+        status, payload, _ = self.request("/api/images", "POST", {"dataUrl": tiny_png, "filename": "My Shot.png"})
+        self.assertEqual(status, 200, payload)
+        self.assertTrue(payload["ok"])
+        self.assertTrue(payload["file"].endswith(".png"), payload)
+        self.assertEqual(payload["src"], "/api/images/%s" % payload["file"])
+        self.assertEqual(payload["localPath"], "workspace/images/%s" % payload["file"])
+        # The bytes land on disk under the user's image workspace.
+        saved = Path(self.temp.name) / "users" / self.user_id / "workspace" / "images" / payload["file"]
+        self.assertTrue(saved.is_file())
+        # And the reference serves them back with the right content type.
+        status, raw, headers = self.raw_request(payload["src"])
+        self.assertEqual(status, 200)
+        self.assertEqual(raw, base64.b64decode(tiny_png.split(",", 1)[-1]))
+        self.assertTrue(headers.get("Content-Type", "").startswith("image/png"))
+
+    def test_album_image_rejects_bad_names_and_missing_files(self):
+        status, payload, _ = self.request("/api/images", "POST", {"dataUrl": "data:text/plain;base64,aGk="})
+        self.assertEqual(status, 400, payload)
+        status, raw, _ = self.raw_request("/api/images/..%2Fstate.json")
+        self.assertEqual(status, 400, raw)
+        status, raw, _ = self.raw_request("/api/images/nope-missing.png")
+        self.assertEqual(status, 404, raw)
+        status, raw, _ = self.raw_request("/api/images/notes.txt")
+        self.assertEqual(status, 400, raw)
+
+    def test_album_image_requires_authentication(self):
+        plain = urllib.request.build_opener()
+        request = urllib.request.Request(self.base + "/api/images/whatever.png")
+        try:
+            with plain.open(request, timeout=10) as response:
+                status, raw = response.status, response.read()
+        except urllib.error.HTTPError as error:
+            status, raw = error.code, error.read()
+        self.assertEqual(status, 401, raw)
 
 
 if __name__ == "__main__":

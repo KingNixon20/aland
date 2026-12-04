@@ -66,7 +66,9 @@ PAGES = {"/": "index.html", "/index.html": "index.html", "/app.js": "app.js",
          "/phone-messages.js": "phone-messages.js",
          "/auth.js": "auth.js",
          "/setup.js": "setup.js",
+         "/dev": "dev.html", "/dev.html": "dev.html", "/dev.js": "dev.js",
          "/traits.js": "traits.js",
+         "/achievements.js": "achievements.js",
          "/manifest.json": "manifest.json", "/sw.js": "sw.js", "/pwa.js": "pwa.js",
          "/icons/icon-192.png": "icons/icon-192.png",
          "/icons/icon-512.png": "icons/icon-512.png",
@@ -848,6 +850,273 @@ def clear_login_failures(ip, identifier):
     with _login_lock:
         for key in _rate_keys(ip, identifier):
             _login_attempts.pop(key, None)
+
+
+# ---- Internal gate -------------------------------------------------------
+# Unlock material for the operator dashboard. The stored bytes are sealed
+# rather than held in the clear, and the check is constant-time.
+
+DEV_GATE_COOKIE = "aland_dev"
+_DEV_GATE_SEAL = bytes.fromhex("3662ef39")
+_DEV_GATE_NONCE = (95, 17, 196, 139, 50, 167, 96, 217)
+_DEV_GATE_TTL_SEC = 12 * 3600
+_DEV_GATE_IDENTIFIER = "gate"
+DEV_SERVER_LOG_NAME = "aland-server.log"
+
+
+def _dev_gate_key():
+    mixed = bytearray()
+    for index, byte in enumerate(_DEV_GATE_NONCE):
+        mixed.append((byte ^ ((index * 37 + 11) & 0xFF)) & 0xFF)
+    return hashlib.sha256(bytes(mixed)).digest()
+
+
+def dev_gate_matches(candidate):
+    """Constant-time comparison of an unlock attempt against the sealed value."""
+    key = _dev_gate_key()
+    raw = bytes(_DEV_GATE_SEAL[i] ^ key[i] for i in range(len(_DEV_GATE_SEAL)))
+    try:
+        text = raw.decode("ascii")
+    except UnicodeDecodeError:
+        return False
+    return hmac.compare_digest(text, str(candidate or "").strip())
+
+
+def issue_dev_gate_token():
+    expiry = int(time.time()) + _DEV_GATE_TTL_SEC
+    sig = hmac.new(_dev_gate_key(), b"dev-gate|%d" % expiry, hashlib.sha256).hexdigest()[:32]
+    return "%d.%s" % (expiry, sig)
+
+
+def dev_gate_token_valid(token):
+    expiry_text, sep, sig = str(token or "").partition(".")
+    if not sep or not sig:
+        return False
+    try:
+        expiry = int(expiry_text)
+    except ValueError:
+        return False
+    if expiry < time.time():
+        return False
+    expect = hmac.new(_dev_gate_key(), b"dev-gate|%d" % expiry, hashlib.sha256).hexdigest()[:32]
+    return hmac.compare_digest(sig, expect)
+
+
+def dev_gate_cookie_header(token, max_age):
+    return "; ".join([
+        "%s=%s" % (DEV_GATE_COOKIE, token),
+        "Path=/",
+        "HttpOnly",
+        "SameSite=Lax",
+        "Max-Age=%d" % max_age,
+    ])
+
+
+def read_server_log_tail(lines=200):
+    """Last N lines of the running server's captured output."""
+    try:
+        count = max(1, min(2000, int(lines)))
+    except (TypeError, ValueError):
+        count = 200
+    path = ROOT / DEV_SERVER_LOG_NAME
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    kept = text.splitlines()
+    return kept[-count:]
+
+
+# ---- Internal gate log views ---------------------------------------------
+# Normalised log rows for the operator dashboard. Each agent's history is
+# merged from whatever surfaces that agent writes, newest first.
+
+def _dev_row(at, kind, text, limit=400):
+    return {
+        "at": str(at or ""),
+        "kind": str(kind or "log")[:24],
+        "text": re.sub(r"\s+", " ", str(text or "")).strip()[:limit],
+    }
+
+
+def _dev_jsonl_rows(path, kind):
+    rows = []
+    try:
+        handle = Path(path).open("r", encoding="utf-8", errors="replace")
+    except OSError:
+        return rows
+    with handle:
+        for line in handle:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(entry, dict):
+                continue
+            text = str(entry.get("reason") or entry.get("action") or entry.get("text") or "").strip()
+            if entry.get("decision"):
+                text = "%s%s" % (str(entry.get("decision")), (" — " + text) if text else "")
+            if entry.get("error"):
+                text = (text + " — " if text else "") + "error: " + str(entry.get("error"))
+            if not text:
+                continue
+            rows.append(_dev_row(entry.get("at"), kind, text))
+    return rows
+
+
+def dev_companion_rows(user_id, limit=None):
+    """The companion's merged activity, newest first."""
+    state = read_user_state(user_id) or {}
+    rows = []
+    for entry in (state.get("aLog") if isinstance(state.get("aLog"), list) else []):
+        if not isinstance(entry, dict):
+            continue
+        text = str(entry.get("summary") or "").strip()
+        if text:
+            rows.append(_dev_row(entry.get("at"), "activity", text))
+    for entry in (state.get("traceLog") if isinstance(state.get("traceLog"), list) else []):
+        if not isinstance(entry, dict):
+            continue
+        text = str(entry.get("title") or "").strip()
+        if entry.get("detail"):
+            text = (text + " — " if text else "") + str(entry.get("detail"))
+        if text:
+            rows.append(_dev_row(entry.get("at"), entry.get("kind") or "trace", text))
+    rows.extend(_dev_jsonl_rows(user_heartbeat_log_file(user_id), "heartbeat"))
+    rows.sort(key=lambda item: item["at"], reverse=True)
+    return rows[:limit] if limit else rows
+
+
+def dev_resident_rows(user_id, agent_id, limit=None):
+    """A resident's merged transcript, memories and beat errors, newest first."""
+    profile = user_resident_profile(user_id, agent_id) or {}
+    rows = []
+    for entry in (profile.get("messages") if isinstance(profile.get("messages"), list) else []):
+        if not isinstance(entry, dict):
+            continue
+        text = str(entry.get("text") or "").strip()
+        if text:
+            rows.append(_dev_row(entry.get("at"), entry.get("role") or "peer", text))
+    for entry in (profile.get("memories") if isinstance(profile.get("memories"), list) else []):
+        if not isinstance(entry, dict):
+            continue
+        text = str(entry.get("text") or "").strip()
+        if text:
+            rows.append(_dev_row(entry.get("at"), entry.get("kind") or "thought", text))
+    if str(profile.get("lastError") or "").strip():
+        rows.append(_dev_row(profile.get("lastBeatAt"), "error", profile.get("lastError")))
+    rows.extend(_dev_jsonl_rows(user_heartbeat_log_file(user_id), "heartbeat"))
+    rows.sort(key=lambda item: item["at"], reverse=True)
+    return rows[:limit] if limit else rows
+
+
+def dev_agent_summary(user_id, agent_id, rows=None):
+    """Compact descriptor + snippet rows for one agent, for the dashboard list."""
+    state = read_user_state(user_id) or {}
+    heartbeat = state.get("heartbeat") if isinstance(state.get("heartbeat"), dict) else {}
+    if agent_id == "companion":
+        agent = state.get("agent") if isinstance(state.get("agent"), dict) else {}
+        status = str(agent.get("status") or "ASLEEP").strip().upper()
+        if status not in AGENT_STATE_LABELS:
+            status = "ASLEEP"
+        rows = dev_companion_rows(user_id) if rows is None else rows
+        return {
+            "agentId": "companion",
+            "kind": "companion",
+            "name": _action_text(agent.get("name"), 40) or "ALander",
+            "status": status,
+            "statusLabel": AGENT_STATE_LABELS[status],
+            "lastActiveAt": agent.get("lastActiveAt") or heartbeat.get("lastTickAt"),
+            "nextBeatAt": heartbeat.get("nextTickAt"),
+            "logCount": len(rows),
+            "snippet": rows[:3],
+        }
+    profile = user_resident_profile(user_id, agent_id) or {}
+    status, label, next_beat = peer_state_snapshot(profile)
+    rows = dev_resident_rows(user_id, agent_id) if rows is None else rows
+    return {
+        "agentId": agent_id,
+        "kind": "resident",
+        "name": _action_text(profile.get("name"), 40) or "",
+        "status": status,
+        "statusLabel": label,
+        "lastActiveAt": profile.get("lastBeatAt"),
+        "nextBeatAt": next_beat.strftime("%Y-%m-%dT%H:%M:%S.000Z") if next_beat else None,
+        "beatCount": int(profile.get("beatCount") or 0),
+        "logCount": len(rows),
+        "snippet": rows[:3],
+    }
+
+
+def _dev_control_companion(user_id, action):
+    """Lifecycle writes for the companion. Its runtime lives in the browser."""
+    state = read_user_state(user_id) or {}
+    agent = state.setdefault("agent", {})
+    heartbeat = state.setdefault("heartbeat", {})
+    now = peer_agent.utc_now()
+    if action == "tick":
+        agent["status"] = "AWAKE"
+        agent["lastActiveAt"] = now
+        heartbeat["tickRequestedAt"] = now
+        heartbeat["nextTickAt"] = now
+        message = "tick queued — the companion runtime is client-side and picks this up on its next load"
+    elif action == "wake":
+        agent["status"] = "AWAKE"
+        agent["lastActiveAt"] = now
+        message = "companion set to AWAKE"
+    elif action == "sleep":
+        agent["status"] = "ASLEEP"
+        message = "companion set to ASLEEP"
+    elif action == "deep-sleep":
+        agent["status"] = "DEEP_SLEEP"
+        message = "companion set to DEEP_SLEEP"
+    else:
+        raise ValueError("unknown action")
+    with lock:
+        write_user_state(user_id, state)
+    return {"status": agent.get("status"), "at": now}, message
+
+
+def _dev_control_resident(user_id, agent_id, action):
+    """Heartbeat and dormancy controls for a server-side resident."""
+    root = user_dir(user_id)
+    if not resident_service.exists(root, agent_id):
+        raise ValueError("no autonomous agent with that id")
+    profile = user_resident_profile(user_id, agent_id)
+    config = peer_agent.normalize_config(profile.get("config"))
+    now = peer_agent.utc_now()
+    if action == "tick":
+        # run_peer_agent_beat takes the module lock itself.
+        result = run_peer_agent_beat(user_id, agent_id, force=True)
+        return result, ("resident beat ran" if result.get("ok") else
+                        "resident beat did not run: %s" % (result.get("reason") or "failed"))
+    if action == "wake":
+        config["enabled"] = True
+        profile["config"] = config
+        profile["nextBeatAt"] = now
+        profile["lastError"] = ""
+        with lock:
+            resident_service.save(root, agent_id, profile)
+        return {"enabled": True, "nextBeatAt": now}, "resident enabled and scheduled now"
+    if action in ("sleep", "deep-sleep"):
+        config["enabled"] = False
+        profile["config"] = config
+        with lock:
+            resident_service.save(root, agent_id, profile)
+        return {"enabled": False}, "resident disabled (dormant)"
+    raise ValueError("unknown action")
+
+
+def dev_apply_control(user_id, agent_id, action):
+    action = str(action or "").strip().lower()
+    if action not in ("tick", "sleep", "wake", "deep-sleep"):
+        raise ValueError("unknown action")
+    if agent_id == "companion":
+        return _dev_control_companion(user_id, action)
+    return _dev_control_resident(user_id, agent_id, action)
 
 
 # ---- Users and sessions --------------------------------------------------
@@ -4887,6 +5156,41 @@ def normalize_tool_specs(tools):
     return specs
 
 
+VISION_IMAGE_LIMIT = 4
+VISION_IMAGE_MAX_CHARS = 8_000_000
+VISION_IMAGE_MIMES = ("image/png", "image/jpeg", "image/gif", "image/webp")
+
+
+def _split_data_image(data_url):
+    """Validates a data:image/...;base64 payload and returns (mime, base64) or None."""
+    text = str(data_url or "").strip()
+    if not text.startswith("data:image/") or "," not in text:
+        return None
+    header, payload = text.split(",", 1)
+    mime = header[5:].split(";")[0].strip().lower()
+    if mime == "image/jpg":
+        mime = "image/jpeg"
+    if mime not in VISION_IMAGE_MIMES:
+        return None
+    data = "".join(payload.split())
+    if not data or len(data) > VISION_IMAGE_MAX_CHARS:
+        return None
+    return mime, data
+
+
+def _message_images(message):
+    """Pulls the (validated) inline images a turn wants the model to see."""
+    raw = message.get("images") if isinstance(message, dict) else None
+    if not isinstance(raw, list):
+        return []
+    keep = []
+    for item in raw[:VISION_IMAGE_LIMIT]:
+        parsed = _split_data_image(item)
+        if parsed:
+            keep.append(parsed)
+    return keep
+
+
 def normalize_conversation_messages(messages, user):
     """Normalizes assistant/tool-aware conversation turns for a provider call.
 
@@ -4907,6 +5211,9 @@ def normalize_conversation_messages(messages, user):
         elif not isinstance(content, str):
             content = json.dumps(content, ensure_ascii=False)
         entry = {"role": role, "content": content}
+        images = _message_images(message)
+        if images:
+            entry["images"] = images
         if role == "assistant":
             calls = message.get("tool_calls")
             if isinstance(calls, list):
@@ -4953,6 +5260,7 @@ def _anthropic_conversation(messages):
     for message in messages:
         role = message["role"]
         content = message.get("content") or ""
+        images = message.get("images") or []
         if role == "assistant":
             blocks = []
             if content.strip():
@@ -4972,13 +5280,25 @@ def _anthropic_conversation(messages):
                 blocks = [{"type": "text", "text": ""}]
             push("assistant", blocks)
         elif role == "tool":
+            result_blocks = [{"type": "text", "text": content}]
+            for mime, data in images:
+                result_blocks.append({
+                    "type": "image",
+                    "source": {"type": "base64", "media_type": mime, "data": data},
+                })
             push("user", [{
                 "type": "tool_result",
                 "tool_use_id": message.get("tool_call_id") or "",
-                "content": content,
+                "content": result_blocks if images else content,
             }])
         else:
-            push("user", [{"type": "text", "text": content}])
+            blocks = [{"type": "text", "text": content}]
+            for mime, data in images:
+                blocks.append({
+                    "type": "image",
+                    "source": {"type": "base64", "media_type": mime, "data": data},
+                })
+            push("user", blocks)
     return blocks_by_role
 
 
@@ -4994,6 +5314,7 @@ def _gemini_contents(messages):
     for message in messages:
         role = message["role"]
         content = message.get("content") or ""
+        images = message.get("images") or []
         if role == "assistant":
             parts = []
             if content.strip():
@@ -5012,15 +5333,56 @@ def _gemini_contents(messages):
                 response = {"result": content}
             if not isinstance(response, dict):
                 response = {"result": response}
-            push("user", [{
+            parts = [{
                 "functionResponse": {
                     "name": message.get("name") or "tool",
                     "response": response,
                 },
-            }])
+            }]
+            for mime, data in images:
+                parts.append({"inline_data": {"mime_type": mime, "data": data}})
+            push("user", parts)
         else:
-            push("user", [{"text": content}])
+            parts = [{"text": content}]
+            for mime, data in images:
+                parts.append({"inline_data": {"mime_type": mime, "data": data}})
+            push("user", parts)
     return contents
+
+
+def _openai_conversation(conversation):
+    """OpenAI-style turns: inline images become content parts the model can see.
+
+    Chat Completions tool turns accept text only, so a tool result's images are
+    replayed as the following user turn; user/assistant turns get parts inline.
+    """
+    out = []
+    for entry in conversation:
+        images = entry.get("images") or []
+        message = {key: value for key, value in entry.items() if key != "images"}
+        if not images:
+            out.append(message)
+            continue
+
+        def _parts(label):
+            parts = [{"type": "text", "text": label}]
+            for mime, data in images:
+                parts.append({
+                    "type": "image_url",
+                    "image_url": {"url": f"data:{mime};base64,{data}"},
+                })
+            return parts
+
+        if entry.get("role") == "tool":
+            out.append(message)
+            out.append({
+                "role": "user",
+                "content": _parts("(Attached images from the previous tool result.)"),
+            })
+        else:
+            message["content"] = _parts(str(entry.get("content") or ""))
+            out.append(message)
+    return out
 
 
 def build_provider_request(cfg, system, user, max_tokens=None, model_override=None,
@@ -5125,7 +5487,7 @@ def build_provider_request(cfg, system, user, max_tokens=None, model_override=No
         if system_text:
             messages_out.append({"role": "system", "content": system_text})
         if isinstance(messages, list) and messages:
-            messages_out.extend(conversation)
+            messages_out.extend(_openai_conversation(conversation))
         else:
             messages_out.append({"role": "user", "content": user})
         payload = {"model": model, "max_tokens": token_limit or preset.get("maxTokens", 600), "messages": messages_out}
@@ -5769,6 +6131,72 @@ def proxy_public_image(url):
     image = download_public_image(url)
     payload = image["dataUrl"].split(",", 1)[-1]
     return base64.b64decode(payload), image["mime"]
+
+
+# ---- Album image files ----------------------------------------------------
+# Album photos live as files under workspace/images and are referenced from the
+# client state by name, so the state payload never carries image bytes.
+
+ALBUM_IMAGE_MIMES = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+}
+
+
+def save_album_image(user_id, data_url, filename=None):
+    """Stores an inline data:image URL as a workspace/images file reference."""
+    if not isinstance(data_url, str) or not data_url.startswith("data:image/"):
+        raise ValueError("dataUrl must be a data:image/... URL")
+    header, _, blob = data_url.partition(",")
+    mime = header[5:].split(";")[0].strip().lower()
+    if mime not in IMAGE_MIMES:
+        raise ValueError("unsupported image type")
+    try:
+        raw = base64.b64decode(blob or "")
+    except Exception:
+        raise ValueError("dataUrl is not valid base64")
+    if not raw:
+        raise ValueError("the image was empty")
+    if len(raw) > MAX_IMAGE_BYTES:
+        raise ValueError("image is too large")
+    ext = "jpg" if mime == "image/jpeg" else mime.split("/")[-1]
+    stem = re.sub(r"[^A-Za-z0-9._-]+", "-", str(filename or "album"))[:80].strip(".-") or "album"
+    if not stem.lower().endswith("." + ext):
+        stem = stem.rsplit(".", 1)[0] if "." in stem else stem
+        stem = f"{stem}.{ext}"
+    name = f"{int(time.time())}-{uuid.uuid4().hex[:8]}-{stem}"
+    destination = web_tools_service._images_dir(user_id) / name
+    destination.write_bytes(raw)
+    os.chmod(destination, 0o600)
+    return {
+        "ok": True,
+        "file": name,
+        "src": f"/api/images/{name}",
+        "localPath": f"workspace/images/{name}",
+        "mime": mime,
+        "bytes": len(raw),
+    }
+
+
+def read_album_image(user_id, name):
+    """Resolves an album image file for this user, refusing any path tricks."""
+    if not name or name != os.path.basename(name) or ".." in name or "/" in name or "\\" in name:
+        raise ValueError("invalid image name")
+    ctype = ALBUM_IMAGE_MIMES.get(os.path.splitext(name)[1].lower())
+    if not ctype:
+        raise ValueError("unsupported image type")
+    directory = web_tools_service._images_dir(user_id).resolve()
+    candidate = (directory / name).resolve()
+    try:
+        candidate.relative_to(directory)
+    except ValueError:
+        raise ValueError("invalid image name")
+    if not candidate.is_file():
+        raise FileNotFoundError(name)
+    return candidate.read_bytes(), ctype
 
 
 # ---- Resident peer agent -------------------------------------------------
@@ -6896,6 +7324,9 @@ class Handler(BaseHTTPRequestHandler):
     def _session_token(self):
         return parse_cookies(self.headers.get("Cookie", "")).get(SESSION_COOKIE, "")
 
+    def _dev_gate_token(self):
+        return parse_cookies(self.headers.get("Cookie", "")).get(DEV_GATE_COOKIE, "")
+
     def _current_user(self):
         try:
             return get_session_user(self._session_token())
@@ -6922,6 +7353,12 @@ class Handler(BaseHTTPRequestHandler):
         self.current_user = None
         try:
             if path.startswith("/api/"):
+                if path == "/api/dev/unlock" or path == "/api/dev/lock":
+                    return self._api(path)
+                if path.startswith("/api/dev/"):
+                    if not dev_gate_token_valid(self._dev_gate_token()):
+                        return self._err(401, "authentication required")
+                    return self._api(path)
                 public = {"/api/health", "/api/auth/signup", "/api/auth/login", "/api/auth/logout", "/api/auth/me"}
                 if path not in public:
                     self.current_user = self._current_user()
@@ -7084,6 +7521,96 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/health":
             return self._json(200, {"ok": True, "service": "ALand", "auth": True})
 
+        # ---- Internal gate ----
+        if path == "/api/dev/unlock" and method == "POST":
+            body = self._body_json()
+            try:
+                check_login_allowed(self._client_ip(), _DEV_GATE_IDENTIFIER)
+            except ValueError as error:
+                return self._json(429, {"error": str(error)})
+            if not dev_gate_matches(body.get("code") if isinstance(body, dict) else None):
+                record_login_failure(self._client_ip(), _DEV_GATE_IDENTIFIER)
+                return self._err(403, "incorrect passcode")
+            clear_login_failures(self._client_ip(), _DEV_GATE_IDENTIFIER)
+            token = issue_dev_gate_token()
+            return self._json(200, {"ok": True},
+                              extra={"Set-Cookie": dev_gate_cookie_header(token, _DEV_GATE_TTL_SEC)})
+        if path == "/api/dev/lock":
+            return self._json(200, {"ok": True},
+                              extra={"Set-Cookie": dev_gate_cookie_header("", 0)})
+        if path == "/api/dev/server-log" and method in ("GET", "HEAD"):
+            return self._json(200, {"ok": True, "lines": read_server_log_tail(q("lines") or 200)})
+        if path == "/api/dev/overview" and method in ("GET", "HEAD"):
+            users = []
+            for account_id in list_user_ids():
+                entry = {"userId": account_id}
+                account = get_user_by_id(account_id) or {}
+                entry["username"] = account.get("username") or ""
+                entry["companion"] = dev_agent_summary(account_id, "companion")
+                entry["residents"] = [
+                    dev_agent_summary(account_id, agent_id)
+                    for agent_id in user_resident_ids(account_id)
+                ]
+                users.append(entry)
+            return self._json(200, {
+                "ok": True,
+                "generatedAt": peer_agent.utc_now(),
+                "users": users,
+                "serverLog": read_server_log_tail(220),
+            })
+        if path == "/api/dev/log" and method in ("GET", "HEAD"):
+            account_id = q("user")
+            agent_id = q("agent")
+            if not account_id or not agent_id:
+                return self._err(400, "user and agent are required")
+            try:
+                user_dir(account_id)
+            except ValueError:
+                return self._err(400, "invalid user id")
+            if agent_id != "companion" and not resident_service.valid_id(agent_id) \
+                    and agent_id != resident_service.LEGACY_ID:
+                return self._err(400, "invalid agent id")
+            try:
+                lines = int(q("lines") or 400)
+            except ValueError:
+                lines = 400
+            if agent_id == "companion":
+                rows = dev_companion_rows(account_id, limit=lines)
+            else:
+                rows = dev_resident_rows(account_id, agent_id, limit=lines)
+            return self._json(200, {
+                "ok": True,
+                "agent": dev_agent_summary(account_id, agent_id),
+                "entries": rows,
+            })
+        if path == "/api/dev/control" and method == "POST":
+            body = self._body_json()
+            if not isinstance(body, dict):
+                raise ValueError("control must be an object")
+            account_id = str(body.get("user") or "")
+            agent_id = str(body.get("agent") or "")
+            action = str(body.get("action") or "").strip().lower()
+            if not account_id or not agent_id:
+                return self._err(400, "user and agent are required")
+            try:
+                user_dir(account_id)
+            except ValueError:
+                return self._err(400, "invalid user id")
+            if agent_id != "companion" and not resident_service.valid_id(agent_id) \
+                    and agent_id != resident_service.LEGACY_ID:
+                return self._err(400, "invalid agent id")
+            try:
+                result, message = dev_apply_control(account_id, agent_id, action)
+            except ValueError as error:
+                return self._err(400, str(error))
+            return self._json(200, {
+                "ok": True,
+                "action": action,
+                "message": message,
+                "result": result,
+                "agent": dev_agent_summary(account_id, agent_id),
+            })
+
         # ---- Authentication ----
         if path == "/api/auth/signup" and method == "POST":
             body = self._body_json()
@@ -7124,6 +7651,19 @@ class Handler(BaseHTTPRequestHandler):
         if user is None:
             return self._err(401, "authentication required")
         user_id = user["id"]
+
+        # ---- Album image files (photos on disk, references in state) ----
+        if path == "/api/images" and method == "POST":
+            body = self._body_json()
+            return self._json(200, save_album_image(user_id, body.get("dataUrl"), body.get("filename")))
+        if path.startswith("/api/images/") and method in ("GET", "HEAD"):
+            try:
+                raw, ctype = read_album_image(user_id, path[len("/api/images/"):])
+            except FileNotFoundError:
+                return self._err(404, "image not found")
+            except ValueError as error:
+                return self._err(400, str(error))
+            return self._send(200, raw, ctype, cache="private, max-age=86400")
 
         # ---- Per-user state ----
         if path == "/api/state":
@@ -8174,7 +8714,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(400, {"error": str(error)})
             return self._json(200, result)
         elif path in ("/api/web/image-search", "/api/web/browser/open", "/api/web/browser/interact",
-                      "/api/web/browser/captcha", "/api/web/download-image"):
+                      "/api/web/browser/captcha", "/api/web/browser/screenshot", "/api/web/download-image"):
             if self.headers.get("X-ALand-Agent") != "1":
                 return self._err(403, "agent runtime only")
             if method != "POST":
@@ -8196,6 +8736,11 @@ class Handler(BaseHTTPRequestHandler):
                     )
                 elif path == "/api/web/browser/captcha":
                     result = web_tools_service.browser_solve_captcha(user_id)
+                elif path == "/api/web/browser/screenshot":
+                    result = web_tools_service.browser_screenshot(
+                        user_id,
+                        as_bool(body.get("full_page"), False),
+                    )
                 elif path == "/api/web/browser/interact":
                     result = web_tools_service.browser_interact(
                         user_id,

@@ -424,6 +424,10 @@
     }, state.messages.length);
     if (!message) return false;
     state.messages.push(message);
+    // Sending counts as user interaction right away: the inactivity ladder
+    // must not deepen (ASLEEP → DEEP_SLEEP) under a freshly queued note while
+    // waiting for the next heartbeat to pick it up.
+    state.agent.lastActiveAt = new Date().toISOString();
     chatDraft = "";
     chatAttachment = null;
     el.input.value = "";

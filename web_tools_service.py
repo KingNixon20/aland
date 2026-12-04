@@ -2282,6 +2282,78 @@ async def _download_bytes_browser(user_id, url, referer):
     return body, _sniff_mime(body, response.headers.get("content-type"))
 
 
+# Vision payloads must stay small enough for provider image limits.
+SCREENSHOT_MAX_BYTES = 4 * 1024 * 1024
+
+
+async def _screenshot_async(user_id, full_page):
+    session = await _BROWSER._get_session(user_id)
+    page = session.get("page") if isinstance(session, dict) else None
+    if page is None:
+        raise WebToolsError("no page is open yet — call browser_open first")
+    raw = await page.screenshot(type="png", full_page=bool(full_page))
+    mime = "image/png"
+    if raw and len(raw) > SCREENSHOT_MAX_BYTES:
+        # Huge full-page captures: fall back to a compressed JPEG.
+        raw = await page.screenshot(type="jpeg", quality=70, full_page=bool(full_page))
+        mime = "image/jpeg"
+    if not raw:
+        raise WebToolsError("the screenshot came back empty")
+    if len(raw) > SCREENSHOT_MAX_BYTES:
+        raise WebToolsError(
+            "that screenshot is too large to return as an image — retry with full_page=false")
+    width, height = _image_dimensions(raw, mime)
+    url = ""
+    title = ""
+    try:
+        url = str(page.url or "")
+    except Exception:
+        pass
+    try:
+        title = str(await page.title() or "")
+    except Exception:
+        pass
+    ext = "png" if mime == "image/png" else "jpg"
+    name = f"screenshot-{int(time.time())}-{uuid.uuid4().hex[:8]}.{ext}"
+    destination = _images_dir(user_id) / name
+    relative = ""
+    try:
+        destination.write_bytes(raw)
+        os.chmod(destination, 0o600)
+        relative = f"workspace/images/{destination.name}"
+    except OSError:
+        destination = None
+    return {
+        "ok": True,
+        "dataUrl": f"data:{mime};base64,{base64.b64encode(raw).decode()}",
+        "mime": mime,
+        "bytes": len(raw),
+        "width": width,
+        "height": height,
+        "url": url[:800],
+        "title": title[:200],
+        "fullPage": bool(full_page),
+        "filename": destination.name if destination else "",
+        "localPath": relative,
+    }
+
+
+def browser_screenshot(user_id, full_page=False):
+    """Captures the currently open page as a PNG/JPEG data URL the model can view."""
+    if async_playwright is None:
+        raise DependencyMissing(
+            "page screenshots need the Playwright browser "
+            "(pip install playwright && playwright install chromium)")
+    if not _BROWSER.has_session(user_id):
+        raise WebToolsError("no page is open yet — call browser_open first")
+    try:
+        return _BROWSER._run(_screenshot_async(user_id, bool(full_page)), timeout=60)
+    except WebToolsError:
+        raise
+    except Exception as error:
+        raise WebToolsError(f"could not capture the page: {error}")
+
+
 def download_web_image(user_id, image_url, filename=None, referer=None, save_to_album=False):
     parts = _require_public_url(image_url, "image_url")
     url = parts.geturl()

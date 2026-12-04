@@ -86,7 +86,7 @@ The phone is a functional OS shell, not a menu of mock screens. Apps are grouped
 | **Reddit** | Installable | Mobile Reddit feed, post reading, comments, submit/reply/edit, and the agent's Reddit messages. | Live |
 | **aDate** | Grid | Calendar for appointments, routines, reminders, and agent-created events. | Live |
 | **Album** | Grid | Saved photos and keepsakes, including images downloaded through the agent's web tools. | Live |
-| **aEmail** | Grid | Real IMAP/SMTP mailbox sync. The agent can read and send; the human's phone view is read-only. | Live* |
+| **aEmail** | Grid | Real IMAP/SMTP mailbox sync. The agent can read and send; the human's view on the agent's phone is read-only. | Live* |
 | **aNdieNetwork** | Grid | Persistent social feed with communities, posts, nested comments, votes, search, and agent posting tools. | Live |
 | **aCall** | Grid | Call-log and voice-dialer shell with a deliberate zero state. | Shell |
 | **Settings** | Grid | iOS-style grouped settings: wallpaper presets and saved photos, the agent's name and personality traits, inactivity timers, and the keys for Reddit, aEmail, and the model provider. | Live |

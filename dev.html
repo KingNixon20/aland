@@ -1,0 +1,180 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="robots" content="noindex, nofollow, noarchive" />
+  <title>dev</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #121417;
+      --panel: #191c21;
+      --panel-2: #1f242b;
+      --line: #2a2f37;
+      --text: #d7d9dd;
+      --muted: #8b9199;
+      --faint: #6b7078;
+      --accent: #7fb0a3;
+      --warn: #d9a05a;
+      --err: #d97b7b;
+      --ok: #86c99b;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font: 13px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      -webkit-font-smoothing: antialiased;
+    }
+    .wrap { max-width: 1080px; margin: 0 auto; padding: 22px 18px 60px; }
+    .head { display: flex; align-items: baseline; gap: 10px; border-bottom: 1px solid var(--line); padding-bottom: 12px; margin-bottom: 18px; }
+    .head h1 { margin: 0; font-size: 15px; font-weight: 600; letter-spacing: .04em; }
+    .head-sub { color: var(--faint); font-size: 11px; letter-spacing: .08em; text-transform: uppercase; }
+
+    .gate { max-width: 300px; margin: 90px auto; }
+    .gate h2 { margin: 0 0 6px; font-size: 13px; font-weight: 600; color: var(--muted); letter-spacing: .06em; text-transform: uppercase; }
+    .gate p { margin: 0 0 16px; color: var(--faint); font-size: 11px; }
+    .gate label { display: block; margin-bottom: 6px; color: var(--muted); font-size: 11px; letter-spacing: .06em; text-transform: uppercase; }
+    .gate input {
+      width: 100%; padding: 9px 10px; margin-bottom: 10px;
+      background: var(--panel); border: 1px solid var(--line); border-radius: 5px;
+      color: var(--text); font: inherit; letter-spacing: .28em; text-align: center;
+    }
+    .gate input:focus { outline: none; border-color: var(--accent); }
+    .gate button {
+      width: 100%; padding: 9px 10px; background: var(--panel-2); border: 1px solid var(--line);
+      border-radius: 5px; color: var(--text); font: inherit; cursor: pointer;
+    }
+    .gate button:hover { border-color: var(--accent); }
+
+    .toolbar { display: flex; gap: 8px; align-items: center; margin-bottom: 18px; }
+    .toolbar .spacer { flex: 1; }
+    button {
+      padding: 6px 11px; background: var(--panel); border: 1px solid var(--line);
+      border-radius: 5px; color: var(--text); font: inherit; cursor: pointer;
+    }
+    button:hover { border-color: var(--accent); color: var(--accent); }
+    button:disabled { opacity: .45; cursor: default; }
+    button.primary { border-color: var(--accent); color: var(--accent); }
+    button.danger:hover { border-color: var(--err); color: var(--err); }
+
+    h2 { margin: 26px 0 10px; font-size: 11px; font-weight: 600; letter-spacing: .12em; text-transform: uppercase; color: var(--muted); }
+    h2:first-of-type { margin-top: 0; }
+    .count { color: var(--faint); font-weight: 400; letter-spacing: 0; text-transform: none; }
+
+    .cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 8px; }
+    .card {
+      background: var(--panel); border: 1px solid var(--line); border-radius: 6px;
+      padding: 11px 12px; cursor: pointer; transition: border-color .12s ease;
+    }
+    .card:hover { border-color: var(--accent); }
+    .card-top { display: flex; align-items: baseline; gap: 8px; margin-bottom: 3px; }
+    .card-name { font-weight: 600; font-size: 13px; }
+    .card-kind { color: var(--faint); font-size: 10px; letter-spacing: .08em; text-transform: uppercase; }
+    .card-meta { color: var(--muted); font-size: 11px; margin-bottom: 7px; display: flex; flex-wrap: wrap; gap: 10px; }
+    .pill {
+      display: inline-block; padding: 1px 7px; border-radius: 999px;
+      font-size: 10px; letter-spacing: .05em; text-transform: uppercase;
+      border: 1px solid var(--line); color: var(--muted);
+    }
+    .pill.awake { color: var(--ok); border-color: rgba(134, 201, 155, .35); }
+    .pill.asleep { color: var(--muted); }
+    .pill.dormant { color: var(--faint); }
+    .pill.stirring { color: var(--warn); border-color: rgba(217, 160, 90, .35); }
+    .snippet { margin: 0; padding: 0; list-style: none; }
+    .snippet li {
+      color: var(--faint); font-size: 11px; white-space: nowrap; overflow: hidden;
+      text-overflow: ellipsis; padding: 1px 0;
+    }
+    .snippet li .t { color: var(--faint); opacity: .75; margin-right: 6px; }
+    .empty { color: var(--faint); font-size: 11px; padding: 6px 0; }
+
+    .log {
+      background: var(--panel); border: 1px solid var(--line); border-radius: 6px;
+      padding: 10px 12px; margin: 0; max-height: 320px; overflow: auto;
+      font-size: 11px; line-height: 1.55; white-space: pre-wrap; word-break: break-word;
+      color: var(--muted);
+    }
+    #detail-log { max-height: 62vh; }
+    .log .entry { display: block; padding: 1px 0; }
+    .log .entry .t { color: var(--faint); margin-right: 8px; }
+    .log .entry .k {
+      display: inline-block; min-width: 66px; margin-right: 8px;
+      color: var(--accent); opacity: .85; font-size: 10px;
+      letter-spacing: .05em; text-transform: uppercase;
+    }
+    .log .entry .k.warn { color: var(--warn); }
+    .log .entry .k.err { color: var(--err); }
+    .log .entry .k.bot { color: var(--ok); }
+
+    .detail-head { display: flex; align-items: baseline; gap: 10px; margin-bottom: 4px; }
+    .detail-head h2 { margin: 0; font-size: 14px; letter-spacing: .02em; text-transform: none; color: var(--text); }
+    .controls { display: flex; gap: 8px; margin: 12px 0 8px; flex-wrap: wrap; }
+    .note { color: var(--faint); font-size: 11px; margin: 0 0 12px; min-height: 16px; }
+    .note.ok { color: var(--ok); }
+    .note.err { color: var(--err); }
+    .err { color: var(--err); font-size: 11px; margin: 4px 0 0; }
+    .muted { color: var(--faint); }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header class="head">
+      <h1>dev</h1>
+      <span class="head-sub">internal</span>
+    </header>
+
+    <section class="gate" id="gate">
+      <h2>Locked</h2>
+      <p>Enter the passcode to continue.</p>
+      <form id="gate-form" method="post" autocomplete="off">
+        <label for="gate-code">passcode</label>
+        <input id="gate-code" type="password" inputmode="numeric" maxlength="32" autocomplete="off" autofocus />
+        <button type="submit">enter</button>
+        <p class="err" id="gate-error" hidden></p>
+      </form>
+    </section>
+
+    <section id="dash" hidden>
+      <div class="toolbar">
+        <button id="refresh-btn" class="primary">refresh</button>
+        <span class="spacer"></span>
+        <button id="lock-btn" class="danger">lock</button>
+      </div>
+
+      <h2>User agents <span class="count" id="user-count"></span></h2>
+      <div class="cards" id="user-agents"></div>
+
+      <h2>Autonomous agents <span class="count" id="auto-count"></span></h2>
+      <div class="cards" id="auto-agents"></div>
+
+      <h2>Server log <span class="count" id="server-log-count"></span></h2>
+      <pre class="log" id="server-log">loading…</pre>
+    </section>
+
+    <section id="detail" hidden>
+      <div class="toolbar">
+        <button id="detail-back">back</button>
+        <span class="spacer"></span>
+        <button id="detail-refresh" class="primary">refresh</button>
+      </div>
+      <div class="detail-head">
+        <h2 id="detail-name">agent</h2>
+        <span class="pill" id="detail-status">—</span>
+      </div>
+      <div class="card-meta" id="detail-meta"></div>
+      <div class="controls">
+        <button data-action="tick" class="primary">tick</button>
+        <button data-action="wake">wake</button>
+        <button data-action="sleep" class="danger">sleep</button>
+      </div>
+      <p class="note" id="detail-note"></p>
+      <div class="log" id="detail-log">loading…</div>
+    </section>
+  </div>
+
+  <script src="/dev.js?v=1" defer></script>
+</body>
+</html>
