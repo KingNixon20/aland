@@ -7,6 +7,8 @@ const Lifecycle = require("../lifecycle.js");
 const MCP = require("../mcp.js");
 const TextGuard = require("../text-guard.js");
 const PhoneMessages = require("../phone-messages.js");
+const LoopHeartbeat = require("../loop-heartbeat.js");
+const Tokenizer = require("../tokenizer.js");
 
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const jsonResponse = (payload) => ({ ok: true, status: 200, async json() { return payload; } });
@@ -73,6 +75,9 @@ async function runScenario(actions, options = {}) {
     },
     async fetch(url, init) {
       const value = String(url);
+      if (value.includes("guidance/loop-guidance.json")) {
+        return jsonResponse(JSON.parse(fs.readFileSync(path.join(__dirname, "..", "guidance", "loop-guidance.json"), "utf8")));
+      }
       if (value.includes("/api/provider")) {
         return jsonResponse({ configured: true, provider: "fake", label: "Fake provider", model: "fake-model" });
       }
@@ -266,6 +271,10 @@ async function runScenario(actions, options = {}) {
       },
     },
   };
+  if (options.loopHeartbeat) {
+    context.ALandLoopHeartbeat = LoopHeartbeat;
+    context.ALandTokenizer = Tokenizer;
+  }
   context.window = context;
   context.globalThis = context;
   const listeners = {};
@@ -2228,3 +2237,22 @@ test("no tool indicator chip appears during autonomous or background turns", asy
   assert.ok(!traces.some((entry) => entry.title === "Pre-tool acknowledgement sent"));
 });
 
+test("coding loop injects library reminders into model history but never the chat UI", async () => {
+  const { state, chatPrompts, traces } = await runScenario([], {
+    loopHeartbeat: true,
+    firstResponse: {
+      text: "",
+      toolCalls: [
+        { id: "call_hb_read", type: "function", function: { name: "read_code_file", arguments: '{"path":"README.md"}' } },
+      ],
+    },
+    responses: [JSON.stringify({ reply: "Read the file." })],
+    waitMs: 400,
+  });
+  const reminderSeen = chatPrompts.some((prompt) =>
+    (prompt.messages || []).some((message) => String(message.content || "").includes("<system-reminder>")));
+  assert.ok(reminderSeen, "the loop preamble reaches the model history as a system-reminder");
+  const uiText = state.messages.map((message) => String(message.text || "")).join("\n");
+  assert.ok(!uiText.includes("<system-reminder>"), "reminders must never surface in the chat UI");
+  assert.ok(traces.some((entry) => entry.title === "Loop heartbeat"), "every injection is logged to the debug channel");
+});

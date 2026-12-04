@@ -1,0 +1,236 @@
+{
+  "version": 1,
+  "name": "loop-guidance",
+  "description": "In-loop prompt guidance for the coding loop. Editable without code changes. Merge guidance/loop-guidance.user.json over this file for local overrides; AGENTS.md bullets under '## loop-heartbeat' are appended as custom reminders.",
+  "config": {
+    "cadenceTurns": 5,
+    "maxTokensPerInjection": 300,
+    "maxOverheadRatio": 0.02,
+    "largeReadLines": 200,
+    "largeReadBytes": 8192,
+    "cleanTurnsForDecay": 3,
+    "escalateAfter": 2,
+    "hardAfter": 4,
+    "userOverlayPath": "guidance/loop-guidance.user.json",
+    "agentsMdPath": "AGENTS.md",
+    "escalation": {
+      "guidance": "",
+      "warning": "WARNING — ",
+      "hard": "HARD RULE — "
+    },
+    "categories": {
+      "large_file": true,
+      "loop": true,
+      "context": true,
+      "interaction": true,
+      "situational": true
+    }
+  },
+  "preamble": {
+    "id": "preamble.coding_loop",
+    "trigger": "task_start",
+    "priority": 100,
+    "category": "loop",
+    "text": "Coding loop rules: search before reading files — read only ranges, never whole large files. Edit surgically with exact anchors; never rewrite whole files. Verify after every edit (typecheck, lint, or the targeted test). Keep the plan list updated after each step. Summarize tool output — never paste it. Persist plan and progress to .agent/ on long tasks."
+  },
+  "reminders": [
+    {
+      "id": "large_file.search_before_read",
+      "trigger": "large_read",
+      "priority": 95,
+      "category": "large_file",
+      "text": "Search before read. Never open a file blind. Grep or symbol-search first, then read only the relevant range (by line numbers or a named region), never the whole file.",
+      "oneLine": "Search first; read ranges only, never whole files.",
+      "vars": ["file"]
+    },
+    {
+      "id": "large_file.window_reads",
+      "trigger": "large_read",
+      "priority": 90,
+      "category": "large_file",
+      "text": "Never read a file over 300 lines in one shot. Read in windows; keep at most 2 file windows in active context at once. Drop a window once its fix lands.",
+      "oneLine": "Read in <=300-line windows; 2 windows max in context.",
+      "vars": ["file", "lines"]
+    },
+    {
+      "id": "large_file.after_large_read",
+      "trigger": "large_read",
+      "priority": 88,
+      "category": "large_file",
+      "text": "You just read a large chunk of {file}. Prefer targeted searches and line ranges. Summarize what you need into a file map (path -> purpose -> key symbols/line ranges) instead of retaining this content.",
+      "oneLine": "Large read of {file}: keep a file map, not the content.",
+      "vars": ["file", "lines"]
+    },
+    {
+      "id": "large_file.surgical_edits",
+      "trigger": "periodic",
+      "priority": 85,
+      "category": "large_file",
+      "text": "Edit surgically. Use exact-string targeted edits anchored to unique context, never rewrite whole files. If a patch fails, re-search for the anchor instead of re-reading the file.",
+      "oneLine": "Edit surgically; on patch failure re-search the anchor.",
+      "vars": ["file"]
+    },
+    {
+      "id": "large_file.one_writer",
+      "trigger": "periodic",
+      "priority": 70,
+      "category": "large_file",
+      "text": "One writer at a time. Batch related edits to the same file into one operation; do not interleave reads and writes across files unnecessarily.",
+      "oneLine": "Batch same-file edits into one operation."
+    },
+    {
+      "id": "large_file.file_map",
+      "trigger": "large_read",
+      "priority": 80,
+      "category": "large_file",
+      "text": "Build a mental index, not a copy. Keep a short file map (path -> purpose -> key symbols/line ranges) in scratch notes or the todo file instead of retaining raw file content. Cite line ranges in summaries, not code.",
+      "oneLine": "Keep a file map (path -> purpose -> ranges), not copies."
+    },
+    {
+      "id": "loop.plan_act_verify",
+      "trigger": "periodic",
+      "priority": 92,
+      "category": "loop",
+      "text": "Plan -> act -> verify. Maintain an explicit, visible todo/plan list; update it after every meaningful step. If stuck on the same approach twice, stop and re-plan before a third attempt.",
+      "oneLine": "Plan -> act -> verify; re-plan before a third attempt."
+    },
+    {
+      "id": "loop.verify_change",
+      "trigger": "periodic",
+      "priority": 86,
+      "category": "loop",
+      "text": "Verify every change. After edits run the narrowest relevant check (typecheck, lint, targeted test) before moving on; run the full suite only at milestones.",
+      "oneLine": "After edits run the narrowest check; full suite at milestones.",
+      "vars": ["file"]
+    },
+    {
+      "id": "loop.error_once",
+      "trigger": "tool_failure",
+      "priority": 98,
+      "category": "loop",
+      "text": "Read error output fully once, then act. Do not re-run a failed command unchanged. Fix, then re-run. Max 2 retries on the same command before escalating to the user.",
+      "oneLine": "Failed call: diagnose and fix first — never rerun unchanged.",
+      "vars": ["tool", "retry"]
+    },
+    {
+      "id": "loop.scope_guard",
+      "trigger": "periodic",
+      "priority": 72,
+      "category": "loop",
+      "text": "Scope creep guard. Only touch files required by the current task item. Found a related problem? Note it in the plan as a follow-up; do not fix it now.",
+      "oneLine": "Only touch files the current task item needs."
+    },
+    {
+      "id": "context.summarize_not_paste",
+      "trigger": "periodic",
+      "priority": 82,
+      "category": "context",
+      "text": "Summarize, do not paste. Tool outputs are evidence, not context. Reference results ('test X passes, 12/12') instead of pasting output.",
+      "oneLine": "Reference results, never paste tool output."
+    },
+    {
+      "id": "context.drop_stale",
+      "trigger": "periodic",
+      "priority": 68,
+      "category": "context",
+      "text": "Drop stale context. After a compaction or a completed plan item, actively discard the file contents and error logs that were only needed for that step.",
+      "oneLine": "Drop file dumps and error logs from finished steps."
+    },
+    {
+      "id": "context.durable_state",
+      "trigger": "pre_compaction",
+      "priority": 96,
+      "category": "context",
+      "text": "Context is about to be compacted. Persist plan + progress + file map to disk now (.agent/ plan file) so the loop can resume without loss.",
+      "oneLine": "Pre-compaction: persist plan, progress, and file map to disk.",
+      "vars": []
+    },
+    {
+      "id": "interaction.concise",
+      "trigger": "periodic",
+      "priority": 60,
+      "category": "interaction",
+      "text": "Be concise in user-facing text; put detail in code and files, not chat.",
+      "oneLine": "User-facing text stays concise; detail lives in files."
+    },
+    {
+      "id": "interaction.clarify_or_assume",
+      "trigger": "idle_or_plan_switch",
+      "priority": 64,
+      "category": "interaction",
+      "text": "Ask one clarifying question only when the task is genuinely ambiguous; otherwise decide, state the assumption, and continue.",
+      "oneLine": "Ambiguous? Ask one question. Otherwise assume and go."
+    },
+    {
+      "id": "interaction.final_report",
+      "trigger": "periodic",
+      "priority": 62,
+      "category": "interaction",
+      "text": "When done, report: what changed (file:line), what was verified (commands + results), what is left.",
+      "oneLine": "Final report: what changed, what was verified, what is left."
+    },
+    {
+      "id": "situational.periodic_nudge",
+      "trigger": "periodic",
+      "priority": 75,
+      "category": "situational",
+      "text": "You are mid-task. Check: is the plan up to date? Are you editing surgically? Verify after your next edit.",
+      "oneLine": "Mid-task check: plan current? surgical edits? verify next.",
+      "vars": ["step"]
+    },
+    {
+      "id": "situational.post_error",
+      "trigger": "tool_failure",
+      "priority": 99,
+      "category": "situational",
+      "text": "That command failed. Read the error once, diagnose, then fix — do not rerun it unchanged. This is retry #{retry}.",
+      "oneLine": "Command failed (retry #{retry}): fix first, do not rerun unchanged.",
+      "vars": ["tool", "retry", "error"]
+    },
+    {
+      "id": "situational.large_read_notice",
+      "trigger": "large_read",
+      "priority": 87,
+      "category": "situational",
+      "text": "You just read a large chunk of {file} ({lines} lines). Prefer targeted searches and line ranges. Consider summarizing to a file map instead of retaining this content.",
+      "oneLine": "Large chunk of {file} read: switch to targeted ranges.",
+      "vars": ["file", "lines", "bytes"]
+    },
+    {
+      "id": "situational.pre_compaction",
+      "trigger": "pre_compaction",
+      "priority": 100,
+      "category": "situational",
+      "text": "Context is about to be compacted. Persist plan + progress + file map to disk now.",
+      "oneLine": "Compaction imminent: persist plan + progress + file map.",
+      "vars": []
+    },
+    {
+      "id": "situational.repeated_tool",
+      "trigger": "repeated_tool_call",
+      "priority": 94,
+      "category": "situational",
+      "text": "You just repeated {tool} with similar arguments. If it failed before, change the approach — do not retry it unchanged. If it succeeded before, stop repeating and move to the next step.",
+      "oneLine": "Repeated {tool}: change approach or move on.",
+      "vars": ["tool"]
+    },
+    {
+      "id": "situational.plan_switch",
+      "trigger": "idle_or_plan_switch",
+      "priority": 78,
+      "category": "situational",
+      "text": "Plan switched or the loop stalled. Re-anchor: restate the current plan item, confirm the next action, and drop work the old plan no longer needs.",
+      "oneLine": "Plan switched: restate current item and next action.",
+      "vars": ["plan"]
+    },
+    {
+      "id": "situational.verify_after_edit",
+      "trigger": "tool_failure",
+      "priority": 84,
+      "category": "situational",
+      "text": "A change landed without a passing check. Run the narrowest verification for the edited file before any further edits.",
+      "oneLine": "Unverified change: run the narrowest check now.",
+      "vars": ["file"]
+    }
+  ]
+}

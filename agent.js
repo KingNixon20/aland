@@ -3002,6 +3002,66 @@ ${recent}
     return { text, usage: result.usage };
   }
 
+  // ---- Coding-loop heartbeat (in-loop <system-reminder> guidance) ----------
+  // The reminder text lives in guidance/loop-guidance.json (editable without
+  // code changes); loop-heartbeat.js only selects, rotates, and budgets it.
+  // Missing module, missing library, or { heartbeat: false } disables the
+  // injector silently — the tool loop must never break over guidance.
+  let loopGuidanceLibrary = null;
+  let loopGuidanceLoad = null;
+
+  function loopHeartbeatAvailable() {
+    return typeof window !== "undefined" && Boolean(window.ALandLoopHeartbeat)
+      && typeof window.ALandLoopHeartbeat.createInjector === "function";
+  }
+
+  async function loopGuidance() {
+    if (loopGuidanceLibrary) return loopGuidanceLibrary;
+    if (loopGuidanceLoad) return loopGuidanceLoad;
+    if (!loopHeartbeatAvailable()) return null;
+    loopGuidanceLoad = (async () => {
+      try {
+        const base = await fetch("guidance/loop-guidance.json", { credentials: "same-origin" });
+        const raw = base && base.ok ? await base.json() : null;
+        if (!raw || typeof raw !== "object") return null;
+        let overlay = null;
+        try {
+          const res = await fetch("guidance/loop-guidance.user.json", { credentials: "same-origin" });
+          if (res && res.ok) overlay = await res.json();
+        } catch {
+          // The user overlay is optional.
+        }
+        loopGuidanceLibrary = window.ALandLoopHeartbeat.loadLibrary(raw, overlay || undefined);
+        return loopGuidanceLibrary;
+      } catch {
+        return null;
+      }
+    })();
+    return loopGuidanceLoad;
+  }
+
+  async function createLoopHeartbeat(options) {
+    if (options && options.heartbeat === false) return null;
+    if (!loopHeartbeatAvailable()) return null;
+    const library = await loopGuidance();
+    if (!library) return null;
+    return window.ALandLoopHeartbeat.createInjector({
+      library,
+      tokenCount: window.ALandTokenizer ? window.ALandTokenizer.count : undefined,
+      onInject: (entry) => trace({
+        kind: "tool",
+        title: "Loop heartbeat",
+        detail: `${entry.trigger} → ${entry.reminderId} (${entry.tokens} tokens)`,
+        meta: {
+          trigger: entry.trigger,
+          reminderId: entry.reminderId,
+          tokens: entry.tokens,
+          severity: entry.severity,
+        },
+      }),
+    });
+  }
+
   async function runTaskLoop(status, system, prompt, options = {}) {
     // Turn token captured at entry: every progress note this loop makes is
     // tagged with it, so a zombie of an orphaned turn cannot re-arm the
@@ -3061,6 +3121,30 @@ ${recent}
     history.push({ role: "user", content: prompt });
     const allResults = [];
     let usage = null;
+    // Coding-loop heartbeat: injects <system-reminder> guidance into the
+    // model-facing history only (never state.messages / the chat UI).
+    const loopHb = await createLoopHeartbeat(options);
+    let preambleSent = false;
+    let compactionNoted = false;
+    const CODE_LOOP_TOOLS = new Set([
+      "list_code_files", "read_code_file", "write_code_file",
+      "webapp_scaffold", "webapp_write_files", "webapp_write_file",
+      "webapp_read_file", "webapp_list_files", "webapp_verify", "webapp_publish",
+    ]);
+    function heartbeatMessage() {
+      if (!loopHb) return null;
+      const message = loopHb.poll();
+      return message ? loopHb.format(message) : null;
+    }
+    function ensureCodingPreamble(toolNames) {
+      if (!loopHb || preambleSent) return null;
+      const coding = options.purpose === "code_chat"
+        || (Array.isArray(toolNames) && toolNames.some((name) => CODE_LOOP_TOOLS.has(name)));
+      if (!coding) return null;
+      preambleSent = true;
+      const message = loopHb.startTask({ kind: "coding" });
+      return message ? loopHb.format(message) : null;
+    }
     let pseudoRetryUsed = false;
     let truncationRetryUsed = false;
     // Only the first user-initiated tool step gets a pre-tool bubble; later
@@ -3324,6 +3408,47 @@ ${recent}
       allResults.push(...results);
       recordTurnProgress(results, frameEpoch);
       results.forEach(noteWebappResult);
+      // Feed the loop heartbeat: every call/result pair, failures, oversized
+      // reads, goal switches, and cumulative usage all select the next
+      // reminder category. The preamble rides with the first coding tool.
+      let heartbeatNote = null;
+      if (loopHb) {
+        const preambleNote = ensureCodingPreamble(toolActions.map((action) => action.name));
+        for (const action of toolActions) {
+          loopHb.observe({ type: "tool_call", name: action.name, args: action.args });
+        }
+        for (const entry of results) {
+          const payload = entry.ok === false ? null : entry.result;
+          const content = payload && typeof payload === "object" && payload.file
+            ? String(payload.file.content || "")
+            : "";
+          loopHb.observe({
+            type: "tool_result",
+            name: entry.name,
+            ok: entry.ok !== false,
+            error: entry.error,
+            lines: content ? content.split("\n").length : 0,
+            bytes: content.length,
+            file: payload && payload.file ? payload.file.path : "",
+          });
+          if (entry.name === "add_goal" || entry.name === "edit_goal" || entry.name === "remove_goal") {
+            loopHb.observe({ type: "plan_switch", plan: toolActions[0] ? toolActions[0].name : "" });
+          }
+        }
+        loopHb.observe({ type: "turn" });
+        if (usage && typeof usage.total === "number") {
+          loopHb.observe({ type: "usage", tokens: usage.total });
+        }
+        // A compaction/summarization of the tool transcript is coming once the
+        // accumulated results are large: checkpoint the plan first.
+        const transcriptBytes = JSON.stringify(allResults).length;
+        if (!compactionNoted && transcriptBytes > 24000) {
+          compactionNoted = true;
+          loopHb.observe({ type: "pre_compaction" });
+        }
+        const beat = heartbeatMessage();
+        heartbeatNote = [preambleNote, beat].filter(Boolean).join("\n\n") || null;
+      }
       const privateNote = sanitizeText(String(turn.text || out.reply || out.message || "")).trim();
       const nativeCalls = Array.isArray(result.toolCalls) ? result.toolCalls : [];
       if (nativeCalls.length && results.length) {
@@ -3352,11 +3477,18 @@ ${recent}
           ...(shotImages.length ? { images: shotImages } : {}),
         });
       }
+      // Out-of-band guidance: a <system-reminder> rides after the tool results
+      // in the model history only. It never enters state.messages, so the chat
+      // UI never renders it.
+      if (heartbeatNote) {
+        history.push({ role: "user", content: heartbeatNote });
+      }
       transcript = [
         prompt,
         `SILENT TOOL STEP ${step}/${MAX_AGENT_STEPS}`,
         privateNote ? `PRIVATE INTERMEDIATE TEXT (hidden from the user): ${snip(privateNote, 600)}` : "",
         toolResultBlock(allResults),
+        heartbeatNote || "",
         // The follow-up prompt after tool results is owed only to human
         // requests: it drives the turn to its final reply. Autonomous work
         // finishes silently — tools running never demands a message.

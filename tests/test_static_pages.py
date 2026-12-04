@@ -3,7 +3,9 @@ import json
 import re
 import struct
 import sys
+import threading
 import unittest
+import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -312,6 +314,44 @@ class StaticPageTests(unittest.TestCase):
             classes.update(match.group(1).split())
         missing = sorted(name for name in classes if "." + name not in css)
         self.assertEqual(missing, [], f"HTML classes with no CSS rules: {missing}")
+
+    def test_loop_guidance_library_is_served_and_valid(self):
+        # The coding-loop heartbeat loads its editable reminder library over
+        # HTTP; the static fallback must serve guidance/*.json.
+        self.assertTrue((ROOT / "guidance" / "loop-guidance.json").is_file())
+        self.assertTrue((ROOT / "loop-heartbeat.js").is_file())
+        library = json.loads((ROOT / "guidance" / "loop-guidance.json").read_text())
+        self.assertIn("config", library)
+        self.assertIn("preamble", library)
+        self.assertGreaterEqual(len(library.get("reminders", [])), 15)
+        # The browser fetch and the script tag are wired.
+        agent = (ROOT / "agent.js").read_text()
+        self.assertIn('fetch("guidance/loop-guidance.json"', agent)
+        html = (ROOT / "index.html").read_text()
+        self.assertIn('src="loop-heartbeat.js', html)
+
+        import tempfile
+        temp = tempfile.TemporaryDirectory()
+        original = server.DATA
+        server.DATA = Path(temp.name)
+        try:
+            server.init_db()
+            httpd = server.ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
+            thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+            thread.start()
+            base = "http://127.0.0.1:%d" % httpd.server_address[1]
+            try:
+                with urllib.request.urlopen(base + "/guidance/loop-guidance.json", timeout=10) as response:
+                    self.assertEqual(response.status, 200)
+                    served = json.loads(response.read())
+                self.assertEqual(served.get("name"), "loop-guidance")
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+                thread.join(timeout=3)
+        finally:
+            server.DATA = original
+            temp.cleanup()
 
 
 if __name__ == "__main__":

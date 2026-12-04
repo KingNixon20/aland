@@ -62,6 +62,7 @@ PAGES = {"/": "index.html", "/index.html": "index.html", "/app.js": "app.js",
          "/chat.js": "chat.js", "/phone-os.js": "phone-os.js", "/loader.js": "loader.js",
          "/preferences.js": "preferences.js",
          "/lifecycle.js": "lifecycle.js", "/mcp.js": "mcp.js", "/text-guard.js": "text-guard.js",
+         "/loop-heartbeat.js": "loop-heartbeat.js",
          "/room-schema.js": "room-schema.js", "/akea.js": "akea.js", "/calendar-schema.js": "calendar-schema.js", "/room3d.js": "room3d.js", "/tokenizer.js": "tokenizer.js",
          "/phone-messages.js": "phone-messages.js",
          "/auth.js": "auth.js",
@@ -7401,9 +7402,16 @@ class Handler(BaseHTTPRequestHandler):
             rel = candidate.relative_to(ROOT)
         except ValueError:
             return None
-        if not candidate.is_file() or candidate.suffix not in (".js", ".css"):
+        if not candidate.is_file():
             return None
-        if len(rel.parts) > 1 and rel.parts[0] not in {"icons", "vendor", "assets"}:
+        # guidance/*.json is the editable loop-guidance library the coding
+        # heartbeat loads at runtime; everything else stays JS/CSS only.
+        if candidate.suffix == ".json":
+            if len(rel.parts) != 2 or rel.parts[0] != "guidance":
+                return None
+        elif candidate.suffix not in (".js", ".css"):
+            return None
+        if len(rel.parts) > 1 and rel.parts[0] not in {"icons", "vendor", "assets", "guidance"}:
             return None
         cache = "public, max-age=31536000, immutable" if rel.parts[0] == "vendor" else "no-store"
         self._send(200, candidate.read_bytes(), TYPES[candidate.suffix], cache=cache)
