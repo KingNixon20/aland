@@ -902,17 +902,28 @@
     const orderText = typeof orders === "number"
       ? String(orders)
       : (orders.length ? `${orders.length} (${orders.slice(0, 3).join("; ")})` : "0");
-    const recent = recentConversation(messages);
     const latestStatus = latestConversationStatus(messages);
     const unreplied = unrepliedLines(messages);
+    const hasUnrepliedWork = unreplied.length > 0 || unreadCount > 0;
+    // The conversation blocks ride the heartbeat only while chat work is
+    // pending. With nothing new to answer, shipping the last turns (and the
+    // summary) only invites the model to act on a text it already handled — so
+    // both blocks stay out of the prompt entirely until a new message arrives.
+    const showConversation = hasUnrepliedWork;
+    const recent = showConversation ? recentConversation(messages) : [];
     // Condensed older turns. The tail never replays the full log: a large
     // conversation reaches the model as this bounded summary plus the latest
     // three messages, so the heartbeat stays context-sensitive without
     // shipping an unbounded chat history.
-    const summaryLines = typeof options.conversationSummary === "string" && options.conversationSummary.trim()
+    const summaryLines = showConversation
+      && typeof options.conversationSummary === "string" && options.conversationSummary.trim()
       ? options.conversationSummary.split("\n").slice(0, 24).map((line) => cleanText(line, 200)).filter(Boolean)
       : [];
-    const hasUnrepliedWork = unreplied.length > 0 || unreadCount > 0;
+    const conversationExists = messages.some((message) => message
+      && (message.role === "user" || message.role === "agent") && !isHeartbeatSentinel(message));
+    const emptyConversationText = conversationExists
+      ? "(no new messages this tick — do not act on earlier turns)"
+      : "(no recent conversation)";
     const noopRule = latestStatus.hasConversation && latestStatus.latestReplied && !hasUnrepliedWork
       ? NOOP_LATEST_REPLIED_RULE
       : "";
@@ -937,7 +948,7 @@
       "",
       ...section("CURRENT RELATIONSHIP TREE", relationshipTreeLines(relationshipsValue), "None"),
       "",
-      ...section("LATEST 3 MESSAGES (USER CONVERSATION)", recent, "(no recent conversation)"),
+      ...section("LATEST 3 MESSAGES (USER CONVERSATION)", recent, emptyConversationText),
       ...(summaryLines.length
         ? ["", ...section("EARLIER CONVERSATION SUMMARY (history only — never re-answer these turns)", summaryLines)]
         : []),

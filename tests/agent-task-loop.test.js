@@ -1008,7 +1008,10 @@ test("a heartbeat tick with a replied latest message stays silent and never re-a
   const prompt = `${chatPrompts[0].system || ""}\n${chatPrompts[0].user || ""}`;
   assert.match(prompt, /The latest user message is already marked \[replied\]\. Do NOT re-answer it, repeat prior replies, or take reactive chat action on it unless you have a genuine, non-repetitive autonomous step or active goal to advance\./);
   assert.match(prompt, /No unreplied messages: there is no chat work this tick\./);
-  assert.match(prompt, /3\. User \(.+\) \[replied\]: "Thanks, that looks lovely"/);
+  // With nothing new to answer, the handled turns stay out of the prompt so
+  // the agent cannot act on the human's last text again.
+  assert.doesNotMatch(prompt, /Thanks, that looks lovely/);
+  assert.match(prompt, /\(no new messages this tick — do not act on earlier turns\)/);
   assert.doesNotMatch(prompt, /1\. \[unreplied\]/);
 });
 
@@ -1047,8 +1050,11 @@ test("a heartbeat tick with a new unreplied message triggers and reports Time, D
   assert.match(heartbeat, /\[HEARTBEAT TICK\]/);
   assert.match(heartbeat, /No unreplied messages: there is no chat work this tick\./);
   assert.match(heartbeat, /The latest user message is already marked \[replied\]\. Do NOT re-answer it/);
-  assert.match(heartbeat, /3\. User \(.+\) \[replied\]: "Now buy a plant for the corner"/);
-  assert.match(heartbeat, /1\. User \(.+\) \[replied\]: "Please tidy the shelves"/);
+  // The chat turn already answered the note, so the rebuilt heartbeat carries
+  // no conversation at all — nothing new to act on.
+  assert.doesNotMatch(heartbeat, /Now buy a plant for the corner/);
+  assert.doesNotMatch(heartbeat, /Please tidy the shelves/);
+  assert.match(heartbeat, /\(no new messages this tick — do not act on earlier turns\)/);
   assert.match(heartbeat, /^Time: .+ · .+$/m);
   assert.match(heartbeat, /^Date: .+$/m);
   assert.match(heartbeat, /\[CURRENT GOALS\]/);
@@ -1325,7 +1331,7 @@ test("deep sleep consolidates the conversation even when memories are unchanged"
       text: index === 0 ? "Ancient topic that must age out" : `Chat line ${index}`,
       createdAt: new Date(Date.now() - (60 - index) * 60000).toISOString(),
       status: "REPLIED",
-      ...(index % 2 === 0 ? { handledAt: new Date().toISOString() } : {}),
+      ...(index % 2 === 0 && index < 28 ? { handledAt: new Date().toISOString() } : {}),
     });
   }
   const { state, chatPrompts } = await runScenario([], {
@@ -1360,7 +1366,7 @@ test("the heartbeat tail carries a bounded conversation summary for large conver
       text: index === 0 ? "Ancient topic that must age out" : `Chat line ${index}`,
       createdAt: new Date(Date.now() - (60 - index) * 60000).toISOString(),
       status: "REPLIED",
-      ...(index % 2 === 0 ? { handledAt: new Date().toISOString() } : {}),
+      ...(index % 2 === 0 && index < 28 ? { handledAt: new Date().toISOString() } : {}),
     });
   }
   const { chatPrompts } = await runScenario([], {
