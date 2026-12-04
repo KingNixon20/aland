@@ -188,6 +188,8 @@
 
   function messageMarkup(message, fresh) {
     const safeFresh = fresh ? ' data-fresh="true"' : "";
+    // User/agent bubbles carry their id so the long-press menu can act on them.
+    const idAttr = ` data-message-id="${escapeHTML(message.id)}"`;
     const agentText = message.role === "agent" || message.role === "system" ? safeText(message.text) : "";
     if (message.role === "system") {
       return `<div class="chat-msg system"${safeFresh}><div class="chat-bubble">${escapeHTML(agentText)}</div></div>`;
@@ -200,7 +202,7 @@
       ? `<div class="chat-meta"><span>${escapeHTML(state.agent.name)}</span><span>·</span><time datetime="${escapeHTML(message.createdAt)}">${escapeHTML(time)}</time>${message.tokens ? `<span>·</span><span>${message.tokens} tok</span>` : ""}</div>`
       : `<div class="chat-meta"><time datetime="${escapeHTML(message.createdAt)}">${escapeHTML(time)}</time>${tickMarkup(message)}</div>`;
     if (isIntervention) {
-      return `<article class="chat-msg intervention"${safeFresh}>
+      return `<article class="chat-msg intervention"${safeFresh}${idAttr}>
         <div class="chat-bubble chat-bubble-intervention">${interventionMarkup(message.attachment, message)}</div>
         ${meta}
       </article>`;
@@ -212,7 +214,7 @@
     }
     const body = isAgent ? agentText : (typeof message.text === "string" ? message.text : "");
     const text = body ? `<span class="chat-text">${escapeHTML(body)}</span>` : "";
-    return `<article class="chat-msg ${isAgent ? "agent" : "user"}"${safeFresh}>
+    return `<article class="chat-msg ${isAgent ? "agent" : "user"}"${safeFresh}${idAttr}>
       <div class="chat-bubble">${quoteMarkup(message.quote)}${text}${attachmentMarkup(message.attachment)}</div>
       ${meta}
     </article>`;
@@ -289,6 +291,7 @@
     }
     const atBottom = el.stream.scrollHeight - el.stream.scrollTop - el.stream.clientHeight < 80;
     const previousScroll = el.stream.scrollTop;
+    closeMessageMenu();
     el.stream.innerHTML = visible.length || typing
       ? `${visible.map((message) => messageMarkup(message, !chatRenderedIds.has(message.id))).join("")}${typing ? typingMarkup() : ""}`
       : emptyMarkup();
@@ -390,6 +393,7 @@
     chatOpen = false;
     stopDictation();
     closePopover();
+    closeMessageMenu();
     screen.classList.remove("is-open");
     screen.setAttribute("aria-hidden", "true");
     screen.setAttribute("inert", "");
@@ -494,6 +498,215 @@
       syncComposer();
       el.input.focus({ preventScroll: true });
     }
+  }
+
+  // --- Long-press message menu (iOS-style Copy / Edit / Delete) ---
+  const HOLD_MS = 450;
+  const HOLD_SLOP = 10;
+  let menuMessageId = null;
+  let menuAnchorNode = null;
+  let menuNodes = [];
+  let holdTimer = 0;
+  let holdPoint = null;
+  let holdNode = null;
+  let menuSwallowClickUntil = 0;
+
+  function menuOpen() {
+    return menuNodes.length > 0;
+  }
+
+  function messageById(id) {
+    return state.messages.find((entry) => entry && entry.id === id) || null;
+  }
+
+  function messageAnchorNode(target) {
+    return (target && typeof target.closest === "function" && target.closest(".chat-msg[data-message-id]")) || null;
+  }
+
+  function messageDisplayText(message) {
+    if (!message) return "";
+    if (typeof message.text === "string" && message.text) return message.text;
+    const attachment = message.attachment;
+    if (!attachment) return "";
+    return attachment.caption || attachment.label || "";
+  }
+
+  function copyMessageText(text) {
+    const value = String(text || "");
+    const done = () => showToast("Copied");
+    const fallback = () => {
+      try {
+        const area = document.createElement("textarea");
+        area.value = value;
+        area.setAttribute("readonly", "");
+        area.style.position = "fixed";
+        area.style.opacity = "0";
+        document.body.appendChild(area);
+        area.select();
+        const ok = typeof document.execCommand === "function" && document.execCommand("copy");
+        if (area.parentNode) area.parentNode.removeChild(area);
+        if (ok) {
+          done();
+          return;
+        }
+      } catch {
+        // fall through to the toast below
+      }
+      showToast("Couldn't copy that message.");
+    };
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        navigator.clipboard.writeText(value).then(done, fallback);
+        return;
+      }
+    } catch {
+      // fall through to the toast below
+    }
+    fallback();
+  }
+
+  function clearHold() {
+    if (holdTimer) {
+      window.clearTimeout(holdTimer);
+      holdTimer = 0;
+    }
+    holdPoint = null;
+    holdNode = null;
+  }
+
+  function endHoldListeners() {
+    window.removeEventListener("pointerup", onHoldEnd);
+    window.removeEventListener("pointercancel", onHoldEnd);
+    window.removeEventListener("pointermove", onHoldMove);
+  }
+
+  function onHoldEnd() {
+    clearHold();
+    endHoldListeners();
+  }
+
+  function onHoldMove(event) {
+    if (!holdPoint) return;
+    const dx = (event.clientX || 0) - holdPoint.x;
+    const dy = (event.clientY || 0) - holdPoint.y;
+    if (Math.hypot(dx, dy) > HOLD_SLOP) onHoldEnd();
+  }
+
+  function closeMessageMenu() {
+    if (menuAnchorNode) {
+      menuAnchorNode.classList.remove("is-menu-target");
+      menuAnchorNode = null;
+    }
+    for (const node of menuNodes) {
+      if (typeof node.remove === "function") node.remove();
+    }
+    menuNodes = [];
+    menuMessageId = null;
+    clearHold();
+    endHoldListeners();
+  }
+
+  function openMessageMenu(bubble) {
+    const messageId = bubble && bubble.dataset ? bubble.dataset.messageId : "";
+    const message = messageId ? messageById(messageId) : null;
+    if (!message) return;
+    closeMessageMenu();
+    menuMessageId = message.id;
+    menuAnchorNode = bubble;
+    bubble.classList.add("is-menu-target");
+
+    const backdrop = document.createElement("div");
+    backdrop.className = "chat-msg-menu-backdrop";
+    const menu = document.createElement("div");
+    menu.className = "chat-msg-menu";
+    menu.setAttribute("role", "menu");
+    menu.innerHTML =
+      '<button type="button" class="chat-msg-menu-item" role="menuitem" data-msg-menu="copy">Copy</button>' +
+      '<span class="chat-msg-menu-sep" aria-hidden="true"></span>' +
+      '<button type="button" class="chat-msg-menu-item" role="menuitem" data-msg-menu="edit">Edit</button>' +
+      '<span class="chat-msg-menu-sep" aria-hidden="true"></span>' +
+      '<button type="button" class="chat-msg-menu-item chat-msg-menu-item-danger" role="menuitem" data-msg-menu="delete">Delete</button>' +
+      '<span class="chat-msg-menu-caret" aria-hidden="true"></span>';
+    document.body.appendChild(backdrop);
+    document.body.appendChild(menu);
+    menuNodes = [backdrop, menu];
+
+    // Sit above the bubble with the caret pointing at it; flip below when tight.
+    const rect = bubble.getBoundingClientRect();
+    const margin = 8;
+    const width = menu.offsetWidth || 216;
+    const height = menu.offsetHeight || 38;
+    const viewportW = window.innerWidth || document.documentElement.clientWidth || 320;
+    const viewportH = window.innerHeight || document.documentElement.clientHeight || 640;
+    const center = rect.left + rect.width / 2;
+    const left = Math.max(margin, Math.min(center - width / 2, viewportW - width - margin));
+    let top = rect.top - height - 12;
+    let caretUp = false;
+    if (top < margin) {
+      top = rect.bottom + 12;
+      caretUp = true;
+    }
+    top = Math.max(margin, Math.min(top, viewportH - height - margin));
+    const caretX = Math.max(12, Math.min(center - left - 6, width - 24));
+    menu.style.left = `${Math.round(left)}px`;
+    menu.style.top = `${Math.round(top)}px`;
+    menu.style.setProperty("--msg-caret-x", `${Math.round(caretX)}px`);
+    menu.classList.toggle("caret-up", caretUp);
+    try {
+      if (typeof navigator.vibrate === "function") navigator.vibrate(8);
+    } catch {
+      // haptics are optional
+    }
+  }
+
+  function showMessageEditSheet(message) {
+    const text = typeof message.text === "string" ? message.text : "";
+    showSheet(
+      "EDIT MESSAGE",
+      "Edit message",
+      "Fix the wording and save — the bubble updates right away.",
+      `<div class="form-stack">
+        <label class="field-label">Message<textarea class="field-textarea" id="msg-edit-input" name="text" maxlength="2000" rows="4">${escapeHTML(text)}</textarea></label>
+        <div class="action-row">
+          <button class="secondary-action" type="button" data-close>Cancel</button>
+          <button class="primary-action" type="button" data-msg-edit-save="${escapeHTML(message.id)}">${icon("check")}Save changes</button>
+        </div>
+      </div>`,
+    );
+    const input = document.querySelector("#msg-edit-input");
+    if (input && typeof input.focus === "function") input.focus();
+  }
+
+  function showMessageDeleteSheet(message) {
+    showSheet(
+      "DELETE MESSAGE",
+      "Delete this message?",
+      "It disappears from the conversation. This cannot be undone.",
+      `<div class="action-row">
+        <button class="secondary-action" type="button" data-close>Keep it</button>
+        <button class="primary-action danger-action-solid" type="button" data-msg-delete="${escapeHTML(message.id)}">Delete message</button>
+      </div>`,
+    );
+  }
+
+  function handleMessageMenuAction(action) {
+    const message = messageById(menuMessageId);
+    closeMessageMenu();
+    if (!message) return;
+    if (action === "copy") {
+      const text = messageDisplayText(message);
+      if (!text) {
+        showToast("Nothing to copy there.");
+        return;
+      }
+      copyMessageText(text);
+      return;
+    }
+    if (action === "edit") {
+      showMessageEditSheet(message);
+      return;
+    }
+    if (action === "delete") showMessageDeleteSheet(message);
   }
 
   function readPhoto(file) {
@@ -765,6 +978,40 @@
 
   el.stream.addEventListener("scroll", updateLatest, { passive: true });
 
+  // Press-and-hold (or right-click) on a bubble opens the iOS-style action menu.
+  el.stream.addEventListener("pointerdown", (event) => {
+    if (event.pointerType === "mouse" && typeof event.button === "number" && event.button !== 0) return;
+    const bubble = messageAnchorNode(event.target);
+    if (!bubble) return;
+    clearHold();
+    endHoldListeners();
+    holdNode = bubble;
+    holdPoint = { x: event.clientX || 0, y: event.clientY || 0 };
+    holdTimer = window.setTimeout(() => {
+      holdTimer = 0;
+      const target = holdNode;
+      holdNode = null;
+      holdPoint = null;
+      endHoldListeners();
+      if (!target) return;
+      // The pointer release after a hold synthesizes a click; don't let it
+      // dismiss the menu the moment it appears.
+      menuSwallowClickUntil = Date.now() + 500;
+      openMessageMenu(target);
+    }, HOLD_MS);
+    window.addEventListener("pointerup", onHoldEnd);
+    window.addEventListener("pointercancel", onHoldEnd);
+    window.addEventListener("pointermove", onHoldMove);
+  });
+
+  el.stream.addEventListener("contextmenu", (event) => {
+    const bubble = messageAnchorNode(event.target);
+    if (!bubble) return;
+    event.preventDefault();
+    if (menuOpen() && menuMessageId === bubble.dataset.messageId) return;
+    openMessageMenu(bubble);
+  });
+
   const onViewportChange = () => {
     if (!chatOpen) return;
     const overlap = syncChatKeyboard();
@@ -784,6 +1031,50 @@
 
 
   document.addEventListener("click", (event) => {
+    const msgMenu = event.target.closest("[data-msg-menu]");
+    if (msgMenu) {
+      handleMessageMenuAction(msgMenu.dataset.msgMenu);
+      return;
+    }
+    const editSave = event.target.closest("[data-msg-edit-save]");
+    if (editSave) {
+      const message = messageById(editSave.dataset.msgEditSave);
+      const input = document.querySelector("#msg-edit-input");
+      const next = String(input && typeof input.value === "string" ? input.value : "").trim().slice(0, 2000);
+      if (!message) {
+        closeSheet();
+        return;
+      }
+      if (!next && !message.attachment) {
+        showToast("A message needs some text.");
+        return;
+      }
+      message.text = next;
+      saveState();
+      render();
+      closeSheet();
+      renderChat({ force: true });
+      showToast("Message updated");
+      return;
+    }
+    const deleteConfirm = event.target.closest("[data-msg-delete]");
+    if (deleteConfirm) {
+      const index = state.messages.findIndex((entry) => entry && entry.id === deleteConfirm.dataset.msgDelete);
+      if (index >= 0) state.messages.splice(index, 1);
+      saveState();
+      render();
+      closeSheet();
+      renderChat({ force: true });
+      showToast("Message deleted");
+      return;
+    }
+    // The click a long-press synthesizes on release lands on the bubble — it
+    // must not dismiss the menu the moment it appears.
+    if (menuSwallowClickUntil && Date.now() < menuSwallowClickUntil) {
+      menuSwallowClickUntil = 0;
+      if (event.target.closest && event.target.closest(".chat-msg")) return;
+    }
+    if (menuOpen() && !event.target.closest(".chat-msg-menu")) closeMessageMenu();
     const action = event.target.closest("[data-chat-action]");
     if (action) {
       handleAction(action.dataset.chatAction);
@@ -857,6 +1148,10 @@
   document.addEventListener("keydown", (event) => {
     if (event.key !== "Escape") return;
     if (document.querySelector("[data-overlay]")) return;
+    if (menuOpen()) {
+      closeMessageMenu();
+      return;
+    }
     if (!el.popover.hidden) {
       closePopover();
       return;
