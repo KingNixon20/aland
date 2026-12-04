@@ -121,6 +121,7 @@ const DEFAULT_STATE = {
   room: null,
   phoneWorkspace: { notes: [], drafts: [], contacts: [], messagesThreads: [], messagesReadAt: {}, calendarEvents: [], liveState: "", liveStateUpdatedAt: null, installedApps: [], akeaPurchases: [], akeaOwned: [], akeaPlacements: [], astoreProducts: [], wallpaper: { kind: "preset", preset: "sand", at: null }, albumPhotos: [] },
   preferences: { widgetVisible: true, ambientSound: false, theme: "dark", chatTheme: "apple" },
+  customTools: [],
   achievements: {
     unlocked: {},
     stats: { toolCalls: 0, deliveredOrders: 0, socialPosts: 0, deepSleeps: 0 },
@@ -128,10 +129,12 @@ const DEFAULT_STATE = {
 };
 
 let state = loadState();
+window.ALandMCP?.setCustomTools?.(state.customTools || []);
 let toastTimer;
 let microphoneStream;
 let audioContext;
 let phoneTab = "notes";
+let customToolsEditingId = "";
 
 // Home visit UI state (kept out of the saved schema, apart from the messages themselves).
 let visitDraft = "";
@@ -649,6 +652,7 @@ function loadState() {
     if (next.preferences.theme !== "light" && next.preferences.theme !== "dark") next.preferences.theme = "dark";
     next.preferences.chatTheme = normalizeChatTheme(next.preferences.chatTheme);
     next.agent.cashBalance = Math.max(0, roundCash(next.agent.cashBalance));
+    next.customTools = normalizeCustomToolList(saved.customTools);
     next.phoneWorkspace.installedApps = Array.isArray(next.phoneWorkspace.installedApps)
       ? [...new Set(next.phoneWorkspace.installedApps
         .filter((id) => typeof id === "string" && id.trim())
@@ -3144,6 +3148,124 @@ async function disconnectEmailAccount() {
   }
 }
 
+function normalizeCustomToolList(raw) {
+  const mcp = window.ALandMCP;
+  const source = Array.isArray(raw) ? raw : [];
+  const out = [];
+  const seen = new Set();
+  for (const entry of source) {
+    const tool = mcp?.normalizeCustomTool ? mcp.normalizeCustomTool(entry) : entry;
+    if (!tool || seen.has(tool.name)) continue;
+    seen.add(tool.name);
+    out.push(tool);
+  }
+  return out.slice(0, 24);
+}
+
+function syncCustomToolsToMcp() {
+  const mcp = window.ALandMCP;
+  if (!mcp || typeof mcp.setCustomTools !== "function") return;
+  mcp.setCustomTools(Array.isArray(state.customTools) ? state.customTools : []);
+}
+
+function saveCustomToolForm(form, values) {
+  const mcp = window.ALandMCP;
+  const name = String(values.get("name") || "").trim().toLowerCase()
+    .replace(/[^a-z0-9_]+/g, "_")
+    .replace(/^_+|_+$/g, "")
+    .slice(0, 48);
+  const description = String(values.get("description") || "").trim().slice(0, 240);
+  const endpoint = String(values.get("endpoint") || "").trim().slice(0, 500);
+  const allowWhenResting = values.get("allowWhenResting") === "on";
+  if (!name || !description) {
+    showToast("Tool name and description are required");
+    return;
+  }
+  if (endpoint && !/^https?:\/\//i.test(endpoint)) {
+    showToast("Endpoint must start with http:// or https://");
+    return;
+  }
+  let parameters = { type: "object", additionalProperties: true, properties: {} };
+  const rawParams = String(values.get("parameters") || "").trim();
+  if (rawParams) {
+    try {
+      const parsed = JSON.parse(rawParams);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("schema must be an object");
+      parameters = parsed;
+    } catch (error) {
+      showToast(`Arguments schema is not valid JSON: ${error.message}`);
+      return;
+    }
+  }
+  const editingId = form.dataset.editingId || customToolsEditingId || "";
+  const now = new Date().toISOString();
+  const existingIndex = (state.customTools || []).findIndex((entry) => entry.id === editingId);
+  const clash = (state.customTools || []).find((entry) => entry.name === name && entry.id !== editingId);
+  if (clash) {
+    showToast(`A tool named ${name} already exists`);
+    return;
+  }
+  if (window.ALandMCP?.TOOL_NAMES?.includes?.(name) || (mcp && mcp.TOOL_NAMES && [...mcp.TOOL_NAMES].includes(name))) {
+    showToast(`${name} is a built-in tool name`);
+    return;
+  }
+  const next = {
+    id: editingId || `custom-${name}-${Date.now().toString(36)}`,
+    name,
+    description,
+    parameters,
+    endpoint,
+    enabled: existingIndex >= 0 ? state.customTools[existingIndex].enabled !== false : true,
+    allowWhenResting,
+    createdAt: existingIndex >= 0 ? (state.customTools[existingIndex].createdAt || now) : now,
+    updatedAt: now,
+  };
+  if (existingIndex >= 0) state.customTools.splice(existingIndex, 1, next);
+  else state.customTools = [...(state.customTools || []), next];
+  customToolsEditingId = "";
+  saveState();
+  syncCustomToolsToMcp();
+  renderMeScreen();
+  showToast(existingIndex >= 0 ? `${name} updated` : `${name} added`);
+}
+
+function customToolFormMarkup(editing) {
+  const tool = editing || { name: "", description: "", endpoint: "", parameters: { type: "object", properties: {} }, allowWhenResting: false };
+  const paramsText = JSON.stringify(tool.parameters && typeof tool.parameters === "object" ? tool.parameters : { type: "object", properties: {} }, null, 2);
+  return `<form class="form-stack me-tool-form" id="custom-tool-form" data-editing-id="${escapeHTML(editing?.id || "")}">
+    <label class="field-label">Tool name<input class="field-input" name="name" maxlength="48" pattern="[a-z0-9_]+" placeholder="weather_lookup" value="${escapeHTML(tool.name)}" required /></label>
+    <label class="field-label">Description<textarea class="field-textarea" name="description" maxlength="240" placeholder="Look up the current weather for a city" required>${escapeHTML(tool.description)}</textarea></label>
+    <label class="field-label">Arguments schema · JSON<textarea class="field-textarea me-tool-schema" name="parameters" spellcheck="false" rows="6">${escapeHTML(paramsText)}</textarea></label>
+    <label class="field-label">Endpoint · optional HTTPS URL<input class="field-input" name="endpoint" maxlength="500" placeholder="https://example.com/hooks/weather" value="${escapeHTML(tool.endpoint || "")}" /></label>
+    <label class="field-label me-tool-check"><input type="checkbox" name="allowWhenResting" ${tool.allowWhenResting ? "checked" : ""} /> <span>Allow while resting</span></label>
+    <div class="action-row">
+      <button class="primary-action" type="submit">${icon("check")}${editing ? "Save tool" : "Add tool"}</button>
+      ${editing ? `<button class="secondary-action" type="button" data-custom-tool-cancel>${icon("x")}Cancel</button>` : ""}
+    </div>
+  </form>`;
+}
+
+function customToolsMarkup() {
+  const tools = Array.isArray(state.customTools) ? state.customTools : [];
+  const editingId = typeof customToolsEditingId === "string" ? customToolsEditingId : "";
+  const editing = tools.find((tool) => tool.id === editingId) || null;
+  const list = tools.length
+    ? tools.map((tool) => `<div class="me-tool-card${tool.enabled ? "" : " is-off"}">
+        <div class="me-tool-card-main">
+          <strong>${escapeHTML(tool.name)}</strong>
+          <p>${escapeHTML(tool.description)}</p>
+          <small>${escapeHTML(tool.endpoint || "No endpoint · structured echo only")}${tool.allowWhenResting ? " · resting OK" : ""}</small>
+        </div>
+        <div class="me-tool-card-actions">
+          <button class="toggle" type="button" role="switch" aria-checked="${tool.enabled}" data-custom-tool-toggle="${escapeHTML(tool.id)}" aria-label="${tool.enabled ? "Disable" : "Enable"} ${escapeHTML(tool.name)}"><span></span></button>
+          <button class="secondary-action me-tool-icon-btn" type="button" data-custom-tool-edit="${escapeHTML(tool.id)}" aria-label="Edit ${escapeHTML(tool.name)}">${icon("pencil")}</button>
+          <button class="secondary-action me-tool-icon-btn danger-action" type="button" data-custom-tool-delete="${escapeHTML(tool.id)}" aria-label="Delete ${escapeHTML(tool.name)}">${icon("trash-2")}</button>
+        </div>
+      </div>`).join("")
+    : `<p class="me-hint">No custom tools yet. Add one below and your ALander can call it.</p>`;
+  return `${list}${customToolFormMarkup(editing)}`;
+}
+
 function renderMeScreen() {
   const body = document.querySelector("#me-body");
   if (!body) return;
@@ -3200,6 +3322,11 @@ function renderMeScreen() {
         <button class="primary-action" type="submit">${icon("check")}Set aCash</button>
       </form>
       <p class="me-hint">aCash is the decor budget for aKea rugs and lights. Setting a new amount replaces the current balance.</p>
+    </section>
+    <section class="me-section" aria-labelledby="me-tools-title">
+      <h2 class="me-section-title" id="me-tools-title">Custom MCP tools</h2>
+      <p class="me-hint">Register tools your ALander can call. Name and description are what the model sees. An optional HTTPS endpoint receives <code>POST { tool, arguments }</code> and should return JSON.</p>
+      <div class="me-tool-list" id="me-tool-list">${customToolsMarkup()}</div>
     </section>
     <section class="me-section" aria-labelledby="me-connection-title">
       <h2 class="me-section-title" id="me-connection-title">Connection</h2>
@@ -4522,6 +4649,42 @@ document.addEventListener("click", (event) => {
   }
   if (target.matches("[data-mic]")) { checkMicrophone(target); return; }
   if (target.matches("[data-provider]")) { window.showProvider?.(); return; }
+  if (target.matches("[data-custom-tool-toggle]")) {
+    const id = target.dataset.customToolToggle;
+    const tool = (state.customTools || []).find((entry) => entry.id === id);
+    if (tool) {
+      tool.enabled = !tool.enabled;
+      tool.updatedAt = new Date().toISOString();
+      saveState();
+      syncCustomToolsToMcp();
+      renderMeScreen();
+      showToast(tool.enabled ? `${tool.name} enabled` : `${tool.name} disabled`);
+    }
+    return;
+  }
+  if (target.matches("[data-custom-tool-edit]")) {
+    customToolsEditingId = target.dataset.customToolEdit || "";
+    renderMeScreen();
+    return;
+  }
+  if (target.matches("[data-custom-tool-cancel]")) {
+    customToolsEditingId = "";
+    renderMeScreen();
+    return;
+  }
+  if (target.matches("[data-custom-tool-delete]")) {
+    const id = target.dataset.customToolDelete;
+    const tool = (state.customTools || []).find((entry) => entry.id === id);
+    if (!tool) return;
+    if (!window.confirm(`Delete the custom tool “${tool.name}”?`)) return;
+    state.customTools = (state.customTools || []).filter((entry) => entry.id !== id);
+    if (customToolsEditingId === id) customToolsEditingId = "";
+    saveState();
+    syncCustomToolsToMcp();
+    renderMeScreen();
+    showToast(`${tool.name} deleted`);
+    return;
+  }
   if (target.matches("[data-email-test]")) { testEmailConnection(target); return; }
   if (target.matches("[data-email-disconnect]")) { disconnectEmailAccount(); return; }
   if (target.matches("[data-signout]")) {
@@ -4602,6 +4765,9 @@ document.addEventListener("submit", (event) => {
     state.agent.systemPromptSentAt = null;
     state.agent.systemPromptSignature = "";
     saveState(); render(); showMe(); showToast("Personality updated");
+  } else if (form.id === "custom-tool-form") {
+    saveCustomToolForm(form, values);
+    return;
   } else if (form.id === "cash-form") {
     const amount = Number(values.get("cash"));
     if (!Number.isFinite(amount) || amount < 0) {

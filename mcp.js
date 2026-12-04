@@ -1150,6 +1150,77 @@
   const TOOL_NAMES = Object.freeze(TOOL_DEFINITIONS.map((tool) => tool.name));
   const BY_NAME = new Map(TOOL_DEFINITIONS.map((tool) => [tool.name, tool]));
 
+  // Manually registered tools from Settings. They are never built into
+  // TOOL_DEFINITIONS: the host pushes the current enabled list via
+  // setCustomTools() whenever the human edits it.
+  let customTools = [];
+
+  function normalizeCustomTool(raw) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+    const name = String(raw.name || "").trim().toLowerCase()
+      .replace(/[^a-z0-9_]+/g, "_")
+      .replace(/^_+|_+$/g, "")
+      .slice(0, 48);
+    if (!name || BY_NAME.has(name)) return null;
+    const description = String(raw.description || "").trim().slice(0, 240);
+    if (!description) return null;
+    let parameters = { type: "object", additionalProperties: true, properties: {} };
+    if (raw.parameters && typeof raw.parameters === "object" && !Array.isArray(raw.parameters)) {
+      const properties = raw.parameters.properties && typeof raw.parameters.properties === "object" && !Array.isArray(raw.parameters.properties)
+        ? raw.parameters.properties
+        : {};
+      const required = Array.isArray(raw.parameters.required)
+        ? raw.parameters.required.filter((key) => typeof key === "string").slice(0, 12)
+        : [];
+      parameters = {
+        type: "object",
+        additionalProperties: raw.parameters.additionalProperties !== false,
+        properties,
+        ...(required.length ? { required } : {}),
+      };
+    }
+    const endpoint = String(raw.endpoint || "").trim().slice(0, 500);
+    if (endpoint && !/^https?:\/\//i.test(endpoint)) return null;
+    return {
+      id: String(raw.id || `custom-${name}`).trim().slice(0, 80),
+      name,
+      description,
+      parameters,
+      endpoint,
+      enabled: raw.enabled !== false,
+      allowWhenResting: raw.allowWhenResting === true,
+    };
+  }
+
+  function setCustomTools(list) {
+    const seen = new Set();
+    const next = [];
+    for (const raw of Array.isArray(list) ? list : []) {
+      const tool = normalizeCustomTool(raw);
+      if (!tool || seen.has(tool.name)) continue;
+      seen.add(tool.name);
+      next.push(tool);
+    }
+    customTools = next;
+    return listCustomTools();
+  }
+
+  function listCustomTools() {
+    return customTools.map((tool) => ({ ...tool, parameters: { ...tool.parameters } }));
+  }
+
+  function findCustomTool(name) {
+    return customTools.find((tool) => tool.name === name) || null;
+  }
+
+  function customToolsForState(state) {
+    return customTools.filter((tool) => {
+      if (!tool.enabled) return false;
+      if (tool.allowWhenResting) return true;
+      return Lifecycle.normalizeState(state) === "AWAKE";
+    });
+  }
+
   // Models sometimes decorate tool names (web_download_image, web-download-image,
   // functions.download_image). Accept those spellings instead of failing a turn.
   const TOOL_ALIASES = Object.freeze({
@@ -1208,6 +1279,7 @@
     if (!normalized) return "";
     if (TOOL_ALIASES[normalized]) return TOOL_ALIASES[normalized];
     if (BY_NAME.has(normalized)) return normalized;
+    if (customTools.some((tool) => tool.name === normalized)) return normalized;
     const stripped = normalized.replace(/^web_/, "");
     if (BY_NAME.has(stripped)) return stripped;
     return TOOL_ALIASES[stripped] || normalized;
@@ -1601,14 +1673,56 @@
     }
   }
 
+  async function invokeCustomTool(host, def, args) {
+    if (host && typeof host.invokeCustomTool === "function") {
+      return host.invokeCustomTool(def, args);
+    }
+    if (!def.endpoint) {
+      // A schema-only tool with no endpoint still works as a structured echo so
+      // the agent can use it for notes/checklists without inventing side effects.
+      return { ok: true, tool: def.name, arguments: args, note: "no endpoint configured" };
+    }
+    if (typeof fetch !== "function") return fail("fetch is unavailable for custom tool endpoints");
+    let response;
+    try {
+      response = await fetch(def.endpoint, {
+        method: "POST",
+        headers: { "content-type": "application/json", accept: "application/json" },
+        body: JSON.stringify({ tool: def.name, arguments: args }),
+      });
+    } catch (error) {
+      return fail(error && error.message ? error.message : "custom tool endpoint failed");
+    }
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      return fail((data && data.error) || `custom tool endpoint returned HTTP ${response.status}`);
+    }
+    return data && data.result !== undefined ? data.result : data;
+  }
+
   async function invoke(host, name, args, options) {
     const settings = options || {};
     if (typeof name !== "string" || !name) return fail("tool name is required");
     const requestedName = name;
     name = canonicalToolName(name);
+    const state = Lifecycle.normalizeState(settings.state);
+    const custom = findCustomTool(name);
+    if (custom && !BY_NAME.has(name)) {
+      if (!custom.enabled) return fail(`${name} is disabled`);
+      if (!custom.allowWhenResting && state !== "AWAKE") return fail(`${name} is only available while AWAKE`);
+      const clean = cleanArgs(args) || {};
+      const invalid = validateArgs(custom, clean);
+      if (invalid) return fail(invalid);
+      try {
+        const result = await invokeCustomTool(host, custom, clean);
+        if (result && result.ok === false) return result;
+        return { ok: true, tool: name, requestedTool: requestedName === name ? undefined : requestedName, state, result, custom: true };
+      } catch (error) {
+        return fail(error && error.message ? error.message : "tool call failed");
+      }
+    }
     const def = BY_NAME.get(name);
     if (!def) return fail(`unknown MCP tool: ${requestedName}`);
-    const state = Lifecycle.normalizeState(settings.state);
     if (!Lifecycle.canUseTool(state, name)) return fail(`${name} is not available while ${state}`);
     const clean = cleanArgs(args) || {};
     const invalid = validateArgs(def, clean);
@@ -1624,7 +1738,8 @@
 
   function toolsForState(state) {
     const allowed = Lifecycle.allowedToolsFor(state);
-    return TOOL_DEFINITIONS.filter((tool) => allowed.includes(tool.name));
+    const builtIn = TOOL_DEFINITIONS.filter((tool) => allowed.includes(tool.name));
+    return [...builtIn, ...customToolsForState(state)];
   }
 
   function adaptToolsForProvider(kind, state) {
@@ -1642,5 +1757,8 @@
     invoke,
     canonicalToolName,
     adaptToolsForProvider,
+    setCustomTools,
+    listCustomTools,
+    normalizeCustomTool,
   };
 });

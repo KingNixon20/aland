@@ -2227,6 +2227,26 @@ button.chat-chip-tool:focus-visible { outline: 2px solid var(--chat-chip-fg); ou
 .me-section .setting-row > svg { flex: 0 0 auto; width: 18px; height: 18px; color: #9b8f7d; }
 .me-wide { width: 100%; margin-top: 10px; }
 .me-hint { margin: 10px 0 0; color: #87838a; font-size: 10px; line-height: 1.5; }
+.me-hint code { padding: 1px 4px; border-radius: 4px; background: #ffffff10; font-size: 9px; }
+.me-tool-list { display: flex; flex-direction: column; gap: 10px; margin-top: 12px; }
+.me-tool-card { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; padding: 11px 12px; border: 1px solid #ffffff12; border-radius: 12px; background: #ffffff08; }
+.me-tool-card.is-off { opacity: .58; }
+.me-tool-card-main { min-width: 0; flex: 1; }
+.me-tool-card-main strong { display: block; color: #ebe4dc; font-size: 11px; font-weight: 650; }
+.me-tool-card-main p { margin: 4px 0 0; color: #b3aca4; font-size: 10px; line-height: 1.45; }
+.me-tool-card-main small { display: block; margin-top: 5px; overflow: hidden; color: #7f7a74; font-size: 9px; text-overflow: ellipsis; white-space: nowrap; }
+.me-tool-card-actions { display: flex; flex: 0 0 auto; align-items: center; gap: 6px; }
+.me-tool-icon-btn { min-height: 30px; padding: 0 9px; }
+.me-tool-icon-btn svg { width: 13px; height: 13px; }
+.me-tool-form { margin-top: 12px; padding-top: 12px; border-top: 1px solid #ffffff10; }
+.me-tool-schema { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 10px; line-height: 1.45; }
+.me-tool-check { flex-direction: row !important; align-items: center; gap: 8px !important; color: #c1bdc1; }
+.me-tool-check input { width: 15px; height: 15px; accent-color: #8a735a; }
+html[data-theme="light"] .me-tool-card { border-color: #00000012; background: #ffffffc9; }
+html[data-theme="light"] .me-tool-card-main strong { color: #342f2a; }
+html[data-theme="light"] .me-tool-card-main p { color: #6d665f; }
+html[data-theme="light"] .me-tool-card-main small { color: #8d857c; }
+html[data-theme="light"] .me-hint code { background: #00000010; }
 .theme-choice { display: flex; gap: 6px; padding: 4px; border: 1px solid #ffffff0d; border-radius: 12px; background: #111114; }
 .theme-option { display: flex; flex: 1; min-height: 42px; align-items: center; justify-content: center; gap: 7px; padding: 0 10px; border: 0; border-radius: 9px; background: transparent; color: #817e85; font-size: 11px; font-weight: 600; cursor: pointer; transition: background .2s, color .2s, transform .18s; }
 .theme-option svg { width: 16px; height: 16px; }
