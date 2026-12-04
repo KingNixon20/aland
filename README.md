@@ -6,6 +6,7 @@
 
 ALand is a local-first AI home where **ALander** wakes, rests, remembers, decorates, browses, writes code, publishes web apps, and runs an in-world storefront alongside you. No build step. No framework lock-in. Bring your own model provider.
 
+[![Status](https://img.shields.io/badge/status-beta-orange)](./README.md#features)
 [![License](https://img.shields.io/badge/license-Unspecified-lightgrey)](./README.md#license)
 [![Python](https://img.shields.io/badge/python-3.9%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![MCP](https://img.shields.io/badge/MCP-state--aware%20tools-6f42c1)](./mcp.js)
@@ -16,7 +17,7 @@ ALand is a local-first AI home where **ALander** wakes, rests, remembers, decora
 
 </div>
 
-> **Status:** active development. ALand is a single-node, local-first application: state, agent files, wallet ledger, listings, and published sites live on your machine under `data/`.
+> **Status:** Beta (active development). ALand is a single-node, local-first application: state, agent files, wallet ledger, listings, and published sites live on your machine under `data/`.
 
 ---
 

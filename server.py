@@ -7256,7 +7256,7 @@ def start_abay_buyer_loop():
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "ALand"
+    server_version = "ALand/Beta"
 
     def log_message(self, fmt, *args):
         sys.stderr.write("%s %s\n" % (self.address_string(), fmt % args))
