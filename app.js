@@ -196,6 +196,20 @@ function chatMessageId() {
   return `chat-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
+function normalizeToolArgs(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const out = {};
+  for (const [key, value] of Object.entries(raw).slice(0, 12)) {
+    const name = String(key).slice(0, 40);
+    if (value === null || value === undefined) out[name] = null;
+    else if (typeof value === "number" || typeof value === "boolean") out[name] = value;
+    else if (typeof value === "string") out[name] = value.slice(0, 400);
+    else if (Array.isArray(value)) out[name] = value.slice(0, 10).map((entry) => (typeof entry === "string" ? entry.slice(0, 200) : entry));
+    else out[name] = String(value).slice(0, 200);
+  }
+  return out;
+}
+
 function normalizeChatAttachment(raw) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   if (raw.type === "image") {
@@ -222,10 +236,21 @@ function normalizeChatAttachment(raw) {
   }
   if (raw.type === "tool") {
     // A small, quiet indicator that the agent is running tools. Not a full
-    // bubble — rendered as a subtle chip in chat.
+    // bubble — rendered as a subtle chip in chat. Optional `tools` carries the
+    // name + arguments so the chip can expand into a readable receipt.
     const label = typeof raw.label === "string" ? raw.label.trim().slice(0, 80) : "";
     if (!label) return null;
-    return { type: "tool", label };
+    const tools = [];
+    if (Array.isArray(raw.tools)) {
+      for (const entry of raw.tools.slice(0, 8)) {
+        if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+        const name = typeof entry.name === "string" ? entry.name.trim().slice(0, 80) : "";
+        if (!name) continue;
+        const args = normalizeToolArgs(entry.args);
+        tools.push({ name, args });
+      }
+    }
+    return { type: "tool", label, ...(tools.length ? { tools } : {}) };
   }
   const label = typeof raw.label === "string" ? raw.label.trim().slice(0, 80) : "";
   const caption = typeof raw.caption === "string" ? raw.caption.trim().slice(0, 120) : "";

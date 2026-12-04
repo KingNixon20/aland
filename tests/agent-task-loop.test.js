@@ -2221,6 +2221,9 @@ test("the tool indicator chip appears only once per turn even with multiple tool
   const chips = state.messages.filter((message) => message.attachment?.type === "tool");
   assert.equal(chips.length, 1, `expected exactly one tool chip, got ${chips.length}`);
   assert.equal(chips[0].attachment.label, "2 tools");
+  assert.equal(JSON.stringify(chips[0].attachment.tools.map((tool) => tool.name)), JSON.stringify(["web_search", "fetch_web_page"]));
+  assert.equal(chips[0].attachment.tools[0].args.query, "a");
+  assert.equal(chips[0].attachment.tools[1].args.url, "https://example.com");
 });
 
 test("no tool indicator chip appears during autonomous or background turns", async () => {

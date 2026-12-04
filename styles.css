@@ -623,6 +623,63 @@ button { -webkit-tap-highlight-color: transparent; }
 }
 .chat-chip-tool svg { width: 10px; height: 10px; opacity: .7; }
 
+/* Expandable tool chip: the pill is the collapsed state; clicking it opens a
+   compact receipt of the tool name and arguments, and clicking again collapses. */
+.chat-tool-chip { display: flex; max-width: 100%; flex-direction: column; align-items: flex-start; margin-top: 7px; }
+.chat-tool-chip-msg .chat-tool-chip { margin-top: 0; }
+button.chat-chip-tool {
+  cursor: pointer;
+  font-style: italic;
+  text-align: left;
+  transition: background .16s ease, border-color .16s ease, opacity .16s ease, transform .16s ease;
+}
+button.chat-chip-tool:hover { opacity: 1; }
+button.chat-chip-tool:active { transform: scale(.97); }
+button.chat-chip-tool:focus-visible { outline: 2px solid var(--chat-chip-fg); outline-offset: 2px; }
+.chat-chip-tool-caret svg { width: 11px; height: 11px; opacity: .75; transition: transform .18s ease; }
+.chat-tool-chip.is-expanded button.chat-chip-tool { opacity: 1; border-color: var(--chat-chip-border); background: var(--chat-chip-bg); color: var(--chat-chip-fg); border-radius: 12px 12px 6px 6px; }
+.chat-tool-chip.is-expanded .chat-chip-tool-caret svg { transform: rotate(180deg); }
+.chat-tool-details {
+  width: min(280px, 78vw);
+  margin-top: -1px;
+  padding: 9px 10px 10px;
+  border: 1px solid var(--chat-tool-border);
+  border-radius: 0 0 12px 12px;
+  background: var(--chat-tool-bg);
+  color: var(--chat-tool-fg);
+  box-shadow: 0 8px 18px #00000018;
+  text-align: left;
+  animation: chat-tool-details-in .18s ease both;
+}
+.chat-tool-detail-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin-bottom: 7px; font-size: 8.5px; letter-spacing: .4px; text-transform: uppercase; opacity: .75; }
+.chat-tool-detail-head strong { max-width: 62%; overflow: hidden; color: inherit; font-size: 9px; letter-spacing: 0; text-overflow: ellipsis; text-transform: none; white-space: nowrap; }
+.chat-tool-detail-list { display: flex; max-height: 180px; flex-direction: column; gap: 7px; margin: 0; padding: 0; overflow: auto; list-style: none; }
+.chat-tool-detail-item { display: flex; flex-direction: column; gap: 4px; }
+.chat-tool-detail-name { color: inherit; font-size: 10px; font-weight: 650; }
+.chat-tool-detail-args {
+  max-width: 100%;
+  margin: 0;
+  padding: 7px 8px;
+  overflow: auto;
+  border: 1px solid #ffffff1c;
+  border-radius: 8px;
+  background: #00000018;
+  color: inherit;
+  font: 9px/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  white-space: pre-wrap;
+  word-break: break-word;
+  user-select: text;
+}
+.chat-tool-detail-empty { margin: 0; font-size: 9px; line-height: 1.45; opacity: .8; }
+@keyframes chat-tool-details-in {
+  from { opacity: 0; transform: translateY(-4px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .chat-tool-details { animation: none; }
+  .chat-chip-tool, .chat-chip-tool-caret svg { transition: none; }
+}
+
 /* ---- CAPTCHA / robot-check intervention card -----------------------------
    A deliberately different "material" from ordinary chat bubbles: layered
    glass, an amber→rose gradient, a soft inner highlight, and a pulsing
