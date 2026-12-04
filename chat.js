@@ -107,9 +107,51 @@
       return `<span class="chat-chip">${icon("tag")}<span>${escapeHTML(attachment.label)}</span></span>`;
     }
     if (attachment.type === "tool" && attachment.label) {
-      return `<span class="chat-chip chat-chip-tool">${icon("wrench")}<span>${escapeHTML(attachment.label)}</span></span>`;
+      return toolChipMarkup(attachment);
     }
     return "";
+  }
+
+  function formatToolArgs(args) {
+    if (!args || typeof args !== "object" || Array.isArray(args)) return "{}";
+    try {
+      return JSON.stringify(args, null, 2);
+    } catch {
+      return "{}";
+    }
+  }
+
+  function toolDetailsMarkup(attachment) {
+    const tools = Array.isArray(attachment.tools) ? attachment.tools : [];
+    if (!tools.length) {
+      return `<p class="chat-tool-detail-empty">No argument details saved for this chip.</p>`;
+    }
+    return `<ul class="chat-tool-detail-list">${tools.map((tool) => {
+      const name = String(tool && tool.name || "tool");
+      const argsText = formatToolArgs(tool && tool.args);
+      return `<li class="chat-tool-detail-item">
+        <strong class="chat-tool-detail-name">${escapeHTML(name)}</strong>
+        <pre class="chat-tool-detail-args">${escapeHTML(argsText)}</pre>
+      </li>`;
+    }).join("")}</ul>`;
+  }
+
+  function toolChipMarkup(attachment) {
+    const label = String(attachment.label || "tool");
+    return `<div class="chat-tool-chip" data-chat-tool-chip>
+      <button type="button" class="chat-chip chat-chip-tool" data-chat-tool-toggle aria-expanded="false">
+        ${icon("wrench")}
+        <span>${escapeHTML(label)}</span>
+        <span class="chat-chip-tool-caret" aria-hidden="true">${icon("chevron-down")}</span>
+      </button>
+      <div class="chat-tool-details" hidden>
+        <div class="chat-tool-detail-head">
+          <span>Tool call</span>
+          <strong>${escapeHTML(label)}</strong>
+        </div>
+        ${toolDetailsMarkup(attachment)}
+      </div>
+    </div>`;
   }
 
   // A CAPTCHA / robot-check intervention is a first-class, visually distinct
@@ -1030,7 +1072,25 @@
   window.addEventListener("aland:open-chat", () => open());
 
 
+  function toggleToolChip(button) {
+    const root = button.closest("[data-chat-tool-chip]");
+    if (!root) return;
+    const details = root.querySelector(".chat-tool-details");
+    const expanded = button.getAttribute("aria-expanded") === "true";
+    button.setAttribute("aria-expanded", expanded ? "false" : "true");
+    root.classList.toggle("is-expanded", !expanded);
+    if (details) {
+      if (expanded) details.setAttribute("hidden", "");
+      else details.removeAttribute("hidden");
+    }
+  }
+
   document.addEventListener("click", (event) => {
+    const toolToggle = event.target.closest && event.target.closest("[data-chat-tool-toggle]");
+    if (toolToggle) {
+      toggleToolChip(toolToggle);
+      return;
+    }
     const msgMenu = event.target.closest("[data-msg-menu]");
     if (msgMenu) {
       handleMessageMenuAction(msgMenu.dataset.msgMenu);

@@ -2949,12 +2949,33 @@ ${recent}
   // A small, quiet indicator chip that tells the human the agent is running
   // tools. Emitted once per user turn on the first tool batch, rendered as a
   // subtle "⚙ Using tools" pill below the last message — never a full bubble.
+  function sanitizeToolArgValue(value, depth = 0) {
+    if (value === null || value === undefined) return null;
+    if (typeof value === "number" || typeof value === "boolean") return value;
+    if (typeof value === "string") return value.slice(0, 400);
+    if (depth >= 3) return "…";
+    if (Array.isArray(value)) return value.slice(0, 10).map((entry) => sanitizeToolArgValue(entry, depth + 1));
+    if (typeof value === "object") {
+      const out = {};
+      for (const [key, entry] of Object.entries(value).slice(0, 12)) {
+        out[String(key).slice(0, 40)] = sanitizeToolArgValue(entry, depth + 1);
+      }
+      return out;
+    }
+    return String(value).slice(0, 200);
+  }
+
   function emitToolIndicator(toolActions) {
-    const names = (Array.isArray(toolActions) ? toolActions : [])
+    const list = Array.isArray(toolActions) ? toolActions : [];
+    const names = list
       .map((action) => String(action && action.name || "").trim().replace(/_/g, " "))
       .filter(Boolean);
     if (!names.length) return null;
     const label = names.length === 1 ? names[0] : `${names.length} tools`;
+    const tools = list.slice(0, 8).map((action) => ({
+      name: String(action && action.name || "").trim().slice(0, 80),
+      args: sanitizeToolArgValue(action && action.args && typeof action.args === "object" ? action.args : {}) || {},
+    })).filter((entry) => entry.name);
     const normalized = window.ALandHost.normalizeChatMessage({
       id: window.ALandHost.chatMessageId(),
       role: "agent",
@@ -2962,7 +2983,7 @@ ${recent}
       createdAt: nowIso(),
       status: "SENT",
       unread: false,
-      attachment: { type: "tool", label },
+      attachment: { type: "tool", label, tools },
     }, state.messages.length);
     if (!normalized) return null;
     state.messages.push(normalized);
