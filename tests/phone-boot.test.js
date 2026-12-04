@@ -148,14 +148,20 @@ function buildPhone() {
   return { phone: context.ALandPhone, root, scheduled, state, context };
 }
 
-test("opening the phone covers the home screen with a boot screen", () => {
+test("opening the phone covers the home screen with an AOS boot screen", () => {
   const { phone, root } = buildPhone();
   phone.open();
   assert.equal(root.classList.contains("is-booting"), true);
   assert.match(root.innerHTML, /class="phone-boot"/);
-  assert.match(root.innerHTML, /data-phone-boot-status>Powering on…/);
-  assert.match(root.innerHTML, /ALand OS/);
-  assert.match(root.innerHTML, /Theo's Phone/);
+  assert.match(root.innerHTML, /class="phone-boot-logo"/);
+  assert.match(root.innerHTML, /class="phone-boot-letter">A</);
+  assert.match(root.innerHTML, /class="phone-boot-letter">O</);
+  assert.match(root.innerHTML, /class="phone-boot-letter">S</);
+  assert.match(root.innerHTML, /class="phone-boot-track"/);
+  assert.match(root.innerHTML, /class="phone-boot-fill"/);
+  assert.doesNotMatch(root.innerHTML, /Powering on/);
+  assert.doesNotMatch(root.innerHTML, /ALand OS/);
+  assert.doesNotMatch(root.innerHTML, /Theo's Phone/);
   assert.equal(root.querySelector("[data-phone-boot]").getAttribute("aria-hidden"), undefined);
 });
 
