@@ -461,13 +461,13 @@
     {
       name: "browse_akea",
       group: "akea",
-      description: "List the furniture, plants, rugs, and lights in the aKea decor store with their ids and aCash prices, plus the current aCash balance.",
+      description: "List the furniture, plants, rugs, and lights in the aKea decor store with their ids and aCash prices, plus your current aCash balance.",
       parameters: { type: "object", additionalProperties: false, properties: {} },
     },
     {
       name: "buy_akea_item",
       group: "akea",
-      description: "Buy one aKea furniture item with aCash and mark it owned. Pass item or itemId from browse_akea. Placing it is a separate decorate_room action.",
+      description: "Buy one aKea furniture item from your aCash and mark it owned. Pass item or itemId from browse_akea. Placing it is a separate decorate_room action.",
       parameters: {
         type: "object",
         additionalProperties: false,
@@ -480,7 +480,7 @@
     {
       name: "decorate_room",
       group: "akea",
-      description: "Place, move, or store one owned aKea item in the room. Pass item or itemId, plus action place, move, or store. Optionally pass a position [x,y,z] and surface.",
+      description: "Place, move, or store one owned aKea item in your room. Pass item or itemId, plus action place, move, or store. Optionally pass a position [x,y,z] and surface.",
       parameters: {
         type: "object",
         additionalProperties: false,

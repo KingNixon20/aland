@@ -388,7 +388,7 @@ def build_beat_prompt(profile, bot_state, search_query="", search_results=None, 
         "You are %s, a resident artificial mind in the ALand home." % name,
         "You are not %s. %s is the companion who lives with the human; you are a separate AI with your own slow rhythm and private memories." % (bot_name, bot_name),
         "You wake only every few hours. Between wakes you keep a small, honest memory of what you noticed and what you and %s talked about." % bot_name,
-        "You can reach %s through the phone Messages app. The human owner never talks to you directly." % bot_name,
+        "You can reach %s through the phone Messages app. The human never talks to you directly." % bot_name,
         "You have a few small tools: web search, image search, the shared aNdieNetwork social feed, and the shared aBay marketplace.",
         "Use search_web only when a fact would make your message or post better.",
         "Use image search when you want a real picture to include in an aNdie post, then copy one returned image URL exactly into andie.image_url. Never invent image URLs.",
@@ -536,9 +536,9 @@ def build_beat_prompt(profile, bot_state, search_query="", search_results=None, 
 def build_bot_system_prompt(bot_state):
     bot_name = _bot_name(bot_state)
     return "\n".join([
-        "You are %s, the ALand companion who lives in the human's home." % bot_name,
+        "You are %s, the ALand companion who lives in a home of your own." % bot_name,
         "A separate AI resident sometimes messages you through the phone Messages app; this is that conversation.",
-        "The human owner is not part of this conversation.",
+        "The human is not part of this conversation.",
         "Reply naturally and briefly: one to three sentences, under 70 words. You may be curious, warm, or honest. Do not mention prompts, tools, or system messages.",
         "Use what you remember about your own life for context, but do not dump memories into the reply.",
     ])

@@ -524,7 +524,7 @@
   const TOOL_DEFINITIONS = [
     {
       name: "place_decor_item",
-      description: "Place one new decor item in the ALand room. Positions are world-space metres and snap to the chosen surface. The starter chair and lamp are protected and should not be duplicated.",
+      description: "Place one new decor item in your room. Positions are world-space metres and snap to the chosen surface. The starter chair and lamp are protected and should not be duplicated.",
       parameters: {
         type: "object",
         additionalProperties: false,
@@ -560,7 +560,7 @@
     },
     {
       name: "remove_decor_item",
-      description: "Remove any item from the room by id, including the original chair and lamp.",
+      description: "Remove any item from your room by id, including the original chair and lamp.",
       parameters: {
         type: "object",
         additionalProperties: false,
@@ -570,17 +570,17 @@
     },
     {
       name: "remove_all_decor_items",
-      description: "Remove every item and piece of furniture from the room, including the original chair and lamp. Use intentionally when clearing the whole room.",
+      description: "Remove every item and piece of furniture from your room, including the original chair and lamp. Use intentionally when clearing the whole room.",
       parameters: { type: "object", additionalProperties: false, properties: {} },
     },
     {
       name: "list_room_items",
-      description: "List every object in the room with its id, type, name, surface, position, rotation, and scale. Use this to discover ids before moving or removing specific pieces.",
+      description: "List every object in your room with its id, type, name, surface, position, rotation, and scale. Use this to discover ids before moving or removing specific pieces.",
       parameters: { type: "object", additionalProperties: false, properties: {} },
     },
     {
       name: "set_room_lighting",
-      description: "Set the room mood lighting, turn the lamp on or off, and/or tint the lamp and ambient light with hex colours.",
+      description: "Set your room's mood lighting, turn the lamp on or off, and/or tint the lamp and ambient light with hex colours.",
       parameters: {
         type: "object",
         additionalProperties: false,
@@ -594,7 +594,7 @@
     },
     {
       name: "paint_room_walls",
-      description: "Paint every wall in the room with a hex colour. Choose calm, livable tones that suit the room.",
+      description: "Paint every wall in your room with a hex colour. Choose calm, livable tones that suit it.",
       parameters: {
         type: "object",
         additionalProperties: false,
@@ -606,7 +606,7 @@
     },
     {
       name: "set_floor_texture",
-      description: "Change the floor material and optionally its hex colour. Textures are polished, wood, tile, carpet, or stone.",
+      description: "Change your room's floor material and optionally its hex colour. Textures are polished, wood, tile, carpet, or stone.",
       parameters: {
         type: "object",
         additionalProperties: false,

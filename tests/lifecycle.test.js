@@ -202,7 +202,8 @@ test("heartbeat prompt is the compact status board", () => {
   });
   // Stable system prefix first (no clocks), then the dynamic tail.
   assert.match(prompt, /^You are ALander, a small autonomous companion living in ALand\./);
-  assert.match(prompt, /The phone is yours/, "the heartbeat system prefix pins phone ownership to the agent");
+  assert.match(prompt, /The phone, the room, and the wallet are yours/, "the heartbeat system prefix pins phone, room, and wallet ownership to the agent");
+  assert.match(prompt, /say "my phone", "my room", "my wallet", "my Album"/, "the rule prescribes first-person wording for the agent's possessions");
   assert.match(prompt, /\n\n\[HEARTBEAT TICK\]/);
   assert.match(prompt, /State: AWAKE \| Wallet: 11\.37 AL \| Last proactive message: 22m ago/);
   assert.match(prompt, /\[INBOX & QUEUES\]/);

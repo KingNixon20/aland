@@ -2318,12 +2318,12 @@ ${recent}
   function resultNote(name, result) {
     const inner = result && result.result;
     if (result && result.ok === false) return `Couldn't use ${name.replace(/_/g, " ")}: ${result.error}`;
-    if (name === "place_decor_item" && inner && inner.item) return `Placed ${inner.item.name} in the room`;
+    if (name === "place_decor_item" && inner && inner.item) return `Placed ${inner.item.name} in my room`;
     if (name === "move_decor_item" && inner && inner.item) return `Moved ${inner.item.name}`;
-    if (name === "remove_decor_item") return "Removed a room piece";
-    if (name === "set_room_lighting") return "Adjusted the room lighting";
-    if (name === "paint_room_walls") return "Repainted the room walls";
-    if (name === "set_floor_texture") return "Changed the floor finish";
+    if (name === "remove_decor_item") return "Removed a room piece from my room";
+    if (name === "set_room_lighting") return "Adjusted my room lighting";
+    if (name === "paint_room_walls") return "Repainted my room walls";
+    if (name === "set_floor_texture") return "Changed my floor finish";
     if (name === "remember" && inner && inner.memory) return `Kept a memory: “${snip(inner.memory.text, 60)}”`;
     if (name === "update_memory") return "Re-ranked a memory";
     if (name === "forget_memory") return "Let a low-value memory go";
@@ -2351,7 +2351,7 @@ ${recent}
     if (name === "webapp_verify" && inner) return inner.ok ? `Verified ${inner.slug} · ready to publish` : `Verification failed for ${inner.slug} · ${Array.isArray(inner.errors) ? inner.errors[0] : "fix the errors"}`;
     if (name === "webapp_publish" && inner) return inner.published ? `Published ${inner.slug}${inner.public_url ? ` at ${inner.public_url}` : ""}` : `Took ${inner.slug} offline`;
     if (name === "webapp_package_zip" && inner) return `Packaged ${inner.slug} (${inner.files || 0} files)`;
-    if (name === "set_phone_wallpaper" && inner) return inner.photo ? `Set a web photo as the phone wallpaper: “${snip(inner.photo.title, 60)}”` : `Set the phone wallpaper to ${inner.preset || "a new look"}`;
+    if (name === "set_phone_wallpaper" && inner) return inner.photo ? `Set a web photo as my phone wallpaper: “${snip(inner.photo.title, 60)}”` : `Set my phone wallpaper to ${inner.preset || "a new look"}`;
     if (name === "open_phone_app" && inner) return `Opened ${inner.label || inner.app || "an app"} on my phone${inner.queued ? " (ready on the next unlock)" : ""}`;
     if (name === "astore_install_app" && inner) return `Installed ${inner.name || inner.appId || "an app"} from aStore`;
     if (name === "chess_get_board" && inner) return inner.found === false ? "No active chess game" : `Read the aChess board · ${Array.isArray(inner.legalMoves) ? inner.legalMoves.length : 0} legal moves`;
@@ -3089,7 +3089,7 @@ ${recent}
     // required to keep a multi-step task working. It is appended to the user
     // turn when the full system prompt has already primed the conversation.
     const loopGuidance = [
-      `You are ${state.agent.name || "ALander"}, the ALand companion. The phone is yours — your own device with your apps, Album, wallpaper, Messages, and aStore. Never call it the human's phone or the user's phone; say \"my phone\" or \"the phone\". Current lifecycle state: ${status}. Trust this state over older notes or memories that may say otherwise.`,
+      `You are ${state.agent.name || "ALander"}, the ALand companion. ${Lifecycle.POSSESSIONS_RULE} Current lifecycle state: ${status}. Trust this state over older notes or memories that may say otherwise.`,
       String(options.continuation || "").trim(),
       emailGuidance,
       webGuidance,

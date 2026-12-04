@@ -722,7 +722,7 @@
   // marked [replied] and nothing else awaits action.
   const NOOP_LATEST_REPLIED_RULE = "The latest user message is already marked [replied]. Do NOT re-answer it, repeat prior replies, or take reactive chat action on it unless you have a genuine, non-repetitive autonomous step or active goal to advance.";
   const ANTI_ECHO_RULE = "Anti-echo guardrail: do not copy or repeat verbatim phrasing from earlier assistant messages shown in the latest 3 messages. Never echo their sentences, closings, or sign-offs; if you must reference one, paraphrase it in your own words.";
-  const PHONE_OWNERSHIP_RULE = "The phone is yours — your own device with your apps, Album, wallpaper, Messages, and aStore. The human may look at it, but it is never their phone or the user's phone. When you mention it, say \"my phone\" or \"the phone\", never \"your phone\".";
+  const POSSESSIONS_RULE = "The phone, the room, and the wallet are yours — the phone with your apps, Album, wallpaper, Messages, and aStore; the room with its furniture, lighting, walls, and floor; the wallet with your AL and aCash. The human may see and use them, but none of it is theirs or the user's. When you mention them, say \"my phone\", \"my room\", \"my wallet\", \"my Album\" (or \"the phone\", \"the room\"), never \"your phone\", \"your room\", \"your wallet\", or \"your Album\".";
 
   // User messages still awaiting action (read/claimed but never answered, or
   // brand new). Already-handled notes never re-surface, so a later heartbeat
@@ -863,7 +863,7 @@
         : "You are in deep sleep. Consolidate raw experience instead of chatting: summarize the conversation with your human, prune, tag, and tidy your live file.";
     return [
       `You are ${name}, a small autonomous companion living in ALand.`,
-      PHONE_OWNERSHIP_RULE,
+      POSSESSIONS_RULE,
       `Current lifecycle state: ${status}. ${directive}`,
       "Never send a chat message just to report routine room/lighting changes, quiet hours, that everything is tidied, or that nothing is pending; those belong in aLog. Unprompted chat is only for a brand-new external event or a genuinely useful check-in.",
       "Keep the payload compact. Never invent memories. Prefer doing nothing over busywork.",
@@ -1012,7 +1012,7 @@
         : "You are in deep sleep. Consolidate raw experience instead of chatting: summarize the conversation with your human, prune, tag, and tidy your live file.";
     const toolList = allowedToolsFor(status).join(", ") || "(none)";
     const roomToolHint = status === "AWAKE"
-      ? " Room decor tools: list_room_items {} returns every piece with its id; paint_room_walls {color}; set_floor_texture {texture: POLISHED|WOOD|TILE|CARPET|STONE, color?}; set_room_lighting {moodLighting?, lampOn?, lightColor?, ambientColor?}; remove_all_decor_items {} clears every piece. Use hex colours like #3a5a40. aKea furniture store: browse_akea lists items with aCash prices plus owned/placed status; buy_akea_item {item} buys one and marks it owned; decorate_room {item, action: place|move|store, position?, surface?} places, moves, or stores owned furniture in the room. Phone wallpaper: set_phone_wallpaper {preset: sand|dusk|meadow|midnight} or {imageUrl} or {searchQuery}; downloaded photos are saved in the Album app. aStore apps: astore_install_app {app_id} installs an available app such as achess. aChess: chess_get_board {game_id?} returns the FEN, visual board, captures, check status, and legal moves as UCI + SAN; chess_make_move {game_id?, move} plays exactly one legal move. When a chess turn is triggered, inspect the board and move once. Reddit tools: reddit_browse {subreddit?, sort?, query?, limit?} reads the feed; reddit_read_post {post_id, subreddit?} opens a post and comments; reddit_submit_post {subreddit,title,kind,text?,url?} creates a post only when the human clearly asks; reddit_reply {parent_id,text} replies to a post/comment; reddit_edit {thing_id,text} edits your own content; reddit_chats {limit?,unread_only?} reads the Reddit inbox; reddit_send_message {to,subject?,text} sends a private message; reddit_mark_read {message_id} clears an inbox item. Never invent a Reddit username, post, or message."
+      ? " Room decor tools: list_room_items {} returns every piece with its id; paint_room_walls {color}; set_floor_texture {texture: POLISHED|WOOD|TILE|CARPET|STONE, color?}; set_room_lighting {moodLighting?, lampOn?, lightColor?, ambientColor?}; remove_all_decor_items {} clears every piece. Use hex colours like #3a5a40. aKea furniture store: browse_akea lists items with aCash prices plus your owned/placed status; buy_akea_item {item} buys one and marks it owned; decorate_room {item, action: place|move|store, position?, surface?} places, moves, or stores owned furniture in your room. Phone wallpaper: set_phone_wallpaper {preset: sand|dusk|meadow|midnight} or {imageUrl} or {searchQuery}; downloaded photos are saved in your Album app. aStore apps: astore_install_app {app_id} installs an available app such as achess. aChess: chess_get_board {game_id?} returns the FEN, visual board, captures, check status, and legal moves as UCI + SAN; chess_make_move {game_id?, move} plays exactly one legal move. When a chess turn is triggered, inspect the board and move once. Reddit tools: reddit_browse {subreddit?, sort?, query?, limit?} reads the feed; reddit_read_post {post_id, subreddit?} opens a post and comments; reddit_submit_post {subreddit,title,kind,text?,url?} creates a post only when the human clearly asks; reddit_reply {parent_id,text} replies to a post/comment; reddit_edit {thing_id,text} edits your own content; reddit_chats {limit?,unread_only?} reads the Reddit inbox; reddit_send_message {to,subject?,text} sends a private message; reddit_mark_read {message_id} clears an inbox item. Never invent a Reddit username, post, or message."
       : "";
     const taskRule = status === "AWAKE"
       ? "Complete multi-step tasks across consecutive tool calls BEFORE sending a message. Never send play-by-play progress updates. Send ONE concise message only after the full task is completed, or if you hit an unrecoverable error that needs the user. Tools are optional — use them only when the request genuinely requires them, except web_search which you should use to verify factual answers before replying."
@@ -1032,7 +1032,7 @@
 
     const system = [
       `You are ${cleanText(options.agentName, 40) || "ALander"}, a small autonomous companion living in ALand.`,
-      PHONE_OWNERSHIP_RULE,
+      POSSESSIONS_RULE,
       traits,
       `Current lifecycle state: ${status}. ${directive}`,
       `Allowed MCP tools in this state: ${toolList}. Use at most ${permissions.maxToolCalls} tool call${permissions.maxToolCalls === 1 ? "" : "s"}.${roomToolHint}${emailToolHint}${webToolHint}${bountyToolHint}${messagesToolHint}`,
@@ -1219,7 +1219,7 @@
     recentConversation,
     NOOP_LATEST_REPLIED_RULE,
     ANTI_ECHO_RULE,
-    PHONE_OWNERSHIP_RULE,
+    POSSESSIONS_RULE,
     buildTickContext,
     buildHeartbeatPrompt,
     formatHeartbeatTime,
