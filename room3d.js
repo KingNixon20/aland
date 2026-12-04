@@ -88,6 +88,9 @@ let scenePaused = false;
 let wallMaterial = null;
 let ceilingMaterial = null;
 let floorMaterial = null;
+let roomba = null;
+let roombaObstacles = [];
+let roombaNav = null;
 const lampColor = new THREE.Color(0xffd29d);
 const lampOffColor = new THREE.Color(0x6c5c49);
 
@@ -1630,6 +1633,273 @@ let windowSky = null;
 let starLayer = null;
 let sunGlow = null;
 
+function roombaNavApi() {
+  return roombaNav || window.ALandRoombaNav || null;
+}
+
+function rebuildRoombaObstacles(room) {
+  const api = roombaNavApi();
+  roombaObstacles = api && room && Array.isArray(room.items) ? api.buildObstacles(room.items) : [];
+}
+
+function buildRoomba() {
+  const api = roombaNavApi();
+  if (!api || !scene) return;
+
+  const group = new THREE.Group();
+  const body = new THREE.Group();
+  group.add(body);
+
+  const shell = itemMaterial("#2a2b30", "darkMetal", { repeat: [2, 2], roughness: 0.38, metalness: 0.62 });
+  const shellSoft = itemMaterial("#1c1d22", "darkMetal", { repeat: [2, 2], roughness: 0.52, metalness: 0.35 });
+  const bumper = itemMaterial("#4a4d56", "darkMetal", { repeat: [2, 2], roughness: 0.48, metalness: 0.42 });
+  const accent = itemMaterial("#b08d57", "metal", { repeat: [2, 2], roughness: 0.34, metalness: 0.85 });
+  const rubber = itemMaterial("#121318", "matte", { roughness: 0.92, metalness: 0.02 });
+  const glass = standardMaterial("#6d8694", {
+    roughness: 0.18, metalness: 0.2, transparent: true, opacity: 0.38,
+    envMapIntensity: 0.65, physical: true, clearcoat: 0.9, clearcoatRoughness: 0.12,
+  });
+  const ledMaterial = standardMaterial("#7dffe0", {
+    roughness: 0.28, metalness: 0.1, emissive: "#5dffd4", emissiveIntensity: 1.35,
+  });
+  const ledRingMaterial = standardMaterial("#1a1b1f", {
+    roughness: 0.4, metalness: 0.45, emissive: "#5dffd4", emissiveIntensity: 0.55,
+  });
+
+  // Chassis disc and a slightly proud bumper ring.
+  addMesh(body, new THREE.CylinderGeometry(0.305, 0.295, 0.07, 56), shell, [0, 0.055, 0]);
+  addMesh(body, new THREE.TorusGeometry(0.292, 0.028, 16, 64), bumper, [0, 0.082, 0], { rotation: [Math.PI / 2, 0, 0] });
+  addMesh(body, new THREE.TorusGeometry(0.301, 0.012, 10, 64), accent, [0, 0.104, 0], { rotation: [Math.PI / 2, 0, 0] });
+
+  // Softly crowned top shell with a recessed dirt-bin window.
+  addLathe(body, shellSoft, [
+    [0, 0], [0.245, 0], [0.268, 0.012], [0.274, 0.032],
+    [0.255, 0.05], [0.205, 0.066], [0.12, 0.076], [0, 0.08],
+  ], [0, 0.088, 0], { segments: 56 });
+  addMesh(body, new THREE.CylinderGeometry(0.148, 0.156, 0.012, 48), glass, [0, 0.166, 0]);
+  addRing(body, accent, 0.152, 0.006, [0, 0.172, 0], { radialSegments: 10, tubularSegments: 48 });
+
+  // Control puck and LED halo.
+  addLathe(body, shell, [
+    [0, 0], [0.072, 0], [0.078, 0.01], [0.07, 0.022], [0.038, 0.03], [0, 0.032],
+  ], [0, 0.166, 0], { segments: 36 });
+  addRing(body, ledRingMaterial, 0.082, 0.008, [0, 0.182, 0], { radialSegments: 10, tubularSegments: 40 });
+  addMesh(body, new THREE.CylinderGeometry(0.028, 0.032, 0.012, 24), ledMaterial, [0, 0.198, 0], { castShadow: false });
+
+  const ledGlow = new THREE.Sprite(new THREE.SpriteMaterial({
+    map: textures.particle, color: 0x5dffd4, transparent: true, opacity: 0.42,
+    blending: THREE.AdditiveBlending, depthWrite: false, toneMapped: false,
+  }));
+  ledGlow.position.set(0, 0.21, 0);
+  ledGlow.scale.set(0.22, 0.22, 1);
+  group.add(ledGlow);
+
+  // Front sensor eye and charging contacts.
+  addMesh(body, new THREE.SphereGeometry(0.018, 14, 10), glass, [0, 0.13, 0.245], { castShadow: false });
+  for (const x of [-0.045, 0.045]) {
+    addMesh(body, roundedBoxGeometry(0.032, 0.008, 0.018, 0.003), accent, [x, 0.188, -0.075], { castShadow: false });
+  }
+
+  // Drive wheels peeking from the flanks.
+  const wheels = [];
+  for (const side of [-1, 1]) {
+    const wheelPivot = new THREE.Group();
+    wheelPivot.position.set(side * 0.245, 0.052, -0.02);
+    body.add(wheelPivot);
+    const tire = addMesh(wheelPivot, new THREE.CylinderGeometry(0.055, 0.055, 0.038, 22), rubber, [0, 0, 0], { rotation: [0, 0, Math.PI / 2] });
+    addMesh(wheelPivot, new THREE.CylinderGeometry(0.022, 0.022, 0.042, 16), shellSoft, [side * 0.004, 0, 0], { rotation: [0, 0, Math.PI / 2] });
+    wheels.push(tire);
+  }
+
+  // Front caster and rear intake lip.
+  addMesh(body, new THREE.SphereGeometry(0.032, 14, 10), rubber, [0, 0.03, 0.22]);
+  addMesh(body, roundedBoxGeometry(0.18, 0.018, 0.07, 0.008), shellSoft, [0, 0.028, -0.24]);
+
+  // Spinning side brush with three soft bristle arms.
+  const sideBrush = new THREE.Group();
+  sideBrush.position.set(-0.255, 0.034, 0.16);
+  body.add(sideBrush);
+  addMesh(sideBrush, new THREE.CylinderGeometry(0.042, 0.036, 0.018, 18), shellSoft, [0, 0, 0], { castShadow: false });
+  const bristle = itemMaterial("#c9b28a", "matte", { roughness: 0.88, metalness: 0 });
+  for (let index = 0; index < 3; index += 1) {
+    const angle = (index / 3) * Math.PI * 2;
+    const arm = new THREE.Group();
+    arm.rotation.y = angle;
+    sideBrush.add(arm);
+    addMesh(arm, roundedBoxGeometry(0.018, 0.008, 0.115, 0.004), bristle, [0, 0, 0.075], { castShadow: false });
+    addMesh(arm, new THREE.SphereGeometry(0.012, 8, 6), bristle, [0, 0, 0.135], { castShadow: false });
+  }
+
+  // Vacuum sparkle pool that reads as dust being lifted while it cleans.
+  const sparkleCount = 28;
+  const sparklePositions = new Float32Array(sparkleCount * 3);
+  const sparkleLife = new Float32Array(sparkleCount);
+  for (let index = 0; index < sparkleCount; index += 1) {
+    sparklePositions[index * 3 + 1] = -1;
+    sparkleLife[index] = 0;
+  }
+  const sparkleGeometry = new THREE.BufferGeometry();
+  sparkleGeometry.setAttribute("position", new THREE.BufferAttribute(sparklePositions, 3));
+  const sparkleMaterial = new THREE.PointsMaterial({
+    size: 0.035, map: textures.particle, transparent: true, opacity: 0.55,
+    depthWrite: false, blending: THREE.AdditiveBlending, color: 0xc9f3ff,
+    sizeAttenuation: true, toneMapped: false,
+  });
+  const sparkles = new THREE.Points(sparkleGeometry, sparkleMaterial);
+  sparkles.frustumCulled = false;
+  group.add(sparkles);
+
+  // Soft clean-trail discs that fade behind the bot.
+  const trail = [];
+  const trailGroup = new THREE.Group();
+  group.add(trailGroup);
+
+  addContactShadow(group, 0.34, 0.42);
+  group.position.set(0, 0, 0.55);
+
+  roomba = {
+    group,
+    body,
+    wheels,
+    sideBrush,
+    ledMaterial,
+    ledRingMaterial,
+    ledGlow,
+    sparkles,
+    sparklePositions,
+    sparkleLife,
+    sparkleGeometry,
+    trail,
+    trailGroup,
+    state: api.createState({ x: 0.35, z: 0.75, heading: -1.15, radius: 0.22, cruiseSpeed: 0.48 }),
+    bounce: 0,
+  };
+  scene.add(group);
+  rebuildRoombaObstacles(HOST && HOST.getState ? HOST.getState().room : null);
+}
+
+function spawnRoombaSparkle() {
+  if (!roomba || !roomba.sparkleLife) return;
+  const lives = roomba.sparkleLife;
+  const positions = roomba.sparklePositions;
+  let slot = -1;
+  for (let index = 0; index < lives.length; index += 1) {
+    if (lives[index] <= 0) {
+      slot = index;
+      break;
+    }
+  }
+  if (slot < 0) return;
+  const angle = Math.random() * Math.PI * 2;
+  const spread = 0.04 + Math.random() * 0.08;
+  positions[slot * 3] = Math.cos(angle) * spread - 0.08;
+  positions[slot * 3 + 1] = 0.02 + Math.random() * 0.08;
+  positions[slot * 3 + 2] = Math.sin(angle) * spread + 0.02;
+  lives[slot] = 0.45 + Math.random() * 0.55;
+}
+
+function pushRoombaTrailPatch() {
+  if (!roomba || !roomba.trailGroup || reduceMotion) return;
+  const texture = textures.radial;
+  if (!texture) return;
+  const material = new THREE.MeshBasicMaterial({
+    map: texture, color: 0xb9d7cf, transparent: true, opacity: 0.11,
+    depthWrite: false, blending: THREE.AdditiveBlending, toneMapped: false,
+  });
+  const mesh = new THREE.Mesh(new THREE.CircleGeometry(0.24, 22), material);
+  mesh.rotation.x = -Math.PI / 2;
+  mesh.position.set(roomba.group.position.x, 0.008, roomba.group.position.z);
+  mesh.renderOrder = 2;
+  mesh.userData.life = 2.8;
+  scene.add(mesh);
+  roomba.trail.push(mesh);
+  if (roomba.trail.length > 36) {
+    const old = roomba.trail.shift();
+    scene.remove(old);
+    old.geometry.dispose();
+    old.material.dispose();
+  }
+}
+
+function updateRoomba(dt) {
+  const api = roombaNavApi();
+  if (!roomba || !api || !roomba.state) return;
+  const delta = clampDt(dt);
+  if (reduceMotion) {
+    // Keep a parked pose under reduced motion: still visible, just not roaming.
+    roomba.group.position.set(roomba.state.x, 0, roomba.state.z);
+    roomba.group.rotation.y = Math.PI / 2 - roomba.state.heading;
+    return;
+  }
+
+  const previousHeading = roomba.state.heading;
+  api.step(roomba.state, delta, roombaObstacles);
+  const turned = api.wrapAngle(roomba.state.heading - previousHeading);
+  const speed = roomba.state.speed;
+
+  roomba.group.position.set(roomba.state.x, 0, roomba.state.z);
+  roomba.group.rotation.y = Math.PI / 2 - roomba.state.heading;
+  roomba.bounce += delta * (2.4 + speed * 3.2);
+  roomba.body.position.y = Math.sin(roomba.bounce) * 0.004 * clamp01(speed * 1.6);
+  roomba.body.rotation.z = Math.sin(roomba.bounce * 0.65) * 0.012 + turned * 0.08;
+
+  const wheelSpin = speed * delta * 28;
+  for (const wheel of roomba.wheels) wheel.rotation.x += wheelSpin;
+  roomba.sideBrush.rotation.y += delta * (7 + speed * 10);
+
+  const busy = speed > 0.05;
+  const avoiding = roomba.state.avoidTimer > 0.05;
+  const pulse = 0.55 + Math.sin(elapsed * (avoiding ? 7.2 : 2.4)) * 0.2 + (busy ? 0.18 : 0);
+  roomba.ledMaterial.emissiveIntensity = 0.9 + pulse * 1.1;
+  roomba.ledRingMaterial.emissiveIntensity = 0.35 + pulse * 0.55;
+  roomba.ledGlow.material.opacity = 0.22 + pulse * 0.28;
+  roomba.ledGlow.material.color.setHex(avoiding ? 0xffc477 : 0x5dffd4);
+  roomba.ledMaterial.emissive.setHex(avoiding ? 0xffb45e : 0x5dffd4);
+  roomba.ledRingMaterial.emissive.setHex(avoiding ? 0xffb45e : 0x5dffd4);
+
+  if (busy && Math.random() < delta * (10 + speed * 18)) spawnRoombaSparkle();
+  if (busy && Math.random() < delta * 2.4) pushRoombaTrailPatch();
+
+  const positions = roomba.sparklePositions;
+  const lives = roomba.sparkleLife;
+  for (let index = 0; index < lives.length; index += 1) {
+    if (lives[index] <= 0) {
+      positions[index * 3 + 1] = -1;
+      continue;
+    }
+    lives[index] -= delta;
+    positions[index * 3 + 1] += delta * 0.12;
+    positions[index * 3] += (Math.random() - 0.5) * delta * 0.04;
+  }
+  roomba.sparkleGeometry.attributes.position.needsUpdate = true;
+
+  for (const patch of roomba.trail) {
+    patch.userData.life -= delta;
+    const life = Math.max(0, patch.userData.life);
+    patch.material.opacity = Math.min(0.12, life * 0.045);
+    const scale = 1 + (2.8 - life) * 0.08;
+    patch.scale.setScalar(scale);
+  }
+  while (roomba.trail.length && roomba.trail[0].userData.life <= 0) {
+    const old = roomba.trail.shift();
+    scene.remove(old);
+    old.geometry.dispose();
+    old.material.dispose();
+  }
+}
+
+function clampDt(dt) {
+  return Math.min(Math.max(finite(dt, 0.016), 0), 0.05);
+}
+
+function clamp01(value) {
+  return Math.min(1, Math.max(0, value));
+}
+
+function finite(value, fallback) {
+  return typeof value === "number" && Number.isFinite(value) ? value : fallback;
+}
+
 function buildRoomShell() {
   ceilingMaterial = standardMaterial("#222227", { roughness: 0.97, bump: true, bumpScale: 0.008, envMapIntensity: 0.16 });
   wallMaterial = standardMaterial("#222227", { roughness: 0.97, bump: true, bumpScale: 0.008, envMapIntensity: 0.16 });
@@ -1801,6 +2071,7 @@ function syncItems(room) {
     entry.group.scale.set(item.scale[0], item.scale[1], item.scale[2]);
   }
   collectLampEmitters();
+  rebuildRoombaObstacles(room);
 }
 
 function applyMood(moodLighting, isLampOn) {
@@ -2057,6 +2328,7 @@ function loop(now) {
   updateMood(dt, elapsed);
   updateCamera(dt);
   updateIdle();
+  updateRoomba(dt);
   if (dust && dust.visible) {
     dust.rotation.y += dt * 0.025;
     dust.position.y = Math.sin(elapsed * 0.3) * 0.02;
@@ -2084,6 +2356,17 @@ function teardown() {
     disposeGroup(entry.group);
   }
   itemGroups.clear();
+  if (roomba) {
+    if (roomba.trail) {
+      for (const patch of roomba.trail) {
+        if (scene) scene.remove(patch);
+        patch.geometry.dispose();
+        patch.material.dispose();
+      }
+    }
+    roomba = null;
+  }
+  roombaObstacles = [];
   lampEmitters.length = 0;
   fixtureGlowEmitters.length = 0;
   if (scene) {
@@ -2583,6 +2866,8 @@ function init() {
     buildRoomShell();
     buildLights();
     buildDust();
+    roombaNav = window.ALandRoombaNav || null;
+    buildRoomba();
 
     const environmentTexture = makeEnvironmentTexture();
     try {
@@ -2625,7 +2910,13 @@ function init() {
       mountItemPreview,
       unmountItemPreview,
       get info() {
-        return { items: itemGroups.size, status };
+        return {
+          items: itemGroups.size,
+          status,
+          roomba: roomba && roomba.state
+            ? { x: roomba.state.x, z: roomba.state.z, heading: roomba.state.heading, speed: roomba.state.speed }
+            : null,
+        };
       },
     };
     window.dispatchEvent(new CustomEvent("aland:room3d-ready"));
