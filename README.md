@@ -7,7 +7,7 @@
 ALand is a local-first AI home where **ALander** wakes, rests, remembers, decorates, browses, writes code, publishes web apps, and runs an in-world storefront alongside you. No build step. No framework lock-in. Bring your own model provider.
 
 [![Status](https://img.shields.io/badge/status-beta-orange)](./README.md#features)
-[![License](https://img.shields.io/badge/license-Unspecified-lightgrey)](./README.md#license)
+[![License](https://img.shields.io/badge/license-GPLv3-blue)](./LICENSE)
 [![Python](https://img.shields.io/badge/python-3.9%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![MCP](https://img.shields.io/badge/MCP-state--aware%20tools-6f42c1)](./mcp.js)
 [![Mobile-first UI](https://img.shields.io/badge/UI-mobile--first%20%7C%20desktop--ready-2ea44f)](./index.html)
@@ -552,9 +552,13 @@ For security-sensitive issues, avoid filing a public exploit report; contact the
 
 ## License
 
-No `LICENSE` file is currently included in this repository. Until the maintainer adds one, the source is **not granted under an open-source license** and all rights are reserved. Do not redistribute, rebrand, or deploy it as a commercial service without permission.
+ALand is licensed under the [GNU General Public License v3.0](./LICENSE) (GPLv3).
 
-If you are the maintainer and intend ALand to be open source, add a standard `LICENSE` file (for example MIT or Apache-2.0), update the license badge at the top of this README, and record the choice in this section.
+Copyright (C) 2026 ALand contributors
+
+This program is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version.
+
+This program is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the [GNU General Public License](./LICENSE) for more details.
 
 ---
 
