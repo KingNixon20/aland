@@ -43,6 +43,15 @@ const ROOM_STATES = {
   ASLEEP: { label: "Asleep", short: "Asleep", glyph: "moon", copy: "The blinds are down. {name} is asleep in the quiet." },
   DEEP_SLEEP: { label: "Deep sleep", short: "Deep sleep", glyph: "cloud-moon", copy: "{name} is deep in sleep, sorting the day into memory." },
 };
+
+// Whole-skin themes for the messaging panels only (chat screen, long-press
+// menu, home message bar). The rest of the webapp never changes with these.
+const CHAT_THEMES = [
+  { id: "nova", label: "Nova", blurb: "Purple nebula glass, star dust and glowing gradient bubbles — a spacey midnight feel." },
+  { id: "win95", label: "95", blurb: "Teal desktop, navy title bar, grey chrome and hard bevels — a crisp 1995 window." },
+  { id: "apple", label: "Apple", blurb: "iOS Messages: clean white air, one strong blue, soft rounded bubbles." },
+  { id: "vista", label: "Vista", blurb: "Aero glass over an aurora sky — glossy translucent panels and highlights." },
+];
 const VISIT_STATUSES = ["LEFT_WHILE_RESTING", "QUEUED", "READ", "REPLIED"];
 const CHAT_STATUSES = ["QUEUED", "SENT", "READ", "REPLIED"];
 const PHONE_THREAD_ROLES = ["USER", "NPC", "AGENT", "CLIENT"];
@@ -111,7 +120,7 @@ const DEFAULT_STATE = {
   codeChat: [],
   room: null,
   phoneWorkspace: { notes: [], drafts: [], contacts: [], messagesThreads: [], messagesReadAt: {}, calendarEvents: [], liveState: "", liveStateUpdatedAt: null, installedApps: [], akeaPurchases: [], akeaOwned: [], akeaPlacements: [], astoreProducts: [], wallpaper: { kind: "preset", preset: "sand", at: null }, albumPhotos: [] },
-  preferences: { widgetVisible: true, ambientSound: false, theme: "dark" },
+  preferences: { widgetVisible: true, ambientSound: false, theme: "dark", chatTheme: "apple" },
   achievements: {
     unlocked: {},
     stats: { toolCalls: 0, deliveredOrders: 0, socialPosts: 0, deepSleeps: 0 },
@@ -613,6 +622,7 @@ function loadState() {
     if (typeof next.userId !== "string" || !next.userId.trim()) next.userId = "default";
     if (typeof next.threadId !== "string" || !next.threadId.trim()) next.threadId = "default";
     if (next.preferences.theme !== "light" && next.preferences.theme !== "dark") next.preferences.theme = "dark";
+    next.preferences.chatTheme = normalizeChatTheme(next.preferences.chatTheme);
     next.agent.cashBalance = Math.max(0, roundCash(next.agent.cashBalance));
     next.phoneWorkspace.installedApps = Array.isArray(next.phoneWorkspace.installedApps)
       ? [...new Set(next.phoneWorkspace.installedApps
@@ -2089,6 +2099,7 @@ window.ALandHost = {
   resetZeroState() {
     const keepName = state.agent?.name || "ALander";
     const keepTheme = state.preferences?.theme === "light" ? "light" : "dark";
+    const keepChatTheme = normalizeChatTheme(state.preferences?.chatTheme);
     const keepUserId = state.userId || window.ALandAuth?.user?.()?.id || "default";
     const defaults = cloneDefault();
     defaults.userId = keepUserId;
@@ -2096,6 +2107,7 @@ window.ALandHost = {
     defaults.agent.traits = Array.isArray(state.agent?.traits) ? state.agent.traits.slice(0, 4) : [];
     defaults.agent.status = "ASLEEP";
     defaults.preferences.theme = keepTheme;
+    defaults.preferences.chatTheme = keepChatTheme;
     defaults.messages = [];
     defaults.visitMessages = [];
     visitDraft = "";
@@ -2844,6 +2856,7 @@ function render() {
   syncAchievements();
   const { agent } = state;
   applyTheme(state.preferences?.theme);
+  applyChatTheme(state.preferences?.chatTheme);
   const percent = agent.xpToNextLevel > 0 ? Math.min(100, Math.round((agent.xp / agent.xpToNextLevel) * 100)) : 0;
   document.querySelector("#status-name").textContent = agent.name;
   const messageInput = document.querySelector("#message-input");
@@ -2946,6 +2959,41 @@ function themeChoiceMarkup() {
     <button class="theme-option ${theme === "light" ? "active" : ""}" type="button" role="radio" aria-checked="${theme === "light"}" data-theme-choice="light">${icon("sun")}<span>Light</span></button>
     <button class="theme-option ${theme === "dark" ? "active" : ""}" type="button" role="radio" aria-checked="${theme === "dark"}" data-theme-choice="dark">${icon("moon")}<span>Dark</span></button>
   </div>`;
+}
+
+function normalizeChatTheme(value) {
+  return CHAT_THEMES.some((theme) => theme.id === value) ? value : "apple";
+}
+
+function chatThemeLabel(value) {
+  const theme = CHAT_THEMES.find((entry) => entry.id === normalizeChatTheme(value));
+  return theme ? theme.label : "Apple";
+}
+
+function applyChatTheme(value) {
+  const id = normalizeChatTheme(value);
+  const target = document.body && document.body.dataset ? document.body : document.documentElement;
+  if (target && target.dataset) target.dataset.chatTheme = id;
+  return id;
+}
+
+function chatThemeChoiceMarkup() {
+  const active = normalizeChatTheme(state.preferences?.chatTheme);
+  const theme = CHAT_THEMES.find((entry) => entry.id === active) || CHAT_THEMES[0];
+  return `<div class="chat-theme-picker">
+      <label class="field-label">Theme<select class="field-input" id="chat-theme-select" aria-label="Chat theme">
+        ${CHAT_THEMES.map((entry) => `<option value="${entry.id}" ${entry.id === active ? "selected" : ""}>${escapeHTML(entry.label)}</option>`).join("")}
+      </select></label>
+      <div class="chat-theme-preview" data-chat-theme="${theme.id}" role="img" aria-label="${escapeHTML(theme.label)} chat preview">
+        <div class="chat-theme-preview-bar"><i></i><strong>${escapeHTML(state.agent?.name || "ALander")}</strong></div>
+        <div class="chat-theme-preview-stream">
+          <div class="chat-theme-preview-msg is-agent"><span class="chat-theme-preview-bubble">Hey — how is your day going?</span></div>
+          <div class="chat-theme-preview-msg is-user"><span class="chat-theme-preview-bubble">Pretty good. Love this look.</span></div>
+        </div>
+        <div class="chat-theme-preview-composer"><span class="chat-theme-preview-input">Say something…</span><span class="chat-theme-preview-send"></span></div>
+      </div>
+      <p class="me-hint">${escapeHTML(theme.blurb)} Only the messaging panels and the message bar change — the rest of the app stays as it is.</p>
+    </div>`;
 }
 
 async function emailApi(path, options = {}) {
@@ -3111,6 +3159,10 @@ function renderMeScreen() {
       <h2 class="me-section-title" id="me-appearance-title">Appearance</h2>
       ${themeChoiceMarkup()}
       <p class="me-hint">Light keeps the app bright and calm; Dark settles it into its nighttime palette. Your choice is saved with the rest of your companion state.</p>
+    </section>
+    <section class="me-section" aria-labelledby="me-chat-theme-title">
+      <h2 class="me-section-title" id="me-chat-theme-title">Chat theme</h2>
+      ${chatThemeChoiceMarkup()}
     </section>
     <section class="me-section" aria-labelledby="me-cash-title">
       <h2 class="me-section-title" id="me-cash-title">aCash</h2>
@@ -4474,6 +4526,17 @@ document.addEventListener("click", (event) => {
 document.addEventListener("click", (event) => {
   if (event.target.closest("[data-visit-popover]") || event.target.closest("[data-visit-attach]")) return;
   closeVisitPopovers();
+});
+
+document.addEventListener("change", (event) => {
+  const select = event.target && typeof event.target.closest === "function" ? event.target.closest("#chat-theme-select") : null;
+  if (!select) return;
+  const id = normalizeChatTheme(select.value);
+  state.preferences.chatTheme = id;
+  applyChatTheme(id);
+  saveState();
+  renderMeScreen();
+  showToast(`Chat theme set to ${chatThemeLabel(id)}`);
 });
 
 document.addEventListener("submit", (event) => {
