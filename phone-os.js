@@ -158,7 +158,6 @@
   let homePagerFrame = 0;
   let homePagerScrollHandler = null;
   let bootTimer = 0;
-  let bootStepTimers = [];
   let pendingLaunchApp = null;
   let messagesView = "list";
   let messagesThreadId = null;
@@ -1637,11 +1636,17 @@
   function bootMarkup() {
     return `<div class="phone-boot" data-phone-boot role="status" aria-live="polite" aria-hidden="true" aria-label="Booting ${escape(agentName())}'s phone">
       <div class="phone-boot-inner">
-        <span class="phone-boot-mark" aria-hidden="true">✳</span>
-        <span class="phone-boot-kicker">ALand OS</span>
-        <strong class="phone-boot-title">${escape(agentName())}'s Phone</strong>
-        <span class="phone-boot-track" aria-hidden="true"><span class="phone-boot-fill"></span></span>
-        <span class="phone-boot-status" data-phone-boot-status>Powering on…</span>
+        <div class="phone-boot-logo" aria-hidden="true">
+          <span class="phone-boot-halo"></span>
+          <span class="phone-boot-word">
+            <span class="phone-boot-letter">A</span>
+            <span class="phone-boot-letter">O</span>
+            <span class="phone-boot-letter">S</span>
+          </span>
+        </div>
+        <div class="phone-boot-track" aria-hidden="true">
+          <span class="phone-boot-fill"></span>
+        </div>
       </div>
     </div>`;
   }
@@ -1649,8 +1654,6 @@
   function clearBootTimers() {
     if (bootTimer) window.clearTimeout(bootTimer);
     bootTimer = 0;
-    for (const timer of bootStepTimers) window.clearTimeout(timer);
-    bootStepTimers = [];
   }
 
   function finishBoot() {
@@ -1683,19 +1686,6 @@
     node.removeAttribute("aria-hidden");
     const home = root.querySelector(".phone-os-home");
     if (home) home.setAttribute("aria-hidden", "true");
-    const status = node.querySelector("[data-phone-boot-status]");
-    const steps = [
-      { at: duration * 0.3, text: `Waking ${agentName()}…` },
-      { at: duration * 0.58, text: "Checking the heartbeat…" },
-      { at: duration * 0.84, text: "Almost home…" },
-    ];
-    for (const step of steps) {
-      const timer = window.setTimeout(() => {
-        if (!root.classList.contains("is-booting")) return;
-        if (status) status.textContent = step.text;
-      }, Math.round(step.at));
-      bootStepTimers.push(timer);
-    }
     bootTimer = window.setTimeout(finishBoot, duration);
   }
 
