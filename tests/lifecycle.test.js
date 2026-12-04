@@ -293,7 +293,10 @@ test("a replied latest message with no pending work instructs a no-op", () => {
   assert.match(prompt, /The latest user message is already marked \[replied\]\. Do NOT re-answer it, repeat prior replies, or take reactive chat action on it unless you have a genuine, non-repetitive autonomous step or active goal to advance\./);
   assert.match(prompt, /No unreplied messages: there is no chat work this tick\./);
   assert.doesNotMatch(prompt, /Answer every \[unreplied\] user message/);
-  assert.match(prompt, /3\. User \(.+\) \[replied\]: "Thanks, that's helpful\."$/m);
+  // With no new messages the conversation is left out of the prompt entirely,
+  // so the agent cannot re-act on a text it already answered.
+  assert.doesNotMatch(prompt, /Thanks, that's helpful/, "an already-handled turn must not reach the heartbeat");
+  assert.match(prompt, /\(no new messages this tick — do not act on earlier turns\)/);
   assert.match(prompt, /Anti-echo guardrail/);
   assert.match(prompt, /\[CURRENT GOALS\]\nNone/);
   assert.match(prompt, /\[CURRENT RELATIONSHIP TREE\]\nNone/);
