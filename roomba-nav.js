@@ -163,6 +163,64 @@
     return Math.min(wall, obstacle);
   }
 
+  function centerHeading(state) {
+    const cx = (state.minX + state.maxX) / 2;
+    const cz = (state.minZ + state.maxZ) / 2;
+    return Math.atan2(cz - state.z, cx - state.x);
+  }
+
+  function wallGaps(state) {
+    return {
+      left: state.x - state.minX,
+      right: state.maxX - state.x,
+      back: state.z - state.minZ,
+      front: state.maxZ - state.z,
+    };
+  }
+
+  function cornered(state) {
+    const gaps = wallGaps(state);
+    const nearX = Math.min(gaps.left, gaps.right) < 0.38;
+    const nearZ = Math.min(gaps.back, gaps.front) < 0.38;
+    return nearX && nearZ;
+  }
+
+  function wallRepulsionHeading(state) {
+    const gaps = wallGaps(state);
+    const margin = 0.55;
+    let sx = 0;
+    let sz = 0;
+    if (gaps.left < margin) sx += (margin - gaps.left) / margin;
+    if (gaps.right < margin) sx -= (margin - gaps.right) / margin;
+    if (gaps.back < margin) sz += (margin - gaps.back) / margin;
+    if (gaps.front < margin) sz -= (margin - gaps.front) / margin;
+    if (sx === 0 && sz === 0) return null;
+    return Math.atan2(sz, sx);
+  }
+
+  function pickFreeHeading(state, obstacles) {
+    const lookAhead = state.radius + 0.52;
+    const retreat = centerHeading(state);
+    const repulse = wallRepulsionHeading(state);
+    let best = state.heading;
+    let bestScore = -Infinity;
+    for (let index = 0; index < 16; index += 1) {
+      const heading = wrapAngle(state.heading + (index / 16) * Math.PI * 2 - Math.PI);
+      const clearance = probeClearance(state, heading, obstacles, lookAhead);
+      const near = Math.abs(wrapAngle(heading - state.heading));
+      let score = clearance * 1.8 - near * 0.12;
+      // Prefer drifting toward the room center whenever walls are close.
+      score += Math.cos(wrapAngle(heading - retreat)) * 0.22;
+      if (repulse !== null) score += Math.cos(wrapAngle(heading - repulse)) * 0.28;
+      if (cornered(state)) score += Math.cos(wrapAngle(heading - retreat)) * 0.55;
+      if (score > bestScore) {
+        bestScore = score;
+        best = heading;
+      }
+    }
+    return best;
+  }
+
   function step(state, dt, obstacles) {
     if (!state) return state;
     const delta = clamp(finite(dt, 0.016), 0, 0.05);
@@ -172,92 +230,108 @@
     state.exploreTimer -= delta;
     if (state.avoidTimer > 0) state.avoidTimer -= delta;
 
-    const lookAhead = state.radius + 0.38;
+    const lookAhead = state.radius + 0.42;
     const center = probeClearance(state, state.heading, list, lookAhead);
-    const left = probeClearance(state, state.heading + 0.55, list, lookAhead * 0.92);
-    const right = probeClearance(state, state.heading - 0.55, list, lookAhead * 0.92);
+    const left = probeClearance(state, state.heading + 0.42, list, lookAhead * 0.95);
+    const right = probeClearance(state, state.heading - 0.42, list, lookAhead * 0.95);
     const wallHere = wallMargin(state.x, state.z, state.radius, state.bounds);
     const obstacleHere = nearestBlockedDistance(state.x, state.z, state.radius, list);
     const clearance = Math.min(wallHere, obstacleHere);
+    const pinned = cornered(state);
 
-    let desiredTurn = Math.sin(state.wanderPhase) * 0.18;
+    let desiredHeading = state.heading;
     let desiredSpeed = state.cruiseSpeed;
+    let recovering = false;
 
-    if (state.exploreTimer <= 0) {
-      desiredTurn += (Math.random() > 0.5 ? 1 : -1) * (0.55 + Math.random() * 0.7);
-      state.exploreTimer = 2.2 + Math.random() * 3.4;
+    if (state.exploreTimer <= 0 && !pinned) {
+      desiredHeading = wrapAngle(state.heading + (Math.random() > 0.5 ? 1 : -1) * (0.35 + Math.random() * 0.55));
+      state.exploreTimer = 2.4 + Math.random() * 3.2;
     }
 
-    const blockedCenter = center < 0.02;
-    const blockedLeft = left < 0.02;
-    const blockedRight = right < 0.02;
+    const blockedCenter = center < 0.04;
+    const blockedLeft = left < 0.03;
+    const blockedRight = right < 0.03;
 
-    if (blockedCenter || clearance < 0.04) {
-      const turnAway = (left > right ? 1 : -1) * (1.35 + Math.random() * 0.85);
-      state.avoidTurn = turnAway;
-      state.avoidTimer = 0.34 + Math.random() * 0.42;
-      desiredSpeed = state.cruiseSpeed * 0.22;
+    if (pinned || blockedCenter || clearance < 0.05 || state.stuckTimer > 0.45) {
+      recovering = true;
+      desiredHeading = pickFreeHeading(state, list);
+      // Back up out of the pinch, then swing toward free space.
+      desiredSpeed = state.cruiseSpeed * (pinned || state.stuckTimer > 0.45 ? 0.28 : 0.4);
+      state.avoidTimer = Math.max(state.avoidTimer, 0.28);
+      state.avoidTurn = wrapAngle(desiredHeading - state.heading);
     } else if (blockedLeft || blockedRight) {
-      const turnAway = blockedLeft && blockedRight
-        ? (Math.random() > 0.5 ? 1 : -1) * 1.1
-        : blockedLeft
-          ? -0.95
-          : 0.95;
-      state.avoidTurn = turnAway;
-      state.avoidTimer = Math.max(state.avoidTimer, 0.22);
-      desiredSpeed = state.cruiseSpeed * 0.55;
-    }
-
-    if (state.avoidTimer > 0) {
-      desiredTurn += state.avoidTurn * clamp(state.avoidTimer * 2.4, 0.35, 1.6);
-      if (clearance < 0.01) desiredSpeed = Math.min(desiredSpeed, 0.08);
-    }
-
-    // Soft wall repulsion keeps the bot off the baseboards even in open floor.
-    const wallSteer =
-      (wallMargin(state.x + 0.22, state.z, state.radius, state.bounds) - wallHere) * 1.4 +
-      (wallHere < 0.16 ? (state.x > (state.minX + state.maxX) / 2 ? -0.8 : 0.8) : 0);
-    desiredTurn += clamp(wallSteer, -1.2, 1.2);
-
-    state.turn += (desiredTurn - state.turn) * clamp(delta * 7.5, 0, 1);
-    state.heading = wrapAngle(state.heading + state.turn * delta * 2.35);
-
-    const speed = state.speed + (desiredSpeed - state.speed) * clamp(delta * 4.2, 0, 1);
-    state.speed = Math.max(0, speed);
-    const stepDistance = state.speed * delta;
-    const nextX = state.x + Math.cos(state.heading) * stepDistance;
-    const nextZ = state.z + Math.sin(state.heading) * stepDistance;
-
-    const nextClearance = Math.min(
-      wallMargin(nextX, nextZ, state.radius, state.bounds),
-      nearestBlockedDistance(nextX, nextZ, state.radius, list),
-    );
-
-    if (nextClearance >= -0.005) {
-      state.x = clamp(nextX, state.minX, state.maxX);
-      state.z = clamp(nextZ, state.minZ, state.maxZ);
-      state.stuckTimer = Math.max(0, state.stuckTimer - delta);
+      recovering = true;
+      desiredHeading = pickFreeHeading(state, list);
+      desiredSpeed = state.cruiseSpeed * 0.62;
+      state.avoidTimer = Math.max(state.avoidTimer, 0.18);
+      state.avoidTurn = wrapAngle(desiredHeading - state.heading);
     } else {
-      // Nudge out of the overlap, spin, and try a new heading next frame.
-      const escape = clamp(-nextClearance + 0.01, 0, 0.08);
-      const escapeX = state.x - Math.cos(state.heading) * escape * 0.4;
-      const escapeZ = state.z - Math.sin(state.heading) * escape * 0.4;
-      state.x = clamp(escapeX, state.minX, state.maxX);
-      state.z = clamp(escapeZ, state.minZ, state.maxZ);
-      state.avoidTurn = (Math.random() > 0.5 ? 1 : -1) * (1.2 + Math.random());
-      state.avoidTimer = 0.4 + Math.random() * 0.35;
-      state.speed *= 0.35;
+      const repulse = wallRepulsionHeading(state);
+      if (repulse !== null && wallHere < 0.28) {
+        desiredHeading = wrapAngle(state.heading + clamp(wrapAngle(repulse - state.heading), -0.9, 0.9) * 0.55);
+      } else {
+        desiredHeading = wrapAngle(state.heading + Math.sin(state.wanderPhase) * 0.12);
+      }
+    }
+
+    // Steer toward the chosen heading with a hard clamp so a corner cannot
+    // spin the bot in place forever.
+    const headingError = wrapAngle(desiredHeading - state.heading);
+    const turnRate = recovering ? 4.8 : 2.2;
+    state.turn += (headingError * turnRate - state.turn) * clamp(delta * 8, 0, 1);
+    state.turn = clamp(state.turn, -3.6, 3.6);
+    state.heading = wrapAngle(state.heading + state.turn * delta);
+
+    // Never crawl: keep a little pace except for a brief reverse-like dwell
+    // while the free-heading search settles in a tight corner.
+    const minSpeed = recovering ? state.cruiseSpeed * 0.18 : state.cruiseSpeed * 0.42;
+    const targetSpeed = Math.max(desiredSpeed, minSpeed);
+    if (clearance < 0.015 && recovering) {
+      // In an actual overlap: inch backward along the escape heading instead
+      // of grinding forward into the pinch.
+      const escapeHeading = pickFreeHeading(state, list);
+      const escape = clamp(-clearance + 0.02, 0, 0.06);
+      state.x = clamp(state.x + Math.cos(escapeHeading) * escape, state.minX, state.maxX);
+      state.z = clamp(state.z + Math.sin(escapeHeading) * escape, state.minZ, state.maxZ);
+      state.heading = wrapAngle(escapeHeading);
+      state.turn *= 0.4;
+      state.speed = state.cruiseSpeed * 0.12;
       state.stuckTimer += delta;
-      if (state.stuckTimer > 1.2) {
-        state.heading = wrapAngle(state.heading + Math.PI * (0.45 + Math.random() * 0.7));
-        state.stuckTimer = 0;
+      if (state.stuckTimer > 0.9) {
+        // Last-resort teleport-free reorientation: face the room center and
+        // clear the sticky timer so the next frames drive out cleanly.
+        state.heading = centerHeading(state);
+        state.turn = 0;
+        state.stuckTimer = 0.2;
+      }
+    } else {
+      const speed = state.speed + (targetSpeed - state.speed) * clamp(delta * 5, 0, 1);
+      state.speed = Math.max(0, speed);
+      const stepDistance = state.speed * delta;
+      const nextX = state.x + Math.cos(state.heading) * stepDistance;
+      const nextZ = state.z + Math.sin(state.heading) * stepDistance;
+      const nextClearance = Math.min(
+        wallMargin(nextX, nextZ, state.radius, state.bounds),
+        nearestBlockedDistance(nextX, nextZ, state.radius, list),
+      );
+      if (nextClearance >= -0.002) {
+        state.x = clamp(nextX, state.minX, state.maxX);
+        state.z = clamp(nextZ, state.minZ, state.maxZ);
+      } else {
+        state.x = clamp(nextX, state.minX, state.maxX);
+        state.z = clamp(nextZ, state.minZ, state.maxZ);
+        state.stuckTimer += delta * 1.4;
+        state.speed *= 0.55;
       }
     }
 
     const moved = Math.hypot(state.x - state.lastX, state.z - state.lastZ);
-    if (moved > 0.002) {
+    if (moved > 0.012) {
       state.lastX = state.x;
       state.lastZ = state.z;
+      state.stuckTimer = Math.max(0, state.stuckTimer - delta * 1.8);
+    } else {
+      state.stuckTimer += delta * 0.55;
     }
 
     return state;
@@ -272,6 +346,7 @@
     createState,
     step,
     probeClearance,
+    pickFreeHeading,
     wallMargin,
     nearestBlockedDistance,
     wrapAngle,
