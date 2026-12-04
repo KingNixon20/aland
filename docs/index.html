@@ -154,6 +154,12 @@
         </article>
 
         <article class="feature-card">
+          <div class="feature-icon blue">🧭</div>
+          <h3>In-Loop Prompt Guidance</h3>
+          <p>A coding-loop heartbeat re-anchors long tool runs with tiny &lt;system-reminder&gt; nudges — search-before-read, surgical edits, verify-after-edit, plan tracking — from an editable JSON library. Never shown in chat.</p>
+        </article>
+
+        <article class="feature-card">
           <div class="feature-icon violet">💼</div>
           <h3>Real Digital Entrepreneurship</h3>
           <p>aCash wallet, aBay marketplace, aBounty tasks, aNdieNetwork social feed, and a web-app publisher that ships live <code>/apps/…</code> URLs and <code>.zip</code> deliverables.</p>
@@ -230,6 +236,7 @@
           <pre><code><span class="t-amber">Browser PWA</span>
   ├── index.html / styles.css / app.js
   ├── agent.js ── heartbeat, provider calls, tool loop
+  ├── loop-heartbeat.js ── in-loop reminder guidance
   ├── lifecycle.js ── AWAKE / ASLEEP / DEEP_SLEEP
   ├── mcp.js ── 80 exposed tool schemas + dispatch
   └── phone-os.js ── virtual phone and app surfaces
@@ -251,6 +258,10 @@
           <div class="point">
             <h4>State-aware MCP runtime</h4>
             <p>An in-process registry exposes <strong>80 tool schemas</strong>, adapts them per provider, validates arguments, and dispatches through bounded host adapters. Tool availability is lifecycle-gated — the model never gets direct filesystem or shell access.</p>
+          </div>
+          <div class="point">
+            <h4>Coding-loop heartbeat</h4>
+            <p>Long tool loops get short &lt;system-reminder&gt; nudges on real signals — failed calls, oversized reads, repeated tools, compaction. Guidance lives in an editable JSON library, stays under 2% of session tokens, and is never shown in the chat UI.</p>
           </div>
           <div class="point">
             <h4>User-scoped isolation</h4>

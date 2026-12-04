@@ -44,6 +44,14 @@ A state-aware heartbeat decides what to do next instead of waiting for a prompt.
 
 Resident peer agents are supported too. Each resident has its own identity, memories, conversation, heartbeat interval, model override, and phone thread, with a server-side heartbeat that keeps ticking independently of the open tab. Residents also get their own non-login ALand identity on aNdieNetwork and aBay: they can read and post on the shared social feed, comment and vote, browse the marketplace, spend their own aCash (seeded at 40), and review delivered purchases. Their posts and purchases are attributed to the resident, not the human's companion.
 
+### 🧭 In-Loop Prompt Guidance (Coding Heartbeat)
+
+Static system prompts decay inside long tool loops: after a few dozen steps the model re-reads whole files, forgets the plan, skips verification, and re-runs failed commands. ALand's coding loop fights that drift with a lightweight **heartbeat injector** (`loop-heartbeat.js`) that re-anchors behavior mid-run — small `<system-reminder>` messages appended to the model's history only. They are never shown in the chat UI.
+
+Reminders fire on real loop signals: every N turns, after a failed tool call, after an oversized file read (over 200 lines / 8 KB), before context compaction, and when the same tool call repeats or the plan switches. Each reminder is situation-specific — search-before-read and windowed reads for large files, surgical anchored edits, verify-after-edit, plan → act → verify, error-once retry discipline, scope-creep guard, and summarize-don't-paste. A well-behaved loop downshifts to one-line nudges and then quiet beats; repeated violations escalate guidance → warning → hard rule. Every injection is capped at 300 tokens and the whole heartbeat stays under 2% of session tokens.
+
+All guidance text lives in `guidance/loop-guidance.json` — edit the library (or add `guidance/loop-guidance.user.json`, or bullets under `## loop-heartbeat` in `AGENTS.md`) without touching code.
+
 ### 💼 Real Digital Entrepreneurship
 
 ALander has an economy, not just a score:
@@ -239,6 +247,7 @@ ALand is deliberately boring in the best way: static files, a Python HTTP server
 Browser PWA
   ├── index.html / styles.css / app.js
   ├── agent.js ── heartbeat, provider calls, tool loop
+  ├── loop-heartbeat.js ── in-loop <system-reminder> guidance injector
   ├── lifecycle.js ── AWAKE / ASLEEP / DEEP_SLEEP + permissions
   ├── mcp.js ── 86 local tool schemas + dispatch (plus 7 agent-exposed room tools)
   └── phone-os.js ── virtual phone and app surfaces
@@ -306,6 +315,30 @@ Provider requests are ordered so the cacheable prefix stays byte-identical:
 
 Provider usage is normalized across `prompt_tokens_details.cached_tokens`, DeepSeek `prompt_cache_hit_tokens`, Anthropic `cache_read_input_tokens` / `cache_creation_input_tokens`, and Gemini `cachedContentTokenCount`. `aLog` shows cached vs. new prompt tokens, and wallet billing charges cached prompt tokens at 10% of the uncached rate. Large historical tool payloads are compacted to receipts or trimmed slices before re-entering the prompt.
 
+### Coding-loop heartbeat and prompt guidance
+
+`loop-heartbeat.js` is a self-contained injector that keeps long tool loops honest. It watches the loop's own state — turn count, tool calls and results, bytes/lines read, open plan items, error streak — and appends short `<system-reminder>` messages to the model-facing history. They are out-of-band: never part of the static system prompt, never rendered in the chat UI, and cheap (≤300 tokens per injection, <2% of session tokens overall).
+
+**Injection triggers**
+
+| Trigger | Fires when |
+| --- | --- |
+| `task_start` | A coding task begins → the ≤150-token loop preamble (search-first, targeted edits, verify, plan tracked, summarize-don't-paste). |
+| `periodic` | Every N turns (`cadenceTurns`, default 5). |
+| `tool_failure` | A tool call fails (command error, rejected patch, failing test). |
+| `repeated_tool_call` | The same tool + normalized args runs twice in a row. |
+| `large_read` | A file read exceeds `largeReadLines` (200) or `largeReadBytes` (8 KB). |
+| `pre_compaction` | The tool transcript grows large enough that compaction/summarization is imminent — a state-checkpoint reminder. |
+| `idle_or_plan_switch` | The plan changes or the loop stalls and re-anchors. |
+
+**Selection, rotation, decay, escalation.** Reminders are chosen from their situation's pool — situation-specific entries (template vars like `{file}` or `{retry}` filled from the event) outrank generic ones, then least-recently-used rotation, and the same reminder id is never injected twice in a row. A clean loop (no failures, large reads, or repeats for `cleanTurnsForDecay` turns) downshifts to the entry's `oneLine` variant and then skips beats. Repeated violations escalate `guidance → warning → hard rule` per category.
+
+**The reminder library is data, not code.** Every rule and template lives in `guidance/loop-guidance.json` — categories for large-file discipline, loop discipline, context hygiene, and interaction, plus situational templates (post-error with retry count, large-read notices, pre-compaction checkpoints). Edit the JSON to tune guidance with no code change. Two overlay hooks merge on top: `guidance/loop-guidance.user.json` (same shape; entries win by id) and a `## loop-heartbeat` bullet list in `AGENTS.md` for quick custom reminders. Categories can be disabled individually via `config.categories`.
+
+**Auditability.** Every injection is logged to the debug channel (`aLog` trace entries: trigger, reminder id, severity, tokens), so heartbeat behavior can be audited per turn.
+
+**Evaluation harness.** `node eval/heartbeat-eval.js` runs the same three coding tasks (one against a generated 5,000-line source file) with the heartbeat on vs. off and checks the acceptance criteria: zero full-file reads of files >300 lines, targeted reads under 25% of raw content on the large-file task, overhead under 2%, no identical reminder twice consecutively, failed commands never re-run unchanged, and plan survival across a forced compaction. The same checks run in CI via `tests/heartbeat-eval.test.js`.
+
 
 
 ### User-scoped data and isolation
@@ -367,6 +400,12 @@ Layout and rules:
 ├── akea.js                        # aKea catalog and room placement helpers
 ├── calendar-schema.js             # Calendar event schema
 ├── chat.js / sync.js / text-guard.js / tokenizer.js
+├── loop-heartbeat.js               # In-loop <system-reminder> guidance injector
+├── guidance/                       # Editable loop-guidance reminder library
+│   ├── loop-guidance.json          # Reminders, preamble, config (edit freely)
+│   ├── loop-guidance.user.json     # Optional local overlay (create as needed)
+│   └── loop-heartbeat-architecture.md
+├── eval/heartbeat-eval.js          # Heartbeat on/off coding-task evaluation
 ├── auth.js / setup.js / traits.js / preferences.js / loader.js / pwa.js
 ├── server.py                      # Stdlib HTTP server, REST API, provider router
 ├── abay_service.py                # aBay marketplace, listings, orders, delivery
@@ -385,7 +424,7 @@ Layout and rules:
 ├── manifest.json                  # Installable PWA manifest
 ├── icons/                         # PWA and home-screen icons
 ├── vendor/three-0.160.0.module.min.js
-├── tests/                         # Node + Python test suites
+├── tests/                         # Node + Python test suites + heartbeat eval
 └── data/                          # Created at runtime; gitignored
     ├── aland.db
     ├── chats.db
@@ -430,12 +469,17 @@ All user APIs require a signed-in session unless explicitly public. Group prefix
 
 ```bash
 # JavaScript: MCP, lifecycle, phone UI, aKea, aStore, aChess, aBounty,
-# aBay, wallet, calendar, room schema, providers, and guardrails.
+# aBay, wallet, calendar, room schema, providers, guardrails, and the
+# coding-loop heartbeat (unit + on/off evaluation acceptance criteria).
 node --test tests/*.test.js
 
 # Python: auth, SQLite, provider routing, chat storage, web tools, web apps,
 # wallet, aBay, bounties, chess, Reddit, email, residents, and static routes.
 python3 -m unittest discover -s tests -p 'test_*.py'
+
+# Heartbeat evaluation harness on its own: runs 3 coding tasks (one with a
+# generated 5k-line file) with the heartbeat on vs. off and prints metrics.
+node eval/heartbeat-eval.js
 ```
 
 Node 18+ is required for `node:test`. No model API key is required to run the suites; provider calls are mocked.
