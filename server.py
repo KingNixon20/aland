@@ -14,6 +14,7 @@ unless a password is set (or --insecure is given).
 """
 import argparse
 import base64
+import calendar
 import email
 import hashlib
 import hmac
@@ -49,6 +50,8 @@ import agent_network_service
 import andie_service
 import bounty_service
 import chess_service
+import mech_tactics_service
+import terrarium_service
 import peer_agent
 import reddit_service
 import resident_service
@@ -64,6 +67,7 @@ PAGES = {"/": "index.html", "/index.html": "index.html", "/app.js": "app.js",
          "/lifecycle.js": "lifecycle.js", "/mcp.js": "mcp.js", "/text-guard.js": "text-guard.js",
          "/loop-heartbeat.js": "loop-heartbeat.js",
          "/room-schema.js": "room-schema.js", "/akea.js": "akea.js", "/calendar-schema.js": "calendar-schema.js", "/room3d.js": "room3d.js", "/tokenizer.js": "tokenizer.js",
+         "/roomba-nav.js": "roomba-nav.js",
          "/phone-messages.js": "phone-messages.js",
          "/auth.js": "auth.js",
          "/setup.js": "setup.js",
@@ -353,6 +357,20 @@ PHONE_APP_CATALOG = {
         "desc": "Browse Reddit, read posts, and use the agent's Reddit account.",
         "price": 0,
     },
+    "terrarium-tycoon": {
+        "id": "terrarium-tycoon",
+        "name": "Terrarium Tycoon",
+        "category": "Games",
+        "desc": "Live co-op greenhouse with Theo — plant, tend, and grow together.",
+        "price": 0,
+    },
+    "mech-tactics": {
+        "id": "mech-tactics",
+        "name": "Mech Tactics: Ricochet",
+        "category": "Games",
+        "desc": "1v1 simultaneous-turn mech duel with ricochet shells against Theo.",
+        "price": 0,
+    },
 }
 
 AUTH_SCHEMA = """
@@ -491,6 +509,18 @@ CREATE TABLE IF NOT EXISTS agent_chess_games (
     updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_chess_user ON agent_chess_games (user_id, updated_at);
+CREATE TABLE IF NOT EXISTS agent_terrarium_state (
+    user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    state_json TEXT NOT NULL DEFAULT '{}',
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_terrarium_user ON agent_terrarium_state (user_id);
+CREATE TABLE IF NOT EXISTS agent_mech_tactics_state (
+    user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    state_json TEXT NOT NULL DEFAULT '{}',
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_mech_tactics_user ON agent_mech_tactics_state (user_id);
 CREATE TABLE IF NOT EXISTS agent_reddit_configs (
     user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
     client_id TEXT NOT NULL DEFAULT '',
@@ -3794,6 +3824,8 @@ def reset_user_account(user_id):
             conn.execute("DELETE FROM agent_email_configs WHERE user_id = ?", (user_id,))
             conn.execute("DELETE FROM user_installed_apps WHERE user_id = ?", (user_id,))
             conn.execute("DELETE FROM agent_chess_games WHERE user_id = ?", (user_id,))
+            conn.execute("DELETE FROM agent_terrarium_state WHERE user_id = ?", (user_id,))
+            conn.execute("DELETE FROM agent_mech_tactics_state WHERE user_id = ?", (user_id,))
             conn.execute("DELETE FROM agent_reddit_configs WHERE user_id = ?", (user_id,))
             conn.execute(
                 "UPDATE chat_records SET message_count = 0, last_message_at = NULL, updated_at = ? WHERE user_id = ?",
@@ -4302,6 +4334,221 @@ def auto_chess_move(user_id, game_id):
                if move["to"] in ("d4", "e4", "d5", "e5", "c4", "c5", "f4", "f5")]
     pool = winning or captures or central or legal
     return apply_chess_move(user_id, game_id, pool[0]["uci"], "AGENT")
+
+
+# ---- Terrarium Tycoon (co-op greenhouse) ---------------------------------
+
+
+def _terrarium_load_row(user_id):
+    conn = _auth_connection()
+    try:
+        row = conn.execute(
+            "SELECT state_json, updated_at FROM agent_terrarium_state WHERE user_id = ?",
+            (user_id,),
+        ).fetchone()
+    finally:
+        conn.close()
+    return row
+
+
+def load_terrarium_state(user_id, create=True):
+    """Loads the per-user greenhouse, advancing a safe passive tick on read."""
+    row = _terrarium_load_row(user_id)
+    state = None
+    if row is not None:
+        try:
+            parsed = json.loads(row["state_json"] or "{}")
+            if isinstance(parsed, dict):
+                state = parsed
+        except (ValueError, TypeError):
+            state = None
+    if state is None:
+        if not create:
+            return None
+        state = terrarium_service.default_state()
+        save_terrarium_state(user_id, state)
+        return state
+    # Rehydrate missing keys from the service defaults so older rows stay valid.
+    defaults = terrarium_service.default_state()
+    for key, value in defaults.items():
+        if key not in state:
+            state[key] = value
+    if not isinstance(state.get("environment"), dict):
+        state["environment"] = terrarium_service.default_environment()
+    if not isinstance(state.get("upgrades"), dict):
+        state["upgrades"] = terrarium_service.default_upgrades()
+    if not isinstance(state.get("plants"), list):
+        state["plants"] = []
+    if not isinstance(state.get("eventLog"), list):
+        state["eventLog"] = []
+    return state
+
+
+def save_terrarium_state(user_id, state):
+    now = _utc_now()
+    payload = json.dumps(state, separators=(",", ":"), ensure_ascii=False)
+    conn = _auth_connection()
+    try:
+        with conn:
+            conn.execute(
+                """INSERT INTO agent_terrarium_state (user_id, state_json, updated_at)
+                   VALUES (?, ?, ?)
+                   ON CONFLICT(user_id) DO UPDATE SET state_json = excluded.state_json, updated_at = excluded.updated_at""",
+                (user_id, payload, now),
+            )
+    finally:
+        conn.close()
+    return state
+
+
+def terrarium_state_view(user_id, advance=True):
+    state = load_terrarium_state(user_id)
+    tick_info = {"advancedSec": 0.0, "plantsChanged": 0, "suncoinsDelta": 0, "alerts": []}
+    if advance:
+        # Infer dt from the last tick timestamp so growth continues between polls.
+        last_raw = state.get("lastTickAt")
+        last_ts = 0.0
+        if isinstance(last_raw, (int, float)):
+            last_ts = float(last_raw)
+        elif isinstance(last_raw, str) and last_raw:
+            try:
+                last_ts = time.mktime(time.strptime(last_raw[:19], "%Y-%m-%dT%H:%M:%S"))
+                # Stored as UTC; mktime assumes local. Prefer calendar.timegm when available.
+                last_ts = calendar.timegm(time.strptime(last_raw[:19], "%Y-%m-%dT%H:%M:%S"))
+            except (ValueError, OverflowError):
+                last_ts = 0.0
+        now_ts = time.time()
+        dt = (now_ts - last_ts) if last_ts and now_ts >= last_ts else 0.0
+        if dt > 0:
+            tick_info = terrarium_service.tick(state, dt)
+            save_terrarium_state(user_id, state)
+    view = terrarium_service.public_state(state)
+    view["tick"] = tick_info
+    view["ok"] = True
+    return view
+
+
+def terrarium_do_action(user_id, actor, action, target_id=None, value=None):
+    state = load_terrarium_state(user_id)
+    # Catch the clock up before the action so growth is consistent.
+    last_raw = state.get("lastTickAt")
+    last_ts = 0.0
+    if isinstance(last_raw, str) and last_raw:
+        try:
+            last_ts = calendar.timegm(time.strptime(last_raw[:19], "%Y-%m-%dT%H:%M:%S"))
+        except (ValueError, OverflowError):
+            last_ts = 0.0
+    now_ts = time.time()
+    if last_ts and now_ts >= last_ts:
+        terrarium_service.tick(state, min(60.0, now_ts - last_ts))
+    result = terrarium_service.apply_action(state, actor, action, target_id, value)
+    if str(actor or "").lower() in ("human", "user"):
+        terrarium_service.mark_human_active(state)
+    save_terrarium_state(user_id, state)
+    result["state"] = terrarium_service.public_state(state)
+    return result
+
+
+def terrarium_inspect(user_id):
+    state = load_terrarium_state(user_id)
+    return {"ok": True, **terrarium_service.compact_summary(state)}
+
+
+# ---- Mech Tactics: Ricochet ---------------------------------------------
+
+def load_mech_tactics_state(user_id, create=True):
+    conn = _auth_connection()
+    try:
+        row = conn.execute(
+            "SELECT state_json FROM agent_mech_tactics_state WHERE user_id = ?",
+            (user_id,),
+        ).fetchone()
+    finally:
+        conn.close()
+    state = None
+    if row is not None:
+        try:
+            parsed = json.loads(row["state_json"] or "{}")
+            if isinstance(parsed, dict):
+                state = parsed
+        except (ValueError, TypeError):
+            state = None
+    if state is None:
+        if not create:
+            return None
+        state = mech_tactics_service.new_state()
+        save_mech_tactics_state(user_id, state)
+        return state
+    defaults = mech_tactics_service.new_state()
+    for key, value in defaults.items():
+        if key not in state:
+            state[key] = value
+    return state
+
+
+def save_mech_tactics_state(user_id, state):
+    now = _utc_now()
+    payload = json.dumps(state, separators=(",", ":"), ensure_ascii=False)
+    conn = _auth_connection()
+    try:
+        with conn:
+            conn.execute(
+                """INSERT INTO agent_mech_tactics_state (user_id, state_json, updated_at)
+                   VALUES (?, ?, ?)
+                   ON CONFLICT(user_id) DO UPDATE SET state_json = excluded.state_json, updated_at = excluded.updated_at""",
+                (user_id, payload, now),
+            )
+    finally:
+        conn.close()
+    return state
+
+
+def mech_tactics_state_view(user_id):
+    state = load_mech_tactics_state(user_id)
+    return mech_tactics_service.public_state(state, viewer="human")
+
+
+def mech_tactics_do_action(user_id, action, actor=None, queue=None, banter=None, steps=None):
+    state = load_mech_tactics_state(user_id)
+    name = str(action or "").strip().lower()
+    if name == "new_match":
+        state = mech_tactics_service.new_state(steps=steps)
+        save_mech_tactics_state(user_id, state)
+        view = mech_tactics_service.public_state(state, viewer="human")
+        view["ok"] = True
+        return view
+    if name == "submit_queue":
+        mech_tactics_service.submit_queue(state, actor or "human", queue, banter=banter)
+        save_mech_tactics_state(user_id, state)
+        view = mech_tactics_service.public_state(state, viewer="human")
+        view["ok"] = True
+        return view
+    if name == "auto_queue":
+        target = actor or "theo"
+        moves = mech_tactics_service.auto_queue(state, target)
+        mech_tactics_service.submit_queue(state, target, moves)
+        save_mech_tactics_state(user_id, state)
+        view = mech_tactics_service.public_state(state, viewer="human")
+        view["ok"] = True
+        view["autoMoves"] = moves
+        return view
+    if name == "inspect":
+        return mech_tactics_service.inspect(state, viewer="theo")
+    raise ValueError("unknown mech-tactics action")
+
+
+def mech_tactics_inspect(user_id):
+    state = load_mech_tactics_state(user_id)
+    return mech_tactics_service.inspect(state, viewer="theo")
+
+
+def mech_tactics_lock_moves(user_id, moves, taunt=None):
+    state = load_mech_tactics_state(user_id)
+    mech_tactics_service.submit_queue(state, "theo", moves, banter=taunt)
+    save_mech_tactics_state(user_id, state)
+    view = mech_tactics_service.public_state(state, viewer="human")
+    view["ok"] = True
+    return view
 
 
 def account_snapshot(user_id):
@@ -6249,7 +6496,11 @@ def sync_agent_network(user_id):
             resident = user_resident_profile(user_id, agent_id)
             name = str(resident.get("name") or "").strip()
             if not name:
-                continue
+                # Keep unnamed residents on the network so they can still be
+                # listed, messaged, and invited into groups.
+                name = peer_agent.fallback_name(
+                    resident_service.directory(user_dir(user_id), agent_id)
+                )
             entries.append({
                 "key": agent_id,
                 "name": name,
@@ -6401,6 +6652,7 @@ def world_agents_payload(user_id):
         "birthday": _agent_birthday(agent.get("createdAt"), user.get("createdAt")),
         "lastActiveAt": agent.get("lastActiveAt"),
         "nextBeatAt": None,
+        "systemPrompt": str(agent.get("systemPrompt") or "").replace("\r\n", "\n")[:4000],
         "actions": companion_recent_actions(state),
     }
 
@@ -6429,6 +6681,7 @@ def world_agents_payload(user_id):
                 "maxTokens": int(config["maxTokens"]),
                 "model": config["model"],
             },
+            "systemPrompt": str(profile.get("systemPrompt") or "").replace("\r\n", "\n")[:4000],
             "beatCount": int(profile.get("beatCount") or 0),
             "memoryCount": len(profile.get("memories") or []),
             "messageCount": len(profile.get("messages") or []),
@@ -6979,7 +7232,11 @@ def resident_network_intro(user_id, agent_id, cfg):
         if secrets.randbelow(1000) >= 80:
             return None
         directory_payload = agent_network_service.directory(user_id)
-        others = [agent for agent in directory_payload.get("agents", []) if agent.get("id")]
+        own_id = agent_network_service.agent_id_for(user_id, agent_id)
+        others = [
+            agent for agent in directory_payload.get("agents", [])
+            if agent.get("id") and agent.get("id") != own_id
+        ]
         if not others:
             return None
         target = others[secrets.randbelow(len(others))]
@@ -7844,8 +8101,13 @@ class Handler(BaseHTTPRequestHandler):
                     "ok": True,
                     "agent": chats_payload.get("agent") or inbox_payload.get("agent"),
                     "agents": directory_payload["agents"],
+                    "directory": directory_payload.get("directory") or directory_payload["agents"],
+                    "others": directory_payload.get("others") or [],
                     "mine": directory_payload["mine"],
-                    "directory": directory_payload["agents"],
+                    "residents": directory_payload.get("residents") or [
+                        entry for entry in directory_payload.get("mine") or []
+                        if entry.get("kind") == "resident"
+                    ],
                     "chats": chats_payload["chats"],
                     "inbox": inbox_payload["messages"],
                     "unread": inbox_payload["count"],
@@ -8198,6 +8460,42 @@ class Handler(BaseHTTPRequestHandler):
                 body = self._body_json()
                 result = uninstall_phone_app(user_id, body.get("appId") or body.get("app_id"))
                 result["installed"] = [entry["app_id"] for entry in result["installed"]]
+                return self._json(200, result)
+            # Terrarium Tycoon live co-op greenhouse.
+            if path == "/api/apps/terrarium-tycoon/state" and method == "GET":
+                with lock:
+                    view = terrarium_state_view(user_id, advance=True)
+                return self._json(200, view)
+            if path == "/api/apps/terrarium-tycoon/action" and method == "POST":
+                body = self._body_json()
+                with lock:
+                    result = terrarium_do_action(
+                        user_id,
+                        body.get("actor") or "human",
+                        body.get("action"),
+                        body.get("targetId") or body.get("target_id"),
+                        body.get("value"),
+                    )
+                return self._json(200, result)
+            # Mech Tactics: Ricochet simultaneous-turn mech duel.
+            if path == "/api/apps/mech-tactics/state" and method == "GET":
+                with lock:
+                    view = mech_tactics_state_view(user_id)
+                return self._json(200, view)
+            if path == "/api/apps/mech-tactics/action" and method == "POST":
+                body = self._body_json()
+                try:
+                    with lock:
+                        result = mech_tactics_do_action(
+                            user_id,
+                            body.get("action"),
+                            actor=body.get("actor"),
+                            queue=body.get("queue"),
+                            banter=body.get("banter") or body.get("taunt"),
+                            steps=body.get("steps"),
+                        )
+                except (mech_tactics_service.MechError, ValueError) as error:
+                    return self._err(400, str(error))
                 return self._json(200, result)
             return self._err(405, "method not allowed")
         elif path == "/api/talents" or path.startswith("/api/talents/"):
@@ -8722,7 +9020,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(400, {"error": str(error)})
             return self._json(200, result)
         elif path in ("/api/web/image-search", "/api/web/browser/open", "/api/web/browser/interact",
-                      "/api/web/browser/captcha", "/api/web/browser/screenshot", "/api/web/download-image"):
+                      "/api/web/browser/captcha", "/api/web/browser/screenshot", "/api/web/download-image",
+                      "/api/web/browser/playwright"):
             if self.headers.get("X-ALand-Agent") != "1":
                 return self._err(403, "agent runtime only")
             if method != "POST":
@@ -8756,6 +9055,12 @@ class Handler(BaseHTTPRequestHandler):
                         body.get("target"),
                         body.get("value"),
                         as_bool(body.get("submit"), False),
+                    )
+                elif path == "/api/web/browser/playwright":
+                    result = web_tools_service.playwright_tool(
+                        user_id,
+                        str(body.get("tool") or ""),
+                        body,
                     )
                 else:
                     result = web_tools_service.download_web_image(

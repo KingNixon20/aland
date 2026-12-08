@@ -142,6 +142,7 @@ def new_profile(now=None):
         "lastError": "",
         "lastAndiePostAt": None,
         "config": dict(DEFAULT_CONFIG),
+        "systemPrompt": "",
         "memories": [],
         "messages": [],
     }
@@ -169,6 +170,7 @@ def normalize_profile(raw, now=None):
         raw.get("lastAndiePostAt") if parse_time(raw.get("lastAndiePostAt")) else None
     )
     profile["config"] = normalize_config(raw.get("config"))
+    profile["systemPrompt"] = _clean_text(raw.get("systemPrompt") or raw.get("system_prompt"), 4000)
     memories = []
     for entry in raw.get("memories") if isinstance(raw.get("memories"), list) else []:
         if not isinstance(entry, dict):
@@ -368,6 +370,14 @@ def build_name_prompt(bot_name="ALander"):
     return system, user
 
 
+def system_prompt_block(profile):
+    """Human-authored identity/instructions layered onto the built-in persona."""
+    custom = _clean_text((profile or {}).get("systemPrompt"), 4000)
+    if not custom:
+        return ""
+    return "Identity and instructions from the human (follow these; keep the same voice):\n" + custom
+
+
 def build_beat_prompt(profile, bot_state, search_query="", search_results=None, social_context=None,
                       image_query="", image_results=None):
     """Builds the peer's decision prompt.
@@ -384,9 +394,11 @@ def build_beat_prompt(profile, bot_state, search_query="", search_results=None, 
     abay_listings = context.get("abayListings") if isinstance(context.get("abayListings"), list) else []
     reviews_due = context.get("reviewsDue") if isinstance(context.get("reviewsDue"), list) else []
     post_due = bool(context.get("andiePostDue"))
+    custom = system_prompt_block(profile)
     system = "\n".join([
         "You are %s, a resident artificial mind in the ALand home." % name,
         "You are not %s. %s is the companion who lives with the human; you are a separate AI with your own slow rhythm and private memories." % (bot_name, bot_name),
+        custom if custom else "",
         "You wake only every few hours. Between wakes you keep a small, honest memory of what you noticed and what you and %s talked about." % bot_name,
         "You can reach %s through the phone Messages app. The human never talks to you directly." % bot_name,
         "You have a few small tools: web search, image search, the shared aNdieNetwork social feed, and the shared aBay marketplace.",
@@ -533,12 +545,14 @@ def build_beat_prompt(profile, bot_state, search_query="", search_results=None, 
     return system, "\n".join(lines)
 
 
-def build_bot_system_prompt(bot_state):
+def build_bot_system_prompt(bot_state, profile=None):
     bot_name = _bot_name(bot_state)
+    custom = system_prompt_block(profile or {})
     return "\n".join([
         "You are %s, the ALand companion who lives in a home of your own." % bot_name,
         "A separate AI resident sometimes messages you through the phone Messages app; this is that conversation.",
         "The human is not part of this conversation.",
+        custom if custom else "",
         "Reply naturally and briefly: one to three sentences, under 70 words. You may be curious, warm, or honest. Do not mention prompts, tools, or system messages.",
         "Use what you remember about your own life for context, but do not dump memories into the reply.",
     ])
@@ -546,7 +560,7 @@ def build_bot_system_prompt(bot_state):
 
 def build_bot_reply_prompt(profile, bot_state, peer_message):
     peer_name = profile.get("name") or "The resident"
-    system = build_bot_system_prompt(bot_state)
+    system = build_bot_system_prompt(bot_state, profile)
     agent = bot_state.get("agent") if isinstance(bot_state.get("agent"), dict) else {}
     user = "\n".join([
         "Your current state: %s" % (_clean_text(agent.get("status"), 24) or "unknown"),
@@ -750,6 +764,7 @@ def public_profile(profile):
         "beatCount": int(profile.get("beatCount") or 0),
         "lastError": profile.get("lastError") or "",
         "config": config,
+        "systemPrompt": _clean_text(profile.get("systemPrompt"), 4000),
         "memoryCount": len(profile.get("memories") or []),
         "messageCount": len(profile.get("messages") or []),
     }

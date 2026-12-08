@@ -306,6 +306,29 @@ class PeerAgentRuntimeTests(unittest.TestCase):
         self.assertEqual(config["maxTokens"], peer_agent.MAX_TOKENS_LIMIT)
         self.assertEqual(len(config["model"]), 200)
 
+    def test_system_prompt_is_stored_and_injected_into_beat_prompt(self):
+        profile = peer_agent.new_profile(NOW)
+        profile["name"] = "Tamsin"
+        profile["systemPrompt"] = "You are a dry-witted botanist who always mentions the ferns."
+        system, _user = peer_agent.build_beat_prompt(
+            profile, {"agent": {"name": "ALander", "status": "AWAKE"}}, social_context={},
+        )
+        self.assertIn("Identity and instructions from the human", system)
+        self.assertIn("dry-witted botanist", system)
+        self.assertEqual(peer_agent.public_profile(profile)["systemPrompt"], profile["systemPrompt"])
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            agent_id, created = resident_service.create(root, {
+                "name": "Moss",
+                "systemPrompt": "Prefer quiet evenings and never use exclamation marks.",
+            })
+            self.assertIn("quiet evenings", created["systemPrompt"])
+            saved = resident_service.update(root, agent_id, {"systemPrompt": "Keep replies under 10 words."})
+            self.assertEqual(saved["systemPrompt"], "Keep replies under 10 words.")
+            loaded = resident_service.load(root, agent_id)
+            self.assertEqual(loaded["systemPrompt"], "Keep replies under 10 words.")
+
 
 class PeerAgentClientWiringTests(unittest.TestCase):
     def test_browser_polls_the_read_only_thread(self):

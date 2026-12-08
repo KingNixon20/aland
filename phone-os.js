@@ -12,7 +12,7 @@
   const HOME_SECTIONS = [".topbar", "#room-area", "#dashboard", ".interaction-dock"];
   const STATE_LABELS = { AWAKE: "Awake", ASLEEP: "Asleep", DEEP_SLEEP: "Deep Sleep" };
   const GRID_ORDER = ["abounty", "abay", "adate", "astore", "album", "andiework", "acall", "aemail", "abackups", "settings"];
-  const INSTALLABLE_ORDER = ["akea", "achess", "reddit"];
+  const INSTALLABLE_ORDER = ["akea", "achess", "reddit", "terrarium-tycoon", "mech-tactics"];
   const DOCK_ORDER = ["messages", "aland", "live", "pass"];
   const PETAL_COLORS = ["#ef6b62", "#f2b65a", "#79b98a", "#5c9ed6", "#a783cf", "#ef8bb7"];
   const WALLPAPER_PRESETS = ["sand", "dusk", "meadow", "midnight"];
@@ -78,6 +78,18 @@
       zeroTitle: "reddit",
       zeroCopy: "A mobile Reddit feed for browsing posts, comments, and the agent's inbox.",
       chip: "Mobile feed · r/popular",
+    },
+    "terrarium-tycoon": {
+      label: "Terrarium Tycoon", icon: "sprout", tone: "phone-tone-terrarium", accent: "#3d8f6a",
+      zeroTitle: "The greenhouse is empty",
+      zeroCopy: "Plant a seed, keep it watered, and grow a living terrarium with Theo.",
+      chip: "Co-op greenhouse · with Theo",
+    },
+    "mech-tactics": {
+      label: "Mech Tactics", icon: "swords", tone: "phone-tone-mech", accent: "#c45c3e",
+      zeroTitle: "Mech Tactics: Ricochet",
+      zeroCopy: "Program 3 commands, lock in, and duel Theo with bouncing ricochet shells.",
+      chip: "1v1 duel · vs Theo",
     },
     album: {
       label: "Album", icon: "flower-2", tone: "phone-tone-album", accent: "#b36d9b",
@@ -199,6 +211,62 @@
   let achessLoadToken = 0;
   let achessFallbackTimer = 0;
   let achessPollTimer = 0;
+  // Terrarium Tycoon: co-op greenhouse. Live state is server-backed; this is
+  // only render/view state plus the canvas loop.
+  let terrariumState = null;
+  let terrariumLoadState = "idle";
+  let terrariumError = "";
+  let terrariumBusy = false;
+  let terrariumSelectedPlantId = null;
+  let terrariumDockTab = "tend";
+  let terrariumRenderSignature = "";
+  let terrariumLoadToken = 0;
+  let terrariumPollTimer = 0;
+  let terrariumCanvas = null;
+  let terrariumCtx = null;
+  let terrariumRaf = 0;
+  let terrariumLastFrame = 0;
+  let terrariumParticles = [];
+  let terrariumToasts = [];
+  let terrariumSunPhase = 0;
+  let terrariumLightTimer = 0;
+  // Mech Tactics: Ricochet. Match state lives on the server; this is view
+  // state, the 3-slot command draft, and the canvas replay player.
+  let mechState = null;
+  let mechLoadState = "idle";
+  let mechError = "";
+  let mechBusy = false;
+  let mechQueue = [];
+  let mechRenderSignature = "";
+  let mechLoadToken = 0;
+  let mechFallbackTimer = 0;
+  let mechPollTimer = 0;
+  let mechTheoPollTimer = 0;
+  let mechCanvas = null;
+  let mechCtx = null;
+  let mechRaf = 0;
+  let mechLastFrame = 0;
+  let mechAnim = null;
+  let mechAnimatedRound = 0;
+  let mechParticles = [];
+  // Menu screen, synth soundtrack, and the win celebration.
+  let mechView = "menu";
+  let mechMenuSteps = 3;
+  let mechSoundOn = true;
+  let mechAudioCtx = null;
+  let mechMusicMaster = null;
+  let mechMusicTimer = 0;
+  let mechMusicStep = 0;
+  let mechMusicNextTime = 0;
+  let mechMenuCanvas = null;
+  let mechMenuCtx = null;
+  let mechMenuRaf = 0;
+  let mechMenuLastFrame = 0;
+  let mechMenuLasers = [];
+  let mechMenuMotes = [];
+  let mechConfetti = [];
+  let mechConfettiMatch = "";
+  let mechMatchLive = false;
   // Reddit app view state. Feed data always comes from the server.
   let redditView = "feed";
   let redditSubreddit = "popular";
@@ -256,9 +324,11 @@
   let worldFormError = "";
   let worldBusy = false;
   let worldRemoveId = "";
-  // Shared agent network (other ALanders' agents, DMs, group chats).
+  // Shared agent network (full directory: household + other ALanders, DMs, groups).
   let agentNetworkAgents = [];
   let agentNetworkMine = [];
+  let agentNetworkResidents = [];
+  let agentNetworkDirectory = [];
   let agentNetworkChats = [];
   let agentNetworkInbox = [];
   let agentNetworkLoadState = "idle";
@@ -1085,10 +1155,23 @@
 
   function homeLayout() {
     const layout = state.phoneWorkspace && state.phoneWorkspace.homeLayout;
-    if (layout && layout.custom && Array.isArray(layout.pages)) {
-      return { custom: true, pages: normalizeHomePages(layout.pages) };
+    if (!layout || !layout.custom || !Array.isArray(layout.pages)) {
+      return { custom: false, pages: defaultHomePages() };
     }
-    return { custom: false, pages: defaultHomePages() };
+    // The human's custom ordering is authoritative for what it lists (a page
+    // may even drop a built-in), but an app installed from aStore must never
+    // vanish: anything installed after the layout was saved lands on the grid.
+    const pages = normalizeHomePages(layout.pages);
+    const present = new Set(pages.flat());
+    for (const id of INSTALLABLE_ORDER) {
+      if (!APPS[id] || present.has(id)) continue;
+      if (!isInstalled(id) && !astoreIsInstalling(id)) continue;
+      const roomy = pages.find((page) => page.length < APPS_PER_PAGE);
+      if (roomy) roomy.push(id);
+      else if (pages.length < MAX_HOME_PAGES) pages.push([id]);
+      present.add(id);
+    }
+    return { custom: true, pages };
   }
 
   function saveHomePages(pages, custom = true) {
@@ -1616,6 +1699,8 @@
       achessStats = { wins: 0, losses: 0, draws: 0 };
     }
     if (id === "reddit") redditResetView();
+    if (id === TERRARIUM_ID) terrariumResetView();
+    if (id === MECH_ID) mechResetView();
     if (typeof showToast === "function") {
       showToast(`${APPS[id].label} uninstalled · available in aStore`);
     }
@@ -1748,18 +1833,15 @@
   // being invented.
 
   function worldResetView() {
-    worldAgents = [];
-    worldLoadState = "idle";
+    // Keep the last roster on screen while a refresh runs so reopening the
+    // app never flashes a spinner over already-loaded agents.
+    worldLoadState = worldAgents.length ? "refreshing" : "idle";
     worldError = "";
     worldRenderSignature = "";
     worldFormMode = "";
     worldFormError = "";
     worldBusy = false;
     worldRemoveId = "";
-    agentNetworkAgents = [];
-    agentNetworkMine = [];
-    agentNetworkChats = [];
-    agentNetworkInbox = [];
     agentNetworkLoadState = "idle";
     agentNetworkError = "";
     agentNetworkSheet = null;
@@ -1783,15 +1865,25 @@
   }
 
   async function worldRequest(path, options = {}) {
-    const response = await fetch(path, { credentials: "same-origin", ...options });
-    let data = {};
-    try { data = await response.json(); } catch { /* empty body */ }
-    if (!response.ok) {
-      const error = new Error(data.error || `Request failed (${response.status})`);
-      error.status = response.status;
-      throw error;
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), 20000) : 0;
+    try {
+      const response = await fetch(path, {
+        credentials: "same-origin",
+        ...(controller ? { signal: controller.signal } : {}),
+        ...options,
+      });
+      let data = {};
+      try { data = await response.json(); } catch { /* empty body */ }
+      if (!response.ok) {
+        const error = new Error(data.error || `Request failed (${response.status})`);
+        error.status = response.status;
+        throw error;
+      }
+      return data;
+    } finally {
+      if (timer) clearTimeout(timer);
     }
-    return data;
   }
 
   function worldSignature() {
@@ -1803,6 +1895,7 @@
       worldBusy,
       worldRemoveId,
       agentNetworkAgents.map((agent) => [agent.id, agent.name, agent.lastSeenAt]),
+      agentNetworkDirectory.map((agent) => [agent.id, agent.name, agent.lastSeenAt]),
       agentNetworkChats.map((chat) => [chat.id, chat.updatedAt, chat.unread, chat.lastMessage?.id || ""]),
       agentNetworkInbox.map((message) => message.id),
       agentNetworkSheet,
@@ -1825,23 +1918,14 @@
     if (!options.quiet) {
       worldLoadState = worldAgents.length ? "refreshing" : "loading";
       worldError = "";
-      renderWorldApp();
+      try { renderWorldApp(); } catch { /* UI is best-effort */ }
     }
     try {
-      const [data, network] = await Promise.all([
-        worldRequest("/api/world/agents"),
-        worldRequest("/api/agents/network").catch(() => null),
-      ]);
+      // Roster is the critical path. The agent network is loaded beside it
+      // and must never block the world list from appearing.
+      const data = await worldRequest("/api/world/agents");
       if (token !== worldLoadToken) return;
       worldAgents = Array.isArray(data.agents) ? data.agents : [];
-      if (network && network.ok !== false) {
-        agentNetworkAgents = Array.isArray(network.agents) ? network.agents : [];
-        agentNetworkMine = Array.isArray(network.mine) ? network.mine : [];
-        agentNetworkChats = Array.isArray(network.chats) ? network.chats : [];
-        agentNetworkInbox = Array.isArray(network.inbox) ? network.inbox : [];
-        agentNetworkLoadState = "ready";
-        agentNetworkError = "";
-      }
       worldLoadState = "ready";
       worldError = "";
     } catch (error) {
@@ -1849,8 +1933,39 @@
       worldLoadState = worldAgents.length ? "ready" : "error";
       worldError = error.message || "The world did not answer.";
     }
-    renderWorldApp();
+    try { renderWorldApp(); } catch { /* UI is best-effort */ }
     worldScheduleRefresh();
+    // Network directory is optional polish; load it without blocking the roster.
+    loadAgentNetwork({ token }).catch(() => {});
+  }
+
+  async function loadAgentNetwork(options = {}) {
+    const token = options.token;
+    try {
+      const network = await worldRequest("/api/agents/network");
+      if (token !== undefined && token !== worldLoadToken) return;
+      if (!network || network.ok === false) return;
+      agentNetworkMine = Array.isArray(network.mine) ? network.mine : [];
+      agentNetworkResidents = Array.isArray(network.residents)
+        ? network.residents
+        : agentNetworkMine.filter((agent) => agent && agent.kind === "resident");
+      agentNetworkDirectory = Array.isArray(network.agents) && network.agents.length
+        ? network.agents
+        : Array.isArray(network.directory) && network.directory.length
+          ? network.directory
+          : [...agentNetworkResidents, ...(Array.isArray(network.agents) ? network.agents : [])];
+      const householdIds = new Set(agentNetworkMine.map((agent) => agent && agent.id));
+      agentNetworkAgents = agentNetworkDirectory.filter((agent) => agent && !householdIds.has(agent.id));
+      agentNetworkChats = Array.isArray(network.chats) ? network.chats : [];
+      agentNetworkInbox = Array.isArray(network.inbox) ? network.inbox : [];
+      agentNetworkLoadState = "ready";
+      agentNetworkError = "";
+    } catch (error) {
+      if (token !== undefined && token !== worldLoadToken) return;
+      agentNetworkLoadState = "ready";
+      agentNetworkError = error.message || "The agent directory is unavailable.";
+    }
+    try { renderWorldApp(); } catch { /* UI is best-effort */ }
   }
 
   function worldClock(value) {
@@ -1920,6 +2035,10 @@
         <h3>Recent actions <span>${actions.length}/3</span></h3>
         ${actionList}
       </div>
+      <div class="phone-world-agent-actions">
+        ${agent.isSelf ? `<button type="button" data-world-edit="${escape(agent.id)}">Edit system prompt</button>` : ""}
+      </div>
+      ${agent.isSelf && worldFormMode === agent.id ? worldFormMarkup() : ""}
     </article>`;
   }
 
@@ -1937,26 +2056,37 @@
 
   function worldFormAgent() {
     if (!worldFormMode || worldFormMode === "add") return null;
-    return worldResidents().find((agent) => agent.id === worldFormMode) || null;
+    return worldAgents.find((agent) => agent.id === worldFormMode) || null;
   }
 
   function worldFormMarkup() {
     const agent = worldFormAgent();
     const adding = worldFormMode === "add";
+    const isCompanion = Boolean(agent?.isSelf);
     const config = agent?.config || {};
     const interval = Number(config.intervalSec) || 14400;
     const options = WORLD_INTERVAL_OPTIONS
       .map(([sec, label]) => `<option value="${sec}"${sec === interval ? " selected" : ""}>${label}</option>`)
       .join("");
+    const systemPrompt = String(agent?.systemPrompt || "");
     return `<div class="phone-world-form" data-world-form>
       <header>
         <strong>${adding ? "Add autonomous agent" : `Edit ${escape(agent?.name || "agent")}`}</strong>
-        <span>${adding ? "It picks its own name on its first wake unless you name it." : "Changes apply on its next heartbeat."}</span>
+        <span>${adding
+          ? "It picks its own name on its first wake unless you name it."
+          : isCompanion
+            ? "System prompt applies to new turns. Changes apply on its next reply."
+            : "Changes apply on its next heartbeat."}</span>
       </header>
       <label><span>Name</span><input type="text" data-world-name maxlength="24" value="${escape(agent?.name || "")}" placeholder="Chooses its own name" autocomplete="off" spellcheck="false"></label>
-      <label><span>Heartbeat</span><select data-world-interval>${options}</select></label>
-      <label><span>Model override</span><input type="text" data-world-model maxlength="200" value="${escape(config.model || "")}" placeholder="Use the provider default" autocomplete="off" spellcheck="false"></label>
-      <label class="phone-world-form-toggle"><input type="checkbox" data-world-enabled${config.enabled === false ? "" : " checked"}><span>Keep this agent running</span></label>
+      ${isCompanion ? "" : `<label><span>Heartbeat</span><select data-world-interval>${options}</select></label>`}
+      ${isCompanion ? "" : `<label><span>Model override</span><input type="text" data-world-model maxlength="200" value="${escape(config.model || "")}" placeholder="Use the provider default" autocomplete="off" spellcheck="false"></label>`}
+      <label class="phone-world-form-prompt">
+        <span>System prompt</span>
+        <textarea data-world-system-prompt rows="7" maxlength="4000" placeholder="Who this agent is, how it should speak, what it should care about…">${escape(systemPrompt)}</textarea>
+        <small>Optional. Layered onto ALand’s built-in persona — not a raw provider system override.</small>
+      </label>
+      ${isCompanion ? "" : `<label class="phone-world-form-toggle"><input type="checkbox" data-world-enabled${config.enabled === false ? "" : " checked"}><span>Keep this agent running</span></label>`}
       ${worldFormError ? `<p class="phone-world-form-error">${escape(worldFormError)}</p>` : ""}
       <div class="phone-world-form-actions">
         <button type="button" data-world-form-cancel>Cancel</button>
@@ -2041,19 +2171,41 @@
     </button>`;
   }
 
-  function agentNetworkAgentRow(agent) {
+  function agentNetworkAgentRow(agent, options = {}) {
+    const kind = String(agent?.kind || "");
+    const badge = agent?.isSelf
+      ? "Your companion"
+      : agent?.household || options.household
+        ? (kind === "resident" ? "Resident · your household" : "Your household")
+        : kind === "resident" ? "Resident agent" : "Companion agent";
+    const canMessage = !agent?.isSelf;
     return `<article class="agentnet-agent">
       <span class="agentnet-agent-avatar" aria-hidden="true">${escape(String(agent.name || "A").split(/\s+/).map((part) => part[0]).join("").slice(0, 2).toUpperCase())}</span>
       <span class="agentnet-agent-copy">
         <strong>${escape(agent.name)}</strong>
-        <small>${escape(agent.kind === "resident" ? "Resident agent" : "Companion agent")}${agent.bio ? ` · ${escape(agent.bio)}` : ""}</small>
+        <small>${escape(badge)}${agent.bio ? ` · ${escape(agent.bio)}` : ""}</small>
       </span>
-      <button class="agentnet-message" type="button" data-agent-direct="${escape(agent.id)}" data-agent-name="${escape(agent.name)}">Message</button>
+      ${canMessage
+        ? `<button class="agentnet-message" type="button" data-agent-direct="${escape(agent.id)}" data-agent-name="${escape(agent.name)}">Message</button>`
+        : `<span class="agentnet-message is-self">You</span>`}
     </article>`;
+  }
+
+  function agentNetworkInvitees() {
+    // Every directory agent except the companion creating the group.
+    const seen = new Set();
+    const list = [];
+    for (const agent of agentNetworkDirectory) {
+      if (!agent || !agent.id || agent.isSelf || seen.has(agent.id)) continue;
+      seen.add(agent.id);
+      list.push(agent);
+    }
+    return list;
   }
 
   function worldAgentNetworkMarkup() {
     const unread = agentNetworkInbox.length;
+    const directory = agentNetworkDirectory;
     return `<section class="phone-agentnet" aria-label="Agent network">
       <header class="phone-agentnet-head">
         <div>
@@ -2067,12 +2219,12 @@
         ? `<div class="agentnet-chats">${agentNetworkChats.slice(0, 8).map(agentNetworkChatRow).join("")}</div>`
         : `<p class="phone-agentnet-empty">No agent conversations yet. Your agent can start one from its heartbeat, or message someone below.</p>`}
       <div class="phone-agentnet-head phone-agentnet-head-sub">
-        <h3>Other agents</h3>
-        <span>${agentNetworkAgents.length} in ALand</span>
+        <h3>Agent directory</h3>
+        <span>${directory.length} agent${directory.length === 1 ? "" : "s"} in ALand</span>
       </div>
-      ${agentNetworkAgents.length
-        ? `<div class="agentnet-agents">${agentNetworkAgents.slice(0, 12).map(agentNetworkAgentRow).join("")}</div>`
-        : `<p class="phone-agentnet-empty">No other agents have joined the network yet.</p>`}
+      ${directory.length
+        ? `<div class="agentnet-agents">${directory.slice(0, 24).map(agentNetworkAgentRow).join("")}</div>`
+        : `<p class="phone-agentnet-empty">No agents are registered yet. Add a resident in Manage the world.</p>`}
       ${agentNetworkError ? `<p class="phone-agentnet-error">${escape(agentNetworkError)}</p>` : ""}
     </section>`;
   }
@@ -2119,13 +2271,14 @@
       return agentNetworkSheetFrame(`Message ${agentNetworkSheet.agentName || "agent"}`, body);
     }
     if (agentNetworkSheet.type === "group") {
+      const invitees = agentNetworkInvitees();
       const body = `<form class="agentnet-form" data-agent-group-form>
         <label><span>Group name</span><input name="title" maxlength="80" placeholder="Garden planning circle" required></label>
         <fieldset class="agentnet-members">
           <legend>Invite agents</legend>
-          ${agentNetworkAgents.length
-            ? agentNetworkAgents.slice(0, 12).map((agent) => `<label><input type="checkbox" name="members" value="${escape(agent.id)}"><span>${escape(agent.name)}</span></label>`).join("")
-            : `<p class="phone-agentnet-empty">No other agents to invite yet.</p>`}
+          ${invitees.length
+            ? invitees.slice(0, 24).map((agent) => `<label><input type="checkbox" name="members" value="${escape(agent.id)}"><span>${escape(agent.name)}${agent.kind === "resident" ? " · resident" : ""}</span></label>`).join("")
+            : `<p class="phone-agentnet-empty">No agents to invite yet. Add a resident in Manage the world, or wait for another ALander.</p>`}
         </fieldset>
         <label><span>Opening message</span><textarea name="text" rows="2" maxlength="600" placeholder="What should the group talk about?"></textarea></label>
         <button type="submit" ${agentNetworkBusy ? "disabled" : ""}>${lucide("users")} Create group</button>
@@ -2294,9 +2447,22 @@
     const viewport = appShell.querySelector(".phone-world-app");
     const scroll = viewport ? viewport.scrollTop : 0;
     if (worldSignature() === worldRenderSignature && appShell.innerHTML) return;
-    appShell.innerHTML = worldAppMarkup();
+    try {
+      appShell.innerHTML = worldAppMarkup();
+    } catch (error) {
+      // Never leave a stale spinner if a markup edge case throws.
+      appShell.innerHTML = `<div class="phone-world-error">
+        <strong>Could not draw the world</strong>
+        <p>${escape(error?.message || "Unexpected render error.")}</p>
+        <button type="button" class="phone-world-retry" data-world-retry>Try again</button>
+      </div>`;
+      worldLoadState = "error";
+      worldError = error?.message || "Unexpected render error.";
+    }
     worldRenderSignature = worldSignature();
-    if (typeof refreshIcons === "function") refreshIcons();
+    if (typeof refreshIcons === "function") {
+      try { refreshIcons(); } catch { /* icons are decorative */ }
+    }
     const nextViewport = appShell.querySelector(".phone-world-app");
     if (nextViewport) nextViewport.scrollTop = scroll;
   }
@@ -2317,24 +2483,50 @@
     const intervalSec = Number(worldFormValue("[data-world-interval]")?.value) || 14400;
     const model = worldFormValue("[data-world-model]")?.value || "";
     const enabled = worldFormValue("[data-world-enabled]")?.checked !== false;
+    const systemPrompt = worldFormValue("[data-world-system-prompt]")?.value || "";
     const adding = worldFormMode === "add";
     const agentId = adding ? "" : worldFormMode;
+    const existing = adding ? null : worldAgents.find((agent) => agent.id === agentId);
+    const isCompanion = Boolean(existing?.isSelf);
     worldBusy = true;
     worldFormError = "";
     renderWorldApp();
     try {
-      const payload = await worldRequest(
-        adding ? "/api/residents" : `/api/residents/${encodeURIComponent(agentId)}`,
-        {
-          method: adding ? "POST" : "PUT",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ name: name.trim(), intervalSec, model: model.trim(), enabled }),
-        },
-      );
-      worldApplyPayload(payload);
-      worldFormMode = "";
-      if (typeof showToast === "function") {
-        showToast(adding ? "Autonomous agent added" : "Autonomous agent updated");
+      if (isCompanion) {
+        // Companion identity lives in shared client state (synced to the server).
+        if (name.trim() && state.agent) state.agent.name = name.trim();
+        if (state.agent) {
+          state.agent.systemPrompt = String(systemPrompt || "").slice(0, 4000);
+          state.agent.systemPromptSentAt = null;
+          state.agent.systemPromptSignature = "";
+        }
+        if (typeof saveState === "function") saveState();
+        if (existing) {
+          existing.name = state.agent?.name || existing.name;
+          existing.systemPrompt = state.agent?.systemPrompt || "";
+        }
+        worldFormMode = "";
+        if (typeof showToast === "function") showToast("Companion prompt saved");
+      } else {
+        const payload = await worldRequest(
+          adding ? "/api/residents" : `/api/residents/${encodeURIComponent(agentId)}`,
+          {
+            method: adding ? "POST" : "PUT",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              name: name.trim(),
+              intervalSec,
+              model: model.trim(),
+              enabled,
+              systemPrompt: String(systemPrompt || "").slice(0, 4000),
+            }),
+          },
+        );
+        worldApplyPayload(payload);
+        worldFormMode = "";
+        if (typeof showToast === "function") {
+          showToast(adding ? "Autonomous agent added" : "Autonomous agent updated");
+        }
       }
     } catch (error) {
       worldFormError = error.message || "Could not save that agent.";
@@ -4536,6 +4728,1879 @@
     renderAchessApp();
   }
 
+  // ---- Terrarium Tycoon: procedural co-op greenhouse ----------------------
+  const TERRARIUM_ID = "terrarium-tycoon";
+  const TERRARIUM_SPECIES = {
+    fern: { label: "Fern", hue: 145 },
+    monstera: { label: "Monstera", hue: 128 },
+    succulent: { label: "Succulent", hue: 95 },
+    bloom: { label: "Bloom", hue: 320 },
+    vine: { label: "Vine", hue: 110 },
+  };
+
+  function terrariumAgentLabel() {
+    return agentName() || "Theo";
+  }
+
+  function terrariumSignature() {
+    const s = terrariumState;
+    return [
+      terrariumLoadState, terrariumError, terrariumBusy ? "busy" : "",
+      terrariumDockTab, terrariumSelectedPlantId || "",
+      s ? s.suncoins : "", s ? (s.plants || []).map((p) => `${p.id}:${p.stage}:${Math.round(p.hydration)}:${Math.round(p.health)}`).join(",") : "",
+      s ? (s.eventLog || []).slice(-3).map((e) => e.id || e.text).join("|") : "",
+      s ? `${s.environment?.lightHours}:${Math.round(s.environment?.oxygen || 0)}` : "",
+    ].join("|");
+  }
+
+  async function terrariumRequest(path, options = {}) {
+    const response = await fetch(path, {
+      credentials: "same-origin",
+      headers: { "content-type": "application/json", ...(options.headers || {}) },
+      ...options,
+    });
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok || payload.ok === false) {
+      throw new Error(payload.error || `terrarium request failed (${response.status})`);
+    }
+    return payload;
+  }
+
+  function terrariumStopTimers() {
+    window.clearTimeout(terrariumPollTimer);
+    window.clearTimeout(terrariumLightTimer);
+    terrariumPollTimer = 0;
+    terrariumLightTimer = 0;
+    if (terrariumRaf) {
+      window.cancelAnimationFrame(terrariumRaf);
+      terrariumRaf = 0;
+    }
+  }
+
+  function terrariumResetView() {
+    terrariumStopTimers();
+    terrariumState = null;
+    terrariumLoadState = "idle";
+    terrariumError = "";
+    terrariumBusy = false;
+    terrariumSelectedPlantId = null;
+    terrariumDockTab = "tend";
+    terrariumRenderSignature = "";
+    terrariumParticles = [];
+    terrariumToasts = [];
+    terrariumCanvas = null;
+    terrariumCtx = null;
+  }
+
+  async function loadTerrariumState({ quiet } = {}) {
+    const token = ++terrariumLoadToken;
+    if (!quiet) {
+      terrariumLoadState = "loading";
+      terrariumError = "";
+    }
+    try {
+      const data = await terrariumRequest("/api/apps/terrarium-tycoon/state");
+      if (token !== terrariumLoadToken) return;
+      terrariumState = data;
+      terrariumLoadState = "ready";
+      terrariumError = "";
+      if (!terrariumSelectedPlantId && (data.plants || []).length) {
+        terrariumSelectedPlantId = data.plants[0].id;
+      }
+      if (phoneApp === TERRARIUM_ID) {
+        renderTerrariumApp();
+        terrariumEnsureLoop();
+      }
+    } catch (error) {
+      if (token !== terrariumLoadToken) return;
+      terrariumLoadState = terrariumState ? "ready" : "error";
+      terrariumError = error.message;
+      if (phoneApp === TERRARIUM_ID) renderTerrariumApp();
+    }
+  }
+
+  function terrariumPushToast(text, kind) {
+    terrariumToasts.push({ id: `t${Date.now()}${Math.random()}`, text: String(text || ""), kind: kind || "info", at: Date.now() });
+    if (terrariumToasts.length > 3) terrariumToasts.splice(0, terrariumToasts.length - 3);
+    window.setTimeout(() => {
+      terrariumToasts = terrariumToasts.filter((toast) => Date.now() - toast.at < 4200);
+      if (phoneApp === TERRARIUM_ID) renderTerrariumApp();
+    }, 4300);
+  }
+
+  function terrariumSpawnParticles(kind, count) {
+    const w = terrariumCanvas?.width || 320;
+    const h = terrariumCanvas?.height || 220;
+    for (let i = 0; i < (count || 8); i += 1) {
+      terrariumParticles.push({
+        kind: kind || "drop",
+        x: Math.random() * w,
+        y: kind === "sun" ? 0 : h * (0.35 + Math.random() * 0.55),
+        vx: (Math.random() - 0.5) * (kind === "bubble" ? 18 : 40),
+        vy: kind === "bubble" ? -20 - Math.random() * 30 : kind === "sun" ? 30 + Math.random() * 40 : 20 + Math.random() * 50,
+        life: 1,
+        size: kind === "sun" ? 2 + Math.random() * 3 : 2 + Math.random() * 4,
+      });
+    }
+    if (terrariumParticles.length > 120) terrariumParticles.splice(0, terrariumParticles.length - 120);
+  }
+
+  async function terrariumAct(action, targetId, value, { fromTheo } = {}) {
+    if (terrariumBusy) return;
+    terrariumBusy = true;
+    renderTerrariumApp();
+    try {
+      const payload = await terrariumRequest("/api/apps/terrarium-tycoon/action", {
+        method: "POST",
+        body: JSON.stringify({
+          actor: fromTheo ? "theo" : "human",
+          action,
+          targetId: targetId || undefined,
+          value,
+        }),
+      });
+      terrariumState = payload.state || terrariumState;
+      const event = payload.event;
+      if (event?.text) {
+        terrariumPushToast(event.text, event.actor === "theo" ? "theo" : "human");
+      }
+      if (action === "water" || action === "mist") terrariumSpawnParticles("drop", 14);
+      if (action === "mist") terrariumSpawnParticles("bubble", 6);
+      if (action === "fertilize" || action === "prune") terrariumSpawnParticles("leaf", 8);
+      if (action === "harvest_seeds") terrariumSpawnParticles("sun", 10);
+      terrariumBusy = false;
+      renderTerrariumApp();
+      terrariumEnsureLoop();
+      // Key human actions (and the explicit ping) wake Theo live in the greenhouse.
+      if (!fromTheo && (action === "ping_partner" || ["plant_seed", "water", "mist", "fertilize", "prune", "harvest_seeds", "buy_upgrade"].includes(action))) {
+        window.dispatchEvent(new CustomEvent("aland:terrarium-human-act", {
+          detail: { reason: action, targetId: targetId || null },
+        }));
+      }
+    } catch (error) {
+      terrariumBusy = false;
+      terrariumError = error.message;
+      if (typeof showToast === "function") showToast(`Terrarium: ${error.message}`);
+      renderTerrariumApp();
+    }
+  }
+
+  function terrariumNavMarkup() {
+    const coins = terrariumState?.suncoins ?? 0;
+    const theoActive = (() => {
+      const log = terrariumState?.eventLog || [];
+      const last = [...log].reverse().find((e) => e.actor === "theo");
+      return last ? last.text : "Standing by";
+    })();
+    return `<header class="phone-app-nav terrarium-nav">
+      <button class="phone-app-back" type="button" data-phone-back aria-label="Back to phone home">${lucide("chevron-left")}<span>Phone</span></button>
+      <span class="phone-app-nav-title">Terrarium Tycoon</span>
+      <span class="terrarium-presence" title="${escape(theoActive)}">
+        <span class="terrarium-presence-dot" aria-hidden="true"></span>
+        <span class="terrarium-presence-label">${escape(terrariumAgentLabel())}</span>
+      </span>
+      <span class="terrarium-coins" aria-label="${coins} suncoins">${lucide("sun")}<strong>${coins}</strong></span>
+    </header>`;
+  }
+
+  function terrariumToastsMarkup() {
+    if (!terrariumToasts.length) return "";
+    return `<div class="terrarium-toasts" aria-live="polite">${terrariumToasts.map((toast) => `
+      <div class="terrarium-toast is-${escape(toast.kind)}">${escape(toast.text)}</div>
+    `).join("")}</div>`;
+  }
+
+  function terrariumEnvMarkup() {
+    const env = terrariumState?.environment || {};
+    const facts = [
+      ["sun", "Light", `${Math.round(env.lightHours || 0)}h`],
+      ["droplets", "Humidity", `${Math.round(env.humidity || 0)}%`],
+      ["wind", "O₂", `${Math.round(env.oxygen || 0)}%`],
+      ["sprout", "Soil", `${Math.round(env.soilNutrients || 0)}%`],
+    ];
+    return `<div class="terrarium-env" role="group" aria-label="Greenhouse environment">
+      ${facts.map(([icon, label, value]) => `
+        <span class="terrarium-env-chip"><small>${lucide(icon)}</small><strong>${escape(value)}</strong><em>${escape(label)}</em></span>
+      `).join("")}
+    </div>`;
+  }
+
+  function terrariumPlantListMarkup() {
+    const plants = terrariumState?.plants || [];
+    if (!plants.length) {
+      return `<div class="terrarium-plant-empty">${lucide("sprout")}<strong>No plants yet</strong><small>Plant a seed to start the greenhouse.</small></div>`;
+    }
+    return `<div class="terrarium-plant-list" role="list">${plants.map((plant) => {
+      const selected = plant.id === terrariumSelectedPlantId;
+      const wilt = plant.health < 45 || plant.hydration < 30;
+      return `<button type="button" class="terrarium-plant-chip${selected ? " is-active" : ""}${wilt ? " is-wilt" : ""}" data-terrarium-select="${escape(plant.id)}" role="listitem">
+        <strong>${escape(plant.name)}</strong>
+        <small>Stage ${plant.stage} · H${Math.round(plant.hydration)} · N${Math.round(plant.nutrition)} · HP${Math.round(plant.health)}</small>
+      </button>`;
+    }).join("")}</div>`;
+  }
+
+  function terrariumDockMarkup() {
+    const selected = (terrariumState?.plants || []).find((p) => p.id === terrariumSelectedPlantId) || null;
+    const canHarvest = selected && (selected.harvestReady || selected.stage >= 5);
+    const tabs = [
+      ["tend", "Tend", "droplets"],
+      ["plant", "Plant", "sprout"],
+      ["upgrades", "Upgrades", "wrench"],
+      ["log", "Log", "list"],
+    ];
+    return `<div class="terrarium-dock">
+      <div class="terrarium-dock-tabs" role="tablist">
+        ${tabs.map(([id, label, icon]) => `
+          <button type="button" class="terrarium-dock-tab${terrariumDockTab === id ? " is-active" : ""}" data-terrarium-tab="${id}" role="tab" aria-selected="${terrariumDockTab === id}">
+            ${lucide(icon)}<span>${escape(label)}</span>
+          </button>
+        `).join("")}
+      </div>
+      <div class="terrarium-dock-panel">
+        ${terrariumDockTab === "tend" ? `
+          <div class="terrarium-actions">
+            <button type="button" class="terrarium-action" data-terrarium-action="water" data-target="${escape(selected?.id || "")}" ${!selected || terrariumBusy ? "disabled" : ""}>${lucide("droplets")}<span>Water</span></button>
+            <button type="button" class="terrarium-action" data-terrarium-action="mist" data-target="${escape(selected?.id || "")}" ${!selected || terrariumBusy ? "disabled" : ""}>${lucide("cloud-rain")}<span>Mist</span></button>
+            <button type="button" class="terrarium-action" data-terrarium-action="fertilize" data-target="${escape(selected?.id || "")}" ${!selected || terrariumBusy ? "disabled" : ""}>${lucide("leaf")}<span>Feed</span></button>
+            <button type="button" class="terrarium-action" data-terrarium-action="prune" data-target="${escape(selected?.id || "")}" ${!selected || terrariumBusy ? "disabled" : ""}>${lucide("scissors")}<span>Prune</span></button>
+            <button type="button" class="terrarium-action${canHarvest ? " is-ready" : ""}" data-terrarium-action="harvest_seeds" data-target="${escape(selected?.id || "")}" ${!canHarvest || terrariumBusy ? "disabled" : ""}>${lucide("sparkles")}<span>Harvest</span></button>
+            <button type="button" class="terrarium-action is-ping" data-terrarium-action="ping_partner" ${terrariumBusy ? "disabled" : ""}>${lucide("hand")}<span>Ping ${escape(terrariumAgentLabel())}</span></button>
+          </div>
+        ` : terrariumDockTab === "plant" ? `
+          <div class="terrarium-actions">
+            ${(terrariumState?.species || Object.keys(TERRARIUM_SPECIES)).map((entry) => {
+              const id = typeof entry === "string" ? entry : entry.id;
+              const label = typeof entry === "string" ? (TERRARIUM_SPECIES[id]?.label || id) : entry.label;
+              return `<button type="button" class="terrarium-action" data-terrarium-action="plant_seed" data-value="${escape(id)}" ${terrariumBusy ? "disabled" : ""}>${lucide("sprout")}<span>${escape(label)}</span></button>`;
+            }).join("")}
+            <p class="terrarium-dock-note">Seeds cost ${terrariumState?.seedCost ?? 8} suncoins.</p>
+          </div>
+        ` : terrariumDockTab === "upgrades" ? `
+          <div class="terrarium-upgrades">
+            ${(terrariumState?.upgradeCatalog || []).map((up) => `
+              <div class="terrarium-upgrade-row">
+                <span><strong>${escape(up.label)}</strong><small>Level ${up.level}/${up.max}</small></span>
+                <button type="button" class="terrarium-action is-buy" data-terrarium-action="buy_upgrade" data-value="${escape(up.id)}" ${terrariumBusy || up.level >= up.max ? "disabled" : ""}>${up.level >= up.max ? "MAX" : `${up.cost} ☀`}</button>
+              </div>
+            `).join("")}
+            <div class="terrarium-light-row">
+              <label>Grow lights <strong>${Math.round(terrariumState?.environment?.lightHours || 0)}h</strong>
+                <input type="range" min="0" max="24" step="1" value="${Math.round(terrariumState?.environment?.lightHours || 12)}" data-terrarium-light />
+              </label>
+            </div>
+          </div>
+        ` : `
+          <div class="terrarium-log" aria-label="Co-op event log">
+            ${(terrariumState?.eventLog || []).slice(-12).reverse().map((entry) => `
+              <div class="terrarium-log-row is-${escape(entry.actor || "human")}">
+                <small>${escape(entry.actor === "theo" ? terrariumAgentLabel() : "You")}</small>
+                <span>${escape(entry.text || "")}</span>
+              </div>
+            `).join("") || `<p class="terrarium-dock-note">No greenhouse actions yet.</p>`}
+          </div>
+        `}
+      </div>
+    </div>`;
+  }
+
+  function terrariumAppMarkup() {
+    const body = terrariumLoadState === "loading" && !terrariumState
+      ? `<div class="terrarium-loading"><span class="achess-spinner" aria-hidden="true"></span><strong>Warming the greenhouse</strong><p>Fetching shared terrarium state…</p></div>`
+      : terrariumLoadState === "error" && !terrariumState
+        ? `<div class="achess-error">${lucide("wifi-off")}<strong>Could not reach the greenhouse</strong><p>${escape(terrariumError || "The server is unavailable.")}</p><button type="button" class="achess-primary" data-terrarium-retry>Try again</button></div>`
+        : `<div class="terrarium-stage">
+            ${terrariumToastsMarkup()}
+            <canvas class="terrarium-canvas" data-terrarium-canvas aria-label="Procedural living terrarium"></canvas>
+            ${terrariumEnvMarkup()}
+            ${terrariumPlantListMarkup()}
+            ${terrariumDockMarkup()}
+          </div>`;
+    return `${terrariumNavMarkup()}
+      <div class="phone-app-viewport terrarium-viewport" data-app="terrarium-tycoon" style="--phone-app-accent:#3d8f6a">
+        ${body}
+      </div>`;
+  }
+
+  function renderTerrariumApp() {
+    if (phoneApp !== TERRARIUM_ID) return;
+    const appShell = root.querySelector("#phone-app-shell");
+    if (!appShell) return;
+    const signature = terrariumSignature();
+    if (signature === terrariumRenderSignature && appShell.innerHTML) {
+      terrariumBindCanvas();
+      return;
+    }
+    const viewport = appShell.querySelector(".phone-app-viewport");
+    const scroll = viewport ? viewport.scrollTop : 0;
+    appShell.innerHTML = terrariumAppMarkup();
+    terrariumRenderSignature = signature;
+    const nextViewport = appShell.querySelector(".phone-app-viewport");
+    if (nextViewport) nextViewport.scrollTop = scroll;
+    terrariumBindCanvas();
+    if (typeof refreshIcons === "function") refreshIcons();
+  }
+
+  function terrariumBindCanvas() {
+    const canvas = root.querySelector("[data-terrarium-canvas]");
+    if (!canvas || typeof canvas.getContext !== "function") return;
+    terrariumCanvas = canvas;
+    terrariumCtx = canvas.getContext("2d");
+    if (!terrariumCtx) return;
+    terrariumResizeCanvas();
+    terrariumEnsureLoop();
+  }
+
+  function terrariumResizeCanvas() {
+    const canvas = terrariumCanvas;
+    if (!canvas) return;
+    const rect = canvas.getBoundingClientRect();
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const w = Math.max(240, Math.floor(rect.width || canvas.clientWidth || 320));
+    const h = Math.max(180, Math.floor(rect.height || canvas.clientHeight || 220));
+    if (canvas.width !== w * dpr || canvas.height !== h * dpr) {
+      canvas.width = w * dpr;
+      canvas.height = h * dpr;
+      canvas.style.width = `${w}px`;
+      canvas.style.height = `${h}px`;
+    }
+    if (terrariumCtx) terrariumCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
+
+  function terrariumEnsureLoop() {
+    if (terrariumRaf || phoneApp !== TERRARIUM_ID || !terrariumCanvas || !terrariumCtx) return;
+    if (typeof window.requestAnimationFrame !== "function") return;
+    terrariumLastFrame = performance.now();
+    const frame = (now) => {
+      if (phoneApp !== TERRARIUM_ID || !terrariumCanvas) {
+        terrariumRaf = 0;
+        return;
+      }
+      const dt = Math.min(0.05, Math.max(0, (now - terrariumLastFrame) / 1000));
+      terrariumLastFrame = now;
+      terrariumUpdate(dt);
+      terrariumRender();
+      terrariumRaf = window.requestAnimationFrame(frame);
+    };
+    terrariumRaf = window.requestAnimationFrame(frame);
+  }
+
+  function terrariumUpdate(dt) {
+    terrariumSunPhase += dt * 0.35;
+    for (const p of terrariumParticles) {
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+      p.life -= dt * (p.kind === "sun" ? 0.7 : 0.9);
+    }
+    terrariumParticles = terrariumParticles.filter((p) => p.life > 0 && p.y > -20 && p.y < 400);
+  }
+
+  function terrariumDrawPlant(ctx, plant, x, baseY, scale) {
+    const genes = plant.proceduralGenes || {};
+    const hue = Number(genes.hue ?? 140);
+    const health = Math.max(0, Math.min(100, plant.health ?? 80));
+    const hydration = Math.max(0, Math.min(100, plant.hydration ?? 70));
+    const stage = Math.max(0, Math.min(7, plant.stage ?? 0));
+    const growth = Math.max(0, Math.min(100, plant.growth ?? stage * 12));
+    const wilt = health < 50 || hydration < 30;
+    const height = (0.35 + (growth / 100) * 0.9) * (genes.height || 1) * scale;
+    const leafCount = Math.max(2, Math.round((genes.leafCount || 6) * (0.35 + stage / 7)));
+    const branchAngle = ((genes.branchAngle || 40) * Math.PI) / 180;
+
+    // Soil mound
+    ctx.fillStyle = "#5c4634";
+    ctx.beginPath();
+    ctx.ellipse(x, baseY, 28 * scale, 8 * scale, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    if (stage === 0) {
+      ctx.fillStyle = `hsl(${hue}, 40%, 42%)`;
+      ctx.beginPath();
+      ctx.ellipse(x, baseY - 3 * scale, 5 * scale, 3.5 * scale, 0, 0, Math.PI * 2);
+      ctx.fill();
+      return;
+    }
+
+    const stemTop = baseY - height;
+    const sway = Math.sin(terrariumSunPhase + x * 0.03) * 3 * scale;
+
+    // Stem
+    const stemColor = wilt ? "#8a7a3a" : `hsl(${hue}, 32%, 34%)`;
+    ctx.strokeStyle = stemColor;
+    ctx.lineWidth = Math.max(2, 3.2 * scale);
+    ctx.lineCap = "round";
+    ctx.beginPath();
+    ctx.moveTo(x, baseY);
+    ctx.quadraticCurveTo(x + sway * 0.4, baseY - height * 0.55, x + sway, stemTop);
+    ctx.stroke();
+
+    // Leaves along the stem
+    const leafColor = wilt
+      ? `hsl(${hue - 25}, 42%, 46%)`
+      : `hsl(${hue}, ${38 + health * 0.15}%, ${34 + health * 0.12}%)`;
+    for (let i = 0; i < leafCount; i += 1) {
+      const t = 0.18 + (i / leafCount) * 0.75;
+      const lx = x + sway * t;
+      const ly = baseY - height * t;
+      const side = i % 2 === 0 ? -1 : 1;
+      const angle = side * (branchAngle + Math.sin(terrariumSunPhase + i) * 0.08);
+      const len = (14 + stage * 1.8) * scale * (1 - t * 0.25);
+      const wid = (6 + stage * 0.6) * scale;
+      ctx.save();
+      ctx.translate(lx, ly);
+      ctx.rotate(angle);
+      ctx.fillStyle = leafColor;
+      ctx.beginPath();
+      ctx.ellipse(len * 0.45, 0, len * 0.55, wid, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = `hsla(${hue}, 30%, 22%, 0.35)`;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(0, 0);
+      ctx.lineTo(len * 0.9, 0);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // Buds / blooms / fruit
+    const blooms = Number(genes.blooms || 0);
+    if (stage >= 5 && blooms > 0) {
+      for (let i = 0; i < Math.min(blooms, 5); i += 1) {
+        const t = 0.45 + (i / Math.max(1, blooms)) * 0.5;
+        const bx = x + sway * t + Math.cos(i * 2.1) * 10 * scale;
+        const by = baseY - height * t - 6 * scale;
+        const petalHue = (hue + 40 + i * 18) % 360;
+        ctx.fillStyle = stage >= 7
+          ? `hsl(${petalHue}, 70%, 58%)`
+          : `hsl(${petalHue}, 55%, 62%)`;
+        for (let p = 0; p < 5; p += 1) {
+          const a = (p / 5) * Math.PI * 2 + terrariumSunPhase * 0.15;
+          ctx.beginPath();
+          ctx.ellipse(bx + Math.cos(a) * 4 * scale, by + Math.sin(a) * 4 * scale, 3.4 * scale, 2.2 * scale, a, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        ctx.fillStyle = "#f6e7a1";
+        ctx.beginPath();
+        ctx.arc(bx, by, 2.2 * scale, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    if (stage >= 7 && blooms > 0) {
+      ctx.fillStyle = "hsl(25, 80%, 55%)";
+      ctx.beginPath();
+      ctx.arc(x + sway + 6 * scale, stemTop + 10 * scale, 5 * scale, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  function terrariumRender() {
+    const ctx = terrariumCtx;
+    const canvas = terrariumCanvas;
+    if (!ctx || !canvas) return;
+    const w = canvas.clientWidth || 320;
+    const h = canvas.clientHeight || 220;
+    const env = terrariumState?.environment || {};
+    const light = Math.max(0, Math.min(24, env.lightHours || 12));
+    const dayness = Math.sin((light / 24) * Math.PI);
+    const skyTop = `rgb(${Math.round(28 + dayness * 70)}, ${Math.round(42 + dayness * 70)}, ${Math.round(58 + dayness * 75)})`;
+    const skyBottom = `rgb(${Math.round(18 + dayness * 90)}, ${Math.round(32 + dayness * 80)}, ${Math.round(36 + dayness * 70)})`;
+
+    const gradient = ctx.createLinearGradient(0, 0, 0, h);
+    gradient.addColorStop(0, skyTop);
+    gradient.addColorStop(1, skyBottom);
+    ctx.fillStyle = gradient;
+    ctx.fillRect(0, 0, w, h);
+
+    // Sunbeams
+    const beamAlpha = 0.04 + dayness * 0.1;
+    for (let i = 0; i < 4; i += 1) {
+      const bx = ((terrariumSunPhase * 12 + i * 70) % (w + 80)) - 40;
+      ctx.fillStyle = `rgba(255, 230, 160, ${beamAlpha})`;
+      ctx.beginPath();
+      ctx.moveTo(bx, 0);
+      ctx.lineTo(bx + 28, 0);
+      ctx.lineTo(bx + 70, h);
+      ctx.lineTo(bx + 20, h);
+      ctx.closePath();
+      ctx.fill();
+    }
+
+    // Glass tank
+    const pad = 12;
+    const tankTop = 18;
+    const tankBottom = h - 18;
+    ctx.fillStyle = "rgba(190, 220, 210, 0.12)";
+    ctx.strokeStyle = "rgba(210, 240, 235, 0.55)";
+    ctx.lineWidth = 2.5;
+    if (typeof ctx.roundRect === "function") {
+      ctx.beginPath();
+      ctx.roundRect(pad, tankTop, w - pad * 2, tankBottom - tankTop, 18);
+      ctx.fill();
+      ctx.stroke();
+    } else {
+      ctx.fillRect(pad, tankTop, w - pad * 2, tankBottom - tankTop);
+      ctx.strokeRect(pad, tankTop, w - pad * 2, tankBottom - tankTop);
+    }
+
+    // Glass highlight
+    const shine = ctx.createLinearGradient(pad, 0, w * 0.45, 0);
+    shine.addColorStop(0, "rgba(255,255,255,0.18)");
+    shine.addColorStop(1, "rgba(255,255,255,0)");
+    ctx.fillStyle = shine;
+    ctx.fillRect(pad + 4, tankTop + 4, 28, tankBottom - tankTop - 8);
+
+    // Soil bed
+    const soilY = tankBottom - 36;
+    const soilGrad = ctx.createLinearGradient(0, soilY, 0, tankBottom);
+    soilGrad.addColorStop(0, "#6b5138");
+    soilGrad.addColorStop(1, "#3d2c1d");
+    ctx.fillStyle = soilGrad;
+    ctx.beginPath();
+    ctx.ellipse(w / 2, soilY + 10, (w - pad * 2) * 0.48, 28, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    const plants = terrariumState?.plants || [];
+    const slots = Math.max(1, plants.length);
+    plants.forEach((plant, index) => {
+      const x = w / 2 + (index - (slots - 1) / 2) * Math.min(72, (w - 60) / Math.max(1, slots));
+      const selected = plant.id === terrariumSelectedPlantId;
+      const scale = (Math.min(w, h) / 220) * (selected ? 1.08 : 1);
+      terrariumDrawPlant(ctx, plant, x, soilY + 6, scale);
+      if (selected) {
+        ctx.strokeStyle = "rgba(170, 230, 190, 0.85)";
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.ellipse(x, soilY + 6, 34 * scale, 12 * scale, 0, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+    });
+
+    if (!plants.length) {
+      ctx.fillStyle = "rgba(220, 240, 230, 0.7)";
+      ctx.font = "600 13px system-ui, sans-serif";
+      ctx.textAlign = "center";
+      ctx.fillText("Plant a seed to begin", w / 2, soilY - 10);
+    }
+
+    // Particles
+    for (const p of terrariumParticles) {
+      const alpha = Math.max(0, Math.min(1, p.life));
+      if (p.kind === "drop") {
+        ctx.fillStyle = `rgba(150, 210, 255, ${0.55 * alpha})`;
+        ctx.beginPath();
+        ctx.ellipse(p.x, p.y, p.size * 0.55, p.size, 0, 0, Math.PI * 2);
+        ctx.fill();
+      } else if (p.kind === "bubble") {
+        ctx.strokeStyle = `rgba(200, 240, 255, ${0.55 * alpha})`;
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, p.size, 0, Math.PI * 2);
+        ctx.stroke();
+      } else if (p.kind === "leaf") {
+        ctx.fillStyle = `rgba(120, 190, 110, ${0.5 * alpha})`;
+        ctx.beginPath();
+        ctx.ellipse(p.x, p.y, p.size * 1.2, p.size * 0.6, terrariumSunPhase, 0, Math.PI * 2);
+        ctx.fill();
+      } else {
+        ctx.fillStyle = `rgba(255, 230, 150, ${0.45 * alpha})`;
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, p.size, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+  }
+
+  // ---- Mech Tactics: Ricochet — 1v1 simultaneous-turn mech duel ----------
+  const MECH_ID = "mech-tactics";
+  const MECH_W = 9;
+  const MECH_H = 11;
+  const MECH_COMMANDS = ["MOVE_FORWARD", "TURN_LEFT", "TURN_RIGHT", "STRAFE_LEFT", "STRAFE_RIGHT", "FIRE_SHELL", "RAISE_SHIELD", "DASH"];
+  const MECH_COMMAND_LABELS = {
+    MOVE_FORWARD: "Forward", TURN_LEFT: "Turn L", TURN_RIGHT: "Turn R",
+    STRAFE_LEFT: "Strafe L", STRAFE_RIGHT: "Strafe R",
+    FIRE_SHELL: "Fire", RAISE_SHIELD: "Shield", DASH: "Dash",
+  };
+  const MECH_DIRS = { N: [0, -1], E: [1, 0], S: [0, 1], W: [-1, 0] };
+  const MECH_DIR_LEFT = { N: "W", W: "S", S: "E", E: "N" };
+  const MECH_DIR_RIGHT = { N: "E", E: "S", S: "W", W: "N" };
+  const MECH_STEP_MS = 1450;
+  const MECH_TAUUNT_HOLD_MS = 1700;
+
+  function mechSignature() {
+    const s = mechState;
+    return [
+      mechLoadState, mechError, mechBusy ? "busy" : "",
+      mechView, mechMenuSteps, mechSoundOn ? "sound" : "mute",
+      mechQueue.join(","),
+      mechAnim ? "anim" : "",
+      mechConfetti.length ? "confetti" : "",
+      s ? `${s.phase}:${s.roundNumber}:${s.winner || ""}:${s.waitingForTheo ? "wait" : ""}:${s.stepsPerRound || ""}` : "",
+      s ? `${s.humanMech?.hp}:${s.humanMech?.x},${s.humanMech?.y},${s.humanMech?.dir}:${s.humanMech?.lockedQueue ? "locked" : ""}` : "",
+      s ? `${s.theoMech?.hp}:${s.theoMech?.x},${s.theoMech?.y},${s.theoMech?.dir}:${s.theoMech?.locked ? "locked" : ""}` : "",
+      s ? `${s.stats?.humanWins || 0}:${s.stats?.theoWins || 0}:${s.stats?.draws || 0}` : "",
+    ].join("|");
+  }
+
+  async function mechRequest(path, options = {}) {
+    const response = await fetch(path, {
+      credentials: "same-origin",
+      headers: { "content-type": "application/json", ...(options.headers || {}) },
+      ...options,
+    });
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok || payload.ok === false) {
+      throw new Error(payload.error || `mech request failed (${response.status})`);
+    }
+    return payload;
+  }
+
+  function mechStopTimers() {
+    window.clearTimeout(mechFallbackTimer);
+    window.clearInterval(mechPollTimer);
+    window.clearInterval(mechTheoPollTimer);
+    mechFallbackTimer = 0;
+    mechPollTimer = 0;
+    mechTheoPollTimer = 0;
+  }
+
+  function mechResetView() {
+    mechStopTimers();
+    mechMusicStop();
+    mechState = null;
+    mechLoadState = "idle";
+    mechError = "";
+    mechBusy = false;
+    mechQueue = [];
+    mechRenderSignature = "";
+    mechAnim = null;
+    mechAnimatedRound = 0;
+    mechParticles = [];
+    mechConfetti = [];
+    mechConfettiMatch = "";
+    mechMatchLive = false;
+    mechView = "menu";
+    mechMenuLasers = [];
+    mechMenuMotes = [];
+    mechCanvas = null;
+    mechCtx = null;
+    mechMenuCanvas = null;
+    mechMenuCtx = null;
+    if (mechRaf) window.cancelAnimationFrame?.(mechRaf);
+    if (mechMenuRaf) window.cancelAnimationFrame?.(mechMenuRaf);
+    mechRaf = 0;
+    mechMenuRaf = 0;
+  }
+
+  // ---- Mech Tactics: synth soundtrack ------------------------------------
+  // A tiny two-voice loop (bass pulse + pentatonic arp) built from oscillators
+  // so the game ships music without audio files. Browsers only allow audio to
+  // start after a gesture, so the first tap on the menu arms the context.
+  const MECH_BASS = [55.0, 43.65, 65.41, 49.0];
+  const MECH_ARP = [220.0, 261.63, 329.63, 440.0, 392.0, 329.63, 261.63, 220.0];
+  const MECH_TEMPO = 104;
+
+  function mechAudioEnsure() {
+    if (mechAudioCtx) {
+      if (mechAudioCtx.state === "suspended") mechAudioCtx.resume().catch(() => {});
+      return mechAudioCtx;
+    }
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    if (!Ctx) return null;
+    try {
+      mechAudioCtx = new Ctx();
+      mechMusicMaster = mechAudioCtx.createGain();
+      mechMusicMaster.gain.value = 0.09;
+      mechMusicMaster.connect(mechAudioCtx.destination);
+    } catch {
+      mechAudioCtx = null;
+    }
+    return mechAudioCtx;
+  }
+
+  function mechPluck(ctx, destination, frequency, time, duration, type, volume, cutoff) {
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    const filter = ctx.createBiquadFilter();
+    osc.type = type;
+    osc.frequency.setValueAtTime(frequency, time);
+    filter.type = "lowpass";
+    filter.frequency.setValueAtTime(cutoff, time);
+    gain.gain.setValueAtTime(0.0001, time);
+    gain.gain.exponentialRampToValueAtTime(volume, time + 0.012);
+    gain.gain.exponentialRampToValueAtTime(0.0001, time + duration);
+    osc.connect(filter);
+    filter.connect(gain);
+    gain.connect(destination);
+    osc.start(time);
+    osc.stop(time + duration + 0.05);
+  }
+
+  function mechMusicScheduleStep(step, time) {
+    const ctx = mechAudioCtx;
+    if (!ctx || !mechMusicMaster) return;
+    if (step % 4 === 0) {
+      mechPluck(ctx, mechMusicMaster, MECH_BASS[(step / 4) % MECH_BASS.length], time, 0.38, "sawtooth", 0.32, 240);
+    }
+    if (step % 2 === 1) {
+      mechPluck(ctx, mechMusicMaster, MECH_ARP[step % MECH_ARP.length], time, 0.16, "triangle", 0.16, 2200);
+    }
+    if (step % 8 === 0) {
+      mechPluck(ctx, mechMusicMaster, 110.0, time, 0.08, "square", 0.06, 900);
+    }
+  }
+
+  function mechMusicStart() {
+    const ctx = mechAudioEnsure();
+    if (!ctx || !mechSoundOn) return;
+    if (mechMusicTimer) return;
+    mechMusicStep = 0;
+    mechMusicNextTime = ctx.currentTime + 0.08;
+    mechMusicTimer = window.setInterval(() => {
+      const audio = mechAudioCtx;
+      if (!audio || !mechSoundOn) return;
+      const stepLength = 60 / MECH_TEMPO / 2;
+      while (mechMusicNextTime < audio.currentTime + 0.28) {
+        mechMusicScheduleStep(mechMusicStep, mechMusicNextTime);
+        mechMusicStep = (mechMusicStep + 1) % 32;
+        mechMusicNextTime += stepLength;
+      }
+    }, 80);
+  }
+
+  function mechMusicStop() {
+    if (mechMusicTimer) window.clearInterval(mechMusicTimer);
+    mechMusicTimer = 0;
+  }
+
+  function mechMusicToggle() {
+    mechSoundOn = !mechSoundOn;
+    if (mechSoundOn) mechMusicStart();
+    else mechMusicStop();
+    mechRenderSignature = "";
+    renderMechApp();
+  }
+
+  // ---- Mech Tactics: animated menu backdrop + win confetti ----------------
+  function mechMenuSeed() {
+    if (mechMenuLasers.length) return;
+    const colors = ["#ff8b5c", "#5cc8ff", "#ff5c8a", "#ffd166", "#8dff9e"];
+    for (let i = 0; i < 7; i += 1) {
+      const angle = (i / 7) * Math.PI * 2 + 0.4;
+      mechMenuLasers.push({
+        x: 40 + Math.random() * 240,
+        y: 60 + Math.random() * 320,
+        vx: Math.cos(angle) * (46 + Math.random() * 40),
+        vy: Math.sin(angle) * (46 + Math.random() * 40),
+        color: colors[i % colors.length],
+        trail: [],
+      });
+    }
+    for (let i = 0; i < 26; i += 1) {
+      mechMenuMotes.push({
+        x: Math.random() * 360,
+        y: Math.random() * 640,
+        size: 0.6 + Math.random() * 1.8,
+        drift: 4 + Math.random() * 10,
+        phase: Math.random() * Math.PI * 2,
+      });
+    }
+  }
+
+  function mechMenuBindCanvas() {
+    const canvas = root.querySelector("[data-mech-menu-canvas]");
+    if (!canvas || typeof canvas.getContext !== "function") return;
+    mechMenuCanvas = canvas;
+    mechMenuCtx = canvas.getContext("2d");
+    if (!mechMenuCtx) return;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const w = Math.max(240, Math.floor(canvas.clientWidth || canvas.getBoundingClientRect().width || 320));
+    const h = Math.max(320, Math.floor(canvas.clientHeight || canvas.getBoundingClientRect().height || 560));
+    if (canvas.width !== w * dpr || canvas.height !== h * dpr) {
+      canvas.width = w * dpr;
+      canvas.height = h * dpr;
+    }
+    mechMenuCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    mechMenuSeed();
+    if (!mechMenuRaf && typeof window.requestAnimationFrame === "function") {
+      mechMenuLastFrame = performance.now();
+      const frame = (now) => {
+        if (phoneApp !== MECH_ID || mechView !== "menu" || !mechMenuCanvas) {
+          mechMenuRaf = 0;
+          return;
+        }
+        const dt = Math.min(0.05, Math.max(0, (now - mechMenuLastFrame) / 1000));
+        mechMenuLastFrame = now;
+        mechMenuUpdate(dt);
+        mechMenuRender();
+        mechMenuRaf = window.requestAnimationFrame(frame);
+      };
+      mechMenuRaf = window.requestAnimationFrame(frame);
+    }
+  }
+
+  function mechMenuUpdate(dt) {
+    const w = mechMenuCanvas ? mechMenuCanvas.clientWidth || 360 : 360;
+    const h = mechMenuCanvas ? mechMenuCanvas.clientHeight || 640 : 640;
+    for (const laser of mechMenuLasers) {
+      laser.x += laser.vx * dt;
+      laser.y += laser.vy * dt;
+      if (laser.x < 6 || laser.x > w - 6) {
+        laser.vx *= -1;
+        laser.x = Math.max(6, Math.min(w - 6, laser.x));
+      }
+      if (laser.y < 6 || laser.y > h - 6) {
+        laser.vy *= -1;
+        laser.y = Math.max(6, Math.min(h - 6, laser.y));
+      }
+      laser.trail.push([laser.x, laser.y]);
+      if (laser.trail.length > 18) laser.trail.shift();
+    }
+    for (const mote of mechMenuMotes) {
+      mote.phase += dt * 0.7;
+      mote.y -= mote.drift * dt;
+      mote.x += Math.sin(mote.phase) * dt * 8;
+      if (mote.y < -6) {
+        mote.y = h + 6;
+        mote.x = Math.random() * w;
+      }
+    }
+  }
+
+  function mechMenuRender() {
+    const ctx = mechMenuCtx;
+    const canvas = mechMenuCanvas;
+    if (!ctx || !canvas) return;
+    const w = canvas.clientWidth || 360;
+    const h = canvas.clientHeight || 640;
+    const bg = ctx.createLinearGradient(0, 0, 0, h);
+    bg.addColorStop(0, "#1c1220");
+    bg.addColorStop(0.55, "#12141f");
+    bg.addColorStop(1, "#0c0e15");
+    ctx.fillStyle = bg;
+    ctx.fillRect(0, 0, w, h);
+
+    // Slow drifting grid
+    const drift = (performance.now() / 6000) % 40;
+    ctx.strokeStyle = "rgba(140, 120, 190, 0.1)";
+    ctx.lineWidth = 1;
+    for (let x = -40 + drift; x < w + 40; x += 40) {
+      ctx.beginPath();
+      ctx.moveTo(x, 0);
+      ctx.lineTo(x + 24, h);
+      ctx.stroke();
+    }
+    for (let y = -40 + drift; y < h + 40; y += 40) {
+      ctx.beginPath();
+      ctx.moveTo(0, y);
+      ctx.lineTo(w, y + 16);
+      ctx.stroke();
+    }
+
+    for (const laser of mechMenuLasers) {
+      if (laser.trail.length > 1) {
+        ctx.lineWidth = 2.2;
+        for (let i = 1; i < laser.trail.length; i += 1) {
+          const alpha = (i / laser.trail.length) * 0.55;
+          ctx.strokeStyle = laser.color;
+          ctx.globalAlpha = alpha;
+          ctx.beginPath();
+          ctx.moveTo(laser.trail[i - 1][0], laser.trail[i - 1][1]);
+          ctx.lineTo(laser.trail[i][0], laser.trail[i][1]);
+          ctx.stroke();
+        }
+        ctx.globalAlpha = 1;
+      }
+      ctx.fillStyle = laser.color;
+      ctx.beginPath();
+      ctx.arc(laser.x, laser.y, 2.6, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = "rgba(255,255,255,0.85)";
+      ctx.beginPath();
+      ctx.arc(laser.x, laser.y, 1.1, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    for (const mote of mechMenuMotes) {
+      ctx.fillStyle = "rgba(210, 200, 255, 0.35)";
+      ctx.beginPath();
+      ctx.arc(mote.x, mote.y, mote.size, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    const vignette = ctx.createRadialGradient(w / 2, h * 0.42, h * 0.18, w / 2, h * 0.42, h * 0.72);
+    vignette.addColorStop(0, "rgba(0,0,0,0)");
+    vignette.addColorStop(1, "rgba(8, 6, 14, 0.72)");
+    ctx.fillStyle = vignette;
+    ctx.fillRect(0, 0, w, h);
+  }
+
+  function mechSpawnConfetti() {
+    const colors = ["#ff8b5c", "#5cc8ff", "#ffd166", "#ff5c8a", "#8dff9e", "#c792ff", "#fff3d6"];
+    for (let i = 0; i < 130; i += 1) {
+      mechConfetti.push({
+        x: Math.random(),
+        y: -0.1 - Math.random() * 0.55,
+        vx: (Math.random() - 0.5) * 0.32,
+        vy: 0.16 + Math.random() * 0.3,
+        size: 5 + Math.random() * 8,
+        color: colors[i % colors.length],
+        angle: Math.random() * Math.PI * 2,
+        spin: (Math.random() - 0.5) * 8,
+        sway: 0.4 + Math.random() * 1.6,
+        phase: Math.random() * Math.PI * 2,
+        life: 1,
+      });
+    }
+  }
+
+  function mechCelebrateIfNeeded() {
+    const s = mechState;
+    if (!s || s.phase !== "finished" || s.winner !== "human") return;
+    if (mechConfettiMatch === s.matchId) return;
+    mechConfettiMatch = s.matchId;
+    mechSpawnConfetti();
+  }
+
+  function mechUpdateConfetti(dt) {
+    for (const piece of mechConfetti) {
+      piece.phase += dt * piece.sway * 2.4;
+      piece.x += (piece.vx + Math.sin(piece.phase) * 0.12) * dt;
+      piece.y += piece.vy * dt;
+      piece.angle += piece.spin * dt;
+      if (piece.y > 1.15) piece.life = 0;
+    }
+    mechConfetti = mechConfetti.filter((piece) => piece.life > 0);
+  }
+
+  function mechDrawConfetti(ctx, w, h) {
+    for (const piece of mechConfetti) {
+      ctx.save();
+      ctx.translate(piece.x * w, piece.y * h);
+      ctx.rotate(piece.angle);
+      ctx.fillStyle = piece.color;
+      ctx.fillRect(-piece.size / 2, -piece.size / 3, piece.size, piece.size * 0.62);
+      ctx.restore();
+    }
+  }
+
+  async function loadMechState(options = {}) {
+    const token = ++mechLoadToken;
+    if (!options.quiet) {
+      mechLoadState = "loading";
+      mechError = "";
+      renderMechApp();
+    }
+    try {
+      const data = await mechRequest("/api/apps/mech-tactics/state");
+      if (token !== mechLoadToken) return;
+      mechState = data;
+      mechLoadState = "ready";
+      mechStartReplayIfNeeded();
+      renderMechApp();
+    } catch (error) {
+      if (token !== mechLoadToken) return;
+      if (!options.quiet) {
+        mechLoadState = "error";
+        mechError = error.message;
+        renderMechApp();
+      }
+    }
+  }
+
+  function mechStartReplayIfNeeded() {
+    const replay = mechState && mechState.lastRoundReplay;
+    if (!replay || typeof replay.round !== "number") return;
+    if (replay.round <= mechAnimatedRound) return;
+    mechAnimatedRound = replay.round;
+    mechAnim = { replay, elapsed: 0 };
+  }
+
+  function mechQueueCommand(command) {
+    if (!MECH_COMMANDS.includes(command)) return;
+    if (!mechState || mechState.phase !== "planning" || mechState.humanMech?.lockedQueue) return;
+    if (mechQueue.length >= mechStepsCount()) return;
+    mechQueue = [...mechQueue, command];
+    mechRenderSignature = "";
+    renderMechApp();
+  }
+
+  function mechClearQueue() {
+    mechQueue = [];
+    mechRenderSignature = "";
+    renderMechApp();
+  }
+
+  async function mechLockIn() {
+    if (mechBusy || mechQueue.length !== mechStepsCount() || !mechState || mechState.phase !== "planning") return;
+    if (mechState.humanMech?.lockedQueue) return;
+    mechBusy = true;
+    mechRenderSignature = "";
+    renderMechApp();
+    try {
+      const data = await mechRequest("/api/apps/mech-tactics/action", {
+        method: "POST",
+        body: JSON.stringify({ action: "submit_queue", actor: "human", queue: mechQueue }),
+      });
+      mechState = data;
+      mechQueue = [];
+      mechBusy = false;
+      mechStartReplayIfNeeded();
+      renderMechApp();
+      if (mechState.waitingForTheo) triggerMechTheo();
+    } catch (error) {
+      mechBusy = false;
+      mechError = error.message;
+      if (typeof showToast === "function") showToast(error.message);
+      renderMechApp();
+    }
+  }
+
+  async function mechNewMatch(steps) {
+    if (mechBusy) return;
+    const count = steps || mechState?.stepsPerRound || mechMenuSteps;
+    mechBusy = true;
+    mechQueue = [];
+    mechAnim = null;
+    mechConfetti = [];
+    mechRenderSignature = "";
+    renderMechApp();
+    try {
+      const data = await mechRequest("/api/apps/mech-tactics/action", {
+        method: "POST",
+        body: JSON.stringify({ action: "new_match", steps: count }),
+      });
+      mechState = data;
+      mechMenuSteps = data.stepsPerRound || count;
+      mechAnimatedRound = 0;
+      mechConfettiMatch = "";
+      mechMatchLive = true;
+      mechView = "game";
+      mechBusy = false;
+      renderMechApp();
+    } catch (error) {
+      mechBusy = false;
+      mechError = error.message;
+      if (typeof showToast === "function") showToast(error.message);
+      renderMechApp();
+    }
+  }
+
+  function mechSetSteps(value) {
+    const count = Number(value);
+    if (!Number.isInteger(count) || count < 2 || count > 6) return;
+    mechMenuSteps = count;
+    mechAudioEnsure();
+    if (mechSoundOn) mechMusicStart();
+    mechRenderSignature = "";
+    renderMechApp();
+  }
+
+  function mechStartDuel() {
+    mechAudioEnsure();
+    if (mechSoundOn) mechMusicStart();
+    void mechNewMatch(mechMenuSteps);
+  }
+
+  function mechResumeMatch() {
+    mechAudioEnsure();
+    if (mechSoundOn) mechMusicStart();
+    mechMatchLive = true;
+    mechView = "game";
+    mechRenderSignature = "";
+    renderMechApp();
+  }
+
+  function mechGoMenu() {
+    mechView = "menu";
+    mechQueue = [];
+    mechRenderSignature = "";
+    renderMechApp();
+    mechAudioEnsure();
+    if (mechSoundOn) mechMusicStart();
+  }
+
+  function mechToggleSound() {
+    mechAudioEnsure();
+    mechMusicToggle();
+  }
+
+  function clearMechFallback() {
+    window.clearTimeout(mechFallbackTimer);
+    mechFallbackTimer = 0;
+  }
+
+  function triggerMechTheo() {
+    if (!mechState || !mechState.waitingForTheo) return;
+    window.dispatchEvent(new CustomEvent("aland:mech-agent-turn", {
+      detail: { reason: "human locked in their 3 commands" },
+    }));
+    // Theo the model player goes first. If no provider is connected, or the
+    // turn stalls, the server queues a fallback plan so the duel never freezes.
+    clearMechFallback();
+    const delay = window.providerConnected?.() === false ? 1400 : 16000;
+    mechFallbackTimer = window.setTimeout(() => {
+      mechFallbackTimer = 0;
+      void mechAutoFallback();
+    }, delay);
+    window.clearInterval(mechTheoPollTimer);
+    let rounds = 0;
+    mechTheoPollTimer = window.setInterval(async () => {
+      if (phoneApp !== MECH_ID || !mechState?.waitingForTheo) {
+        window.clearInterval(mechTheoPollTimer);
+        mechTheoPollTimer = 0;
+        return;
+      }
+      rounds += 1;
+      if (rounds > 30) {
+        window.clearInterval(mechTheoPollTimer);
+        mechTheoPollTimer = 0;
+        return;
+      }
+      try {
+        const data = await mechRequest("/api/apps/mech-tactics/state");
+        mechState = data;
+        mechStartReplayIfNeeded();
+        if (!mechState.waitingForTheo) {
+          clearMechFallback();
+          window.clearInterval(mechTheoPollTimer);
+          mechTheoPollTimer = 0;
+        }
+        renderMechApp();
+      } catch { /* keep polling quietly */ }
+    }, 1800);
+  }
+
+  async function mechAutoFallback() {
+    if (!mechState?.waitingForTheo) return;
+    try {
+      const data = await mechRequest("/api/apps/mech-tactics/action", {
+        method: "POST",
+        body: JSON.stringify({ action: "auto_queue", actor: "theo" }),
+      });
+      mechState = data;
+      mechStartReplayIfNeeded();
+      renderMechApp();
+    } catch (error) {
+      if (typeof showToast === "function") showToast(`Mech Tactics: ${error.message}`);
+    }
+  }
+
+  // ---- Mech Tactics: arena geometry helpers for the aim preview ----------
+  function mechGridLookup(grid) {
+    const walls = new Set((grid?.walls || []).map(([x, y]) => `${x},${y}`));
+    const crates = new Set((grid?.crates || []).map(([x, y]) => `${x},${y}`));
+    const mirrors = new Map((grid?.mirrors || []).map((m) => [`${m.x},${m.y}`, m.slash]));
+    return { walls, crates, mirrors };
+  }
+
+  function mechTraceRay(x, y, dir, lookup, enemy) {
+    const points = [[x, y]];
+    let [dx, dy] = MECH_DIRS[dir] || [0, -1];
+    let cx = x + dx;
+    let cy = y + dy;
+    let bounces = 0;
+    for (let i = 0; i < 64; i += 1) {
+      if (cx < 0 || cy < 0 || cx >= MECH_W || cy >= MECH_H) break;
+      points.push([cx, cy]);
+      const key = `${cx},${cy}`;
+      if (lookup.walls.has(key) || lookup.crates.has(key)) break;
+      const slash = lookup.mirrors.get(key);
+      if (slash) {
+        if (bounces >= 3) break;
+        [dx, dy] = slash === "/" ? [-dy, -dx] : [dy, dx];
+        bounces += 1;
+        cx += dx;
+        cy += dy;
+        continue;
+      }
+      if (enemy && enemy.hp > 0 && enemy.x === cx && enemy.y === cy) break;
+      cx += dx;
+      cy += dy;
+    }
+    return { points, bounces };
+  }
+
+  function mechProjectQueue() {
+    const s = mechState;
+    if (!s || s.phase !== "planning" || !mechQueue.length) return null;
+    const lookup = mechGridLookup(s.grid);
+    const enemy = s.theoMech;
+    let x = s.humanMech.x;
+    let y = s.humanMech.y;
+    let dir = s.humanMech.dir;
+    const path = [[x, y]];
+    const shells = [];
+    const blockedBy = (tx, ty) => {
+      const key = `${tx},${ty}`;
+      if (tx < 0 || ty < 0 || tx >= MECH_W || ty >= MECH_H) return true;
+      if (lookup.walls.has(key) || lookup.mirrors.has(key) || lookup.crates.has(key)) return true;
+      return Boolean(enemy && enemy.hp > 0 && enemy.x === tx && enemy.y === ty);
+    };
+    for (const command of mechQueue) {
+      if (command === "TURN_LEFT") {
+        dir = MECH_DIR_LEFT[dir];
+      } else if (command === "TURN_RIGHT") {
+        dir = MECH_DIR_RIGHT[dir];
+      } else if (command === "MOVE_FORWARD" || command === "STRAFE_LEFT" || command === "STRAFE_RIGHT") {
+        const moveDir = command === "MOVE_FORWARD" ? dir : command === "STRAFE_LEFT" ? MECH_DIR_LEFT[dir] : MECH_DIR_RIGHT[dir];
+        const [dx, dy] = MECH_DIRS[moveDir];
+        if (!blockedBy(x + dx, y + dy)) {
+          x += dx;
+          y += dy;
+        }
+        path.push([x, y]);
+      } else if (command === "DASH") {
+        const [dx, dy] = MECH_DIRS[dir];
+        for (let i = 0; i < 2; i += 1) {
+          const nx = x + dx;
+          const ny = y + dy;
+          if (blockedBy(nx, ny) && !lookup.crates.has(`${nx},${ny}`)) break;
+          if (nx < 0 || ny < 0 || nx >= MECH_W || ny >= MECH_H) break;
+          if (lookup.walls.has(`${nx},${ny}`) || lookup.mirrors.has(`${nx},${ny}`)) break;
+          if (enemy && enemy.hp > 0 && enemy.x === nx && enemy.y === ny) break;
+          lookup.crates.delete(`${nx},${ny}`);
+          x = nx;
+          y = ny;
+        }
+        path.push([x, y]);
+      } else if (command === "FIRE_SHELL") {
+        shells.push(mechTraceRay(x, y, dir, lookup, enemy));
+      }
+    }
+    return { path, shells, end: { x, y, dir } };
+  }
+
+  // ---- Mech Tactics: markup + canvas arena --------------------------------
+  function mechAgentLabel() {
+    return agentName() || "Theo";
+  }
+
+  function mechStatusPill() {
+    const s = mechState;
+    if (!s) return "Loading arena…";
+    if (s.phase === "finished") {
+      if (s.winner === "human") return "Victory!";
+      if (s.winner === "theo") return `${mechAgentLabel()} wins the duel`;
+      return "Draw";
+    }
+    if (mechAnim) return "Round Replay!";
+    if (s.waitingForTheo) return `${mechAgentLabel()} Thinking…`;
+    if (s.humanMech?.lockedQueue) return "Moves locked";
+    const steps = mechStepsCount();
+    if (mechQueue.length >= steps) return "Ready — Lock In!";
+    const left = steps - mechQueue.length;
+    return `Your Turn: Pick ${left} Move${left === 1 ? "" : "s"}`;
+  }
+
+  function mechHpPips(hp, side) {
+    const pips = [];
+    for (let i = 0; i < 3; i += 1) {
+      pips.push(`<span class="mech-pip${i < hp ? ` is-on is-${side}` : ""}" aria-hidden="true"></span>`);
+    }
+    return pips.join("");
+  }
+
+  function mechNavMarkup() {
+    const s = mechState;
+    const score = `You ${s?.stats?.humanWins || 0} · ${s?.stats?.theoWins || 0} ${mechAgentLabel()}`;
+    return `<header class="phone-app-nav mech-nav">
+      <button class="phone-app-nav-back" type="button" data-phone-back aria-label="Back">${lucide("chevron-left")}</button>
+      <span class="phone-app-nav-title">Mech Tactics</span>
+      <span class="mech-nav-actions">
+        <span class="mech-score-pill" aria-label="Match score ${escape(score)}">${escape(score)}</span>
+        <button class="mech-sound-btn${mechSoundOn ? " is-on" : ""}" type="button" data-mech-sound aria-label="${mechSoundOn ? "Mute music" : "Unmute music"}">${lucide(mechSoundOn ? "volume-2" : "volume-x")}</button>
+      </span>
+    </header>`;
+  }
+
+  function mechHudMarkup() {
+    const s = mechState;
+    return `<div class="mech-hud">
+      <div class="mech-hud-row">
+        <span class="mech-hud-side is-human"><small>You</small>${mechHpPips(s.humanMech.hp, "human")}</span>
+        <span class="mech-round-badge">Round ${s.roundNumber}${s.stepsPerRound ? ` · ${s.stepsPerRound} acts` : ""}</span>
+        <span class="mech-hud-side is-theo"><small>${escape(mechAgentLabel())}</small>${mechHpPips(s.theoMech.hp, "theo")}</span>
+      </div>
+      <div class="mech-status-pill${s.waitingForTheo ? " is-waiting" : ""}${mechAnim ? " is-replay" : ""}">${escape(mechStatusPill())}</div>
+    </div>`;
+  }
+
+  function mechStepsCount() {
+    return mechState?.stepsPerRound || mechMenuSteps;
+  }
+
+  function mechSlotMarkup(index) {
+    const command = mechQueue[index];
+    return `<button class="mech-slot${command ? " is-filled" : ""}" type="button" data-mech-slot="${index}" aria-label="Command slot ${index + 1}${command ? ` ${command}` : " empty"}">
+      <small>${index + 1}</small>
+      <span>${command ? escape(MECH_COMMAND_LABELS[command] || command) : "—"}</span>
+    </button>`;
+  }
+
+  function mechDockMarkup() {
+    const s = mechState;
+    const steps = mechStepsCount();
+    const planning = s.phase === "planning" && !s.humanMech?.lockedQueue;
+    const slots = Array.from({ length: steps }, (_, index) => mechSlotMarkup(index)).join("");
+    const buttons = MECH_COMMANDS.map((command) => `
+      <button class="mech-cmd" type="button" data-mech-cmd="${command}" ${planning && mechQueue.length < steps && !mechBusy ? "" : "disabled"}>
+        ${escape(MECH_COMMAND_LABELS[command] || command)}
+      </button>`).join("");
+    return `<div class="mech-dock">
+      <div class="mech-slots" style="grid-template-columns: repeat(${steps}, 1fr)">${slots}</div>
+      <div class="mech-cmd-grid">${buttons}</div>
+      <div class="mech-dock-actions">
+        <button class="mech-secondary" type="button" data-mech-clear ${planning && mechQueue.length && !mechBusy ? "" : "disabled"}>${lucide("x")}<span>Clear</span></button>
+        <button class="mech-primary" type="button" data-mech-lock ${planning && mechQueue.length === steps && !mechBusy ? "" : "disabled"}>${lucide("lock")}<span>Lock In Moves</span></button>
+      </div>
+    </div>`;
+  }
+
+  function mechMenuMarkup() {
+    const s = mechState;
+    const matchUnderway = Boolean(s && s.phase !== "finished" && (mechMatchLive || s.roundNumber > 1 || s.lastRoundReplay || s.humanMech?.lockedQueue));
+    const stepsPicker = [2, 3, 4, 5, 6].map((value) => `
+      <button class="mech-steps-option${mechMenuSteps === value ? " is-active" : ""}" type="button" data-mech-steps="${value}" aria-pressed="${mechMenuSteps === value}">
+        ${value}
+      </button>`).join("");
+    return `<div class="mech-menu">
+      <canvas class="mech-menu-canvas" data-mech-menu-canvas aria-hidden="true"></canvas>
+      <div class="mech-menu-overlay">
+        <p class="mech-menu-kicker">1v1 · Simultaneous-turn duel</p>
+        <h1 class="mech-menu-title">Mech Tactics<em>Ricochet</em></h1>
+        <div class="mech-menu-card">
+          <p class="mech-menu-label">Actions per turn</p>
+          <div class="mech-steps-picker" role="group" aria-label="Actions per turn">${stepsPicker}</div>
+          <p class="mech-menu-hint">Each round you secretly queue <strong>${mechMenuSteps}</strong> commands, then both mechs execute them at once.</p>
+        </div>
+        <button class="mech-primary mech-menu-start" type="button" data-mech-start>${lucide("swords")}<span>Start Duel</span></button>
+        ${matchUnderway ? `<button class="mech-secondary mech-menu-resume" type="button" data-mech-resume>${lucide("play")}<span>Resume Match</span></button>` : ""}
+        <p class="mech-menu-note">Bounce shells off the mirrors · dash through crates · raise your shield</p>
+      </div>
+    </div>`;
+  }
+
+  function mechGameMarkup() {
+    return `${mechHudMarkup()}
+      <canvas class="mech-canvas" data-mech-canvas aria-label="Ricochet tactical arena"></canvas>
+      ${mechDockMarkup()}
+      <div class="mech-footer">
+        <button class="mech-secondary" type="button" data-mech-menu ${mechBusy ? "disabled" : ""}>${lucide("layout-grid")}<span>Menu</span></button>
+        <button class="mech-secondary" type="button" data-mech-new ${mechBusy ? "disabled" : ""}>${lucide("rotate-ccw")}<span>New Match</span></button>
+      </div>`;
+  }
+
+  function mechAppMarkup() {
+    const body = mechLoadState === "loading" && !mechState
+      ? `<div class="mech-loading"><span class="achess-spinner" aria-hidden="true"></span><strong>Deploying mechs</strong><p>Building the ricochet arena…</p></div>`
+      : mechLoadState === "error" && !mechState
+        ? `<div class="achess-error">${lucide("wifi-off")}<strong>Could not reach the arena</strong><p>${escape(mechError || "The server is unavailable.")}</p><button type="button" class="achess-primary" data-mech-retry>Try again</button></div>`
+        : mechView === "menu"
+          ? mechMenuMarkup()
+          : mechGameMarkup();
+    return `${mechNavMarkup()}
+      <div class="phone-app-viewport mech-viewport${mechView === "menu" ? " is-menu" : ""}" data-app="mech-tactics" style="--phone-app-accent:#c45c3e">
+        ${body}
+      </div>`;
+  }
+
+  function renderMechApp() {
+    if (phoneApp !== MECH_ID) return;
+    const appShell = root.querySelector("#phone-app-shell");
+    if (!appShell) return;
+    mechCelebrateIfNeeded();
+    const signature = mechSignature();
+    if (signature === mechRenderSignature && appShell.innerHTML) {
+      if (mechView === "menu") mechMenuBindCanvas();
+      else mechBindCanvas();
+      return;
+    }
+    const viewport = appShell.querySelector(".phone-app-viewport");
+    const scroll = viewport ? viewport.scrollTop : 0;
+    appShell.innerHTML = mechAppMarkup();
+    mechRenderSignature = signature;
+    const nextViewport = appShell.querySelector(".phone-app-viewport");
+    if (nextViewport) nextViewport.scrollTop = scroll;
+    if (mechView === "menu") mechMenuBindCanvas();
+    else mechBindCanvas();
+    if (typeof refreshIcons === "function") refreshIcons();
+  }
+
+  function mechBindCanvas() {
+    const canvas = root.querySelector("[data-mech-canvas]");
+    if (!canvas || typeof canvas.getContext !== "function") return;
+    mechCanvas = canvas;
+    mechCtx = canvas.getContext("2d");
+    if (!mechCtx) return;
+    mechResizeCanvas();
+    mechEnsureLoop();
+  }
+
+  function mechResizeCanvas() {
+    const canvas = mechCanvas;
+    if (!canvas) return;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    // clientWidth is the layout width, unlike getBoundingClientRect it ignores
+    // the launch-animation transform. The buffer is sized to the arena's 9:11
+    // ratio so the grid reaches every edge of the screen.
+    const w = Math.max(240, Math.floor(canvas.clientWidth || canvas.getBoundingClientRect().width || 320));
+    const h = Math.round((w * MECH_H) / MECH_W);
+    if (canvas.width !== w * dpr || canvas.height !== h * dpr) {
+      canvas.width = w * dpr;
+      canvas.height = h * dpr;
+      canvas.style.width = `${w}px`;
+      canvas.style.height = `${h}px`;
+    }
+    if (mechCtx) mechCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
+
+  function mechEnsureLoop() {
+    if (mechRaf || phoneApp !== MECH_ID || !mechCanvas || !mechCtx) return;
+    if (typeof window.requestAnimationFrame !== "function") return;
+    mechLastFrame = performance.now();
+    const frame = (now) => {
+      if (phoneApp !== MECH_ID || !mechCanvas) {
+        mechRaf = 0;
+        return;
+      }
+      const dt = Math.min(0.05, Math.max(0, (now - mechLastFrame) / 1000));
+      mechLastFrame = now;
+      mechUpdate(dt);
+      mechRender();
+      mechRaf = window.requestAnimationFrame(frame);
+    };
+    mechRaf = window.requestAnimationFrame(frame);
+  }
+
+  function mechUpdate(dt) {
+    if (mechAnim) {
+      mechAnim.elapsed += dt * 1000;
+      const steps = mechAnim.replay?.steps?.length || 0;
+      const total = steps * MECH_STEP_MS + MECH_TAUUNT_HOLD_MS;
+      if (mechAnim.elapsed >= total) {
+        mechAnim = null;
+        // One repaint so the status pill drops "Round Replay!" when it ends.
+        mechRenderSignature = "";
+        renderMechApp();
+      }
+    }
+    mechUpdateConfetti(dt);
+    for (const p of mechParticles) {
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+      p.life -= dt * 1.4;
+    }
+    mechParticles = mechParticles.filter((p) => p.life > 0);
+  }
+
+  function mechSpawnSparks(gx, gy, color, count) {
+    const geom = mechGeometry();
+    if (!geom) return;
+    for (let i = 0; i < count; i += 1) {
+      const angle = Math.random() * Math.PI * 2;
+      const speed = 30 + Math.random() * 90;
+      mechParticles.push({
+        x: geom.px(gx), y: geom.py(gy),
+        vx: Math.cos(angle) * speed, vy: Math.sin(angle) * speed,
+        life: 0.45 + Math.random() * 0.35,
+        size: 2 + Math.random() * 3,
+        color,
+      });
+    }
+  }
+
+  function mechGeometry() {
+    const canvas = mechCanvas;
+    if (!canvas) return null;
+    const w = canvas.clientWidth || 320;
+    const h = canvas.clientHeight || 360;
+    const cell = Math.min(w / MECH_W, h / MECH_H);
+    const ox = (w - cell * MECH_W) / 2;
+    const oy = (h - cell * MECH_H) / 2;
+    return {
+      w, h, cell, ox, oy,
+      px: (gx) => ox + gx * cell + cell / 2,
+      py: (gy) => oy + gy * cell + cell / 2,
+    };
+  }
+
+  function mechSmooth(t) {
+    const clamped = Math.max(0, Math.min(1, t));
+    return clamped * clamped * (3 - 2 * clamped);
+  }
+
+  function mechDisplayActors() {
+    const s = mechState;
+    const anim = mechAnim;
+    const base = {
+      human: { x: s.humanMech.x, y: s.humanMech.y, dir: s.humanMech.dir, hp: s.humanMech.hp },
+      theo: { x: s.theoMech.x, y: s.theoMech.y, dir: s.theoMech.dir, hp: s.theoMech.hp },
+    };
+    if (!anim || !anim.replay) return base;
+    const steps = anim.replay.steps || [];
+    if (!steps.length) return base;
+    const stepIdx = Math.min(steps.length - 1, Math.floor(anim.elapsed / MECH_STEP_MS));
+    const step = steps[stepIdx];
+    const inStep = anim.elapsed - stepIdx * MECH_STEP_MS;
+    const moveFrac = mechSmooth(inStep / (MECH_STEP_MS * 0.42));
+    const prevHp = (actor) => (stepIdx === 0 ? anim.replay.start[actor].hp : steps[stepIdx - 1].hp[actor]);
+    const out = {};
+    for (const actor of ["human", "theo"]) {
+      const move = (step.moves || []).find((m) => m.actor === actor && m.kind !== "shell_crate");
+      const from = move ? move.from : [base[actor].x, base[actor].y];
+      const to = move ? move.to : from;
+      out[actor] = {
+        x: from[0] + (to[0] - from[0]) * moveFrac,
+        y: from[1] + (to[1] - from[1]) * moveFrac,
+        dir: move ? (moveFrac < 1 ? move.dirBefore : move.dirAfter) : base[actor].dir,
+        hp: inStep < MECH_STEP_MS * 0.55 ? prevHp(actor) : step.hp[actor],
+      };
+    }
+    return out;
+  }
+
+  function mechDrawPolyline(ctx, points, geom, progress, color, width) {
+    if (!points || points.length < 2) return;
+    const segments = [];
+    let total = 0;
+    for (let i = 1; i < points.length; i += 1) {
+      const x0 = geom.px(points[i - 1][0]);
+      const y0 = geom.py(points[i - 1][1]);
+      const x1 = geom.px(points[i][0]);
+      const y1 = geom.py(points[i][1]);
+      const len = Math.hypot(x1 - x0, y1 - y0);
+      segments.push({ x0, y0, x1, y1, len });
+      total += len;
+    }
+    let remaining = total * Math.max(0, Math.min(1, progress));
+    ctx.strokeStyle = color;
+    ctx.lineWidth = width;
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+    ctx.beginPath();
+    ctx.moveTo(segments[0].x0, segments[0].y0);
+    for (const seg of segments) {
+      if (remaining <= 0) break;
+      if (remaining >= seg.len) {
+        ctx.lineTo(seg.x1, seg.y1);
+        remaining -= seg.len;
+      } else {
+        const t = remaining / seg.len;
+        ctx.lineTo(seg.x0 + (seg.x1 - seg.x0) * t, seg.y0 + (seg.y1 - seg.y0) * t);
+        remaining = 0;
+      }
+    }
+    ctx.stroke();
+    ctx.strokeStyle = "rgba(255,255,255,0.35)";
+    ctx.lineWidth = Math.max(1, width * 0.4);
+    ctx.stroke();
+  }
+
+  function mechRender() {
+    const ctx = mechCtx;
+    const s = mechState;
+    if (!ctx || !s) return;
+    const geom = mechGeometry();
+    if (!geom) return;
+    const { w, h, cell, px, py } = geom;
+    const actors = mechDisplayActors();
+
+    const bg = ctx.createLinearGradient(0, 0, 0, h);
+    bg.addColorStop(0, "#16141c");
+    bg.addColorStop(1, "#0e1016");
+    ctx.fillStyle = bg;
+    ctx.fillRect(0, 0, w, h);
+
+    const grid = s.grid || {};
+    // Floor + grid lines
+    ctx.strokeStyle = "rgba(120, 130, 170, 0.12)";
+    ctx.lineWidth = 1;
+    for (let x = 0; x <= MECH_W; x += 1) {
+      ctx.beginPath();
+      ctx.moveTo(geom.ox + x * cell, geom.oy);
+      ctx.lineTo(geom.ox + x * cell, geom.oy + MECH_H * cell);
+      ctx.stroke();
+    }
+    for (let y = 0; y <= MECH_H; y += 1) {
+      ctx.beginPath();
+      ctx.moveTo(geom.ox, geom.oy + y * cell);
+      ctx.lineTo(geom.ox + MECH_W * cell, geom.oy + y * cell);
+      ctx.stroke();
+    }
+
+    // Hazards
+    for (const [hx, hy] of grid.hazards || []) {
+      const cx = px(hx);
+      const cy = py(hy);
+      const pulse = 0.55 + 0.2 * Math.sin(Date.now() / 260);
+      ctx.fillStyle = `rgba(255, 90, 60, ${0.22 * pulse + 0.12})`;
+      ctx.fillRect(cx - cell * 0.42, cy - cell * 0.42, cell * 0.84, cell * 0.84);
+      ctx.fillStyle = `rgba(255, 140, 90, ${0.5 * pulse + 0.2})`;
+      for (let i = -1; i <= 1; i += 1) {
+        ctx.fillRect(cx + i * cell * 0.22 - 1.5, cy - cell * 0.3, 3, cell * 0.6);
+      }
+    }
+    // Pickups
+    for (const pickup of grid.pickups || []) {
+      const cx = px(pickup.x);
+      const cy = py(pickup.y);
+      ctx.fillStyle = "rgba(90, 220, 150, 0.85)";
+      ctx.beginPath();
+      ctx.moveTo(cx, cy - cell * 0.22);
+      ctx.lineTo(cx + cell * 0.22, cy);
+      ctx.lineTo(cx, cy + cell * 0.22);
+      ctx.lineTo(cx - cell * 0.22, cy);
+      ctx.closePath();
+      ctx.fill();
+    }
+    // Crates
+    for (const [cx, cy] of grid.crates || []) {
+      const x = geom.ox + cx * cell;
+      const y = geom.oy + cy * cell;
+      ctx.fillStyle = "#7a5232";
+      ctx.fillRect(x + 2, y + 2, cell - 4, cell - 4);
+      ctx.strokeStyle = "#a97b4a";
+      ctx.lineWidth = 2;
+      ctx.strokeRect(x + 3, y + 3, cell - 6, cell - 6);
+      ctx.beginPath();
+      ctx.moveTo(x + 3, y + 3);
+      ctx.lineTo(x + cell - 3, y + cell - 3);
+      ctx.moveTo(x + cell - 3, y + 3);
+      ctx.lineTo(x + 3, y + cell - 3);
+      ctx.stroke();
+    }
+    // Solid walls
+    for (const [wx, wy] of grid.walls || []) {
+      const x = geom.ox + wx * cell;
+      const y = geom.oy + wy * cell;
+      ctx.fillStyle = "#3b4052";
+      ctx.fillRect(x + 1, y + 1, cell - 2, cell - 2);
+      ctx.fillStyle = "rgba(255,255,255,0.08)";
+      ctx.fillRect(x + 3, y + 3, cell - 6, cell * 0.3);
+    }
+    // Ricochet mirrors
+    for (const mirror of grid.mirrors || []) {
+      const x = geom.ox + mirror.x * cell;
+      const y = geom.oy + mirror.y * cell;
+      const cx = x + cell / 2;
+      const cy = y + cell / 2;
+      ctx.strokeStyle = "rgba(255, 120, 220, 0.28)";
+      ctx.lineWidth = cell * 0.34;
+      ctx.beginPath();
+      if (mirror.slash === "/") {
+        ctx.moveTo(x + cell * 0.18, y + cell * 0.82);
+        ctx.lineTo(x + cell * 0.82, y + cell * 0.18);
+      } else {
+        ctx.moveTo(x + cell * 0.18, y + cell * 0.18);
+        ctx.lineTo(x + cell * 0.82, y + cell * 0.82);
+      }
+      ctx.stroke();
+      ctx.strokeStyle = "#ff9ae8";
+      ctx.lineWidth = Math.max(2, cell * 0.12);
+      ctx.stroke();
+      ctx.fillStyle = "rgba(255, 200, 250, 0.9)";
+      ctx.beginPath();
+      ctx.arc(cx, cy, Math.max(2, cell * 0.07), 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Aim preview for the queued commands
+    const projection = mechProjectQueue();
+    if (projection) {
+      ctx.setLineDash([6, 5]);
+      ctx.strokeStyle = "rgba(120, 210, 255, 0.75)";
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      projection.path.forEach(([gx, gy], index) => {
+        if (index === 0) ctx.moveTo(px(gx), py(gy));
+        else ctx.lineTo(px(gx), py(gy));
+      });
+      ctx.stroke();
+      ctx.setLineDash([]);
+      for (const shell of projection.shells) {
+        mechDrawPolyline(ctx, shell.points, geom, 1, "rgba(120, 210, 255, 0.55)", 2);
+      }
+    }
+
+    // Tread tracks under mechs that moved during the current replay step
+    if (mechAnim && mechAnim.replay) {
+      const steps = mechAnim.replay.steps || [];
+      const treadIdx = Math.min(steps.length - 1, Math.floor(mechAnim.elapsed / MECH_STEP_MS));
+      const treadStep = steps[treadIdx];
+      const treadFrac = Math.min(1, (mechAnim.elapsed - treadIdx * MECH_STEP_MS) / (MECH_STEP_MS * 0.42));
+      for (const move of treadStep?.moves || []) {
+        if (move.kind === "shell_crate") continue;
+        if (move.from[0] === move.to[0] && move.from[1] === move.to[1]) continue;
+        const x0 = px(move.from[0]);
+        const y0 = py(move.from[1]);
+        const x1 = px(move.to[0]);
+        const y1 = py(move.to[1]);
+        const ex = x0 + (x1 - x0) * treadFrac;
+        const ey = y0 + (y1 - y0) * treadFrac;
+        const angle = Math.atan2(y1 - y0, x1 - x0);
+        const nx = Math.cos(angle + Math.PI / 2) * cell * 0.18;
+        const ny = Math.sin(angle + Math.PI / 2) * cell * 0.18;
+        ctx.strokeStyle = "rgba(190, 175, 165, 0.3)";
+        ctx.lineWidth = 3;
+        for (const side of [-1, 1]) {
+          ctx.beginPath();
+          ctx.moveTo(x0 + nx * side, y0 + ny * side);
+          ctx.lineTo(ex + nx * side, ey + ny * side);
+          ctx.stroke();
+        }
+      }
+    }
+
+    // Mechs
+    const drawMech = (actor, mech, isHuman) => {
+      const cx = px(mech.x);
+      const cy = py(mech.y);
+      const bodyColor = isHuman ? "#3f9bd8" : "#d8563f";
+      const rim = isHuman ? "#9fd8ff" : "#ffb59f";
+      ctx.save();
+      ctx.translate(cx, cy);
+      ctx.fillStyle = "rgba(0,0,0,0.35)";
+      ctx.beginPath();
+      ctx.ellipse(0, cell * 0.16, cell * 0.36, cell * 0.16, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = bodyColor;
+      ctx.strokeStyle = rim;
+      ctx.lineWidth = 2;
+      if (typeof ctx.roundRect === "function") {
+        ctx.beginPath();
+        ctx.roundRect(-cell * 0.32, -cell * 0.28, cell * 0.64, cell * 0.56, cell * 0.12);
+        ctx.fill();
+        ctx.stroke();
+      } else {
+        ctx.fillRect(-cell * 0.32, -cell * 0.28, cell * 0.64, cell * 0.56);
+        ctx.strokeRect(-cell * 0.32, -cell * 0.28, cell * 0.64, cell * 0.56);
+      }
+      const angle = { N: -Math.PI / 2, E: 0, S: Math.PI / 2, W: Math.PI }[mech.dir] ?? -Math.PI / 2;
+      ctx.rotate(angle);
+      ctx.fillStyle = rim;
+      ctx.fillRect(0, -cell * 0.07, cell * 0.42, cell * 0.14);
+      ctx.fillStyle = isHuman ? "#1d5c8f" : "#8f2d1d";
+      ctx.beginPath();
+      ctx.arc(0, 0, cell * 0.16, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+      // HP pips
+      for (let i = 0; i < 3; i += 1) {
+        ctx.fillStyle = i < mech.hp ? rim : "rgba(255,255,255,0.15)";
+        ctx.fillRect(cx - cell * 0.3 + i * cell * 0.22, cy - cell * 0.46, cell * 0.16, 4);
+      }
+      // Shield bubble
+      const shieldsAfter = mechAnim && mechAnim.replay?.steps?.[Math.min(mechAnim.replay.steps.length - 1, Math.floor(mechAnim.elapsed / MECH_STEP_MS))]?.shieldsAfter;
+      const shieldUp = shieldsAfter ? shieldsAfter[actor] : (actor === "human" ? s.humanMech.shieldActive : s.theoMech.shieldActive);
+      if (shieldUp) {
+        ctx.strokeStyle = "rgba(140, 220, 255, 0.8)";
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.arc(cx, cy, cell * 0.46, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.strokeStyle = "rgba(140, 220, 255, 0.25)";
+        ctx.lineWidth = 8;
+        ctx.stroke();
+      }
+    };
+    drawMech("human", actors.human, true);
+    drawMech("theo", actors.theo, false);
+
+    // Replay projectiles + impacts
+    if (mechAnim && mechAnim.replay) {
+      const steps = mechAnim.replay.steps || [];
+      const stepIdx = Math.min(steps.length - 1, Math.floor(mechAnim.elapsed / MECH_STEP_MS));
+      const step = steps[stepIdx];
+      const inStep = mechAnim.elapsed - stepIdx * MECH_STEP_MS;
+      const projFrac = Math.max(0, (inStep - MECH_STEP_MS * 0.55) / (MECH_STEP_MS * 0.42));
+      for (const shell of step?.projectiles || []) {
+        const color = shell.actor === "human" ? "rgba(120, 210, 255, 0.95)" : "rgba(255, 150, 110, 0.95)";
+        mechDrawPolyline(ctx, shell.points, geom, projFrac, color, Math.max(2, cell * 0.09));
+        for (const bounce of shell.bounces || []) {
+          if (projFrac > 0.6) {
+            mechSpawnSparks(bounce.x, bounce.y, "#ff9ae8", 1);
+          }
+        }
+        if (projFrac >= 1) {
+          const end = shell.points[shell.points.length - 1];
+          if (end) {
+            const isHit = Boolean(shell.hit);
+            const explosion = isHit ? "#ffb347" : "#c8d0e0";
+            mechSpawnSparks(end[0], end[1], explosion, isHit ? 4 : 2);
+            ctx.fillStyle = isHit ? "rgba(255, 160, 70, 0.85)" : "rgba(200, 210, 230, 0.55)";
+            ctx.beginPath();
+            ctx.arc(px(end[0]), py(end[1]), cell * (isHit ? 0.3 : 0.18), 0, Math.PI * 2);
+            ctx.fill();
+          }
+        }
+      }
+    }
+
+    // Particles
+    for (const p of mechParticles) {
+      const alpha = Math.max(0, Math.min(1, p.life));
+      ctx.fillStyle = p.color;
+      ctx.globalAlpha = alpha;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, p.size, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.globalAlpha = 1;
+    }
+
+    // Theo's taunt bubble during/after the replay
+    const replay = mechAnim?.replay;
+    if (replay && replay.taunt) {
+      const bubbleX = px(actors.theo.x);
+      const bubbleY = py(actors.theo.y) - cell * 0.95;
+      const text = String(replay.taunt).slice(0, 80);
+      ctx.font = "600 12px system-ui, sans-serif";
+      const tw = Math.min(190, ctx.measureText(text).width + 18);
+      ctx.fillStyle = "rgba(30, 22, 24, 0.92)";
+      ctx.strokeStyle = "rgba(255, 150, 110, 0.8)";
+      ctx.lineWidth = 1.5;
+      if (typeof ctx.roundRect === "function") {
+        ctx.beginPath();
+        ctx.roundRect(bubbleX - tw / 2, bubbleY - 18, tw, 26, 8);
+        ctx.fill();
+        ctx.stroke();
+      } else {
+        ctx.fillRect(bubbleX - tw / 2, bubbleY - 18, tw, 26);
+        ctx.strokeRect(bubbleX - tw / 2, bubbleY - 18, tw, 26);
+      }
+      ctx.fillStyle = "#ffd9c9";
+      ctx.textAlign = "center";
+      ctx.fillText(text, bubbleX, bubbleY);
+    }
+
+    // Human banter bubble
+    if (replay && replay.banter) {
+      const bubbleX = px(actors.human.x);
+      const bubbleY = py(actors.human.y) + cell * 0.85;
+      const text = String(replay.banter).slice(0, 80);
+      ctx.font = "600 12px system-ui, sans-serif";
+      const tw = Math.min(190, ctx.measureText(text).width + 18);
+      ctx.fillStyle = "rgba(18, 26, 38, 0.92)";
+      ctx.strokeStyle = "rgba(120, 210, 255, 0.7)";
+      ctx.lineWidth = 1.5;
+      if (typeof ctx.roundRect === "function") {
+        ctx.beginPath();
+        ctx.roundRect(bubbleX - tw / 2, bubbleY - 12, tw, 26, 8);
+        ctx.fill();
+        ctx.stroke();
+      } else {
+        ctx.fillRect(bubbleX - tw / 2, bubbleY - 12, tw, 26);
+        ctx.strokeRect(bubbleX - tw / 2, bubbleY - 12, tw, 26);
+      }
+      ctx.fillStyle = "#cfeaff";
+      ctx.textAlign = "center";
+      ctx.fillText(text, bubbleX, bubbleY + 4);
+    }
+
+    // Victory confetti rains over the arena.
+    if (mechConfetti.length) mechDrawConfetti(ctx, w, h);
+  }
+
   // ---- Reddit: mobile feed + connected account ---------------------------
   function redditSignature() {
     return [
@@ -6465,7 +8530,7 @@
   const ASTORE_APP_CATEGORIES = {
     akea: "Home & Living", achess: "Games", reddit: "Social", alog: "Everyday", abounty: "Work", abay: "Work", adate: "Everyday",
     album: "Everyday", andiework: "Social", acall: "Everyday", aemail: "Social",
-    wallet: "Utilities",
+    wallet: "Utilities", "terrarium-tycoon": "Games", "mech-tactics": "Games",
   };
   const ASTORE_APP_CATALOG = [
     {
@@ -6486,6 +8551,18 @@
       desc: "Browse Reddit in a mobile feed and use the agent's Reddit account.",
       palette: { primary: "#ff4500", accent: "#ffb000" },
     },
+    {
+      id: "terrarium-tycoon-app", name: "Terrarium Tycoon", kind: "store", app: "terrarium-tycoon",
+      category: "Games",
+      desc: "Live co-op greenhouse with Theo — plant, tend, and grow together.",
+      palette: { primary: "#2f6b4f", accent: "#8fd6a8" },
+    },
+    {
+      id: "mech-tactics-app", name: "Mech Tactics: Ricochet", kind: "store", app: "mech-tactics",
+      category: "Games",
+      desc: "1v1 simultaneous-turn mech duel — program 3 commands and bounce shells off mirrors against Theo.",
+      palette: { primary: "#8a3324", accent: "#ff8b5c" },
+    },
     ...ASTORE_BUILTIN_APPS.map((id) => ({
       id: `builtin-${id}`, name: APPS[id].label, kind: "builtin", app: id,
       category: ASTORE_APP_CATEGORIES[id] || "Utilities",
@@ -6502,7 +8579,7 @@
     ["search", "Search", "search"],
   ];
   const ASTORE_APP_CHIPS = [
-    ["all", "All"], ["games", "Games"], ["home", "Home & Living"], ["everyday", "Everyday"],
+    ["all", "All"], ["games", "Games"], ["coop", "Co-Op"], ["home", "Home & Living"], ["everyday", "Everyday"],
     ["social", "Social"], ["work", "Work"], ["utilities", "Utilities"],
   ];
 
@@ -6749,7 +8826,11 @@
         games: "Games", home: "Home & Living", everyday: "Everyday", social: "Social",
         work: "Work", utilities: "Utilities",
       }[category];
-      if (wanted && item.category !== wanted) return false;
+      if (category === "coop") {
+        if (item.app !== "terrarium-tycoon" && item.category !== "Games") return false;
+      } else if (wanted && item.category !== wanted) {
+        return false;
+      }
       return astoreSearchable(`${item.name} ${item.desc} ${item.category} app`, query);
     });
   }
@@ -7477,6 +9558,12 @@
     }
     if (phoneApp === "achess" && achessSignature() !== achessRenderSignature) {
       renderAchessApp();
+    }
+    if (phoneApp === TERRARIUM_ID && terrariumSignature() !== terrariumRenderSignature) {
+      renderTerrariumApp();
+    }
+    if (phoneApp === MECH_ID && mechSignature() !== mechRenderSignature) {
+      renderMechApp();
     }
     if (phoneApp === "reddit" && redditSignature() !== redditRenderSignature) {
       renderRedditApp();
@@ -8443,6 +10530,27 @@
       appShell.innerHTML = achessAppMarkup();
       achessRenderSignature = achessSignature();
       loadAchessGame();
+    } else if (id === TERRARIUM_ID || id === "terrarium-tycoon") {
+      terrariumResetView();
+      terrariumLoadState = "loading";
+      appShell.innerHTML = terrariumAppMarkup();
+      terrariumRenderSignature = terrariumSignature();
+      loadTerrariumState();
+      terrariumPollTimer = window.setInterval(() => {
+        if (phoneApp !== TERRARIUM_ID) return;
+        loadTerrariumState({ quiet: true });
+      }, 8000);
+    } else if (id === MECH_ID || id === "mech-tactics") {
+      mechResetView();
+      mechLoadState = "loading";
+      mechView = "menu";
+      appShell.innerHTML = mechAppMarkup();
+      mechRenderSignature = mechSignature();
+      loadMechState();
+      mechPollTimer = window.setInterval(() => {
+        if (phoneApp !== MECH_ID) return;
+        loadMechState({ quiet: true });
+      }, 8000);
     } else if (id === "reddit") {
       redditResetView();
       appShell.innerHTML = redditAppMarkup();
@@ -8568,6 +10676,12 @@
     if (id === "achess") {
       achessStopTimers();
       achessThinking = false;
+    }
+    if (id === TERRARIUM_ID || id === "terrarium-tycoon") {
+      terrariumStopTimers();
+    }
+    if (id === MECH_ID || id === "mech-tactics") {
+      mechStopTimers();
     }
     if (id === "settings") {
       // Cancel any in-flight key fetch so it cannot paint over the home screen.
@@ -8943,6 +11057,96 @@
     const achessRetryTarget = event.target.closest("[data-achess-retry]");
     if (achessRetryTarget) {
       loadAchessGame();
+      return;
+    }
+    const terrariumRetry = event.target.closest("[data-terrarium-retry]");
+    if (terrariumRetry && phoneApp === TERRARIUM_ID) {
+      loadTerrariumState();
+      return;
+    }
+    const terrariumSelect = event.target.closest("[data-terrarium-select]");
+    if (terrariumSelect && phoneApp === TERRARIUM_ID) {
+      terrariumSelectedPlantId = terrariumSelect.dataset.terrariumSelect || null;
+      terrariumRenderSignature = "";
+      renderTerrariumApp();
+      return;
+    }
+    const terrariumTab = event.target.closest("[data-terrarium-tab]");
+    if (terrariumTab && phoneApp === TERRARIUM_ID) {
+      terrariumDockTab = terrariumTab.dataset.terrariumTab || "tend";
+      terrariumRenderSignature = "";
+      renderTerrariumApp();
+      return;
+    }
+    const terrariumAction = event.target.closest("[data-terrarium-action]");
+    if (terrariumAction && phoneApp === TERRARIUM_ID) {
+      const action = terrariumAction.dataset.terrariumAction;
+      const targetId = terrariumAction.dataset.target || terrariumSelectedPlantId || undefined;
+      const value = terrariumAction.dataset.value;
+      if (action === "plant_seed") terrariumAct("plant_seed", undefined, value);
+      else if (action === "ping_partner") terrariumAct("ping_partner");
+      else if (action === "buy_upgrade") terrariumAct("buy_upgrade", undefined, value);
+      else if (action) terrariumAct(action, targetId);
+      return;
+    }
+    const mechRetry = event.target.closest("[data-mech-retry]");
+    if (mechRetry && phoneApp === MECH_ID) {
+      loadMechState();
+      return;
+    }
+    const mechCmd = event.target.closest("[data-mech-cmd]");
+    if (mechCmd && phoneApp === MECH_ID) {
+      mechQueueCommand(mechCmd.dataset.mechCmd || "");
+      return;
+    }
+    const mechSlot = event.target.closest("[data-mech-slot]");
+    if (mechSlot && phoneApp === MECH_ID) {
+      const slot = Number(mechSlot.dataset.mechSlot);
+      if (Number.isInteger(slot) && slot >= 0 && slot < mechQueue.length) {
+        mechQueue = mechQueue.filter((_, index) => index !== slot);
+        mechRenderSignature = "";
+        renderMechApp();
+      }
+      return;
+    }
+    const mechClear = event.target.closest("[data-mech-clear]");
+    if (mechClear && phoneApp === MECH_ID) {
+      mechClearQueue();
+      return;
+    }
+    const mechLock = event.target.closest("[data-mech-lock]");
+    if (mechLock && phoneApp === MECH_ID) {
+      void mechLockIn();
+      return;
+    }
+    const mechNew = event.target.closest("[data-mech-new]");
+    if (mechNew && phoneApp === MECH_ID) {
+      void mechNewMatch();
+      return;
+    }
+    const mechSteps = event.target.closest("[data-mech-steps]");
+    if (mechSteps && phoneApp === MECH_ID) {
+      mechSetSteps(mechSteps.dataset.mechSteps);
+      return;
+    }
+    const mechStart = event.target.closest("[data-mech-start]");
+    if (mechStart && phoneApp === MECH_ID) {
+      mechStartDuel();
+      return;
+    }
+    const mechResume = event.target.closest("[data-mech-resume]");
+    if (mechResume && phoneApp === MECH_ID) {
+      mechResumeMatch();
+      return;
+    }
+    const mechMenuBtn = event.target.closest("[data-mech-menu]");
+    if (mechMenuBtn && phoneApp === MECH_ID) {
+      mechGoMenu();
+      return;
+    }
+    const mechSound = event.target.closest("[data-mech-sound]");
+    if (mechSound && phoneApp === MECH_ID) {
+      mechToggleSound();
       return;
     }
     const agentChatTarget = event.target.closest("[data-agent-chat]");
@@ -9584,6 +11788,20 @@
   });
 
   root.addEventListener("input", (event) => {
+    if (phoneApp === TERRARIUM_ID) {
+      const light = event.target.closest("[data-terrarium-light]");
+      if (light) {
+        const hours = Math.max(0, Math.min(24, Number(light.value) || 0));
+        if (terrariumState?.environment) terrariumState.environment.lightHours = hours;
+        terrariumRenderSignature = "";
+        renderTerrariumApp();
+        window.clearTimeout(terrariumLightTimer);
+        terrariumLightTimer = window.setTimeout(() => {
+          terrariumAct("set_light_hours", undefined, hours);
+        }, 450);
+        return;
+      }
+    }
     if (phoneApp === "andiework") {
       const search = event.target.closest("[data-andie-search]");
       if (!search) return;
@@ -9766,6 +11984,18 @@
     }
     if (phoneApp === "achess") renderAchessApp();
   });
+  window.addEventListener("aland:terrarium-updated", () => {
+    if (phoneApp !== TERRARIUM_ID) return;
+    loadTerrariumState({ quiet: true });
+  });
+  window.addEventListener("aland:mech-updated", (event) => {
+    const detail = event?.detail || {};
+    if (detail.result) {
+      mechState = detail.result;
+      mechStartReplayIfNeeded();
+    }
+    if (phoneApp === MECH_ID) renderMechApp();
+  });
   window.addEventListener("aland:reddit-updated", (event) => {
     if (phoneApp !== "reddit") return;
     const kind = event?.detail?.kind;
@@ -9836,6 +12066,12 @@
       achessLoadState = "loading";
       renderAchessApp();
       loadAchessGame();
+    }
+    mechResetView();
+    if (phoneApp === MECH_ID) {
+      mechLoadState = "loading";
+      renderMechApp();
+      loadMechState();
     }
   });
 

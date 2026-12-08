@@ -1520,11 +1520,21 @@ class BrowserManager:
             return
         await route.continue_()
 
-    async def _handle_dialog(self, dialog, log):
+    async def _handle_dialog(self, dialog, session):
+        record = {"type": "", "message": ""}
         try:
-            log.append({"type": dialog.type, "message": str(dialog.message or "")[:500]})
+            record = {"type": str(dialog.type or ""), "message": str(dialog.message or "")[:500]}
+            session["dialogs"].append(record)
         except Exception:
             pass
+        # browser_handle_dialog arms a waiter so the model can accept or
+        # supply prompt text; otherwise dialogs stay auto-dismissed.
+        waiters = session.get("dialogWaiters") or []
+        while waiters:
+            waiter = waiters.pop(0)
+            if not waiter.done():
+                waiter.set_result({"dialog": dialog, "record": record})
+                return
         try:
             await dialog.dismiss()
         except Exception:
@@ -1532,6 +1542,35 @@ class BrowserManager:
                 await dialog.accept()
             except Exception:
                 pass
+
+    def _record_console(self, session, message):
+        try:
+            entry = {
+                "level": str(getattr(message, "type", "") or "info"),
+                "text": str(getattr(message, "text", "") or "")[:500],
+            }
+        except Exception:
+            return
+        log = session.setdefault("console", [])
+        log.append(entry)
+        if len(log) > 200:
+            del log[:-200]
+
+    def _record_response(self, session, response):
+        try:
+            request = response.request
+            entry = {
+                "method": str(getattr(request, "method", "") or ""),
+                "url": str(getattr(response, "url", "") or "")[:1000],
+                "status": int(getattr(response, "status", 0) or 0),
+                "resourceType": str(getattr(request, "resource_type", "") or ""),
+            }
+        except Exception:
+            return
+        log = session.setdefault("network", [])
+        log.append(entry)
+        if len(log) > 300:
+            del log[:-300]
 
     async def _get_session(self, user_id):
         await self._ensure_browser()
@@ -1563,15 +1602,21 @@ class BrowserManager:
         context = await self._browser.new_context(**options)
         await context.route("**/*", self._route_guard)
         page = await context.new_page()
-        dialogs = []
-        page.on("dialog", lambda dialog: self._loop.create_task(self._handle_dialog(dialog, dialogs)))
         session = {
             "context": context,
             "page": page,
             "last": time.monotonic(),
             "path": state_path,
-            "dialogs": dialogs,
+            "dialogs": [],
+            "console": [],
+            "network": [],
+            "navNetworkMark": 0,
+            "consoleMark": 0,
+            "dialogWaiters": [],
         }
+        page.on("dialog", lambda dialog: self._loop.create_task(self._handle_dialog(dialog, session)))
+        page.on("console", lambda message: self._record_console(session, message))
+        page.on("response", lambda response: self._record_response(session, response))
         self._sessions[user_id] = session
         return session
 
@@ -1839,6 +1884,8 @@ async def _snapshot_async(session):
 async def _open_async(user_id, url, wait_until):
     session = await _BROWSER._get_session(user_id)
     page = session["page"]
+    session["navNetworkMark"] = len(session.get("network") or [])
+    session["consoleMark"] = len(session.get("console") or [])
     navigation_error = None
     try:
         await page.goto(url, wait_until=wait_until, timeout=BROWSER_ACTION_TIMEOUT_MS)
@@ -2116,6 +2163,622 @@ def browser_solve_captcha(user_id):
     has an explicit, discoverable entry point for this common situation.
     """
     return browser_interact(user_id, "solve_captcha")
+
+
+# --- Official Playwright MCP tool surface ---------------------------------
+# Tool names and parameter names mirror microsoft/playwright-mcp so the model
+# sees the familiar surface. Snapshots carry [ref=el_N] targets that the
+# interactive-element registry (data-aland-el) resolves, exactly like the
+# official ref strings work as `target` arguments.
+
+PLAYWRIGHT_TOOLS = frozenset({
+    "browser_navigate",
+    "browser_navigate_back",
+    "browser_snapshot",
+    "browser_click",
+    "browser_type",
+    "browser_fill_form",
+    "browser_select_option",
+    "browser_press_key",
+    "browser_hover",
+    "browser_handle_dialog",
+    "browser_evaluate",
+    "browser_take_screenshot",
+    "browser_console_messages",
+    "browser_network_requests",
+    "browser_close",
+})
+
+_PLAYWRIGHT_STATIC_TOOLS = frozenset({
+    "browser_navigate", "browser_navigate_back", "browser_snapshot",
+    "browser_click", "browser_type", "browser_fill_form",
+})
+
+_CONSOLE_LEVELS = ("debug", "info", "warning", "error")
+_STATIC_RESOURCE_TYPES = frozenset({"image", "font", "stylesheet", "media"})
+
+_INTERACTIVE_LINE_RE = re.compile(
+    r"^\[(?P<ref>el_\d+)\] <(?P<tag>[a-zA-Z0-9]+)(?P<attrs>[^>]*)>(?P<label>.*?)(?:</(?P=tag)>)?\s*$"
+)
+
+
+def _pw_arg_text(args, key, limit):
+    return str(args.get(key) or "").strip()[:limit]
+
+
+def _pw_arg_bool(args, key, default=False):
+    value = args.get(key)
+    if isinstance(value, bool):
+        return value
+    return default
+
+
+def _interactive_role(tag, attrs):
+    tag = (tag or "").lower()
+    attrs = attrs or ""
+    type_match = re.search(r'type="([^"]*)"', attrs)
+    input_type = (type_match.group(1) if type_match else "").lower()
+    if tag == "a":
+        return "link"
+    if tag == "button":
+        return "button"
+    if tag == "textarea":
+        return "textbox"
+    if tag == "select":
+        return "combobox"
+    if tag == "input":
+        if input_type in ("submit", "button", "reset", "image"):
+            return "button"
+        if input_type == "checkbox":
+            return "checkbox"
+        if input_type == "radio":
+            return "radio"
+        return "textbox"
+    if 'role="button"' in attrs or 'onclick=' in attrs:
+        return "button"
+    return "generic"
+
+
+def _snapshot_text(snapshot):
+    """Renders the accessibility-style snapshot the official tool returns.
+
+    Element refs (`[ref=el_N]`) are the `target` values the other Playwright
+    tools accept.
+    """
+    lines = ["- document %s" % json.dumps(str(snapshot.get("title") or ""))]
+    url = str(snapshot.get("url") or "")
+    if url:
+        lines.append("  - url %s" % json.dumps(url))
+    text = str(snapshot.get("text") or "").strip()
+    if text:
+        for raw in text.splitlines()[:12]:
+            line = raw.strip()
+            if line:
+                lines.append("  - text %s" % json.dumps(line[:140]))
+    for item in snapshot.get("interactive") or []:
+        match = _INTERACTIVE_LINE_RE.match(str(item or ""))
+        if not match:
+            continue
+        attrs = match.group("attrs") or ""
+        role = _interactive_role(match.group("tag"), attrs)
+        label = re.sub(r"\s+", " ", match.group("label") or "").strip()
+        if not label:
+            # Static-mode inputs keep their label in the placeholder attribute.
+            placeholder = re.search(r'placeholder="([^"]*)"', attrs)
+            name = re.search(r'name="([^"]*)"', attrs)
+            label = (placeholder.group(1) if placeholder else "") or (name.group(1) if name else match.group("tag"))
+        lines.append('  - %s %s [ref=%s]' % (role, json.dumps(label[:120]), match.group("ref")))
+    for form in snapshot.get("forms") or []:
+        fields = form.get("fields") or []
+        names = [str(field.get("name") or "") for field in fields if field.get("name")]
+        if names:
+            lines.append('  - form fields: %s' % json.dumps(", ".join(names[:20])))
+    for dialog in snapshot.get("dialogs") or []:
+        lines.append('  - dialog %s %s' % (
+            json.dumps(str(dialog.get("type") or "")), json.dumps(str(dialog.get("message") or "")[:120])))
+    return "\n".join(lines)
+
+
+async def _pw_finish(session, tool, extra=None):
+    """Re-reads the page after an action and stamps the tool name."""
+    try:
+        await session["page"].wait_for_timeout(600)
+    except Exception:
+        pass
+    snapshot = await _snapshot_async(session)
+    snapshot["tool"] = tool
+    if extra:
+        snapshot.update(extra)
+    session["last"] = time.monotonic()
+    await _BROWSER._save_state(session)
+    return snapshot
+
+
+async def _pw_resolve(page, target):
+    return await _resolve_target(page, str(target or "").strip())
+
+
+async def _pw_navigate_async(user_id, args):
+    url = _pw_arg_text(args, "url", 800)
+    parts = _require_public_url(url)
+    session = await _BROWSER._get_session(user_id)
+    page = session["page"]
+    session["navNetworkMark"] = len(session.get("network") or [])
+    session["consoleMark"] = len(session.get("console") or [])
+    navigation_error = None
+    try:
+        await page.goto(parts.geturl(), wait_until="domcontentloaded", timeout=BROWSER_ACTION_TIMEOUT_MS)
+    except Exception as error:
+        navigation_error = str(error)
+    try:
+        await page.wait_for_timeout(500)
+    except Exception:
+        pass
+    current = ""
+    try:
+        current = page.url
+    except Exception:
+        pass
+    if navigation_error and (not current or current in ("about:blank", "chrome-error://chromewebdata/")):
+        raise WebToolsError(f"could not open that page: {navigation_error}")
+    snapshot = await _pw_finish(session, "browser_navigate", {"requestedUrl": url})
+    if navigation_error:
+        snapshot["navigationWarning"] = navigation_error[:300]
+    return snapshot
+
+
+async def _pw_navigate_back_async(user_id):
+    session = await _BROWSER._get_session(user_id)
+    page = session["page"]
+    session["navNetworkMark"] = len(session.get("network") or [])
+    session["consoleMark"] = len(session.get("console") or [])
+    try:
+        await page.go_back(wait_until="domcontentloaded", timeout=20000)
+    except Exception as error:
+        raise WebToolsError(f"could not go back: {error}")
+    return await _pw_finish(session, "browser_navigate_back")
+
+
+async def _pw_snapshot_async(user_id, args):
+    session = await _BROWSER._get_session(user_id)
+    page = session["page"]
+    target = _pw_arg_text(args, "target", 300)
+    snapshot = await _snapshot_async(session)
+    if target:
+        locator = await _pw_resolve(page, target)
+        try:
+            subtree = await locator.evaluate(
+                "(el) => (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 4000)"
+            )
+        except Exception as error:
+            raise WebToolsError(f"could not read that element: {error}")
+        snapshot["target"] = target
+        snapshot["targetText"] = str(subtree or "")[:4000]
+        snapshot["snapshot"] = snapshot["targetText"]
+    else:
+        snapshot["snapshot"] = _snapshot_text(snapshot)
+    snapshot["tool"] = "browser_snapshot"
+    session["last"] = time.monotonic()
+    return snapshot
+
+
+async def _pw_click_async(user_id, args):
+    session = await _BROWSER._get_session(user_id)
+    page = session["page"]
+    locator = await _pw_resolve(page, _pw_arg_text(args, "target", 300))
+    try:
+        await locator.scroll_into_view_if_needed(timeout=4000)
+    except Exception:
+        pass
+    modifiers = args.get("modifiers")
+    kwargs = {
+        "timeout": BROWSER_ACTION_TIMEOUT_MS,
+        "button": _pw_arg_text(args, "button", 10) or "left",
+    }
+    if _pw_arg_bool(args, "doubleClick") or _pw_arg_bool(args, "double_click"):
+        kwargs["click_count"] = 2
+    if isinstance(modifiers, list):
+        allowed = {"Alt", "Control", "ControlOrMeta", "Meta", "Shift"}
+        keys = [str(key) for key in modifiers[:4] if str(key) in allowed]
+        if keys:
+            kwargs["modifiers"] = keys
+    try:
+        await locator.click(**kwargs)
+    except Exception as error:
+        raise WebToolsError(f"click failed: {error}")
+    return await _pw_finish(session, "browser_click")
+
+
+async def _pw_type_async(user_id, args):
+    session = await _BROWSER._get_session(user_id)
+    page = session["page"]
+    locator = await _pw_resolve(page, _pw_arg_text(args, "target", 300))
+    text = str(args.get("text") if args.get("text") is not None else "")[:4000]
+    try:
+        await locator.scroll_into_view_if_needed(timeout=4000)
+    except Exception:
+        pass
+    try:
+        await locator.fill(text, timeout=BROWSER_ACTION_TIMEOUT_MS)
+    except Exception as error:
+        raise WebToolsError(f"typing failed: {error}")
+    if _pw_arg_bool(args, "submit"):
+        try:
+            await locator.press("Enter")
+        except Exception:
+            pass
+    return await _pw_finish(session, "browser_type", {"typed": text[:120]})
+
+
+async def _pw_fill_form_async(user_id, args):
+    session = await _BROWSER._get_session(user_id)
+    page = session["page"]
+    fields = args.get("fields")
+    if not isinstance(fields, list) or not fields:
+        raise WebToolsError("fields is required and must be a non-empty array")
+    filled = []
+    for field in fields[:20]:
+        if not isinstance(field, dict):
+            continue
+        target = (_pw_arg_text(field, "name", 120) or _pw_arg_text(field, "target", 300)
+                  or _pw_arg_text(field, "selector", 300))
+        if not target:
+            raise WebToolsError("each field needs a name (the field to fill)")
+        value = str(field.get("value") if field.get("value") is not None else "")[:4000]
+        locator = await _pw_resolve(page, target)
+        try:
+            await locator.scroll_into_view_if_needed(timeout=4000)
+        except Exception:
+            pass
+        try:
+            await locator.fill(value, timeout=BROWSER_ACTION_TIMEOUT_MS)
+        except Exception as error:
+            raise WebToolsError(f"could not fill “{target[:80]}”: {error}")
+        filled.append(target[:80])
+    return await _pw_finish(session, "browser_fill_form", {"filled": filled})
+
+
+async def _pw_select_option_async(user_id, args):
+    session = await _BROWSER._get_session(user_id)
+    page = session["page"]
+    locator = await _pw_resolve(page, _pw_arg_text(args, "target", 300))
+    values = args.get("values")
+    if isinstance(values, list):
+        picked = [str(value)[:200] for value in values[:10]]
+    elif values is None or values == "":
+        raise WebToolsError("values is required")
+    else:
+        picked = [str(values)[:200]]
+    try:
+        await locator.select_option(picked, timeout=BROWSER_ACTION_TIMEOUT_MS)
+    except Exception as error:
+        raise WebToolsError(f"select_option failed: {error}")
+    return await _pw_finish(session, "browser_select_option", {"selected": picked})
+
+
+async def _pw_press_key_async(user_id, args):
+    session = await _BROWSER._get_session(user_id)
+    page = session["page"]
+    key = _pw_arg_text(args, "key", 40)
+    if not key:
+        raise WebToolsError("key is required")
+    try:
+        await page.keyboard.press(key)
+    except Exception as error:
+        raise WebToolsError(f"key press failed: {error}")
+    return await _pw_finish(session, "browser_press_key", {"key": key})
+
+
+async def _pw_hover_async(user_id, args):
+    session = await _BROWSER._get_session(user_id)
+    page = session["page"]
+    locator = await _pw_resolve(page, _pw_arg_text(args, "target", 300))
+    try:
+        await locator.hover(timeout=BROWSER_ACTION_TIMEOUT_MS)
+    except Exception as error:
+        raise WebToolsError(f"hover failed: {error}")
+    return await _pw_finish(session, "browser_hover")
+
+
+async def _pw_handle_dialog_async(user_id, args):
+    import asyncio as _asyncio
+    session = await _BROWSER._get_session(user_id)
+    accept = _pw_arg_bool(args, "accept", True)
+    prompt_text = _pw_arg_text(args, "promptText", 2000) or _pw_arg_text(args, "prompt_text", 2000)
+    loop = _BROWSER._ensure_loop()
+    waiter = loop.create_future()
+    session.setdefault("dialogWaiters", []).append(waiter)
+    try:
+        outcome = await _asyncio.wait_for(waiter, timeout=12)
+    except (_asyncio.TimeoutError, TimeoutError):
+        session["dialogWaiters"] = [w for w in session.get("dialogWaiters") or [] if w is not waiter]
+        return {
+            "ok": True,
+            "tool": "browser_handle_dialog",
+            "handled": False,
+            "note": "No dialog appeared within 12 seconds. Dialogs are otherwise "
+                    "auto-dismissed; arm this tool right before an action that opens one.",
+            "url": page_url(session),
+        }
+    dialog = outcome["dialog"]
+    record = outcome["record"]
+    try:
+        if accept:
+            await dialog.accept(prompt_text) if prompt_text else await dialog.accept()
+        else:
+            await dialog.dismiss()
+    except Exception as error:
+        raise WebToolsError(f"could not handle the dialog: {error}")
+    return {
+        "ok": True,
+        "tool": "browser_handle_dialog",
+        "handled": True,
+        "accepted": accept,
+        "dialog": record,
+        "url": page_url(session),
+    }
+
+
+def page_url(session):
+    try:
+        return str(session["page"].url or "")[:1000]
+    except Exception:
+        return ""
+
+
+async def _pw_evaluate_async(user_id, args):
+    session = await _BROWSER._get_session(user_id)
+    page = session["page"]
+    function = str(args.get("function") or args.get("fn") or "").strip()
+    if not function:
+        raise WebToolsError("function is required")
+    if len(function) > 8000:
+        raise WebToolsError("function is too long")
+    target = _pw_arg_text(args, "target", 300)
+    try:
+        if target:
+            locator = await _pw_resolve(page, target)
+            raw = await locator.evaluate(function, timeout=BROWSER_ACTION_TIMEOUT_MS)
+        else:
+            raw = await page.evaluate(function)
+    except Exception as error:
+        raise WebToolsError(f"evaluate failed: {error}")
+    try:
+        rendered = json.dumps(raw)[:20000]
+    except (TypeError, ValueError):
+        raw = str(raw)[:20000]
+        rendered = raw
+    if isinstance(raw, (dict, list)) and len(rendered) >= 20000:
+        raw = rendered
+    return {
+        "ok": True,
+        "tool": "browser_evaluate",
+        "result": raw,
+        "resultText": rendered,
+        "url": page_url(session),
+    }
+
+
+async def _pw_screenshot_async(user_id, args):
+    session = await _BROWSER._get_session(user_id)
+    page = session["page"]
+    full_page = _pw_arg_bool(args, "fullPage") or _pw_arg_bool(args, "full_page")
+    image_type = _pw_arg_text(args, "type", 10).lower()
+    if image_type not in ("png", "jpeg", "webp"):
+        image_type = "png"
+    target = _pw_arg_text(args, "target", 300)
+    element_label = None
+    locator = None
+    if target:
+        locator = await _pw_resolve(page, target)
+        element_label = target
+    try:
+        if locator is not None:
+            raw = await locator.screenshot(type=image_type)
+        else:
+            raw = await page.screenshot(type=image_type, full_page=bool(full_page))
+    except Exception as error:
+        raise WebToolsError(f"could not capture the page: {error}")
+    if not raw:
+        raise WebToolsError("the screenshot came back empty")
+    mime = "image/png" if image_type == "png" else f"image/{image_type}"
+    if len(raw) > SCREENSHOT_MAX_BYTES:
+        raise WebToolsError(
+            "that screenshot is too large to return as an image — retry with full_page=false")
+    width, height = _image_dimensions(raw, mime)
+    ext = "png" if image_type == "png" else ("jpg" if image_type == "jpeg" else image_type)
+    name = f"page-{int(time.time())}-{uuid.uuid4().hex[:8]}.{ext}"
+    destination = _images_dir(user_id) / name
+    relative = ""
+    try:
+        destination.write_bytes(raw)
+        os.chmod(destination, 0o600)
+        relative = f"workspace/images/{destination.name}"
+    except OSError:
+        destination = None
+    return {
+        "ok": True,
+        "tool": "browser_take_screenshot",
+        "dataUrl": f"data:{mime};base64,{base64.b64encode(raw).decode()}",
+        "mime": mime,
+        "bytes": len(raw),
+        "width": width,
+        "height": height,
+        "url": page_url(session),
+        "title": str((await _snapshot_async(session)).get("title") or "")[:200],
+        "fullPage": bool(full_page) and locator is None,
+        "element": element_label,
+        "filename": destination.name if destination else "",
+        "localPath": relative,
+    }
+
+
+async def _pw_console_async(user_id, args):
+    session = await _BROWSER._get_session(user_id)
+    wanted = _pw_arg_text(args, "level", 12).lower() or "info"
+    if wanted not in _CONSOLE_LEVELS:
+        wanted = "info"
+    keep_levels = _CONSOLE_LEVELS[_CONSOLE_LEVELS.index(wanted):]
+    entries = list(session.get("console") or [])
+    if not _pw_arg_bool(args, "all"):
+        entries = entries[session.get("consoleMark") or 0:]
+    kept = [entry for entry in entries if (entry.get("level") or "info") in keep_levels]
+    return {
+        "ok": True,
+        "tool": "browser_console_messages",
+        "level": wanted,
+        "count": len(kept),
+        "messages": kept[:100],
+        "url": page_url(session),
+    }
+
+
+async def _pw_network_async(user_id, args):
+    session = await _BROWSER._get_session(user_id)
+    entries = list(session.get("network") or [])
+    if not _pw_arg_bool(args, "all"):
+        entries = entries[session.get("navNetworkMark") or 0:]
+    if not _pw_arg_bool(args, "static"):
+        entries = [entry for entry in entries if (entry.get("resourceType") or "") not in _STATIC_RESOURCE_TYPES]
+    pattern = _pw_arg_text(args, "filter", 200)
+    if pattern:
+        try:
+            matcher = re.compile(pattern)
+        except re.error:
+            raise WebToolsError("filter must be a valid regular expression")
+        entries = [entry for entry in entries if matcher.search(entry.get("url") or "")]
+    entries = entries[-100:]
+    return {
+        "ok": True,
+        "tool": "browser_network_requests",
+        "count": len(entries),
+        "requests": [dict(entry, index=index + 1) for index, entry in enumerate(entries)],
+        "url": page_url(session),
+    }
+
+
+async def _pw_close_async(user_id):
+    session = _BROWSER._sessions.get(user_id)
+    url = page_url(session) if session else ""
+    await _BROWSER._close_session(user_id)
+    return {"ok": True, "tool": "browser_close", "closed": True, "url": url}
+
+
+async def _pw_dispatch_async(user_id, tool, args):
+    if tool == "browser_navigate":
+        return await _pw_navigate_async(user_id, args)
+    if tool == "browser_navigate_back":
+        return await _pw_navigate_back_async(user_id)
+    if tool == "browser_snapshot":
+        return await _pw_snapshot_async(user_id, args)
+    if tool == "browser_click":
+        return await _pw_click_async(user_id, args)
+    if tool == "browser_type":
+        return await _pw_type_async(user_id, args)
+    if tool == "browser_fill_form":
+        return await _pw_fill_form_async(user_id, args)
+    if tool == "browser_select_option":
+        return await _pw_select_option_async(user_id, args)
+    if tool == "browser_press_key":
+        return await _pw_press_key_async(user_id, args)
+    if tool == "browser_hover":
+        return await _pw_hover_async(user_id, args)
+    if tool == "browser_handle_dialog":
+        return await _pw_handle_dialog_async(user_id, args)
+    if tool == "browser_evaluate":
+        return await _pw_evaluate_async(user_id, args)
+    if tool == "browser_take_screenshot":
+        return await _pw_screenshot_async(user_id, args)
+    if tool == "browser_console_messages":
+        return await _pw_console_async(user_id, args)
+    if tool == "browser_network_requests":
+        return await _pw_network_async(user_id, args)
+    if tool == "browser_close":
+        return await _pw_close_async(user_id)
+    raise WebToolsError(f"unknown Playwright tool: {tool}")
+
+
+def _pw_static_dispatch(user_id, tool, args):
+    """Playwright-less fallback: the tools that the static reader can honour."""
+    if tool == "browser_navigate":
+        parts = _require_public_url(_pw_arg_text(args, "url", 800))
+        snapshot = _static_open(user_id, parts.geturl())
+        snapshot["tool"] = "browser_navigate"
+        snapshot["snapshot"] = _snapshot_text(snapshot)
+        return snapshot
+    if tool == "browser_navigate_back":
+        snapshot = _static_interact(user_id, "back", None, None, False)
+        snapshot["tool"] = "browser_navigate_back"
+        return snapshot
+    if tool == "browser_snapshot":
+        with _STATIC_LOCK:
+            session = _STATIC_SESSIONS.get(user_id)
+        if not session:
+            raise WebToolsError("no page is open yet — call browser_navigate first")
+        snapshot = _copy_static_snapshot(session["snapshot"])
+        snapshot["snapshot"] = _snapshot_text(snapshot)
+        snapshot["tool"] = "browser_snapshot"
+        return snapshot
+    if tool == "browser_click":
+        snapshot = _static_interact(user_id, "click", _pw_arg_text(args, "target", 300), None, False)
+        snapshot["tool"] = "browser_click"
+        return snapshot
+    if tool == "browser_type":
+        snapshot = _static_interact(
+            user_id, "fill", _pw_arg_text(args, "target", 300),
+            str(args.get("text") or "")[:4000], _pw_arg_bool(args, "submit"))
+        snapshot["tool"] = "browser_type"
+        return snapshot
+    if tool == "browser_fill_form":
+        fields = args.get("fields")
+        if not isinstance(fields, list) or not fields:
+            raise WebToolsError("fields is required and must be a non-empty array")
+        snapshot = None
+        filled = []
+        for field in fields[:20]:
+            if not isinstance(field, dict):
+                continue
+            target = (_pw_arg_text(field, "name", 120) or _pw_arg_text(field, "target", 300))
+            snapshot = _static_interact(
+                user_id, "fill", target,
+                str(field.get("value") if field.get("value") is not None else "")[:4000], False)
+            filled.append(target[:80])
+        if snapshot is None:
+            raise WebToolsError("fields is required and must be a non-empty array")
+        snapshot["tool"] = "browser_fill_form"
+        snapshot["filled"] = filled
+        return snapshot
+    raise WebToolsError(
+        f"{tool} needs the Playwright browser. Run: pip install playwright && "
+        "playwright install chromium")
+
+
+def playwright_tool(user_id, tool, args=None):
+    """Entry point for the official Playwright MCP tool surface."""
+    tool = str(tool or "").strip().lower()
+    if tool not in PLAYWRIGHT_TOOLS:
+        raise WebToolsError(f"unknown Playwright tool: {tool}")
+    args = args if isinstance(args, dict) else {}
+    if tool == "browser_close":
+        if not _BROWSER.has_session(user_id):
+            return {"ok": True, "tool": "browser_close", "closed": False,
+                    "note": "no browser session was open"}
+        return _BROWSER._run(_pw_close_async(user_id), timeout=30)
+    if async_playwright is None:
+        if tool in _PLAYWRIGHT_STATIC_TOOLS:
+            return _pw_static_dispatch(user_id, tool, args)
+        raise DependencyMissing(
+            f"{tool} needs the Playwright browser. Run: pip install playwright && "
+            "playwright install chromium")
+    try:
+        return _BROWSER._run(_pw_dispatch_async(user_id, tool, args), timeout=90)
+    except Exception as error:
+        if (tool in _PLAYWRIGHT_STATIC_TOOLS and user_id in _STATIC_SESSIONS
+                and not _BROWSER.has_session(user_id)):
+            return _pw_static_dispatch(user_id, tool, args)
+        if isinstance(error, WebToolsError):
+            raise
+        raise WebToolsError(f"{tool} failed: {error}")
 
 
 def reset_user_web_data(user_id):

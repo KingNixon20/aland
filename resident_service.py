@@ -121,6 +121,10 @@ def create(user_root, options=None):
         for key in ("enabled", "intervalSec", "interval_sec", "maxTokens", "max_tokens", "model")
         if key in options
     })
+    if "systemPrompt" in options or "system_prompt" in options:
+        raw_prompt = options.get("systemPrompt", options.get("system_prompt"))
+        text = "" if raw_prompt is None else str(raw_prompt).replace("\r\n", "\n").strip()[:4000]
+        profile["systemPrompt"] = text
     profile["nextBeatAt"] = now
     save(user_root, agent_id, profile)
     return agent_id, profile
@@ -159,6 +163,16 @@ def update(user_root, agent_id, options):
             requested[key] = options[key]
     config = peer_agent.normalize_config({**previous, **requested})
     profile["config"] = config
+
+    if "systemPrompt" in options or "system_prompt" in options:
+        raw_prompt = options.get("systemPrompt", options.get("system_prompt"))
+        if raw_prompt is None:
+            profile["systemPrompt"] = ""
+        else:
+            text = str(raw_prompt).replace("\r\n", "\n").strip()
+            if len(text) > 4000:
+                text = text[:4000]
+            profile["systemPrompt"] = text
 
     if config["enabled"] and not previous["enabled"]:
         profile["nextBeatAt"] = now

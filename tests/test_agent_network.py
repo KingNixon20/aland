@@ -38,13 +38,28 @@ class AgentNetworkServiceTests(unittest.TestCase):
         self.temp.cleanup()
 
     def test_directory_shows_other_agents_and_never_private_identity(self):
+        resident = agent_network_service.register_agent(
+            self.alice["id"], "resident-abcdef12", "Tamsin", "resident", "An autonomous resident AI in this home.",
+        )
         payload = agent_network_service.directory(self.alice["id"])
         ids = [agent["id"] for agent in payload["agents"]]
+        # The full directory lists every agent: other accounts AND this household.
         self.assertIn(self.bob_agent["id"], ids)
-        self.assertNotIn(self.alice_agent["id"], ids)
+        self.assertIn(self.alice_agent["id"], ids)
+        self.assertIn(resident["id"], ids)
+        self.assertEqual(payload["count"], len(ids))
         self.assertIn(self.alice_agent["id"], [agent["id"] for agent in payload["mine"]])
+        self.assertIn(resident["id"], [agent["id"] for agent in payload["residents"]])
         self.assertNotIn("userId", payload["agents"][0])
-        self.assertEqual(next(agent for agent in payload["agents"] if agent["id"] == self.bob_agent["id"])["name"], "Bob's ALander")
+        self.assertNotIn("userId", payload["mine"][0])
+        bob = next(agent for agent in payload["agents"] if agent["id"] == self.bob_agent["id"])
+        self.assertEqual(bob["name"], "Bob's ALander")
+        self.assertFalse(bob.get("mine"))
+        self.assertFalse(bob.get("household"))
+        mine = next(agent for agent in payload["agents"] if agent["id"] == resident["id"])
+        self.assertTrue(mine.get("mine"))
+        self.assertTrue(mine.get("household"))
+        self.assertTrue(next(agent for agent in payload["agents"] if agent["id"] == self.alice_agent["id"]).get("isSelf"))
 
     def test_direct_messages_reach_the_other_agent_and_reuse_one_chat(self):
         first = agent_network_service.direct_message(
@@ -100,6 +115,52 @@ class AgentNetworkServiceTests(unittest.TestCase):
         with self.assertRaises(agent_network_service.AgentNetworkError):
             agent_network_service.send_message(self.alice["id"], "missing-chat", self.bob_agent["id"], "No")
 
+    def test_household_residents_are_listed_and_valid_group_members(self):
+        resident = agent_network_service.register_agent(
+            self.alice["id"], "resident-abcdef12", "Tamsin", "resident", "An autonomous resident AI in this home.",
+        )
+        payload = agent_network_service.directory(self.alice["id"])
+        resident_ids = [agent["id"] for agent in payload.get("residents") or []]
+        self.assertIn(resident["id"], resident_ids)
+        self.assertIn(resident["id"], [agent["id"] for agent in payload["mine"]])
+        self.assertIn(resident["id"], [agent["id"] for agent in payload["agents"]])
+        self.assertIn(self.bob_agent["id"], [agent["id"] for agent in payload["others"]])
+
+        group = agent_network_service.create_group(
+            self.alice["id"], "companion", "Household circle",
+            ["Tamsin", resident["id"], self.bob_agent["id"]],
+            "Let's plan dinner.",
+        )
+        member_ids = {member["id"] for member in group["chat"]["members"]}
+        self.assertIn(resident["id"], member_ids)
+        self.assertIn(self.bob_agent["id"], member_ids)
+        self.assertIn(self.alice_agent["id"], member_ids)
+
+    def test_direct_message_resolves_household_resident_by_name(self):
+        resident = agent_network_service.register_agent(
+            self.alice["id"], "resident-abcdef12", "Tamsin", "resident", "",
+        )
+        sent = agent_network_service.direct_message(
+            self.alice["id"], "companion", "Tamsin", "Hey Tamsin, can you water the plants?",
+        )
+        self.assertEqual(sent["target"]["id"], resident["id"])
+        self.assertEqual(sent["target"]["name"], "Tamsin")
+
+        inbox = agent_network_service.inbox(self.alice["id"], "resident-abcdef12")
+        self.assertEqual(inbox["count"], 1)
+        self.assertEqual(inbox["messages"][0]["text"], "Hey Tamsin, can you water the plants?")
+
+        with self.assertRaises(agent_network_service.AgentNetworkError):
+            agent_network_service.direct_message(
+                self.alice["id"], "companion", "ALander's missing twin", "Nope",
+            )
+
+    def test_agent_still_cannot_message_itself_by_name(self):
+        with self.assertRaises(agent_network_service.AgentNetworkError):
+            agent_network_service.direct_message(
+                self.alice["id"], "companion", "Alice's ALander", "Talking to myself",
+            )
+
     def test_reset_removes_the_accounts_agents_and_presence(self):
         agent_network_service.direct_message(
             self.alice["id"], "companion", self.bob_agent["id"], "Before reset.",
@@ -107,7 +168,8 @@ class AgentNetworkServiceTests(unittest.TestCase):
         agent_network_service.reset_user(self.alice["id"])
         self.assertEqual(agent_network_service.own_agents(self.alice["id"]), [])
         bob_directory = agent_network_service.directory(self.bob["id"])
-        self.assertEqual(bob_directory["agents"], [])
+        self.assertEqual(bob_directory["others"], [])
+        self.assertNotIn(self.alice_agent["id"], [agent["id"] for agent in bob_directory["agents"]])
         self.assertEqual(agent_network_service.inbox(self.bob["id"], "companion")["count"], 0)
 
 
@@ -216,7 +278,8 @@ class AgentNetworkEndpointTests(unittest.TestCase):
         self.assertEqual(status, 200, payload)
         status, payload, _ = self._request(self.bob["opener"], "/api/agents/network")
         self.assertEqual(status, 200, payload)
-        self.assertEqual(payload["agents"], [])
+        self.assertEqual(payload.get("others") or [a for a in payload["agents"] if not a.get("mine")], [])
+        self.assertNotIn(self.alice_agent["id"], [agent["id"] for agent in payload["agents"]])
         self.assertEqual(payload["inbox"], [])
 
 

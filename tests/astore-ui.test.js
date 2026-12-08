@@ -151,6 +151,36 @@ function buildPhone() {
   context.window = context;
   context.addEventListener = (type, handler) => { listeners.window[type] = handler; };
   context.dispatchEvent = () => {};
+  context.setInterval = (fn) => { fn(); return 0; };
+  context.clearInterval = () => {};
+  context.performance = { now: () => Date.now() };
+  context.fetch = async (url, options = {}) => {
+    const path = String(url || "");
+    const method = String(options.method || "GET").toUpperCase();
+    if (path.includes("/api/apps/terrarium-tycoon/state") && method === "GET") {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ok: true,
+          suncoins: 30,
+          plants: [{
+            id: "p1", name: "Fern #1", species: "fern", stage: 1, growth: 12,
+            hydration: 70, nutrition: 65, health: 90, harvestReady: false, tendedBy: "human",
+            proceduralGenes: { leafCount: 7, hue: 140, branchAngle: 40, blooms: 0, height: 1 },
+          }],
+          environment: { lightHours: 12, humidity: 55, oxygen: 70, soilNutrients: 62, temperatureF: 72 },
+          upgrades: { autoMisterLevel: 0, oxygenFilterLevel: 0, growLightRigLevel: 0, nutrientDripLevel: 0 },
+          eventLog: [{ id: "e1", at: "2026-12-04T00:00:00Z", actor: "human", text: "You planted Fern #1", kind: "plant" }],
+          upgradeCatalog: [{ id: "autoMisterLevel", label: "Auto Mister", level: 0, max: 3, cost: 40 }],
+          species: [{ id: "fern", label: "Fern" }],
+          seedCost: 8,
+          alerts: [],
+        }),
+      };
+    }
+    return { ok: true, status: 200, json: async () => ({ ok: true }) };
+  };
   vm.createContext(context);
   vm.runInContext(fs.readFileSync(path.join(__dirname, "..", "phone-os.js"), "utf8"), context, { filename: "phone-os.js" });
   return { phone: context.ALandPhone, root, state, listeners, purchases, toasts };
@@ -265,6 +295,47 @@ test("Reddit is listed uninstalled in aStore and installs onto the home grid", (
   assert.deepEqual([...state.phoneWorkspace.installedApps], ["reddit"]);
   assert.match(root.querySelector(".phone-app-grid").innerHTML, /data-phone-app="reddit"/);
   assert.match(root.querySelector(".phone-app-grid").innerHTML, /Reddit/);
+});
+
+test("Terrarium Tycoon is listed under Games / Co-Op and installs onto the home grid", () => {
+  const { phone, root, state, listeners } = buildPhone();
+  assert.deepEqual([...state.phoneWorkspace.installedApps], []);
+  phone.open();
+  phone.openApp("astore");
+  listeners.root.click(click(targetFor("[data-astore-tab]", { astoreTab: "apps" })));
+  let markup = root.querySelector("#phone-app-shell").innerHTML;
+  assert.match(markup, /data-astore-install="terrarium-tycoon"/);
+  assert.match(markup, /Terrarium Tycoon/);
+  assert.match(markup, /Co-Op/);
+  assert.match(markup, /Games/);
+
+  listeners.root.click(click(targetFor("[data-astore-install]", { astoreInstall: "terrarium-tycoon" })));
+  assert.deepEqual([...state.phoneWorkspace.installedApps], ["terrarium-tycoon"]);
+  assert.match(root.querySelector(".phone-app-grid").innerHTML, /data-phone-app="terrarium-tycoon"/);
+  assert.match(root.querySelector(".phone-app-grid").innerHTML, /Terrarium Tycoon/);
+});
+
+test("Terrarium Tycoon opens the co-op greenhouse with canvas, dock, and event log", async () => {
+  const { phone, root, state, listeners } = buildPhone();
+  state.phoneWorkspace.installedApps = ["terrarium-tycoon"];
+  phone.open();
+  phone.openApp("terrarium-tycoon");
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  let markup = root.querySelector("#phone-app-shell").innerHTML;
+  assert.match(markup, /Terrarium Tycoon/);
+  assert.match(markup, /data-terrarium-canvas/);
+  assert.match(markup, /data-terrarium-action="water"/);
+  assert.match(markup, /data-terrarium-action="ping_partner"/);
+  assert.match(markup, /Ping Theo/);
+  assert.match(markup, /Fern #1/);
+
+  listeners.root.click(click(targetFor("[data-terrarium-tab]", { terrariumTab: "plant" })));
+  markup = root.querySelector("#phone-app-shell").innerHTML;
+  assert.match(markup, /data-terrarium-action="plant_seed"/);
+
+  listeners.root.click(click(targetFor("[data-terrarium-tab]", { terrariumTab: "log" })));
+  markup = root.querySelector("#phone-app-shell").innerHTML;
+  assert.match(markup, /You planted Fern #1/);
 });
 
 test("search finds aChess by name and Games category", () => {

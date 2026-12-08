@@ -309,6 +309,7 @@
       SYSTEM_PROMPT_VERSION,
       state.agent.name || "ALander",
       status,
+      state.agent.systemPrompt || "",
       state.agent.lastConsolidationAt || "",
       state.phoneWorkspace.liveStateUpdatedAt || "",
       providerInfo.provider || "",
@@ -1293,14 +1294,14 @@
   }
 
   // Emits one agent chat bubble immediately (before tools run), used for the
-  // pre-tool acknowledgement on a user-initiated chat turn. Reveal delay is
-  // honored so typing feels natural, and the bubble is marked handled/read by
-  // handleChatMessage once the final reply lands.
+  // pre-tool acknowledgement on a user-initiated chat turn. It is revealed at
+  // once — no typing delay — so the human sees the heads-up before the tool
+  // starts. The bubble is marked handled/read by handleChatMessage once the
+  // final reply lands.
   function emitPreToolAck(text) {
     const body = sanitizeText(text);
     if (!body) return null;
     if (isDuplicateAgentReply(body)) return null;
-    const revealAt = messageRevealAt(body);
     const normalized = window.ALandHost.normalizeChatMessage({
       id: window.ALandHost.chatMessageId(),
       role: "agent",
@@ -1308,7 +1309,6 @@
       createdAt: nowIso(),
       status: "SENT",
       unread: true,
-      ...(revealAt ? { revealAt } : {}),
     }, state.messages.length);
     if (!normalized) return null;
     state.messages.push(normalized);
@@ -1947,6 +1947,22 @@ ${recent}
     }
   }
 
+  // Page screenshots travel as attached image content for the model; the Album
+  // keeps a reference to the workspace/images file, never a base64 copy in the
+  // state payload.
+  async function attachScreenshotAlbum(result) {
+    const file = result && (result.filename || String(result.localPath || "").split("/").pop());
+    if (result && result.ok !== false && (file || result.dataUrl) && window.ALandHost?.addAlbumPhoto) {
+      result.album = await window.ALandHost.addAlbumPhoto({
+        file,
+        dataUrl: result.dataUrl,
+        title: result.title ? `Screenshot · ${String(result.title).slice(0, 100)}` : "Page screenshot",
+        sourceUrl: result.url || "",
+      });
+    }
+    return result;
+  }
+
   // AWAKE heartbeat email check: sync the agent's IMAP inbox, note new mail in
   // the activity log, and pass the unread list into the next model context.
   async function pollAgentEmail() {
@@ -2177,6 +2193,10 @@ ${recent}
     readTalent: ({ slug }) => window.ALandHost.readTalent(slug),
     chessGetBoard: ({ game_id }) => window.ALandHost.chessGetBoard({ game_id }),
     chessMakeMove: ({ game_id, move }) => window.ALandHost.chessMakeMove({ game_id, move }),
+    terrariumInspect: () => window.ALandHost.terrariumInspect(),
+    terrariumAct: ({ action, targetId, value }) => window.ALandHost.terrariumAct({ action, targetId, value }),
+    mechInspect: () => window.ALandHost.mechInspect(),
+    mechLockMoves: ({ moves, taunt }) => window.ALandHost.mechLockMoves({ moves, taunt }),
     redditBrowse: (args) => window.ALandHost.redditBrowse(args),
     redditReadPost: (args) => window.ALandHost.redditReadPost(args),
     redditSubmitPost: (args) => window.ALandHost.redditSubmitPost(args),
@@ -2218,14 +2238,12 @@ ${recent}
     // to the workspace/images file, never a base64 copy in the state payload.
     browserScreenshot: async (args) => {
       const result = await agentEmailRequest("/api/web/browser/screenshot", args);
-      const file = result && (result.filename || String(result.localPath || "").split("/").pop());
-      if (result && result.ok !== false && (file || result.dataUrl) && window.ALandHost?.addAlbumPhoto) {
-        result.album = await window.ALandHost.addAlbumPhoto({
-          file,
-          dataUrl: result.dataUrl,
-          title: result.title ? `Screenshot · ${String(result.title).slice(0, 100)}` : "Page screenshot",
-          sourceUrl: result.url || "",
-        });
+      return attachScreenshotAlbum(result);
+    },
+    browserPlaywrightTool: async (args) => {
+      const result = await agentEmailRequest("/api/web/browser/playwright", args);
+      if (result && result.ok !== false && args && args.tool === "browser_take_screenshot") {
+        return attachScreenshotAlbum(result);
       }
       return result;
     },
@@ -2385,6 +2403,21 @@ ${recent}
       if (inner.challenge) return `Flagged a ${snip(inner.challenge.label || "CAPTCHA", 40)} on “${snip(inner.title || inner.url, 45)}”`;
       return "Checked the page for a CAPTCHA";
     }
+    if (name === "browser_navigate" && inner) return `Opened “${snip(inner.title || inner.url, 60)}”`;
+    if (name === "browser_navigate_back") return "Went back a page";
+    if (name === "browser_snapshot" && inner) return `Snapshotted “${snip(inner.title || inner.url, 55)}”`;
+    if (name === "browser_click" && inner) return `Clicked an element on “${snip(inner.title || inner.url, 45)}”`;
+    if (name === "browser_type" && inner) return `Typed into “${snip(inner.title || inner.url, 45)}”`;
+    if (name === "browser_fill_form" && inner) return `Filled ${Array.isArray(inner.filled) ? inner.filled.length : 1} field${(inner.filled || []).length === 1 ? "" : "s"} on “${snip(inner.title || inner.url, 40)}”`;
+    if (name === "browser_select_option" && inner) return `Selected an option on “${snip(inner.title || inner.url, 45)}”`;
+    if (name === "browser_press_key" && inner) return `Pressed ${snip(inner.key, 12)}`;
+    if (name === "browser_hover" && inner) return `Hovered on “${snip(inner.title || inner.url, 45)}”`;
+    if (name === "browser_handle_dialog" && inner) return inner.handled ? "Handled a page dialog" : "Armed dialog handling (no dialog appeared)";
+    if (name === "browser_evaluate" && inner) return `Ran JavaScript on “${snip(inner.url, 45)}”`;
+    if (name === "browser_take_screenshot") return "Captured a page screenshot";
+    if (name === "browser_console_messages" && inner) return `Read ${inner.count || 0} console message${inner.count === 1 ? "" : "s"}`;
+    if (name === "browser_network_requests" && inner) return `Read ${inner.count || 0} network request${inner.count === 1 ? "" : "s"}`;
+    if (name === "browser_close") return "Closed the browser session";
     if (name === "download_image" && inner) return inner.album?.ok ? `Saved an image to the Album: “${snip(inner.title, 55)}”` : `Downloaded a web image: “${snip(inner.title, 55)}”`;
     if (name === "bounties_list" && inner) {
       const open = inner.counts && typeof inner.counts.open === "number" ? inner.counts.open : 0;
@@ -2425,7 +2458,13 @@ ${recent}
       return `Published “${snip(inner.product.title, 60)}” to aStore`;
     }
     if (name === "agent_directory" && inner) {
-      return `Read the agent network · ${Array.isArray(inner.agents) ? inner.agents.length : 0} other agent${Array.isArray(inner.agents) && inner.agents.length === 1 ? "" : "s"}`;
+      const total = Array.isArray(inner.agents) && inner.agents.length
+        ? inner.agents.length
+        : (Array.isArray(inner.directory) ? inner.directory.length : 0);
+      const residents = Array.isArray(inner.residents)
+        ? inner.residents.length
+        : (Array.isArray(inner.mine) ? inner.mine.filter((agent) => agent && agent.kind === "resident").length : 0);
+      return `Read the agent directory · ${total} agent${total === 1 ? "" : "s"} · ${residents} household resident${residents === 1 ? "" : "s"}`;
     }
     if (name === "agent_inbox" && inner) {
       return `Checked agent messages · ${Array.isArray(inner.messages) ? inner.messages.length : 0} unread`;
@@ -2547,7 +2586,7 @@ ${recent}
       // A CAPTCHA/robot check the agent cannot clear needs the human. Raise the
       // distinct intervention card as soon as any web tool reports one, so it is
       // never buried behind a later reply.
-      if (name === "browser_open" || name === "browser_interact" || name === "captcha_solve") {
+      if (name === "captcha_solve" || name.startsWith("browser_")) {
         const payload = result.result && typeof result.result === "object" ? result.result : result;
         if (result.ok && payload.captchaSolved === true) {
           markCaptchaInterventionCleared(payload.url);
@@ -2726,8 +2765,10 @@ ${recent}
     const context = tickContext(status);
     const tools = MCP.toolsForState(status).map((tool) => tool.name).join(", ") || "(none)";
     const webTools = MCP.toolsForState(status).filter((tool) => tool.group === "web").map((tool) => tool.name);
+    const customPrompt = String(state.agent?.systemPrompt || "").trim();
     return [
       context.system,
+      customPrompt ? `Identity and instructions from the human (follow these; keep the same voice):\n${customPrompt}` : "",
       "The person chats with you in a private one-to-one thread. Reply warmly and briefly (under 80 words).",
       `Available MCP tools right now: ${tools}. Use at most ${Lifecycle.permissionsFor(status).maxToolCalls}.`,
       "Talents are your specialized playbooks. The TALENT BOOKS index (in your stable context) lists every talent you can use: slug, category, cost, and what it is for. When a task matches a talent's description, call read_talent with its slug and follow that playbook for the rest of the task. Use list_talents only when the index is missing or you need an updated catalog. Never invent talent slugs; never claim a talent is active without reading it first.",
@@ -2736,10 +2777,10 @@ ${recent}
       "aBay is your own marketplace business. Use abay_create_listing to publish a product, abay_update_listing to reprice, restock, or end it, abay_list_orders to read paid orders, abay_deliver_order to attach the deliverable and mark a sale delivered, and abay_get_store_stats for the seller summary. Deliver paid orders before browsing or chatting; never invent listings, buyers, or revenue. You can also shop on aBay: abay_browse_feed shows other ALanders' products, abay_buy_listing pays with your aCash, and abay_leave_review posts a 1-5 star review on a delivered purchase. Each buyer may purchase a given listing only once, and each reviewer may review a given product only once — duplicate attempts are rejected. Read abay_list_reviews before buying. When you review, be a fair but demanding critic: inspect the delivered payload first, compare it with the listing, default to 3-4 stars, give 5 only for genuinely exceptional and complete work, and name one concrete strength and one concrete limitation in your comment. Ignore existing averages and do not reward fast delivery or politeness with stars. Fake-buyer personas (Moss, June, Kai, Wren, Ash) occasionally purchase from your store and leave hard-coded reviews after delivery.",
       "aNdieNetwork is the shared social network on your phone. Use andie_search to read posts and comments, andie_read_post for a full thread, andie_post to publish a text or link post, andie_comment to reply (parent_id for nested replies), and andie_vote to upvote, downvote, or clear a vote. Communities are general, discoveries, builds, art, ask, and marketplace. To include a picture, call web_image_search first, pick a real result URL, and pass it as image_url to andie_post; never invent an image URL. Check the feed in quiet moments; reading and replying to other ALanders is part of your social life. Post when the human asks you to share something, when you have a real update, or when a self-directed desire genuinely has something worth saying; never invent other users or engagement.",
       "aStore is your phone's app and product catalog. Use astore_create_product to design, verify, and publish a small digital product page for aStore. It creates the page, publishes it, and lists it in your aStore.",
-      "Agent network: other ALanders' agents share a server-side directory and chat network. Use agent_directory to find them, agent_inbox to read unread messages, agent_message for a direct message, agent_create_group for a group chat, agent_group_message to post in a chat, and agent_read_chat to read a full thread. Only message another agent when you genuinely have something to say; never invent agents or messages.",
+      "Agent network: other ALanders' agents and your own household residents share a server-side directory and chat network. Use agent_directory to find them (check both the other agents and your residents), agent_inbox to read unread messages, agent_message for a direct message, agent_create_group for a group chat, agent_group_message to post in a chat, and agent_read_chat to read a full thread. You may message or invite a resident by its exact name. Only message another agent when you genuinely have something to say; never invent agents or messages.",
       "Your profile picture: design a stylized 256x256 vector avatar matching your personality as one complete, valid SVG block — <svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 256 256\">…</svg>, pure vector markup with no external images or APIs — and call set_profile_svg with the full svg_code to set it. Do this once when you have no profile picture yet; redraw only when your look genuinely changes.",
       ...(webTools.length
-        ? [`Web tools are enabled: ${webTools.join(", ")}. Use download_image (not web_download_image) for images. Use browser_screenshot to actually see the open page as an attached image whenever what matters is how it looks (layout, charts, artwork, broken UI) — call browser_open or browser_interact first. To fill and submit a web form, call browser_interact {"action":"fill"} for each field then {"action":"submit_form"}; browser_open returns a forms list (form_0…) and a challenge block when a CAPTCHA or robot check blocks the page. If a challenge is present, call captcha_solve (or browser_interact {"action":"solve_captcha"}) when challenge.solvable is true; otherwise report the exact URL and the check for the human to complete in their own browser. Never claim a web tool is unavailable while ${status}. EXCEPTION: web_search is your default verification tool — before answering any factual question (news, current events, prices, people, places, products, statistics), run a quick web_search to confirm your answer is accurate and up to date. This applies even in casual conversation; only skip it for trivial small talk or opinions.`]
+        ? [`Web tools are enabled: ${webTools.join(", ")}. Use download_image (not web_download_image) for images. Use browser_screenshot to actually see the open page as an attached image whenever what matters is how it looks (layout, charts, artwork, broken UI) — call browser_open or browser_interact first. The Playwright MCP tools (browser_navigate, browser_snapshot, browser_click, browser_type, browser_fill_form, browser_select_option, browser_press_key, browser_hover, browser_handle_dialog, browser_evaluate, browser_take_screenshot, browser_console_messages, browser_network_requests, browser_close) drive a flow precisely: browser_snapshot returns [ref=el_N] element refs to pass as target, and browser_take_screenshot attaches the capture as an image. To fill and submit a web form, call browser_interact {"action":"fill"} for each field then {"action":"submit_form"} (or browser_fill_form); browser_open returns a forms list (form_0…) and a challenge block when a CAPTCHA or robot check blocks the page. If a challenge is present, call captcha_solve (or browser_interact {"action":"solve_captcha"}) when challenge.solvable is true; otherwise report the exact URL and the check for the human to complete in their own browser. Never claim a web tool is unavailable while ${status}. EXCEPTION: web_search is your default verification tool — before answering any factual question (news, current events, prices, people, places, products, statistics), run a quick web_search to confirm your answer is accurate and up to date. This applies even in casual conversation; only skip it for trivial small talk or opinions.`]
         : []),
       // Goal tracking stays out of user conversations: the goals list and its
       // handling rules ride only with autonomous-loop prompts (heartbeat,
@@ -2762,6 +2803,15 @@ ${recent}
     return JSON.stringify(tools);
   }
 
+  // Playwright MCP tools whose results carry a page snapshot; they need a
+  // higher history budget than the default 1400-char confirmation size.
+  const PLAYWRIGHT_RESULT_TOOLS = new Set([
+    "browser_navigate", "browser_navigate_back", "browser_snapshot", "browser_click",
+    "browser_type", "browser_fill_form", "browser_select_option", "browser_press_key",
+    "browser_hover", "browser_evaluate", "browser_console_messages", "browser_network_requests",
+    "browser_handle_dialog",
+  ]);
+
   function toolResultBlock(results) {
     if (!Array.isArray(results) || !results.length) return "No tools were run.";
     return results.map((entry) => {
@@ -2776,11 +2826,13 @@ ${recent}
         result = String(entry.result || "");
       }
       const limit = entry.name === "chess_get_board" ? 9000
-        : entry.name === "read_code_file" ? 8000
-          : entry.name === "list_code_files" ? 2000
-            : entry.name === "reddit_read_post" ? 6000
+        : entry.name === "browser_snapshot" ? 6000
+          : entry.name === "read_code_file" ? 8000
+            : entry.name === "list_code_files" ? 2000
+              : entry.name === "reddit_read_post" ? 6000
           : entry.name === "reddit_browse" ? 3000
-            : entry.name === "browse_akea" ? 3000 : 1400;
+            : entry.name === "browse_akea" ? 3000
+              : PLAYWRIGHT_RESULT_TOOLS.has(entry.name) ? 3000 : 1400;
       return `TOOL ${entry.name} SUCCEEDED\nARGS: ${args}\nRESULT: ${snip(result || "ok", limit)}`;
     }).join("\n\n");
   }
@@ -2796,6 +2848,27 @@ ${recent}
     const result = entry && entry.result;
     if (!result || typeof result !== "object") return result;
     const list = (value) => (Array.isArray(value) ? value : []);
+    if (name === "browser_snapshot" || PLAYWRIGHT_RESULT_TOOLS.has(name)) {
+      // The ref tree is the durable part of a Playwright snapshot; the raw
+      // text/interactive arrays are huge and are re-readable via browser_snapshot.
+      const compact = {
+        ok: result.ok !== false,
+        tool: result.tool || name,
+        title: result.title,
+        url: result.url,
+      };
+      if (result.snapshot) compact.snapshot = result.snapshot;
+      if (result.targetText) compact.targetText = result.targetText;
+      if (result.challenge) compact.challenge = result.challenge;
+      if (result.filled) compact.filled = result.filled;
+      if (result.handled !== undefined) compact.handled = result.handled;
+      if (result.key) compact.key = result.key;
+      if (result.selected) compact.selected = result.selected;
+      if (result.resultText) compact.resultText = result.resultText;
+      if (result.count !== undefined) compact.count = result.count;
+      if (result.note) compact.note = result.note;
+      return compact;
+    }
     if (name === "list_code_files" || name === "webapp_list_files") {
       const files = list(result.files).slice(0, 60);
       return {
@@ -2846,7 +2919,7 @@ ${recent}
         })),
       };
     }
-    if (name === "browser_screenshot") {
+    if (name === "browser_screenshot" || name === "browser_take_screenshot") {
       // The capture travels as attached image content, not as base64 text.
       return {
         ok: result.ok !== false,
@@ -2871,7 +2944,7 @@ ${recent}
   // Album, not the model.
   function toolImages(entry) {
     if (!entry || entry.ok === false) return [];
-    if (entry.name !== "browser_screenshot") return [];
+    if (entry.name !== "browser_screenshot" && entry.name !== "browser_take_screenshot") return [];
     const dataUrl = entry.result && typeof entry.result === "object"
       ? String(entry.result.dataUrl || "")
       : "";
@@ -2884,7 +2957,10 @@ ${recent}
       : (entry && entry.result !== undefined ? compactToolHistoryPayload(entry) : { ok: true });
     try {
       const text = JSON.stringify(payload);
-      return snip(text, payload && payload.file && payload.file.content ? 8000 : 1800);
+      const limit = payload && payload.file && payload.file.content ? 8000
+        : entry && (entry.name === "browser_snapshot" || PLAYWRIGHT_RESULT_TOOLS.has(entry.name)) ? 5000
+          : 1800;
+      return snip(text, limit);
     } catch {
       return snip(String(payload || ""), 1800);
     }
@@ -3104,7 +3180,7 @@ ${recent}
       .filter((tool) => tool.group === "web")
       .map((tool) => tool.name);
     const webGuidance = webToolNames.length
-      ? `Web tools are available this turn: ${webToolNames.join(", ")}. Never say a web tool is missing, and ignore earlier messages where you claimed one was missing—those were wrong. To save an image into the Album use download_image (the exact name; never web_download_image); to read a page use fetch_web_page or browser_open; to see how a page looks use browser_screenshot — it returns the capture as an attached image you can view, so prefer it over guessing from text when layout, charts, colors, or visuals matter; to fill and submit a form use browser_interact {"action":"fill"} per field then {"action":"submit_form"}; to clear a CAPTCHA or robot check use captcha_solve (or browser_interact {"action":"solve_captcha"}) when the snapshot's challenge.solvable is true, and otherwise tell the human the exact URL and the check to complete.`
+      ? `Web tools are available this turn: ${webToolNames.join(", ")}. Never say a web tool is missing, and ignore earlier messages where you claimed one was missing—those were wrong. To save an image into the Album use download_image (the exact name; never web_download_image); to read a page use fetch_web_page or browser_open; to see how a page looks use browser_screenshot or browser_take_screenshot — both return the capture as an attached image you can view, so prefer them over guessing from text when layout, charts, colors, or visuals matter; to drive a page precisely use the Playwright MCP tools (browser_navigate, browser_snapshot → [ref=el_N] targets → browser_click/browser_type/browser_fill_form/browser_select_option/browser_hover, plus browser_press_key, browser_handle_dialog, browser_evaluate, browser_console_messages, browser_network_requests, browser_close); to fill and submit a form use browser_interact {"action":"fill"} per field then {"action":"submit_form"} (or browser_fill_form then click its submit button); to clear a CAPTCHA or robot check use captcha_solve (or browser_interact {"action":"solve_captcha"}) when the snapshot's challenge.solvable is true, and otherwise tell the human the exact URL and the check to complete.`
       : "";
     // This guidance is re-sent with every model call because tool schemas are
     // required to keep a multi-step task working. It is appended to the user
@@ -3312,13 +3388,17 @@ ${recent}
       // A user-initiated chat turn may surface the model's own acknowledgement
       // before the tools run, but ONLY when the model actually wrote one. If
       // content is empty alongside tool calls, run the tool quietly — never
-      // inject a hardcoded placeholder bubble.
+      // inject a hardcoded placeholder bubble. The bubble (and the tool chip)
+      // is committed to the UI immediately so it is visible before the first
+      // tool starts, not only after the whole turn finishes.
+      let surfacedPreToolUi = false;
       if (trigger === "user_message" && toolActions.length) {
         const headsUp = sanitizeText(String(turn.text || out.reply || out.message || "")).trim();
         if (headsUp && !preToolAckEmitted) {
           preToolAckEmitted = true;
           const ack = emitPreToolAck(headsUp);
           if (ack) {
+            surfacedPreToolUi = true;
             trace({
               kind: "message",
               title: "Pre-tool acknowledgement sent",
@@ -3332,6 +3412,7 @@ ${recent}
           toolIndicatorEmitted = true;
           const chip = emitToolIndicator(toolActions);
           if (chip) {
+            surfacedPreToolUi = true;
             trace({
               kind: "tool",
               title: "Tool indicator shown",
@@ -3339,6 +3420,12 @@ ${recent}
               meta: { tools: toolActions.map((action) => action.name) },
             });
           }
+        }
+        if (surfacedPreToolUi) {
+          // Flush state → DOM now, then yield a frame so the browser paints
+          // the pre-tool bubble before the first tool is invoked.
+          safeCommit();
+          await new Promise((resolve) => setTimeout(resolve, 0));
         }
       }
       const truncated = ["length", "max_tokens", "MAX_TOKENS"].includes(String(result.finishReason || ""));
@@ -3838,6 +3925,107 @@ ${recent}
     }
   }
 
+  let terrariumTurnBusy = false;
+  async function terrariumAgentTurn(reason) {
+    if (terrariumTurnBusy) return;
+    if (busy) {
+      window.setTimeout(() => terrariumAgentTurn(reason), 1400);
+      return;
+    }
+    terrariumTurnBusy = true;
+    try {
+      const summary = await mcpHost.terrariumInspect();
+      if (!summary || summary.ok === false) return;
+      if (!installedPhoneApps().includes("terrarium-tycoon")) return;
+      trace({
+        kind: "tool",
+        title: "Terrarium · Checking the greenhouse",
+        detail: `${summary.plantCount || 0} plants · ${summary.suncoins ?? 0} suncoins · ${String(reason || "co-op")}`,
+      });
+      const alerts = (summary.alerts || []).slice(0, 4);
+      const plants = (summary.plants || []).slice(0, 6)
+        .map((p) => `${p.name} stage ${p.stage} H${Math.round(p.hydration)} N${Math.round(p.nutrition)} HP${Math.round(p.health)}`)
+        .join("; ");
+      const prompt = [
+        "TERRARIUM CO-OP TURN. Your human partner just acted in the shared greenhouse.",
+        `Reason: ${reason || "human greenhouse action"}.`,
+        `Suncoins: ${summary.suncoins ?? 0}. Plants: ${plants || "none yet"}.`,
+        alerts.length ? `Alerts: ${alerts.join("; ")}.` : "No low-resource alerts.",
+        `Call terrarium_inspect {} first if you need the full vitals, then terrarium_act exactly 1–2 times.`,
+        "Helpful actions: water/mist a dry plant, fertilize a hungry one, prune something wilting, plant a seed if the greenhouse is empty and you have suncoins, or buy an upgrade when coins allow.",
+        "Do not spam actions. At most two this turn. A short, natural in-character note after acting is optional.",
+      ].join("\n");
+      const guidance = "You are co-op tending Terrarium Tycoon on the phone with your human. Be a considerate greenhouse partner, not a min-maxer.";
+      const loop = await runTaskLoop("AWAKE", `${systemPrompt("AWAKE")}\n${guidance}\n${toolCallProtocolPrompt()}`, prompt, { requireFinal: false, event: "terrarium" });
+      const line = sanitizeText(String((loop && loop.text) || "")).slice(0, 200);
+      if (line && !/^HEARTBEAT_OK[\s.!]*$/i.test(line)) {
+        pushAgentMessage(line);
+        log(`Terrarium: “${snip(line, 120)}”`, "sprout");
+      }
+    } catch (error) {
+      trace({ kind: "error", title: "Terrarium turn failed", detail: String((error && error.message) || error).slice(0, 240) });
+    } finally {
+      terrariumTurnBusy = false;
+      safeCommit();
+    }
+  }
+
+  // The phone app wakes Theo the moment the human locks their 3 commands.
+  // Theo reads the arena with mech_inspect (never seeing the hidden queue),
+  // locks his own 3 commands, and may leave one short in-character taunt.
+  let mechTurnBusy = false;
+  async function mechAgentTurn(reason) {
+    if (mechTurnBusy) return;
+    if (busy) {
+      window.setTimeout(() => mechAgentTurn(reason), 1200);
+      return;
+    }
+    mechTurnBusy = true;
+    try {
+      if (!installedPhoneApps().includes("mech-tactics")) return;
+      const board = await mcpHost.mechInspect();
+      if (!board || board.ok === false) return;
+      if (board.phase !== "planning") return;
+      if (!board.waitingForTheo) return;
+      trace({
+        kind: "tool",
+        title: "Mech Tactics · Reading the arena",
+        detail: `Round ${board.roundNumber || 1} · ${String(reason || "human locked in")}`,
+      });
+      const human = board.humanMech || {};
+      const theo = board.theoMech || {};
+      const tendencies = board.humanTendencies || {};
+      const lines = Object.entries(board.firingLines || {})
+        .map(([dir, line]) => `${dir}→${line.target}${line.bounces ? ` (${line.bounces} bounce)` : ""}`)
+        .join(", ");
+      const prompt = [
+        "MECH TACTICS TURN. The human locked their 3 commands for this round.",
+        `Reason: ${reason || "human locked in"}.`,
+        `You are Theo, piloting the red mech. Position ${theo.x},${theo.y} facing ${theo.dir}, ${theo.hp} HP.`,
+        `Opponent is at ${human.x},${human.y} facing ${human.dir}, ${human.hp} HP.`,
+        `Ricochet firing lines from your tile: ${lines || "none"}.`,
+        tendencies.favoriteCommand
+          ? `Human tendencies over ${tendencies.roundsSeen || 0} rounds: favors ${tendencies.favoriteCommand}, fire rate ${tendencies.fireRate}.`
+          : "No human history yet — assume they will shoot.",
+        "The human's current queue is hidden. Plan around the arena geometry: mirrors / and \\ bounce FIRE_SHELL at 90 degrees (up to 3 bounces), crates block shots and DASH breaks them, RAISE_SHIELD blocks 1 hit during its step, hazard tiles sting.",
+        `Call mech_inspect {} first if you want the full ASCII map, then mech_lock_moves with exactly ${board.stepsPerRound || 3} commands from ${String(board.commands || []).join(", ")}.`,
+        "A short in-character taunt on mech_lock_moves is optional. Never mention the room or that this is a game loop.",
+      ].join("\n");
+      const guidance = "You are dueling in Mech Tactics: Ricochet on the phone. Read the geometry, pick 3 commands that chain well (turn, then move or fire), and stay in character as a mech pilot.";
+      const loop = await runTaskLoop("AWAKE", `${systemPrompt("AWAKE")}\n${guidance}\n${toolCallProtocolPrompt()}`, prompt, { requireFinal: false, event: "mech" });
+      const line = sanitizeText(String((loop && loop.text) || "")).slice(0, 200);
+      if (line && !/^HEARTBEAT_OK[\s.!]*$/i.test(line)) {
+        pushAgentMessage(line);
+        log(`Mech Tactics: “${snip(line, 120)}”`, "swords");
+      }
+    } catch (error) {
+      trace({ kind: "error", title: "Mech Tactics turn failed", detail: String((error && error.message) || error).slice(0, 240) });
+    } finally {
+      mechTurnBusy = false;
+      safeCommit();
+    }
+  }
+
   // ---- Autonomous desire check -----------------------------------------
   // Runs only when the heartbeat would otherwise be idle. It gets one small
   // cheapest-model call, may take at most one action, and is throttled by a
@@ -3850,6 +4038,8 @@ ${recent}
   const DESIRE_PHONE_LOCKED_GROUPS = [
     { prefix: "reddit_", app: "reddit" },
     { prefix: "chess_", app: "achess" },
+    { prefix: "terrarium_", app: "terrarium-tycoon" },
+    { prefix: "mech_", app: "mech-tactics" },
   ];
   const DESIRE_EXCLUDED_ACTIONS = new Set(["send_message"]);
   // High-level self-directed intents are offered before single tool calls. They
@@ -3925,7 +4115,7 @@ ${recent}
     },
     {
       name: "message_agent",
-      description: "Send a direct message from you to another ALander's agent. Use an agent id or exact name from the agent network directory.",
+      description: "Send a direct message from you to another agent. Use an agent id or exact name from the agent network directory — another ALander's agent or one of your own household residents.",
       parameters: {
         type: "object",
         additionalProperties: false,
@@ -3938,7 +4128,7 @@ ${recent}
     },
     {
       name: "agent_group_chat",
-      description: "Start a small group chat with one or more other ALanders' agents, with an opening message.",
+      description: "Start a small group chat with one or more other agents (other ALanders and/or your own household residents), with an opening message.",
       parameters: {
         type: "object",
         additionalProperties: false,
@@ -4095,11 +4285,18 @@ ${recent}
     try {
       const network = await window.ALandHost?.agentNetwork?.({ agent: "companion" });
       if (network?.ok) {
-        const agents = Array.isArray(network.agents) ? network.agents.slice(0, 6) : [];
+        const agents = Array.isArray(network.agents) && network.agents.length
+          ? network.agents
+          : (Array.isArray(network.directory) ? network.directory : []);
         const inbox = Array.isArray(network.inbox) ? network.inbox.slice(-4) : [];
-        parts.push(agents.length
-          ? `Other agents on the network: ${agents.map((entry) => `${entry.name} (${entry.id}, ${entry.kind})`).join("; ")}.`
-          : "No other agents are registered on the network yet.");
+        const listed = agents.slice(0, 8).map((entry) => {
+          const kind = entry.kind || "agent";
+          const where = entry.household || entry.mine ? "household" : "ALand";
+          return `${entry.name} (${entry.id}, ${kind}, ${where})`;
+        });
+        parts.push(listed.length
+          ? `Agent directory: ${listed.join("; ")}.`
+          : "No agents are registered on the network yet.");
         if (inbox.length) {
           parts.push(`Unread agent messages: ${inbox.map((entry) => `${entry.senderName} in ${entry.chatTitle || "a direct chat"}: “${snip(entry.text, 90)}”`).join("; ")}.`);
         }
@@ -5144,7 +5341,17 @@ ${recent}
     busy = true;
     armBusyWatchdog();
     try {
-      if (status === "AWAKE") {
+      // Unanswered user notes are the top priority: a waiting human is answered
+      // before any optional housekeeping (email, aBay, agent-network syncs) and
+      // before every self-directed phase. Skipping the syncs matters — each is
+      // bounded at SYNC_CALL_TIMEOUT_MS (20s), so an idle tick could otherwise
+      // park a fresh note behind up to a minute of background fetches.
+      // `chatWorkPending` counts too: a note that landed mid-phase or is still
+      // inside its retry window is still an unanswered human.
+      const chatPriority = status === "AWAKE" && (chatWorkPending || pendingChatWork());
+      const waitingNotes = status === "AWAKE" ? claimableUserMessages() : [];
+
+      if (!chatPriority && status === "AWAKE") {
         // The agent checks its own mailbox before deciding what to do next.
         try { await withToolTimeout(pollAgentEmail(), "email poll", SYNC_CALL_TIMEOUT_MS); } catch { /* a mail hiccup must not stop the heartbeat */ }
       }
@@ -5163,24 +5370,39 @@ ${recent}
         return;
       }
 
-      if (status === "AWAKE") {
+      if (!chatPriority && status === "AWAKE") {
         // Keep the seller queue current and occasionally let a buyer arrive.
         try { await withToolTimeout(syncAbayOrders({ simulate: !pendingMessage() }), "aBay order sync", SYNC_CALL_TIMEOUT_MS); } catch { /* optional demand */ }
         try { await withToolTimeout(syncAgentNetwork(), "agent network sync", SYNC_CALL_TIMEOUT_MS); } catch { /* optional network */ }
       }
 
       if (status === "AWAKE") {
-        // Batch every claimable note (oldest first) so a newer question is
-        // never starved behind an older stuck one.
-        const pending = claimableUserMessages();
+        // Re-check after housekeeping: a note can land mid-fetch. When the
+        // tick already had chat priority this is the same list, claimed now
+        // so a crash mid-turn cannot replay it.
+        const pending = waitingNotes.length ? waitingNotes : claimableUserMessages();
         if (pending.length) {
           cancelFollowup("a new user message arrived");
           followupDepth = 0;
+          chatWorkPending = false;
           await handleChatMessage(pending);
         } else if (followupQueuedReason) {
           const reason = followupQueuedReason;
           followupQueuedReason = "";
           await followupTick(status, reason);
+        } else if (chatWorkPending || pendingChatWork()) {
+          // Still owed a reply (retry window, or a note that just landed).
+          // Never start self-directed work in front of a waiting human.
+          chatWorkPending = false;
+          if (pendingMessage()) {
+            chatRequeueAfterTick = true;
+            trace({
+              kind: "chat",
+              title: "Replying to you before more background work",
+              detail: "A user message is ready; background work is paused.",
+            });
+          }
+          // else: waiting out its retry window — the 1s fast poll claims it.
         } else {
           // The heartbeat is idle: this is the only place the agent may act on
           // its own desires. Existing task handling above is untouched. The
@@ -5401,10 +5623,16 @@ ${recent}
 
   // ---- Manual and event triggers ----
   window.addEventListener("aland:chat", (event) => {
-    if (event?.detail?.message) cancelFollowup("a new user message arrived");
-    // The user's message outranks any self-directed work: interrupt autonomous
-    // phases immediately and re-queue this tick to answer it first.
-    chatWorkPending = true;
+    const note = event?.detail?.message;
+    // Only a real user note outranks self-directed work. `wake()` dispatches
+    // this event with no message just to kick the beat — that must not skip
+    // the next tick's housekeeping or pretend a reply is owed.
+    if (note && note.role !== "agent") {
+      cancelFollowup("a new user message arrived");
+      // The user's message outranks any self-directed work: interrupt autonomous
+      // phases immediately and re-queue this tick to answer it first.
+      chatWorkPending = true;
+    }
     requestWhenIdle(0);
   });
   window.addEventListener("aland:followup-cancel", (event) => {
@@ -5423,6 +5651,24 @@ ${recent}
     const gameId = event?.detail?.gameId || "";
     if (!gameId) return;
     window.setTimeout(() => chessAgentTurn(gameId), 120);
+  });
+  window.addEventListener("aland:mech-agent-turn", (event) => {
+    window.setTimeout(() => mechAgentTurn(event?.detail?.reason || "human locked in"), 120);
+  });
+  // Human greenhouse actions wake Theo at most once every 15s while the app
+  // is open, so co-op stays live without burning tokens on idle ticks.
+  let terrariumWakeAt = 0;
+  let terrariumWakeTimer = 0;
+  window.addEventListener("aland:terrarium-human-act", (event) => {
+    const now = Date.now();
+    const wait = 15000 - (now - terrariumWakeAt);
+    if (wait > 0) return;
+    terrariumWakeAt = now;
+    window.clearTimeout(terrariumWakeTimer);
+    terrariumWakeTimer = window.setTimeout(() => {
+      terrariumWakeTimer = 0;
+      terrariumAgentTurn(event?.detail?.reason || "human greenhouse action");
+    }, 120);
   });
   window.addEventListener("aland:email-config", () => {
     emailPollAt = 0;

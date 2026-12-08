@@ -37,6 +37,10 @@ function fakeHost(overrides = {}) {
     installPhoneApp(args) { this.calls.push(["astore_install_app", args]); return { ok: true, appId: args.app_id, name: "aChess", installed: ["achess"] }; },
     chessGetBoard(args) { this.calls.push(["chess_get_board", args]); return { ok: true, gameId: args.game_id || "game-1", found: true, fen: "start", turn: "AGENT", legalMoves: [{ uci: "e7e5", san: "e5" }] }; },
     chessMakeMove(args) { this.calls.push(["chess_make_move", args]); return { ok: true, move: { san: "e5" }, game: { id: args.game_id, status: "ACTIVE" } }; },
+    terrariumInspect() { this.calls.push(["terrarium_inspect", {}]); return { ok: true, suncoins: 30, plantCount: 1, plants: [{ id: "p1", name: "Fern #1", stage: 2, hydration: 40, nutrition: 60, health: 80 }], alerts: ["Fern #1: low hydration (40%)"], recentHumanActions: [{ actor: "human", text: "You watered Fern #1" }] }; },
+    terrariumAct(args) { this.calls.push(["terrarium_act", args]); return { ok: true, action: args.action, plantId: args.targetId || "p1", event: { text: `Theo ${args.action} Fern #1` }, suncoins: 28 }; },
+    mechInspect() { this.calls.push(["mech_inspect", {}]); return { ok: true, phase: "planning", waitingForTheo: true, ascii: "H=you(N,3HP) T=theo(S,3HP)", firingLines: { N: { target: "theo", bounces: 1 } }, humanTendencies: { favoriteCommand: "FIRE_SHELL" }, commands: ["MOVE_FORWARD"] }; },
+    mechLockMoves(args) { this.calls.push(["mech_lock_moves", args]); return { ok: true, moves: args.moves, taunt: args.taunt || "", state: { phase: "planning" } }; },
     redditBrowse(args) { this.calls.push(["reddit_browse", args]); return { ok: true, posts: [{ id: "p1", title: "Hello" }], after: "next", subreddit: args.subreddit || "popular" }; },
     redditReadPost(args) { this.calls.push(["reddit_read_post", args]); return { ok: true, post: { id: args.post_id, title: "Hello" }, comments: [{ id: "c1" }] }; },
     redditSubmitPost(args) { this.calls.push(["reddit_submit_post", args]); return { ok: true, id: "new1", url: "https://reddit.com/x" }; },
@@ -63,6 +67,12 @@ function fakeHost(overrides = {}) {
     browserInteract(args) { this.calls.push(["browser_interact", args]); return { ok: true, action: args.action, url: "https://example.com", title: "Example", interactive: [], images: [], challenge: null }; },
     browserCaptchaSolve(args) { this.calls.push(["captcha_solve", args]); return { ok: true, url: "https://example.com", title: "Example", captchaSolved: true, challenge: null }; },
     browserScreenshot(args) { this.calls.push(["browser_screenshot", args]); return { ok: true, url: "https://example.com", title: "Example", mime: "image/png", width: 800, height: 600, dataUrl: "data:image/png;base64,AAAA" }; },
+    browserPlaywrightTool(args) {
+      this.calls.push([args.tool, args]);
+      if (args.tool === "browser_take_screenshot") return { ok: true, tool: args.tool, url: "https://example.com", title: "Example", mime: "image/png", dataUrl: "data:image/png;base64,AAAA" };
+      if (args.tool === "browser_snapshot") return { ok: true, tool: args.tool, title: "Example", snapshot: '- document "Example"\n  - link "Home" [ref=el_0]' };
+      return { ok: true, tool: args.tool, url: "https://example.com", title: "Example", interactive: [], challenge: null };
+    },
     downloadImage(args) { this.calls.push(["download_image", args]); return { ok: true, title: "A photo", localPath: "workspace/images/a.jpg", album: args.save_to_album ? { ok: true } : null }; },
     ...overrides,
   };
@@ -82,6 +92,8 @@ test("the MCP registry exposes all lifecycle tool groups", () => {
     "set_profile_svg",
     "time_now", "list_calendar_events", "add_calendar_event", "remove_calendar_event",
     "fetch_web_page", "search_web", "browse_akea", "buy_akea_item", "decorate_room",
+    "terrarium_inspect", "terrarium_act",
+    "mech_inspect", "mech_lock_moves",
     "aemail_list_messages", "aemail_read_message", "aemail_send_email",
     "web_search", "web_image_search", "browser_open", "browser_interact", "captcha_solve", "browser_screenshot", "download_image",
     "bounties_list", "bounty_accept",
@@ -156,6 +168,51 @@ test("aStore install and chess tools are awake-only and dispatch to the host", a
   const missing = await mcp.invoke(host, "chess_make_move", {}, { state: "AWAKE" });
   assert.equal(missing.ok, false);
   assert.match(missing.error, /move is required|expected string|too short|missing/i);
+});
+
+test("terrarium tools are awake-only and dispatch to the host", async () => {
+  const host = fakeHost();
+  for (const name of ["terrarium_inspect", "terrarium_act"]) {
+    assert.ok(mcp.toolsForState("AWAKE").some((tool) => tool.name === name), name);
+    assert.equal(mcp.toolsForState("ASLEEP").some((tool) => tool.name === name), false, name);
+  }
+
+  const inspect = await mcp.invoke(host, "terrarium_inspect", {}, { state: "AWAKE" });
+  assert.equal(inspect.ok, true);
+  assert.equal(inspect.result.plantCount, 1);
+  assert.deepEqual(host.calls.at(-1), ["terrarium_inspect", {}]);
+
+  const act = await mcp.invoke(host, "terrarium_act", { action: "water", targetId: "p1" }, { state: "AWAKE" });
+  assert.equal(act.ok, true);
+  assert.equal(act.result.action, "water");
+  assert.equal(host.calls.at(-1)[0], "terrarium_act");
+  assert.equal(host.calls.at(-1)[1].action, "water");
+  assert.equal(host.calls.at(-1)[1].targetId, "p1");
+
+  const bad = await mcp.invoke(host, "terrarium_act", { action: "explode" }, { state: "AWAKE" });
+  assert.equal(bad.ok, false);
+});
+
+test("mech tactics tools are awake-only and dispatch to the host", async () => {
+  const host = fakeHost();
+  for (const name of ["mech_inspect", "mech_lock_moves"]) {
+    assert.ok(mcp.toolsForState("AWAKE").some((tool) => tool.name === name), name);
+    assert.equal(mcp.toolsForState("ASLEEP").some((tool) => tool.name === name), false, name);
+  }
+
+  const inspect = await mcp.invoke(host, "mech_inspect", {}, { state: "AWAKE" });
+  assert.equal(inspect.ok, true);
+  assert.equal(inspect.result.waitingForTheo, true);
+  assert.deepEqual(host.calls.at(-1), ["mech_inspect", {}]);
+
+  const lock = await mcp.invoke(host, "mech_lock_moves", { moves: ["FIRE_SHELL", "RAISE_SHIELD", "DASH"], taunt: "nice try" }, { state: "AWAKE" });
+  assert.equal(lock.ok, true);
+  assert.equal(host.calls.at(-1)[0], "mech_lock_moves");
+  assert.deepEqual(host.calls.at(-1)[1].moves, ["FIRE_SHELL", "RAISE_SHIELD", "DASH"]);
+  assert.equal(host.calls.at(-1)[1].taunt, "nice try");
+
+  const bad = await mcp.invoke(host, "mech_lock_moves", { moves: ["JUMP"], taunt: "x" }, { state: "AWAKE" });
+  assert.equal(bad.ok, false);
 });
 
 test("Reddit tools are awake-only and dispatch to the host", async () => {
@@ -341,6 +398,61 @@ test("forms and CAPTCHA tools are exposed, validated, and aliased", async () => 
   assert.ok(captchaDef, "captcha_solve is registered");
   assert.equal(captchaDef.group, "web");
   assert.match(captchaDef.description, /CAPTCHA|robot check/i);
+});
+
+test("the Playwright MCP tool surface is registered and dispatches to the host", async () => {
+  const host = fakeHost();
+  const names = [
+    "browser_navigate", "browser_navigate_back", "browser_snapshot", "browser_click",
+    "browser_type", "browser_fill_form", "browser_select_option", "browser_press_key",
+    "browser_hover", "browser_handle_dialog", "browser_evaluate", "browser_take_screenshot",
+    "browser_console_messages", "browser_network_requests", "browser_close",
+  ];
+  for (const name of names) {
+    const def = mcp.TOOL_DEFINITIONS.find((tool) => tool.name === name);
+    assert.ok(def, `${name} is registered`);
+    assert.equal(def.group, "web", name);
+    assert.ok(mcp.toolsForState("AWAKE").some((tool) => tool.name === name), `${name} is allowed while AWAKE`);
+  }
+
+  const navigated = await mcp.invoke(host, "browser_navigate", { url: "https://example.com" }, { state: "AWAKE" });
+  assert.equal(navigated.ok, true);
+  assert.equal(navigated.result.tool, "browser_navigate");
+  assert.deepEqual(host.calls.at(-1), ["browser_navigate", { tool: "browser_navigate", url: "https://example.com" }]);
+
+  const clicked = await mcp.invoke(host, "browser_click", {
+    target: "el_3", doubleClick: true, modifiers: ["Shift"],
+  }, { state: "AWAKE" });
+  assert.equal(clicked.ok, true);
+  assert.deepEqual(host.calls.at(-1), ["browser_click", {
+    tool: "browser_click", target: "el_3", element: "", doubleClick: true, button: "",
+    modifiers: ["Shift"],
+  }]);
+
+  const filled = await mcp.invoke(host, "browser_fill_form", {
+    fields: [{ name: "email", value: "a@example.com" }],
+  }, { state: "AWAKE" });
+  assert.equal(filled.ok, true);
+  assert.deepEqual(host.calls.at(-1)[1].fields, [{ name: "email", target: "", value: "a@example.com" }]);
+
+  const snapshot = await mcp.invoke(host, "browser_snapshot", {}, { state: "AWAKE" });
+  assert.equal(snapshot.ok, true);
+  assert.match(snapshot.result.snapshot, /\[ref=el_0\]/);
+
+  // browser_click is now a first-class tool, not an alias of browser_interact.
+  assert.equal(mcp.canonicalToolName("browser_click"), "browser_click");
+  // Official camelCase and snake_case spellings both validate.
+  const shot = await mcp.invoke(host, "browser_take_screenshot", { fullPage: true, type: "jpeg" }, { state: "AWAKE" });
+  assert.equal(shot.ok, true);
+  assert.equal(host.calls.at(-1)[1].fullPage, true);
+  const dialog = await mcp.invoke(host, "browser_handle_dialog", { accept: true, promptText: "ok" }, { state: "AWAKE" });
+  assert.equal(dialog.ok, true);
+  assert.equal(host.calls.at(-1)[1].promptText, "ok");
+
+  // Schemas reject unknown fields so the surface stays tight.
+  const bad = await mcp.invoke(host, "browser_click", { target: "el_1", zoom: 2 }, { state: "AWAKE" });
+  assert.equal(bad.ok, false);
+  assert.match(bad.error, /unknown field/);
 });
 
 test("invoke rejects unknown tools and bad arguments", async () => {

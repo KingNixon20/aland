@@ -521,5 +521,195 @@ class ScreenshotTests(unittest.TestCase):
         self.assertTrue(calls.get("full_page"))
 
 
+class PlaywrightToolTests(unittest.TestCase):
+    """The official Playwright MCP tool surface (microsoft/playwright-mcp)."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        web.configure(self.temp.name)
+        self.user_id = "pw-user"
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def test_unknown_tool_names_are_rejected(self):
+        with self.assertRaises(web.WebToolsError) as context:
+            web.playwright_tool(self.user_id, "browser_teleport", {})
+        self.assertIn("unknown Playwright tool", str(context.exception))
+
+    def test_playwright_only_tools_need_the_browser(self):
+        with mock.patch.object(web, "async_playwright", None):
+            for tool in ("browser_evaluate", "browser_hover", "browser_press_key",
+                         "browser_take_screenshot", "browser_console_messages",
+                         "browser_network_requests", "browser_handle_dialog",
+                         "browser_select_option"):
+                with self.assertRaises(web.DependencyMissing, msg=tool):
+                    web.playwright_tool(self.user_id, tool, {})
+
+    def test_browser_close_without_a_session_is_a_no_op(self):
+        with mock.patch.object(web._BROWSER, "has_session", return_value=False):
+            result = web.playwright_tool(self.user_id, "browser_close", {})
+        self.assertTrue(result["ok"])
+        self.assertFalse(result["closed"])
+
+    def test_static_fallback_navigate_and_snapshot_carry_refs(self):
+        page = b"""<html><head><title>Shop</title></head><body>
+        <p>Handmade mugs.</p>
+        <a href="/buy">Buy now</a>
+        <input type="search" name="q" placeholder="Search">
+        </body></html>"""
+
+        with mock.patch.object(web, "async_playwright", None), \
+             mock.patch.object(web, "safe_public_url", return_value=urlsplit("https://example.com/shop")), \
+             mock.patch.object(web, "_static_fetch_document",
+                               return_value=("https://example.com/shop", page.decode(), "text/html")):
+            opened = web.playwright_tool(self.user_id, "browser_navigate", {"url": "https://example.com/shop"})
+        self.assertEqual(opened["tool"], "browser_navigate")
+        self.assertEqual(opened["title"], "Shop")
+        self.assertIn("Handmade mugs.", opened["snapshot"])
+        self.assertIn("[ref=el_0]", opened["snapshot"])
+        self.assertIn('link "Buy now" [ref=el_0]', opened["snapshot"])
+
+        with mock.patch.object(web, "async_playwright", None):
+            snapshot = web.playwright_tool(self.user_id, "browser_snapshot", {})
+        self.assertEqual(snapshot["tool"], "browser_snapshot")
+        self.assertIn("[ref=el_1]", snapshot["snapshot"])
+
+    def test_static_fallback_fill_form(self):
+        page = b"""<html><head><title>Sign up</title></head><body>
+        <input type="text" name="email"><input type="text" name="name">
+        </body></html>"""
+
+        with mock.patch.object(web, "async_playwright", None), \
+             mock.patch.object(web, "safe_public_url", return_value=urlsplit("https://example.com/")), \
+             mock.patch.object(web, "_static_fetch_document",
+                               return_value=("https://example.com/", page.decode(), "text/html")):
+            web.playwright_tool(self.user_id, "browser_navigate", {"url": "https://example.com/"})
+            result = web.playwright_tool(self.user_id, "browser_fill_form", {
+                "fields": [{"name": "email", "value": "a@example.com"}, {"name": "name", "value": "Al"}],
+            })
+        self.assertEqual(result["tool"], "browser_fill_form")
+        self.assertEqual(result["filled"], ["email", "name"])
+
+    def test_click_types_and_evaluates_against_the_live_page(self):
+        import asyncio
+
+        clicks = []
+        pressed = []
+
+        class FakeLocator:
+            async def scroll_into_view_if_needed(self, timeout=None):
+                return None
+
+            async def click(self, **kwargs):
+                clicks.append(kwargs)
+
+            async def fill(self, text, timeout=None):
+                pressed.append(("fill", text))
+
+            async def press(self, key, timeout=None):
+                pressed.append(("press", key))
+
+            async def select_option(self, values, timeout=None):
+                pressed.append(("select", values))
+
+            async def hover(self, timeout=None):
+                pressed.append(("hover",))
+
+            async def evaluate(self, function, timeout=None):
+                return {"title": "Live"}
+
+        class FakeKeyboard:
+            async def press(self, key):
+                pressed.append(("press", key))
+
+        class FakePage:
+            url = "https://example.com/"
+            keyboard = FakeKeyboard()
+
+            async def evaluate(self, function):
+                return 7
+
+            async def wait_for_timeout(self, ms):
+                return None
+
+        async def fake_resolve(page, target):
+            self.assertEqual(target, "el_2")
+            return FakeLocator()
+
+        async def fake_snapshot(session):
+            return {"url": "https://example.com/", "title": "Live", "interactive": []}
+
+        async def fake_save(session):
+            return None
+
+        session = {"page": FakePage(), "last": 0}
+
+        async def fake_get(_user_id):
+            return session
+
+        async def run_all():
+            with mock.patch.object(web._BROWSER, "_get_session", side_effect=fake_get), \
+                 mock.patch.object(web, "_pw_resolve", side_effect=fake_resolve), \
+                 mock.patch.object(web, "_snapshot_async", side_effect=fake_snapshot), \
+                 mock.patch.object(web._BROWSER, "_save_state", side_effect=fake_save):
+                clicked = await web._pw_dispatch_async(self.user_id, "browser_click",
+                                                       {"target": "el_2", "doubleClick": True,
+                                                        "button": "left", "modifiers": ["Shift"]})
+                typed = await web._pw_dispatch_async(self.user_id, "browser_type",
+                                                     {"target": "el_2", "text": "hello", "submit": True})
+                pressed_key = await web._pw_dispatch_async(self.user_id, "browser_press_key", {"key": "Escape"})
+                evaluated = await web._pw_dispatch_async(self.user_id, "browser_evaluate",
+                                                         {"function": "() => 7"})
+                selected = await web._pw_dispatch_async(self.user_id, "browser_select_option",
+                                                        {"target": "el_2", "values": ["a", "b"]})
+                return clicked, typed, pressed_key, evaluated, selected
+
+        clicked, typed, pressed_key, evaluated, selected = asyncio.run(run_all())
+        self.assertEqual(clicked["tool"], "browser_click")
+        self.assertEqual(clicks[0]["click_count"], 2)
+        self.assertEqual(clicks[0]["modifiers"], ["Shift"])
+        self.assertEqual(typed["tool"], "browser_type")
+        self.assertIn(("fill", "hello"), pressed)
+        self.assertIn(("press", "Enter"), pressed)
+        self.assertEqual(pressed_key["key"], "Escape")
+        self.assertEqual(evaluated["result"], 7)
+        self.assertEqual(selected["selected"], ["a", "b"])
+
+    def test_console_and_network_logs_are_filtered(self):
+        session = {
+            "page": type("P", (), {"url": "https://example.com/"})(),
+            "console": [
+                {"level": "error", "text": "boom"},
+                {"level": "info", "text": "hello"},
+            ],
+            "consoleMark": 0,
+            "network": [
+                {"method": "GET", "url": "https://example.com/app.js", "status": 200, "resourceType": "script"},
+                {"method": "GET", "url": "https://example.com/logo.png", "status": 200, "resourceType": "image"},
+                {"method": "POST", "url": "https://example.com/api/login", "status": 201, "resourceType": "fetch"},
+            ],
+            "navNetworkMark": 0,
+            "dialogWaiters": [],
+        }
+
+        async def fake_get(_user_id):
+            return session
+
+        import asyncio
+        with mock.patch.object(web._BROWSER, "_get_session", side_effect=fake_get):
+            errors = asyncio.run(web._pw_dispatch_async(self.user_id, "browser_console_messages", {"level": "error"}))
+            static_hidden = asyncio.run(web._pw_dispatch_async(self.user_id, "browser_network_requests", {}))
+            static_shown = asyncio.run(web._pw_dispatch_async(self.user_id, "browser_network_requests", {"static": True}))
+            filtered = asyncio.run(web._pw_dispatch_async(self.user_id, "browser_network_requests", {"filter": "api/"}))
+        self.assertEqual(errors["count"], 1)
+        self.assertEqual(errors["messages"][0]["text"], "boom")
+        self.assertEqual(static_hidden["count"], 2)
+        self.assertEqual(static_shown["count"], 3)
+        self.assertEqual(filtered["count"], 1)
+        self.assertEqual(filtered["requests"][0]["url"], "https://example.com/api/login")
+        self.assertEqual(filtered["requests"][0]["index"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()

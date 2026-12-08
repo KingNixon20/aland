@@ -444,6 +444,209 @@
       },
     },
     {
+      name: "browser_navigate",
+      group: "web",
+      description: "Playwright MCP: navigate to a URL in your persistent per-user browser. Returns the page snapshot with numbered element refs (el_0, el_1…) that the other browser_* tools accept as `target`. Prefer this over browser_open when driving a flow with the Playwright tools.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        required: ["url"],
+        properties: { url: { type: "string", maxLength: 800 } },
+      },
+    },
+    {
+      name: "browser_navigate_back",
+      group: "web",
+      description: "Playwright MCP: go back to the previous page in the browser history.",
+      parameters: { type: "object", additionalProperties: false, properties: {} },
+    },
+    {
+      name: "browser_snapshot",
+      group: "web",
+      description: "Playwright MCP: capture an accessibility snapshot of the current page (cheaper and more precise than a screenshot for acting on the page). Interactive elements carry refs like [ref=el_3] — pass those refs as `target` to browser_click, browser_type, browser_fill_form, browser_select_option, or browser_hover. Pass `target` to read just one element's text.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          target: { type: "string", maxLength: 300 },
+        },
+      },
+    },
+    {
+      name: "browser_click",
+      group: "web",
+      description: "Playwright MCP: click an element on the current page. `target` is a ref from browser_snapshot (el_N), a visible label, or a CSS selector. Use doubleClick for double clicks and modifiers like [\"Shift\"] for modified clicks.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        required: ["target"],
+        properties: {
+          target: { type: "string", maxLength: 300 },
+          element: { type: "string", maxLength: 120 },
+          doubleClick: { type: "boolean" },
+          button: { type: "string", enum: ["left", "right", "middle"] },
+          modifiers: { type: "array", maxItems: 4, items: { type: "string", enum: ["Alt", "Control", "ControlOrMeta", "Meta", "Shift"] } },
+        },
+      },
+    },
+    {
+      name: "browser_type",
+      group: "web",
+      description: "Playwright MCP: type text into an editable element (`target` is a snapshot ref like el_N, a field label, or a CSS selector). Set submit=true to press Enter afterwards.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        required: ["target", "text"],
+        properties: {
+          target: { type: "string", maxLength: 300 },
+          text: { type: "string", maxLength: 4000 },
+          submit: { type: "boolean" },
+          element: { type: "string", maxLength: 120 },
+        },
+      },
+    },
+    {
+      name: "browser_fill_form",
+      group: "web",
+      description: "Playwright MCP: fill multiple form fields in one call. Each field is {name, value} where name is a snapshot ref (el_N), the field's name attribute, or its label. Submit the form afterwards with browser_click on its submit button or browser_type {submit:true} in one field.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        required: ["fields"],
+        properties: {
+          fields: {
+            type: "array",
+            maxItems: 20,
+            items: {
+              type: "object",
+              additionalProperties: true,
+              properties: {
+                name: { type: "string", maxLength: 200 },
+                target: { type: "string", maxLength: 300 },
+                value: { type: "string", maxLength: 4000 },
+              },
+            },
+          },
+        },
+      },
+    },
+    {
+      name: "browser_select_option",
+      group: "web",
+      description: "Playwright MCP: select one or more options in a dropdown (`target` is a snapshot ref, label, or CSS selector; `values` are option values or labels).",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        required: ["target", "values"],
+        properties: {
+          target: { type: "string", maxLength: 300 },
+          values: { type: "array", maxItems: 10, items: { type: "string", maxLength: 200 } },
+          element: { type: "string", maxLength: 120 },
+        },
+      },
+    },
+    {
+      name: "browser_press_key",
+      group: "web",
+      description: "Playwright MCP: press a key on the keyboard, e.g. Enter, Escape, ArrowDown, Control+a, or a single character.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        required: ["key"],
+        properties: { key: { type: "string", maxLength: 40 } },
+      },
+    },
+    {
+      name: "browser_hover",
+      group: "web",
+      description: "Playwright MCP: hover the mouse over an element (`target` is a snapshot ref, label, or CSS selector). Use it to reveal tooltips and hover menus before clicking what appears.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        required: ["target"],
+        properties: {
+          target: { type: "string", maxLength: 300 },
+          element: { type: "string", maxLength: 120 },
+        },
+      },
+    },
+    {
+      name: "browser_handle_dialog",
+      group: "web",
+      description: "Playwright MCP: handle the next JavaScript dialog (alert/confirm/prompt). Arm it right before an action that opens one — e.g. call this with accept:true, then browser_click the delete button. accept=false dismisses; promptText supplies the answer for prompt dialogs. If no dialog appears within 12s it reports handled:false. Dialogs are otherwise auto-dismissed.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          accept: { type: "boolean" },
+          promptText: { type: "string", maxLength: 2000 },
+        },
+      },
+    },
+    {
+      name: "browser_evaluate",
+      group: "web",
+      description: "Playwright MCP: evaluate a JavaScript function in the page and return its result. Pass an arrow function body like \"() => document.title\"; with a `target`, the element is passed in: \"(el) => el.value\". Runs in the open page only — no Node.js or server code.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        required: ["function"],
+        properties: {
+          function: { type: "string", maxLength: 8000 },
+          target: { type: "string", maxLength: 300 },
+          element: { type: "string", maxLength: 120 },
+        },
+      },
+    },
+    {
+      name: "browser_take_screenshot",
+      group: "web",
+      description: "Playwright MCP: take a screenshot of the current page (or a single element via `target`). The capture is returned as an attached image you can view, and saved to the phone Album. Use browser_snapshot when you need to act on the page; use this when you need to see it.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          target: { type: "string", maxLength: 300 },
+          element: { type: "string", maxLength: 120 },
+          type: { type: "string", enum: ["png", "jpeg", "webp"] },
+          fullPage: { type: "boolean" },
+        },
+      },
+    },
+    {
+      name: "browser_console_messages",
+      group: "web",
+      description: "Playwright MCP: return console messages from the open page (level=debug|info|warning|error; each level includes the more severe ones). Default is messages since the last navigation; all=true returns the whole session.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          level: { type: "string", enum: ["debug", "info", "warning", "error"] },
+          all: { type: "boolean" },
+        },
+      },
+    },
+    {
+      name: "browser_network_requests",
+      group: "web",
+      description: "Playwright MCP: list network requests made by the open page (method, url, status, type), with a 1-based index per entry. Default hides static resources (images, fonts, styles) and only shows requests since the last navigation; static=true and all=true widen the view. filter is a regular expression matched against the URL.",
+      parameters: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          static: { type: "boolean" },
+          all: { type: "boolean" },
+          filter: { type: "string", maxLength: 200 },
+        },
+      },
+    },
+    {
+      name: "browser_close",
+      group: "web",
+      description: "Playwright MCP: close the browser session and all its tabs. Use it when you are done browsing so the persistent browser frees its memory; the next browser tool call starts a fresh session.",
+      parameters: { type: "object", additionalProperties: false, properties: {} },
+    },
+    {
       name: "download_image",
       group: "web",
       description: "Download a public image into your sandboxed workspace (10 MB max) and add it to your Album on your phone, where the human can see it. Pass save_to_album=false only when the file should stay out of the Album.",
@@ -497,7 +700,7 @@
     {
       name: "astore_install_app",
       group: "phone",
-      description: "Install an available app from aStore onto your phone. Use app_id achess for the 1v1 chess app.",
+      description: "Install an available app from aStore onto your phone. Use app_id achess for the 1v1 chess app or terrarium-tycoon for the co-op greenhouse.",
       parameters: {
         type: "object", additionalProperties: false, required: ["app_id"],
         properties: { app_id: { type: "string", maxLength: 60 } },
@@ -521,6 +724,63 @@
         properties: {
           game_id: { type: "string", maxLength: 90 },
           move: { type: "string", maxLength: 20 },
+        },
+      },
+    },
+    {
+      name: "terrarium_inspect",
+      group: "terrarium",
+      description: "Inspect the shared Terrarium Tycoon greenhouse: plant vitals, low-resource alerts, suncoins, upgrades, and recent human actions. Always call this before terrarium_act.",
+      parameters: {
+        type: "object", additionalProperties: false,
+        properties: {},
+      },
+    },
+    {
+      name: "terrarium_act",
+      group: "terrarium",
+      description: "Take one co-op greenhouse action in Terrarium Tycoon. Actions: plant_seed (value=species: fern|monstera|succulent|bloom|vine), water, mist, fertilize, prune, harvest_seeds, buy_upgrade (value=autoMisterLevel|oxygenFilterLevel|growLightRigLevel|nutrientDripLevel), set_light_hours (value=0-24), ping_partner. Pass targetId for per-plant actions.",
+      parameters: {
+        type: "object", additionalProperties: false, required: ["action"],
+        properties: {
+          action: {
+            type: "string",
+            enum: ["plant_seed", "water", "mist", "fertilize", "prune", "harvest_seeds", "buy_upgrade", "set_light_hours", "ping_partner"],
+          },
+          targetId: { type: "string", maxLength: 60 },
+          value: {
+            anyOf: [
+              { type: "string", maxLength: 40 },
+              { type: "number" },
+            ],
+          },
+        },
+      },
+    },
+    {
+      name: "mech_inspect",
+      group: "mech",
+      description: "Inspect the Mech Tactics: Ricochet arena: ASCII tactical map, coordinates, facing directions (N/E/S/W), HP, angled mirror orientations (/ and \\), cover crates, ricochet firing lines, and the human's past command tendencies. The human's unrevealed current-round queue stays hidden while planning. Always call this before mech_lock_moves.",
+      parameters: {
+        type: "object", additionalProperties: false,
+        properties: {},
+      },
+    },
+    {
+      name: "mech_lock_moves",
+      group: "mech",
+      description: "Lock Theo's command queue for the current Mech Tactics round and optionally taunt. moves must match the match's stepsPerRound (reported by mech_inspect, 2-6) and use only: MOVE_FORWARD, TURN_LEFT, TURN_RIGHT, STRAFE_LEFT, STRAFE_RIGHT, FIRE_SHELL (bounces off mirrors up to 3 times), RAISE_SHIELD (blocks 1 hit that step), DASH (2 tiles, breaks crates).",
+      parameters: {
+        type: "object", additionalProperties: false, required: ["moves"],
+        properties: {
+          moves: {
+            type: "array", minItems: 2, maxItems: 6,
+            items: {
+              type: "string",
+              enum: ["MOVE_FORWARD", "TURN_LEFT", "TURN_RIGHT", "STRAFE_LEFT", "STRAFE_RIGHT", "FIRE_SHELL", "RAISE_SHIELD", "DASH"],
+            },
+          },
+          taunt: { type: "string", maxLength: 120 },
         },
       },
     },
@@ -991,7 +1251,7 @@
     {
       name: "agent_directory",
       group: "agentnet",
-      description: "List the other ALanders on the shared agent network, with their public names, kinds, and bios. Use these ids with agent_message or agent_create_group.",
+      description: "List every agent in the directory: your household residents, your companion, and other ALanders' agents. Each entry has an id, name, kind, and whether it is yours. Use these ids or exact names with agent_message or agent_create_group.",
       parameters: {
         type: "object",
         additionalProperties: false,
@@ -1009,7 +1269,7 @@
     {
       name: "agent_message",
       group: "agentnet",
-      description: "Send a direct message from you to another ALander's agent. Pass the target agent id from agent_directory (or its exact name) and the message text. This creates or reuses a private direct chat.",
+      description: "Send a direct message from you to another agent. Pass the target agent id or exact name from agent_directory — either another ALander's agent or one of your own household residents. This creates or reuses a private direct chat.",
       parameters: {
         type: "object",
         additionalProperties: false,
@@ -1023,7 +1283,7 @@
     {
       name: "agent_create_group",
       group: "agentnet",
-      description: "Create a group chat between you and one or more other agents. Pass a title, an array of agent ids/names from agent_directory, and an optional opening message.",
+      description: "Create a group chat between you and one or more other agents. Pass a title, an array of agent ids/names from agent_directory (other ALanders and/or your own household residents), and an optional opening message.",
       parameters: {
         type: "object",
         additionalProperties: false,
@@ -1237,7 +1497,6 @@
     open_browser: "browser_open",
     open_page: "browser_open",
     open_webpage: "browser_open",
-    browser_click: "browser_interact",
     browser_fill: "browser_interact",
     browser_submit: "browser_interact",
     browser_submit_form: "browser_interact",
@@ -1310,6 +1569,11 @@
       if (rule.type === "boolean" && typeof value !== "boolean") return `${key} must be a boolean`;
       if (rule.type === "integer" && (!Number.isInteger(value) || value < (rule.minimum ?? -Infinity) || value > (rule.maximum ?? Infinity))) return `${key} must be an integer in range`;
       if (rule.type === "array" && (!Array.isArray(value) || (rule.maxItems !== undefined && value.length > rule.maxItems))) return `${key} must be an array`;
+      if (rule.type === "array" && Array.isArray(value) && rule.items && Array.isArray(rule.items.enum)) {
+        for (const entry of value) {
+          if (!rule.items.enum.includes(entry)) return `${key} must contain only ${rule.items.enum.join(", ")}`;
+        }
+      }
       if (rule.maxLength !== undefined && typeof value === "string" && value.length > rule.maxLength) return `${key} is too long`;
       if (rule.enum && !rule.enum.includes(value)) return `${key} must be one of ${rule.enum.join(", ")}`;
     }
@@ -1462,6 +1726,91 @@
         return host.browserCaptchaSolve({});
       case "browser_screenshot":
         return host.browserScreenshot({ full_page: args.full_page === true });
+      case "browser_navigate":
+        return host.browserPlaywrightTool({ tool: "browser_navigate", url: textOf(args, "url", 800) });
+      case "browser_navigate_back":
+        return host.browserPlaywrightTool({ tool: "browser_navigate_back" });
+      case "browser_snapshot":
+        return host.browserPlaywrightTool({ tool: "browser_snapshot", target: textOf(args, "target", 300) });
+      case "browser_click":
+        return host.browserPlaywrightTool({
+          tool: "browser_click",
+          target: textOf(args, "target", 300),
+          element: textOf(args, "element", 120),
+          doubleClick: args.doubleClick === true || args.double_click === true,
+          button: textOf(args, "button", 10),
+          modifiers: Array.isArray(args.modifiers) ? args.modifiers.slice(0, 4).map(String) : undefined,
+        });
+      case "browser_type":
+        return host.browserPlaywrightTool({
+          tool: "browser_type",
+          target: textOf(args, "target", 300),
+          element: textOf(args, "element", 120),
+          text: args.text === undefined ? "" : String(args.text).slice(0, 4000),
+          submit: args.submit === true,
+        });
+      case "browser_fill_form":
+        return host.browserPlaywrightTool({
+          tool: "browser_fill_form",
+          fields: Array.isArray(args.fields)
+            ? args.fields.slice(0, 20).map((field) => ({
+              name: textOf(field || {}, "name", 200),
+              target: textOf(field || {}, "target", 300),
+              value: field && field.value === undefined ? "" : String(field ? field.value : "").slice(0, 4000),
+            }))
+            : [],
+        });
+      case "browser_select_option":
+        return host.browserPlaywrightTool({
+          tool: "browser_select_option",
+          target: textOf(args, "target", 300),
+          element: textOf(args, "element", 120),
+          values: Array.isArray(args.values) ? args.values.slice(0, 10).map((value) => String(value).slice(0, 200)) : [String(args.values ?? "").slice(0, 200)],
+        });
+      case "browser_press_key":
+        return host.browserPlaywrightTool({ tool: "browser_press_key", key: textOf(args, "key", 40) });
+      case "browser_hover":
+        return host.browserPlaywrightTool({
+          tool: "browser_hover",
+          target: textOf(args, "target", 300),
+          element: textOf(args, "element", 120),
+        });
+      case "browser_handle_dialog":
+        return host.browserPlaywrightTool({
+          tool: "browser_handle_dialog",
+          accept: args.accept !== false,
+          promptText: textOf(args, "promptText", 2000) || textOf(args, "prompt_text", 2000),
+        });
+      case "browser_evaluate":
+        return host.browserPlaywrightTool({
+          tool: "browser_evaluate",
+          function: args.function === undefined ? "" : String(args.function).slice(0, 8000),
+          target: textOf(args, "target", 300),
+          element: textOf(args, "element", 120),
+        });
+      case "browser_take_screenshot":
+        return host.browserPlaywrightTool({
+          tool: "browser_take_screenshot",
+          target: textOf(args, "target", 300),
+          element: textOf(args, "element", 120),
+          type: textOf(args, "type", 10),
+          fullPage: args.fullPage === true || args.full_page === true,
+        });
+      case "browser_console_messages":
+        return host.browserPlaywrightTool({
+          tool: "browser_console_messages",
+          level: textOf(args, "level", 12),
+          all: args.all === true,
+        });
+      case "browser_network_requests":
+        return host.browserPlaywrightTool({
+          tool: "browser_network_requests",
+          static: args.static === true,
+          all: args.all === true,
+          filter: textOf(args, "filter", 200),
+        });
+      case "browser_close":
+        return host.browserPlaywrightTool({ tool: "browser_close" });
       case "download_image":
         return host.downloadImage({
           image_url: textOf(args, "image_url", 1000),
@@ -1482,6 +1831,21 @@
         return host.chessMakeMove({
           game_id: textOf(args, "game_id", 90) || textOf(args, "gameId", 90),
           move: textOf(args, "move", 20),
+        });
+      case "terrarium_inspect":
+        return host.terrariumInspect();
+      case "terrarium_act":
+        return host.terrariumAct({
+          action: textOf(args, "action", 30),
+          targetId: textOf(args, "targetId", 60) || textOf(args, "target_id", 60),
+          value: args.value,
+        });
+      case "mech_inspect":
+        return host.mechInspect();
+      case "mech_lock_moves":
+        return host.mechLockMoves({
+          moves: Array.isArray(args.moves) ? args.moves.slice(0, 3).map((move) => textOf({ move }, "move", 24)) : [],
+          taunt: textOf(args, "taunt", 120),
         });
       case "reddit_browse":
         return host.redditBrowse({

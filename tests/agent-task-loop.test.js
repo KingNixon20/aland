@@ -1981,6 +1981,12 @@ test("a user chat turn surfaces the model's acknowledgement before the tools run
   // The acknowledgement must be a real chat bubble (agent role, stored).
   const ack = state.messages.find((message) => message.role === "agent" && message.text === "Building you a tip calculator now.");
   assert.ok(ack, "the acknowledgement was saved as a chat bubble");
+  // Pre-tool acks must be visible immediately: no typing-delay revealAt, so the
+  // human sees them before the tool runs instead of after the whole turn.
+  assert.ok(!ack.revealAt, "the pre-tool acknowledgement must not be hidden behind a reveal delay");
+  const chip = state.messages.find((message) => message.attachment?.type === "tool");
+  assert.ok(chip, "the tool indicator chip is stored with the ack");
+  assert.ok(!chip.revealAt, "the tool indicator must be visible immediately");
 });
 
 test("a user chat turn with empty tool-call content runs quietly and sends only the final reply", async () => {

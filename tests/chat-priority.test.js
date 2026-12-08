@@ -75,6 +75,7 @@ async function runScenario(options = {}) {
   const traces = [];
   const chatPrompts = [];
   const hostCalls = [];
+  const apiCalls = [];
   const desireText = options.desireText === undefined
     ? JSON.stringify({ act: false, action: null, args: {}, intensity: 1, reason: "content", memory_append: null })
     : options.desireText;
@@ -89,6 +90,7 @@ async function runScenario(options = {}) {
     },
     async fetch(url, init) {
       const value = String(url);
+      apiCalls.push(value);
       if (value.includes("/api/provider")) {
         return jsonResponse({ configured: true, provider: "fake", label: "Fake provider", model: "fake-model" });
       }
@@ -132,6 +134,10 @@ async function runScenario(options = {}) {
       },
       getAkeaState: () => ({ installed: true, currency: "aCash", balance: 40, items: [] }),
       abayListOrders: async () => ({ ok: true, purchases: [] }),
+      agentNetwork: async () => {
+        apiCalls.push("agentNetwork");
+        return { ok: true, inbox: [], agents: [], chats: [] };
+      },
     },
   };
   context.window = context;
@@ -144,7 +150,7 @@ async function runScenario(options = {}) {
   await wait(25);
   if (options.autoTick !== false) context.ALandHeartbeat.tick();
   await wait(options.waitMs || 300);
-  return { state, traces, chatPrompts, hostCalls, context, preferences, listeners, chatResponses };
+  return { state, traces, chatPrompts, hostCalls, apiCalls, context, preferences, listeners, chatResponses };
 }
 
 function agentReplies(state) {
@@ -226,3 +232,92 @@ test("the heartbeat polls fast while an unanswered message is queued", async () 
   const userNote = scenario.state.messages.find((message) => message.id === "user-retry");
   assert.ok(userNote.handledAt, "the retried message must eventually be handled");
 });
+
+test("a waiting user message is answered before email, aBay, and network syncs", async () => {
+  // Housekeeping fetches (each bounded at 20s) used to run before the reply.
+  // With a note waiting they must be skipped entirely so the human is answered
+  // immediately — the next idle beat picks the syncs back up.
+  const preferences = createStore();
+  const scenario = await runScenario({
+    preferences,
+    messages: [{
+      id: "user-priority", role: "user", text: "Hello?",
+      createdAt: new Date().toISOString(), status: "SENT", attempts: 0, retryAt: 0,
+    }],
+    chatResponses: ["Right here."],
+    waitMs: 400,
+  });
+
+  assert.deepEqual(agentReplies(scenario.state), ["Right here."]);
+  const userNote = scenario.state.messages.find((message) => message.id === "user-priority");
+  assert.ok(userNote.handledAt, "the user message must be marked handled");
+  assert.equal(userNote.status, "REPLIED");
+
+  const housekeeping = scenario.apiCalls.filter((url) => {
+    const value = String(url);
+    return value.includes("/api/email")
+      || value.includes("/api/abay")
+      || value === "agentNetwork";
+  });
+  assert.deepEqual(housekeeping, [], "no email/aBay/network sync may run while a user note is waiting");
+  assert.ok(scenario.chatPrompts.some((body) => body.purpose !== "desire"), "the chat turn must be attempted");
+});
+
+test("skipped housekeeping resumes on the next idle beat after the reply", async () => {
+  const preferences = createStore();
+  const scenario = await runScenario({
+    preferences,
+    messages: [{
+      id: "user-then-sync", role: "user", text: "Quick question",
+      createdAt: new Date().toISOString(), status: "SENT", attempts: 0, retryAt: 0,
+    }],
+    chatResponses: ["Answer."],
+    autoTick: false,
+    waitMs: 50,
+  });
+  scenario.context.ALandHeartbeat.tick();
+  await wait(400);
+  assert.deepEqual(agentReplies(scenario.state), ["Answer."]);
+  assert.ok(
+    !scenario.apiCalls.some((url) => String(url).includes("/api/email") || String(url).includes("/api/abay") || url === "agentNetwork"),
+    "the reply tick must skip housekeeping",
+  );
+
+  // No note is waiting now: the next beat is free to run the deferred syncs.
+  scenario.context.ALandHeartbeat.tick();
+  await wait(400);
+  const synced = scenario.apiCalls.some((url) => String(url).includes("/api/email"))
+    || scenario.apiCalls.some((url) => String(url).includes("/api/abay"))
+    || scenario.apiCalls.includes("agentNetwork");
+  assert.ok(synced, "the next idle beat must resume email/aBay/network syncs");
+});
+
+test("a handled message does not leave a phantom reply debt on the next beat", async () => {
+  // chatWorkPending used to stick after the reply, so the next idle tick
+  // faked a "Replying to you before more background work" interrupt and
+  // skipped desire/social for a note that was already answered.
+  const preferences = createStore();
+  const scenario = await runScenario({
+    preferences,
+    messages: [{
+      id: "user-once", role: "user", text: "Ping",
+      createdAt: new Date().toISOString(), status: "SENT", attempts: 0, retryAt: 0,
+    }],
+    chatResponses: ["Pong."],
+    autoTick: false,
+    waitMs: 50,
+  });
+  scenario.context.ALandHeartbeat.tick();
+  await wait(400);
+  assert.deepEqual(agentReplies(scenario.state), ["Pong."]);
+
+  const interruptCount = () => scenario.traces.filter(
+    (entry) => entry.title === "Replying to you before more background work",
+  ).length;
+  const before = interruptCount();
+  scenario.context.ALandHeartbeat.tick();
+  await wait(400);
+  assert.equal(interruptCount(), before, "an already-handled note must not re-trigger the interrupt");
+  assert.equal(agentReplies(scenario.state).length, 1, "the agent must not re-answer the handled note");
+});
+

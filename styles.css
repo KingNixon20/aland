@@ -593,6 +593,8 @@ button { -webkit-tap-highlight-color: transparent; }
 .chat-typing-bubble span:nth-child(3) { animation-delay: .3s; }
 @keyframes chatTyping { 0%, 60%, 100% { opacity: .35; transform: translateY(0); } 30% { opacity: 1; transform: translateY(-3px); } }
 @media (prefers-reduced-motion: reduce) { .chat-typing-bubble span { animation: none; opacity: .6; } }
+.chat-text a { color: inherit; font-weight: 550; text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: 2px; overflow-wrap: anywhere; }
+.chat-text a:hover { text-decoration-thickness: 2px; }
 .chat-quote { display: block; margin: 0 0 7px; padding: 6px 9px; border-left: 3px solid var(--chat-quote-accent); border-radius: 4px 8px 8px 4px; background: var(--chat-quote-bg); color: var(--chat-quote-fg); font-size: 10px; line-height: 1.4; white-space: normal; }
 .chat-msg.user .chat-quote { border-left-color: var(--chat-quote-accent); background: var(--chat-quote-user-bg); color: var(--chat-quote-user-fg); }
 .chat-attachment { display: flex; align-items: center; gap: 9px; margin-top: 7px; padding: 5px; border: 1px solid var(--chat-attach-border); border-radius: 12px; background: var(--chat-attach-bg); color: var(--chat-attach-fg); }
@@ -4415,6 +4417,17 @@ html[data-theme="light"] .code-dialog-card input { border-color: #6c625930; back
 .agentnet-agent-copy strong { color: #332a20; font-size: 9.5px; font-weight: 750; }
 .agentnet-agent-copy small { overflow: hidden; color: #948673; font-size: 7.5px; text-overflow: ellipsis; white-space: nowrap; }
 .agentnet-message { flex: 0 0 auto; padding: 6px 9px; border: 1px solid #d9cbb6; border-radius: 999px; background: #fff; color: #6f5b3f; font: inherit; font-size: 8px; font-weight: 750; cursor: pointer; }
+.agentnet-message.is-self { border-style: dashed; background: transparent; color: #9b8b72; cursor: default; }
+.phone-world-form-prompt textarea {
+  width: 100%; min-height: 120px; padding: 9px 10px; border: 1px solid #e2d8c9; border-radius: 10px;
+  background: #fff; color: #332a20; font: inherit; font-size: 10px; line-height: 1.45; resize: vertical;
+}
+.phone-world-form-prompt small { display: block; margin-top: 4px; color: #9b8b72; font-size: 8px; line-height: 1.4; }
+.phone-world-agent-actions { display: flex; gap: 6px; margin-top: 8px; }
+.phone-world-agent-actions button {
+  padding: 6px 10px; border: 1px solid #d9cbb6; border-radius: 999px; background: #fff;
+  color: #6f5b3f; font: inherit; font-size: 8px; font-weight: 750; cursor: pointer;
+}
 
 
 .agentnet-sheet { position: absolute; z-index: 60; inset: 0; display: flex; align-items: flex-end; }
@@ -4442,3 +4455,157 @@ html[data-theme="light"] .code-dialog-card input { border-color: #6c625930; back
 .agentnet-members label span { color: #4a3f30; font-size: 9px; text-transform: none; letter-spacing: 0; }
 .agentnet-members input { accent-color: #6f5b3f; }
 
+
+/* ---- Terrarium Tycoon (co-op greenhouse) -------------------------------- */
+.phone-tone-terrarium { background: linear-gradient(145deg, #5fbf8c, #2f6b4f 58%, #1b4432); color: #e8ffe9; }
+.phone-tone-terrarium::before { content: ""; position: absolute; inset: 0; background: radial-gradient(circle at 28% 18%, #b8f0c840, transparent 55%); }
+.phone-app-hero-icon.phone-tone-terrarium svg { width: 28px; height: 28px; }
+
+.terrarium-viewport { padding: 0 0 8px; background: #0f1c17; color: #e7f5ec; }
+.terrarium-nav { background: #163528f2; border-bottom-color: #2c5a4566; box-shadow: 0 6px 18px #00000033; }
+.terrarium-nav .phone-app-back { color: #cfeede; }
+.terrarium-nav .phone-app-nav-title { color: #eef8f1; }
+.terrarium-presence { display: inline-flex; align-items: center; gap: 4px; max-width: 72px; padding: 3px 7px; border-radius: 999px; background: #1f4a36; color: #b7e7c9; font-size: 7.5px; font-weight: 700; }
+.terrarium-presence-dot { width: 6px; height: 6px; border-radius: 50%; background: #5ddea0; box-shadow: 0 0 0 3px #5ddea033; }
+.terrarium-presence-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.terrarium-coins { display: inline-flex; align-items: center; gap: 3px; padding: 3px 7px; border-radius: 999px; background: #3d3420; color: #f4d98a; font-size: 8px; }
+.terrarium-coins svg { width: 11px; height: 11px; }
+
+.terrarium-stage { position: relative; display: flex; flex-direction: column; gap: 8px; min-height: calc(100% - 4px); padding: 8px 10px 12px; }
+.terrarium-canvas { width: 100%; height: 220px; border-radius: 16px; border: 1px solid #2c5a4566; background: #12241c; box-shadow: inset 0 0 0 1px #ffffff0d, 0 10px 24px #00000033; }
+.terrarium-toasts { position: absolute; top: 12px; left: 12px; right: 12px; z-index: 3; display: flex; flex-direction: column; gap: 6px; pointer-events: none; }
+.terrarium-toast { padding: 8px 10px; border-radius: 10px; background: #163528ee; border: 1px solid #3d7a5c66; color: #e8f8ee; font-size: 9px; font-weight: 650; box-shadow: 0 8px 18px #00000044; }
+.terrarium-toast.is-theo { border-color: #7ddea888; background: #1a4030f2; }
+.terrarium-toast.is-human { border-color: #8ec7ff55; }
+
+.terrarium-env { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
+.terrarium-env-chip { display: flex; flex-direction: column; align-items: center; gap: 1px; padding: 7px 4px; border-radius: 11px; background: #173428; border: 1px solid #2c5a4566; }
+.terrarium-env-chip small { color: #7dcea3; }
+.terrarium-env-chip small svg { width: 11px; height: 11px; }
+.terrarium-env-chip strong { color: #eef8f1; font-size: 10px; }
+.terrarium-env-chip em { color: #92b7a3; font-size: 7px; font-style: normal; text-transform: uppercase; letter-spacing: 0.04em; }
+
+.terrarium-plant-list { display: flex; gap: 6px; overflow-x: auto; padding-bottom: 2px; }
+.terrarium-plant-chip { flex: 0 0 auto; min-width: 120px; padding: 8px 10px; border-radius: 12px; border: 1px solid #2c5a4566; background: #173428; color: #d9eee2; text-align: left; }
+.terrarium-plant-chip.is-active { border-color: #6dcea0; background: #1d4333; box-shadow: 0 0 0 1px #6dcea055; }
+.terrarium-plant-chip.is-wilt { border-color: #c9a15a88; }
+.terrarium-plant-chip strong { display: block; font-size: 9px; margin-bottom: 2px; }
+.terrarium-plant-chip small { color: #8fb8a1; font-size: 7.5px; }
+.terrarium-plant-empty { display: flex; flex-direction: column; align-items: center; gap: 4px; padding: 14px; border-radius: 12px; border: 1px dashed #2c5a4588; color: #9bc2ab; }
+.terrarium-plant-empty svg { width: 18px; height: 18px; }
+
+.terrarium-dock { margin-top: auto; border-radius: 16px; background: #14291f; border: 1px solid #2c5a4566; overflow: hidden; }
+.terrarium-dock-tabs { display: grid; grid-template-columns: repeat(4, 1fr); gap: 2px; padding: 6px; background: #102319; }
+.terrarium-dock-tab { display: flex; flex-direction: column; align-items: center; gap: 2px; padding: 7px 4px; border: 0; border-radius: 10px; background: transparent; color: #7fa98f; font-size: 7.5px; font-weight: 700; }
+.terrarium-dock-tab svg { width: 13px; height: 13px; }
+.terrarium-dock-tab.is-active { background: #24513b; color: #e7f8ee; }
+.terrarium-dock-panel { padding: 8px; }
+.terrarium-actions { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
+.terrarium-action { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px; min-height: 48px; padding: 8px 4px; border-radius: 12px; border: 1px solid #2c5a4566; background: #1b3c2c; color: #d9eee2; font-size: 8px; font-weight: 700; }
+.terrarium-action svg { width: 15px; height: 15px; }
+.terrarium-action:disabled { opacity: 0.42; }
+.terrarium-action.is-ping { grid-column: 1 / -1; flex-direction: row; background: #274d3a; border-color: #4f9b74; color: #eafff2; }
+.terrarium-action.is-ready { border-color: #e0c36a; color: #ffe9a8; }
+.terrarium-action.is-buy { min-height: 34px; flex-direction: row; padding: 0 10px; }
+.terrarium-dock-note { margin: 6px 2px 0; color: #7fa98f; font-size: 8px; }
+.terrarium-upgrades { display: flex; flex-direction: column; gap: 6px; }
+.terrarium-upgrade-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 4px; border-bottom: 1px solid #2c5a4544; }
+.terrarium-upgrade-row span { display: flex; flex-direction: column; gap: 1px; }
+.terrarium-upgrade-row strong { font-size: 9px; color: #e7f5ec; }
+.terrarium-upgrade-row small { color: #7fa98f; font-size: 7.5px; }
+.terrarium-light-row label { display: flex; flex-direction: column; gap: 4px; padding: 6px 2px 0; color: #b7d8c4; font-size: 8.5px; }
+.terrarium-light-row input[type="range"] { width: 100%; accent-color: #6dcea0; }
+.terrarium-log { display: flex; flex-direction: column; gap: 4px; max-height: 120px; overflow-y: auto; }
+.terrarium-log-row { display: grid; grid-template-columns: 42px 1fr; gap: 6px; padding: 5px 4px; border-radius: 8px; background: #173428; }
+.terrarium-log-row small { color: #7dcea3; font-size: 7.5px; font-weight: 700; }
+.terrarium-log-row span { color: #cfe8d9; font-size: 8px; line-height: 1.35; }
+.terrarium-log-row.is-theo { background: #1a4030; }
+.terrarium-loading { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; min-height: 280px; color: #cfe8d9; }
+.terrarium-loading p { margin: 0; color: #7fa98f; font-size: 9px; }
+
+/* ---- Mech Tactics: Ricochet (simultaneous-turn mech duel) ---------------- */
+.phone-tone-mech { background: linear-gradient(145deg, #e8734a, #a83c26 58%, #5c1e12); color: #ffe9df; }
+.phone-tone-mech::before { content: ""; position: absolute; inset: 0; background: radial-gradient(circle at 28% 18%, #ffc9a840, transparent 55%); }
+.phone-app-hero-icon.phone-tone-mech svg { width: 28px; height: 28px; }
+
+.mech-viewport { padding: 0 0 8px; background: #14121a; color: #f0e9ef; }
+.mech-nav { background: #241419f2; border-bottom-color: #5c2a1e66; box-shadow: 0 6px 18px #00000033; }
+.mech-nav .phone-app-back { color: #f4d2c3; }
+.mech-nav .phone-app-nav-title { color: #ffeadf; }
+.mech-score-pill { display: inline-flex; align-items: center; gap: 3px; padding: 3px 8px; border-radius: 999px; background: #4a2014; color: #ffb997; font-size: 7.5px; font-weight: 700; white-space: nowrap; }
+
+.mech-hud { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px 2px; }
+.mech-hud-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.mech-hud-side { display: flex; align-items: center; gap: 4px; }
+.mech-hud-side small { color: #c7b3ab; font-size: 8px; font-weight: 700; }
+.mech-hud-side.is-theo { flex-direction: row-reverse; }
+.mech-pip { width: 9px; height: 9px; border-radius: 3px; background: #3a2c2c; border: 1px solid #5c4444; }
+.mech-pip.is-on.is-human { background: #4fb3f0; border-color: #87d4ff; box-shadow: 0 0 6px #4fb3f088; }
+.mech-pip.is-on.is-theo { background: #f0704f; border-color: #ffb199; box-shadow: 0 0 6px #f0704f88; }
+.mech-round-badge { padding: 3px 9px; border-radius: 999px; background: #2c2230; color: #d7c9e2; font-size: 8px; font-weight: 750; letter-spacing: 0.03em; }
+.mech-status-pill { align-self: center; padding: 5px 12px; border-radius: 999px; background: #2c2230; border: 1px solid #4c3a52; color: #e8ddf2; font-size: 9px; font-weight: 700; }
+.mech-status-pill.is-waiting { background: #3a2b14; border-color: #8a6a2c; color: #ffd98f; }
+.mech-status-pill.is-replay { background: #143042; border-color: #2f7396; color: #a8e0ff; }
+
+.mech-canvas { display: block; width: 100%; height: auto; aspect-ratio: 9 / 11; margin: 8px 0 0; border: 0; border-radius: 0; background: #121016; touch-action: none; }
+
+.mech-dock { display: flex; flex-direction: column; gap: 8px; padding: 4px 12px 8px; }
+.mech-slots { display: grid; grid-template-columns: repeat(auto-fit, minmax(52px, 1fr)); gap: 7px; }
+.mech-slot { display: flex; flex-direction: column; align-items: center; gap: 2px; padding: 9px 4px; border-radius: 12px; border: 1px dashed #5c4444; background: #211a22; color: #b8a6b4; }
+.mech-slot small { font-size: 7.5px; font-weight: 800; letter-spacing: 0.08em; color: #8d7686; }
+.mech-slot span { font-size: 9px; font-weight: 750; }
+.mech-slot.is-filled { border-style: solid; border-color: #b8643f; background: #33201a; color: #ffd2b8; }
+.mech-slot.is-filled small { color: #e8a27d; }
+
+.mech-cmd-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
+.mech-cmd { min-height: 32px; padding: 6px 3px; border-radius: 10px; border: 1px solid #4c3142; background: #2a2130; color: #ecdfef; font-size: 8px; font-weight: 750; }
+.mech-cmd:active { background: #3c2c42; }
+.mech-cmd:disabled { opacity: 0.38; }
+
+.mech-dock-actions { display: grid; grid-template-columns: 1fr 1.6fr; gap: 8px; }
+.mech-primary, .mech-secondary { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 38px; border-radius: 12px; font-size: 10px; font-weight: 750; }
+.mech-primary { background: linear-gradient(180deg, #d8663c, #a83c26); border: 1px solid #ef8b5c; color: #fff1e8; box-shadow: 0 8px 18px #a83c2655; }
+.mech-primary:disabled { opacity: 0.42; box-shadow: none; }
+.mech-secondary { background: #2a2130; border: 1px solid #4c3142; color: #d7c5d8; }
+.mech-secondary:disabled { opacity: 0.42; }
+.mech-primary svg, .mech-secondary svg { width: 15px; height: 15px; }
+.mech-footer { display: flex; justify-content: center; padding: 2px 12px 6px; }
+.mech-footer .mech-secondary { min-height: 32px; padding: 0 14px; font-size: 9px; }
+.mech-loading { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; min-height: 280px; color: #f0d9cf; }
+.mech-loading p { margin: 0; color: #b79a8d; font-size: 9px; }
+
+/* ---- Mech Tactics: menu screen, soundtrack toggle, win confetti --------- */
+.mech-nav-actions { display: inline-flex; align-items: center; gap: 6px; }
+.mech-sound-btn { display: inline-flex; align-items: center; justify-content: center; width: 24px; height: 24px; border-radius: 50%; border: 1px solid #5c2a1e66; background: #3a1c14; color: #e8a27d; }
+.mech-sound-btn.is-on { background: #4a2418; border-color: #ef8b5c; color: #ffd2b8; box-shadow: 0 0 8px #ef8b5c44; }
+.mech-sound-btn svg { width: 13px; height: 13px; }
+
+.mech-viewport.is-menu { padding: 0; }
+.mech-menu { position: relative; min-height: calc(100% - 2px); overflow: hidden; }
+.mech-menu-canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+.mech-menu-overlay {
+  position: relative; z-index: 1; display: flex; flex-direction: column; align-items: center;
+  gap: 14px; padding: 34px 22px 26px; min-height: 520px; text-align: center;
+}
+.mech-menu-kicker { margin: 6px 0 0; color: #ffb997; font-size: 8.5px; font-weight: 800; letter-spacing: 0.22em; text-transform: uppercase; }
+.mech-menu-title { margin: 0; display: flex; flex-direction: column; gap: 2px; color: #fff1e8; font-size: 30px; font-weight: 850; letter-spacing: 0.01em; line-height: 1.02; text-shadow: 0 4px 26px #ff8b5c55; }
+.mech-menu-title em { font-style: normal; font-size: 19px; font-weight: 750; letter-spacing: 0.32em; text-transform: uppercase; color: #ff8b5c; text-shadow: 0 0 18px #ff8b5c88; }
+.mech-menu-card {
+  width: min(280px, 100%); padding: 14px 16px 12px; border-radius: 16px;
+  background: rgba(28, 18, 26, 0.72); border: 1px solid #5c2a1e88;
+  box-shadow: 0 14px 34px #00000055; backdrop-filter: blur(6px);
+}
+.mech-menu-label { margin: 0 0 9px; color: #e8c9b8; font-size: 9px; font-weight: 800; letter-spacing: 0.16em; text-transform: uppercase; }
+.mech-steps-picker { display: grid; grid-template-columns: repeat(auto-fit, minmax(48px, 1fr)); gap: 8px; }
+.mech-steps-option {
+  min-height: 40px; border-radius: 12px; border: 1px solid #5c3a2e; background: #2a1c1c;
+  color: #d7b3a2; font-size: 16px; font-weight: 800;
+}
+.mech-steps-option.is-active { background: linear-gradient(180deg, #d8663c, #a83c26); border-color: #ef8b5c; color: #fff1e8; box-shadow: 0 6px 16px #a83c2655; }
+.mech-menu-hint { margin: 10px 0 0; color: #b89a8c; font-size: 8.5px; line-height: 1.5; }
+.mech-menu-hint strong { color: #ffd2b8; }
+.mech-menu-start { width: min(280px, 100%); min-height: 46px; font-size: 11px; letter-spacing: 0.06em; text-transform: uppercase; }
+.mech-menu-resume { width: min(280px, 100%); min-height: 38px; }
+.mech-menu-note { margin: 2px 0 0; color: #8d7686; font-size: 8px; letter-spacing: 0.05em; }
+.mech-footer { display: flex; gap: 8px; justify-content: center; padding: 2px 12px 6px; }
+.mech-footer .mech-secondary { min-height: 32px; padding: 0 14px; font-size: 9px; }

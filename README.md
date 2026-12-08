@@ -184,6 +184,8 @@ The agent browses the live web through two tools that share one per-user, cookie
 - **`browser_open {url, wait_until?}`** loads a page and returns a snapshot: readable text, numbered controls (`el_0`, `el_1`, …), visible images (`img_0`, …), **forms** (`form_0`, … with their `action`, `method`, and field names), detected popups, and — when present — a **`challenge`** block.
 - **`browser_interact {action, target?, value?, submit?}`** drives the page. The `action` enum is `click`, `fill`, `submit_form`, `solve_captcha`, `dismiss_popup`, `scroll`, `back`.
 
+**Playwright MCP tools.** The official [Playwright MCP](https://github.com/microsoft/playwright-mcp) tool surface is registered on the same per-user session, with the same names and parameter names that `@playwright/mcp` exposes: `browser_navigate {url}`, `browser_navigate_back`, `browser_snapshot {target?}`, `browser_click {target, doubleClick?, button?, modifiers?}`, `browser_type {target, text, submit?}`, `browser_fill_form {fields:[{name, value}]}`, `browser_select_option {target, values}`, `browser_press_key {key}`, `browser_hover {target}`, `browser_handle_dialog {accept?, promptText?}`, `browser_evaluate {function, target?}`, `browser_take_screenshot {target?, type?, fullPage?}`, `browser_console_messages {level?, all?}`, `browser_network_requests {static?, all?, filter?}`, and `browser_close`. `browser_snapshot` returns the accessibility-style tree whose `[ref=el_N]` entries are the `target` values the other tools accept; `browser_take_screenshot` comes back as an attached image. `browser_handle_dialog` arms handling for the next JavaScript dialog (auto-dismiss is the default), and `browser_network_requests` / `browser_console_messages` read the session's request and console logs. The tools that need JavaScript raise a clear install hint when Playwright is missing; `browser_navigate`, `browser_snapshot`, `browser_click`, `browser_type`, and `browser_fill_form` degrade to the static reader.
+
 **Filling and submitting forms.** Call `browser_interact {"action":"fill"}` once per field (`target` is an `el_N` id, a field `name`, visible text, or a CSS selector), then `browser_interact {"action":"submit_form"}`. `submit_form` finds the form containing `target` (or the page's first form), serialises its fields *including hidden ones* such as CSRF tokens, and performs a real GET or POST. On Android/Termux without Playwright, `fill` records the typed value and `submit_form` issues the request with the standard library, so plain HTML forms work without JavaScript.
 
 **CAPTCHA and robot checks.** Every snapshot is scanned for 14 known challenge kinds — reCAPTCHA v2/v3/Enterprise/audio, hCaptcha, Cloudflare Turnstile, Friendly Captcha, FunCaptcha, GeeTest, Cloudflare's interstitial, DataDome, PerimeterX, Akamai Bot Manager, and a generic human-verification fallback — using rendered text, raw markup (iframe `src`, `data-sitekey`, `challenge-form`), and the final URL. When one is found the snapshot carries:
@@ -250,7 +252,7 @@ Browser PWA
   ├── agent.js ── heartbeat, provider calls, tool loop
   ├── loop-heartbeat.js ── in-loop <system-reminder> guidance injector
   ├── lifecycle.js ── AWAKE / ASLEEP / DEEP_SLEEP + permissions
-  ├── mcp.js ── 86 local tool schemas + dispatch (plus 7 agent-exposed room tools)
+  ├── mcp.js ── 106 local tool schemas + dispatch (plus 7 agent-exposed room tools)
   └── phone-os.js ── virtual phone and app surfaces
           │
           ▼
@@ -277,7 +279,7 @@ Provider presets include sensible base URLs and starter model IDs. Free tiers an
 
 ### State-aware MCP runtime
 
-`mcp.js` is an in-process MCP registry, not a separate daemon. It exposes **93 tool schemas** the model can call (7 room tools + 86 local tools; `place_decor_item` stays UI-only and is not offered to the model), adapts them for OpenAI, Anthropic, or Gemini function declarations, validates arguments, and dispatches calls through host adapters in `agent.js`. The model never receives direct filesystem or shell access: each adapter calls a validated server API or bounded browser-side host function.
+`mcp.js` is an in-process MCP registry, not a separate daemon. It exposes **113 tool schemas** the model can call (7 room tools + 106 local tools; `place_decor_item` stays UI-only and is not offered to the model), adapts them for OpenAI, Anthropic, or Gemini function declarations, validates arguments, and dispatches calls through host adapters in `agent.js`. The model never receives direct filesystem or shell access: each adapter calls a validated server API or bounded browser-side host function.
 
 Tool loops request up to **8192 output tokens**, and the provider router forwards each streamed `tool_calls` delta by index while reporting the provider's finish reason. Thinking models are supported: the provider's `reasoning_content` (or `reasoning`) is captured from the response, replayed verbatim on every assistant tool-call turn, and an empty string is used when the provider omitted it. The request builder asserts this before posting, which keeps DeepSeek thinking mode from rejecting the follow-up tool result with a `400`. If arguments are truncated or are not valid JSON, the loop feeds a structured truncation error back to the model and retries with `webapp_write_file` one file at a time instead of executing empty `args {}`.
 

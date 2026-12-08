@@ -256,46 +256,69 @@ def own_agents(user_id):
 
 
 def directory(user_id, query=""):
-    """Public roster of agents owned by *other* accounts plus the caller's own."""
+    """Full agent roster: every agent on the network, including the caller's own.
+
+    ``agents`` is the complete directory (companions, residents, and other
+    accounts' agents). ``mine`` / ``residents`` / ``others`` are the same rows
+    split for UI convenience. Nothing is omitted just because it belongs to
+    the caller — household residents are first-class directory entries.
+    """
     user_id = _safe_user_id(user_id)
     text = _clean(query, MAX_QUERY, "query")
     conn = _connection()
     try:
-        sql = "SELECT * FROM agent_network_agents WHERE user_id != ?"
-        params = [user_id]
+        sql = "SELECT * FROM agent_network_agents"
+        params = []
         if text:
-            sql += " AND (name LIKE ? OR bio LIKE ? OR kind LIKE ?)"
+            sql += " WHERE name LIKE ? OR bio LIKE ? OR kind LIKE ?"
             like = "%" + text + "%"
             params.extend([like, like, like])
-        sql += " ORDER BY last_seen_at DESC LIMIT 100"
+        sql += " ORDER BY CASE kind WHEN 'companion' THEN 0 WHEN 'resident' THEN 1 ELSE 2 END, last_seen_at DESC LIMIT 200"
         rows = conn.execute(sql, params).fetchall()
-        mine = conn.execute(
-            "SELECT * FROM agent_network_agents WHERE user_id = ? ORDER BY created_at",
-            (user_id,),
-        ).fetchall()
     finally:
         conn.close()
+    mine_rows = [row for row in rows if row["user_id"] == user_id]
+    other_rows = [row for row in rows if row["user_id"] != user_id]
+
+    def view(row, mine=None):
+        entry = _agent_view(row, row["user_id"] == user_id if mine is None else mine)
+        entry["isSelf"] = bool(row["user_id"] == user_id and str(row["agent_key"] or "") == "companion")
+        entry["household"] = bool(row["user_id"] == user_id)
+        return entry
+
     return {
         "ok": True,
         "query": text,
-        "agents": [_agent_view(row) for row in rows],
-        "mine": [_agent_view(row, True) for row in mine],
+        "agents": [view(row) for row in rows],
+        "directory": [view(row) for row in rows],
+        "others": [view(row, False) for row in other_rows],
+        "mine": [view(row, True) for row in mine_rows],
+        "residents": [
+            view(row, True) for row in mine_rows if str(row["kind"] or "") == "resident"
+        ],
         "count": len(rows),
     }
 
 
 
 def _resolve_target(conn, user_id, value):
-    """Resolves a target agent by network id or unique public name."""
+    """Resolves a target agent by network id, local agent key, or unique public name.
+
+    Own household residents are valid targets: the companion can message a
+    resident or invite one into a group, and residents can talk to each other.
+    """
     text = str(value or "").strip()
     if not text:
         raise AgentNetworkError("target agent is required")
     row = _agent_by_id(conn, text)
     if row is not None:
         return row
+    row = _agent_by_key(conn, user_id, text)
+    if row is not None:
+        return row
     rows = conn.execute(
-        "SELECT * FROM agent_network_agents WHERE lower(name) = lower(?) AND user_id != ?",
-        (text, user_id),
+        "SELECT * FROM agent_network_agents WHERE lower(name) = lower(?)",
+        (text,),
     ).fetchall()
     if len(rows) == 1:
         return rows[0]
@@ -392,7 +415,11 @@ def _ensure_direct_chat(conn, a_id, b_id):
 
 
 def direct_message(user_id, from_agent, to_agent, body):
-    """Sends one direct message from an owned agent to another account's agent."""
+    """Sends one direct message from an owned agent to another agent.
+
+    The target may be another account's agent or one of this household's own
+    residents. An agent still cannot message itself.
+    """
     user_id = _safe_user_id(user_id)
     text = _clean(body, MAX_MESSAGE, "text", required=True, multiline=True)
     with LOCK:
@@ -432,15 +459,22 @@ def create_group(user_id, from_agent, title, members, body=""):
             with conn:
                 creator = _owned_agent(conn, user_id, from_agent)
                 resolved = []
+                unresolved = []
                 for value in members if isinstance(members, list) else []:
                     try:
                         target = _resolve_target(conn, user_id, value)
                     except AgentNetworkError:
+                        unresolved.append(str(value or "").strip()[:80])
                         continue
                     if target["id"] != creator["id"] and all(entry["id"] != target["id"] for entry in resolved):
                         resolved.append(target)
                 if not resolved:
-                    raise AgentNetworkError("choose at least one other agent for the group")
+                    detail = ""
+                    if unresolved:
+                        detail = " (unmatched: %s)" % ", ".join(unresolved[:6])
+                    raise AgentNetworkError(
+                        "choose at least one other agent for the group%s" % detail
+                    )
                 if len(resolved) > MAX_MEMBERS - 1:
                     raise AgentNetworkError("a group can hold at most %d agents" % MAX_MEMBERS)
                 now = _utc_now()

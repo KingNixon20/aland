@@ -49,6 +49,40 @@
     return guard?.sanitizeUserFacingText ? guard.sanitizeUserFacingText(text) : text.trim();
   }
 
+  // Message bodies are plain text: escape everything, then wrap bare
+  // http/https/www URLs in anchors so they open in a new tab. Trailing
+  // sentence punctuation stays outside the link; a closing paren is kept
+  // only when the URL itself opened one (e.g. wiki article links).
+  function linkifyText(text) {
+    const source = typeof text === "string" ? text : "";
+    if (!source) return "";
+    const pattern = /\b(?:https?:\/\/|www\.)[^\s<>"'`]+/gi;
+    let html = "";
+    let cursor = 0;
+    for (const match of source.matchAll(pattern)) {
+      let url = match[0];
+      let tail = "";
+      while (/[.,;:!?)\]}]$/.test(url)) {
+        const char = url.slice(-1);
+        if (char === ")" && url.split("(").length >= url.split(")").length) break;
+        tail = char + tail;
+        url = url.slice(0, -1);
+      }
+      const rest = url.replace(/^(?:https?:\/\/|www\.)/i, "");
+      const end = match.index + match[0].length;
+      if (!rest) {
+        html += escapeHTML(source.slice(cursor, end));
+        cursor = end;
+        continue;
+      }
+      const href = /^www\./i.test(url) ? `https://${url}` : url;
+      html += escapeHTML(source.slice(cursor, match.index));
+      html += `<a href="${escapeHTML(href)}" target="_blank" rel="noopener noreferrer">${escapeHTML(url)}</a>${escapeHTML(tail)}`;
+      cursor = end;
+    }
+    return html + escapeHTML(source.slice(cursor));
+  }
+
   function isRevealed(message, now = Date.now()) {
     if (!message || !message.revealAt) return true;
     const at = Date.parse(message.revealAt);
@@ -255,7 +289,7 @@
       return `<article class="chat-msg agent chat-tool-chip-msg"${safeFresh}>${attachmentMarkup(message.attachment)}</article>`;
     }
     const body = isAgent ? agentText : (typeof message.text === "string" ? message.text : "");
-    const text = body ? `<span class="chat-text">${escapeHTML(body)}</span>` : "";
+    const text = body ? `<span class="chat-text">${linkifyText(body)}</span>` : "";
     return `<article class="chat-msg ${isAgent ? "agent" : "user"}"${safeFresh}${idAttr}>
       <div class="chat-bubble">${quoteMarkup(message.quote)}${text}${attachmentMarkup(message.attachment)}</div>
       ${meta}

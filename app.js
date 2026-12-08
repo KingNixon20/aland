@@ -89,6 +89,7 @@ const DEFAULT_STATE = {
     outreachCount: 0,
     lastProactiveAt: null,
     remindedTopics: {},
+    systemPrompt: "",
     systemPromptSentAt: null,
     systemPromptSignature: "",
     conversationSummary: null,
@@ -723,6 +724,8 @@ function loadState() {
       next.agent.systemPromptSentAt = null;
     }
     if (typeof next.agent.systemPromptSignature !== "string") next.agent.systemPromptSignature = "";
+    if (typeof next.agent.systemPrompt !== "string") next.agent.systemPrompt = "";
+    next.agent.systemPrompt = next.agent.systemPrompt.slice(0, 4000);
     const summary = next.agent.conversationSummary;
     if (!summary || typeof summary !== "object" || Array.isArray(summary) || typeof summary.text !== "string") {
       next.agent.conversationSummary = null;
@@ -2159,8 +2162,8 @@ window.ALandHost = {
   },
   installPhoneApp(appId) {
     const id = String(appId || "").trim().toLowerCase();
-    if (!["achess", "akea", "reddit"].includes(id)) return { ok: false, error: `unknown phone app: ${id || "(missing)"}` };
-    const label = id === "achess" ? "aChess" : id === "reddit" ? "Reddit" : "aKea";
+    if (!["achess", "akea", "reddit", "terrarium-tycoon"].includes(id)) return { ok: false, error: `unknown phone app: ${id || "(missing)"}` };
+    const label = id === "achess" ? "aChess" : id === "reddit" ? "Reddit" : id === "terrarium-tycoon" ? "Terrarium Tycoon" : "aKea";
     const installed = state.phoneWorkspace.installedApps || [];
     if (installed.includes(id)) {
       return { ok: true, appId: id, name: label, alreadyInstalled: true, installed: [...installed] };
@@ -2206,7 +2209,15 @@ window.ALandHost = {
       const payload = await response.json();
       const remote = Array.isArray(payload.installed) ? payload.installed : [];
       const local = state.phoneWorkspace.installedApps || [];
-      const merged = [...new Set([...remote, ...local])].filter((id) => id === "achess" || id === "akea" || id === "reddit");
+      // Valid ids come from the server catalog, not a hardcoded list — an app
+      // added to aStore later must survive this sync instead of being stripped.
+      const catalog = new Set(
+        (Array.isArray(payload.apps) ? payload.apps : [])
+          .map((app) => (app && typeof app.id === "string" ? app.id : ""))
+          .filter(Boolean),
+      );
+      const merged = [...new Set([...remote, ...local])]
+        .filter((id) => (catalog.size ? catalog.has(id) : Boolean(id)));
       state.phoneWorkspace.installedApps = merged;
       saveState();
       window.ALandPhone?.refreshHomeGrid?.();
@@ -2345,6 +2356,124 @@ window.ALandHost = {
         ok: true, gameId: id, move: payload.move, game,
         board: game?.visual || [], legalMoves: game?.legalMoves || [],
         status: game?.status, winner: game?.winner, turn: game?.turn,
+      };
+    } catch (error) {
+      return { ok: false, error: error.message };
+    }
+  },
+  async terrariumInspect() {
+    if (typeof fetch !== "function") return { ok: false, error: "terrarium needs the ALand server" };
+    try {
+      const response = await fetch("/api/apps/terrarium-tycoon/state", { credentials: "same-origin" });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) return { ok: false, error: payload.error || `status ${response.status}` };
+      return {
+        ok: true,
+        suncoins: payload.suncoins ?? 0,
+        environment: payload.environment || {},
+        plants: Array.isArray(payload.plants) ? payload.plants : [],
+        plantCount: Array.isArray(payload.plants) ? payload.plants.length : 0,
+        upgrades: payload.upgrades || {},
+        alerts: Array.isArray(payload.alerts) ? payload.alerts : [],
+        recentEvents: Array.isArray(payload.eventLog) ? payload.eventLog.slice(-8) : [],
+        recentHumanActions: (Array.isArray(payload.eventLog) ? payload.eventLog : [])
+          .filter((entry) => entry && entry.actor === "human").slice(-4),
+        upgradeCatalog: Array.isArray(payload.upgradeCatalog) ? payload.upgradeCatalog : [],
+        seedCost: payload.seedCost ?? 8,
+      };
+    } catch (error) {
+      return { ok: false, error: error.message };
+    }
+  },
+  async terrariumAct({ action, targetId, value } = {}) {
+    if (typeof fetch !== "function") return { ok: false, error: "terrarium needs the ALand server" };
+    try {
+      const response = await fetch("/api/apps/terrarium-tycoon/action", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        credentials: "same-origin",
+        body: JSON.stringify({ actor: "theo", action, targetId: targetId || undefined, value }),
+      });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok || payload.ok === false) {
+        return { ok: false, error: payload.error || `status ${response.status}` };
+      }
+      const event = payload.event || null;
+      if (event?.text) {
+        state.aLog.push({
+          summary: `Terrarium · ${event.text}`,
+          icon: "sprout",
+          at: new Date().toISOString(),
+        });
+        if (state.aLog.length > 200) state.aLog.splice(0, state.aLog.length - 200);
+        saveState();
+      }
+      window.dispatchEvent(new CustomEvent("aland:terrarium-updated", {
+        detail: { actor: "theo", action, result: payload },
+      }));
+      window.ALandPhone?.refresh?.();
+      return {
+        ok: true,
+        action,
+        plantId: payload.plantId || payload.plant?.id || null,
+        event: event,
+        suncoins: payload.suncoins ?? payload.state?.suncoins ?? null,
+        state: payload.state || null,
+        reward: payload.reward,
+        level: payload.level,
+        lightHours: payload.lightHours,
+      };
+    } catch (error) {
+      return { ok: false, error: error.message };
+    }
+  },
+  async mechInspect() {
+    if (typeof fetch !== "function") return { ok: false, error: "mech tactics needs the ALand server" };
+    try {
+      const response = await fetch("/api/apps/mech-tactics/action", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        credentials: "same-origin",
+        body: JSON.stringify({ action: "inspect", actor: "theo" }),
+      });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok || payload.ok === false) {
+        return { ok: false, error: payload.error || `status ${response.status}` };
+      }
+      return payload;
+    } catch (error) {
+      return { ok: false, error: error.message };
+    }
+  },
+  async mechLockMoves({ moves, taunt } = {}) {
+    if (typeof fetch !== "function") return { ok: false, error: "mech tactics needs the ALand server" };
+    try {
+      const response = await fetch("/api/apps/mech-tactics/action", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        credentials: "same-origin",
+        body: JSON.stringify({ action: "submit_queue", actor: "theo", queue: moves, banter: taunt || undefined }),
+      });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok || payload.ok === false) {
+        return { ok: false, error: payload.error || `status ${response.status}` };
+      }
+      state.aLog.push({
+        summary: `Mech Tactics · Locked ${(moves || []).join(" → ")}`,
+        icon: "swords",
+        at: new Date().toISOString(),
+      });
+      if (state.aLog.length > 200) state.aLog.splice(0, state.aLog.length - 200);
+      saveState();
+      window.dispatchEvent(new CustomEvent("aland:mech-updated", {
+        detail: { actor: "theo", result: payload },
+      }));
+      window.ALandPhone?.refresh?.();
+      return {
+        ok: true,
+        moves: Array.isArray(moves) ? moves : [],
+        taunt: taunt || "",
+        state: payload,
       };
     } catch (error) {
       return { ok: false, error: error.message };
