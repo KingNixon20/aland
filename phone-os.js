@@ -443,6 +443,11 @@
       : String(value).replace(/[&<>"']/g, (character) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[character]);
   }
 
+  function snip(text, n = 48) {
+    const value = String(text === undefined || text === null ? "" : text);
+    return value.length > n ? `${value.slice(0, n)}…` : value;
+  }
+
   function lucide(name) {
     return typeof icon === "function" ? icon(name) : `<i data-lucide="${name}"></i>`;
   }
