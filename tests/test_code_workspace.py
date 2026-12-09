@@ -127,8 +127,26 @@ class CodeWorkspaceTests(unittest.TestCase):
         self.assertIn(">Code</span>", html)
         self.assertNotIn('data-view="world"', html)
         app = (ROOT / "app.js").read_text(encoding="utf-8")
-        for marker in ("openCodeScreen", "closeCodeScreen", "loadCodeFiles", "/api/code/files"):
+        for marker in ("openCodeScreen", "closeCodeScreen", "loadCodeFiles", "/api/code/files", "openCodeAt"):
             self.assertIn(marker, app)
+
+    def test_chat_file_links_open_the_code_tab(self):
+        app = (ROOT / "app.js").read_text(encoding="utf-8")
+        chat = (ROOT / "chat.js").read_text(encoding="utf-8")
+        agent = (ROOT / "agent.js").read_text(encoding="utf-8")
+        styles = (ROOT / "styles.css").read_text(encoding="utf-8")
+        # The file attachment shape survives normalisation and resolves paths
+        # that stay inside the workspace sandbox.
+        for marker in ('raw.type === "file"', "normalizeCodeWorkspacePath", "type: \"file\""):
+            self.assertIn(marker, app)
+        # Chat renders tappable file chips and inline path links into the Code tab.
+        for marker in ("data-chat-file-path", "chat-file-link", "fileChipMarkup", "openChatFile"):
+            self.assertIn(marker, chat)
+        for marker in (".chat-chip-file", ".chat-file-link", ".chat-file-chips"):
+            self.assertIn(marker, styles)
+        # The agent attaches the files a turn wrote to its final chat reply.
+        for marker in ("collectWrittenFiles", "fileAttachmentFor", "write_code_file"):
+            self.assertIn(marker, agent)
 
 
 if __name__ == "__main__":

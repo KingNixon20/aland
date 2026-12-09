@@ -139,6 +139,12 @@ cd aland
 ### 2. Run
 
 ```bash
+python3 start.py
+```
+
+`start.py` is the launcher: it carries the app version, checks GitHub for a newer release (prompting before it pulls and installs), then runs the server. Use `python3 start.py --yes` to apply updates without prompting, `--check-only` to print version status, or `--restart` to bounce a running instance. To run the server directly instead:
+
+```bash
 python3 server.py --host 127.0.0.1 --port 8080
 ```
 

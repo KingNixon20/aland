@@ -606,6 +606,36 @@ button { -webkit-tap-highlight-color: transparent; }
 .chat-msg.user .chat-chip { border-color: var(--chat-chip-user-border); background: var(--chat-chip-user-bg); color: var(--chat-chip-user-fg); }
 .chat-chip svg { width: 11px; height: 11px; }
 
+/* Workspace file chips: one tappable pill per file path. Clicking opens the
+   file in the Code tab. */
+.chat-file-chips { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 7px; }
+.chat-tool-chip-msg .chat-file-chips { margin-top: 0; }
+button.chat-chip-file {
+  cursor: pointer;
+  font-family: "Space Grotesk", monospace;
+  text-align: left;
+  transition: background .16s ease, border-color .16s ease, transform .16s ease;
+}
+button.chat-chip-file:hover { border-color: var(--chat-chip-fg); }
+button.chat-chip-file:active { transform: scale(.97); }
+button.chat-chip-file:focus-visible { outline: 2px solid var(--chat-chip-fg); outline-offset: 2px; }
+
+/* File paths in message text become inline links into the Code tab. */
+.chat-file-link {
+  display: inline;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  font-family: "Space Grotesk", monospace;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+.chat-file-link:hover { opacity: .85; }
+.chat-file-link:focus-visible { outline: 2px solid var(--chat-chip-fg); outline-offset: 2px; }
+
 /* Small tool indicator chip: a quiet, grey pill shown while the agent runs
    tools. No full bubble, no meta line — just a subtle status hint. */
 .chat-tool-chip-msg { max-width: 100%; }

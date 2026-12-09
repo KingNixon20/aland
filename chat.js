@@ -49,10 +49,65 @@
     return guard?.sanitizeUserFacingText ? guard.sanitizeUserFacingText(text) : text.trim();
   }
 
+  // Workspace file paths that should become clickable chips inside message
+  // text: backticked paths always qualify, bare paths need a code-ish
+  // extension or a folder segment. URLs are linkified first and never reach
+  // this pattern.
+  const FILE_PATH_EXT_WHITELIST = new Set((
+    "md markdown txt py js mjs cjs ts tsx jsx html htm css scss json svg png jpg jpeg webp gif "
+    + "yml yaml toml sh bash env sql csv xml rb go rs java c h cpp hpp cs php log cfg ini lock webmanifest"
+  ).split(" "));
+
+  function safeWorkspacePath(value) {
+    let text = String(value == null ? "" : value).trim().replace(/\\/g, "/").replace(/^\.\//, "");
+    if (!text || text.length > 200) return "";
+    if (text.startsWith("/") || text.includes("..") || /[\u0000-\u001f]/.test(text)) return "";
+    return text;
+  }
+
+  function workspacePathFromMatch(full, backticked) {
+    if (backticked !== undefined && backticked !== null) {
+      const inner = String(backticked).trim();
+      if (!/^[\w][\w./-]*$/.test(inner) || (!inner.includes("/") && !/\.[A-Za-z0-9]{1,7}$/.test(inner))) return "";
+      return safeWorkspacePath(inner);
+    }
+    const path = safeWorkspacePath(full);
+    if (!path) return "";
+    const ext = path.split(".").pop().toLowerCase();
+    if (!path.includes("/") && !FILE_PATH_EXT_WHITELIST.has(ext)) return "";
+    return path;
+  }
+
+  function fileLinkMarkup(display, path) {
+    return `<button type="button" class="chat-file-link" data-chat-file-path="${escapeHTML(path)}" title="Open ${escapeHTML(path)} in the Code tab">${escapeHTML(display)}</button>`;
+  }
+
+  // Escapes a non-URL chunk of message text, turning workspace file paths
+  // (bare or `backticked`) into clickable links that open the Code tab.
+  function escapeWithFileLinks(chunk) {
+    const source = typeof chunk === "string" ? chunk : "";
+    if (!source) return "";
+    const pattern = /`([^`\n]{1,200})`|(?<![\w@/.])(?:[\w-]+\/)*[\w-]+\.[A-Za-z][A-Za-z0-9]{0,7}(?![\w@/])/g;
+    let html = "";
+    let cursor = 0;
+    for (const match of source.matchAll(pattern)) {
+      const backticked = match[1];
+      const raw = backticked !== undefined ? backticked : match[0];
+      const path = workspacePathFromMatch(raw, backticked);
+      const start = match.index;
+      const end = start + match[0].length;
+      html += escapeHTML(source.slice(cursor, start));
+      html += path ? fileLinkMarkup(backticked !== undefined ? path : match[0], path) : escapeHTML(match[0]);
+      cursor = end;
+    }
+    return html + escapeHTML(source.slice(cursor));
+  }
+
   // Message bodies are plain text: escape everything, then wrap bare
-  // http/https/www URLs in anchors so they open in a new tab. Trailing
-  // sentence punctuation stays outside the link; a closing paren is kept
-  // only when the URL itself opened one (e.g. wiki article links).
+  // http/https/www URLs in anchors so they open in a new tab, and workspace
+  // file paths in buttons so they open in the Code tab. Trailing sentence
+  // punctuation stays outside the link; a closing paren is kept only when the
+  // URL itself opened one (e.g. wiki article links).
   function linkifyText(text) {
     const source = typeof text === "string" ? text : "";
     if (!source) return "";
@@ -71,16 +126,29 @@
       const rest = url.replace(/^(?:https?:\/\/|www\.)/i, "");
       const end = match.index + match[0].length;
       if (!rest) {
-        html += escapeHTML(source.slice(cursor, end));
+        html += escapeWithFileLinks(source.slice(cursor, end));
         cursor = end;
         continue;
       }
       const href = /^www\./i.test(url) ? `https://${url}` : url;
-      html += escapeHTML(source.slice(cursor, match.index));
+      html += escapeWithFileLinks(source.slice(cursor, match.index));
       html += `<a href="${escapeHTML(href)}" target="_blank" rel="noopener noreferrer">${escapeHTML(url)}</a>${escapeHTML(tail)}`;
       cursor = end;
     }
-    return html + escapeHTML(source.slice(cursor));
+    return html + escapeWithFileLinks(source.slice(cursor));
+  }
+
+  // A chat file link leaves the conversation and opens the Code tab on that
+  // workspace file.
+  function openChatFile(path) {
+    const target = safeWorkspacePath(path);
+    if (!target) {
+      showToast("That file path is not in the workspace.");
+      return;
+    }
+    close();
+    if (typeof openCodeAt === "function") openCodeAt(target);
+    else if (typeof setView === "function") setView("code");
   }
 
   function isRevealed(message, now = Date.now()) {
@@ -129,6 +197,18 @@
     return typeof url === "string" && /^data:image\/(png|jpe?g|webp|gif);base64,/i.test(url) ? url : "";
   }
 
+  function fileChipMarkup(attachment) {
+    const paths = (Array.isArray(attachment.paths) ? attachment.paths : [])
+      .map((path) => safeWorkspacePath(path))
+      .filter(Boolean);
+    if (!paths.length) return "";
+    return `<div class="chat-file-chips">${paths.map((path) => `
+      <button type="button" class="chat-chip chat-chip-file" data-chat-file-path="${escapeHTML(path)}" title="Open ${escapeHTML(path)} in the Code tab">
+        ${icon("file-code-2")}
+        <span>${escapeHTML(path)}</span>
+      </button>`).join("")}</div>`;
+  }
+
   function attachmentMarkup(attachment) {
     if (!attachment) return "";
     if (attachment.type === "image") {
@@ -136,6 +216,9 @@
       if (!url) return "";
       const caption = attachment.caption || "Image";
       return `<span class="chat-attachment"><img src="${escapeHTML(url)}" alt="${escapeHTML(caption)}" loading="lazy" /><span><strong>${escapeHTML(caption)}</strong><small>Photo</small></span></span>`;
+    }
+    if (attachment.type === "file") {
+      return fileChipMarkup(attachment);
     }
     if (attachment.type === "card" && attachment.label) {
       return `<span class="chat-chip">${icon("tag")}<span>${escapeHTML(attachment.label)}</span></span>`;
@@ -272,7 +355,8 @@
     }
     const isAgent = message.role === "agent";
     const isIntervention = isAgent && message.attachment?.type === "captcha";
-    const isToolChip = isAgent && message.attachment?.type === "tool" && !agentText;
+    const isChipOnly = isAgent && !agentText
+      && (message.attachment?.type === "tool" || message.attachment?.type === "file");
     const time = formatTime(message.createdAt);
     const meta = isAgent
       ? `<div class="chat-meta"><span>${escapeHTML(state.agent.name)}</span><span>·</span><time datetime="${escapeHTML(message.createdAt)}">${escapeHTML(time)}</time>${message.tokens ? `<span>·</span><span>${message.tokens} tok</span>` : ""}</div>`
@@ -283,9 +367,10 @@
         ${meta}
       </article>`;
     }
-    if (isToolChip) {
-      // Small, quiet tool indicator: a subtle chip with no full bubble, no
-      // meta line — just enough to tell the human the agent is using tools.
+    if (isChipOnly) {
+      // Small, quiet indicator: a subtle chip with no full bubble, no meta
+      // line — just enough to tell the human the agent used tools or wrote
+      // workspace files.
       return `<article class="chat-msg agent chat-tool-chip-msg"${safeFresh}>${attachmentMarkup(message.attachment)}</article>`;
     }
     const body = isAgent ? agentText : (typeof message.text === "string" ? message.text : "");
@@ -946,6 +1031,11 @@
       lines.push(body || "(no text)");
       const attachment = message.attachment;
       if (attachment?.type === "image") lines.push("[Photo attached]");
+      else if (attachment?.type === "file") {
+        for (const path of (Array.isArray(attachment.paths) ? attachment.paths : [])) {
+          lines.push(`[File: ${path}]`);
+        }
+      }
       else if (attachment?.type === "card" && attachment.label) lines.push(`[Tag: ${attachment.label}]`);
       else if (attachment?.type === "tool" && attachment.label) lines.push(`[Tool: ${attachment.label}]`);
       else if (attachment?.type === "captcha") lines.push("[Human check requested]");
@@ -1123,6 +1213,11 @@
     const toolToggle = event.target.closest && event.target.closest("[data-chat-tool-toggle]");
     if (toolToggle) {
       toggleToolChip(toolToggle);
+      return;
+    }
+    const fileLink = event.target.closest && event.target.closest("[data-chat-file-path]");
+    if (fileLink) {
+      openChatFile(fileLink.getAttribute("data-chat-file-path") || fileLink.dataset?.chatFilePath || "");
       return;
     }
     const msgMenu = event.target.closest("[data-msg-menu]");

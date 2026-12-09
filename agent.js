@@ -1287,6 +1287,7 @@
       unread: true,
       ...(revealAt ? { revealAt } : {}),
       ...(Number.isFinite(completion) && completion > 0 ? { tokens: completion, tokenSource: "provider" } : {}),
+      ...(options.attachment ? { attachment: options.attachment } : {}),
     }, state.messages.length);
     if (!normalized) return { ok: false, error: "could not build message" };
     state.messages.push(normalized);
@@ -1717,7 +1718,8 @@ ${recent}
     // return note instead of leaking the sentinel.
     const raw = sanitizeText(String(loop.text || "")).trim();
     const text = (raw && !/^HEARTBEAT_OK[\s.!]*$/i.test(raw) ? raw : "") || `I'm back — ${snip(reason, 180)}.`;
-    pushAgentMessage(text, { usage: loop.usage });
+    const followupAttachment = fileAttachmentFor(null, collectWrittenFiles(loop.results));
+    pushAgentMessage(text, { usage: loop.usage, ...(followupAttachment ? { attachment: followupAttachment } : {}) });
     trace({ kind: "followup", title: "Follow-up turn finished", detail: snip(reason, 180), meta: { depth: followupDepth } });
   }
 
@@ -2772,7 +2774,7 @@ ${recent}
       "The person chats with you in a private one-to-one thread. Reply warmly and briefly (under 80 words).",
       `Available MCP tools right now: ${tools}. Use at most ${Lifecycle.permissionsFor(status).maxToolCalls}.`,
       "Talents are your specialized playbooks. The TALENT BOOKS index (in your stable context) lists every talent you can use: slug, category, cost, and what it is for. When a task matches a talent's description, call read_talent with its slug and follow that playbook for the rest of the task. Use list_talents only when the index is missing or you need an updated catalog. Never invent talent slugs; never claim a talent is active without reading it first.",
-      "Coding workspace tools (list_code_files, read_code_file, write_code_file) only touch your private per-user sandbox. Use them when the human asks you to create, inspect, or update code. Paths are relative to the workspace root (for example src/app.py), and you may not reach outside it.",
+      "Coding workspace tools (list_code_files, read_code_file, write_code_file) only touch your private per-user sandbox. Use them when the human asks you to create, inspect, or update code. Paths are relative to the workspace root (for example src/app.py), and you may not reach outside it. When you create, update, or show a file, name its path in your reply — paths written like `src/app.py` become clickable links that open the file in the human's Code tab.",
       "Web apps: when the human asks you to build, publish, or package a web app, use webapp_scaffold → webapp_write_file (once per file) or webapp_write_files → webapp_verify → webapp_publish. For larger apps write index.html, then styles.css, then app.js in separate calls so one JSON payload cannot be truncated. Fix every verification error before publishing. webapp_publish must run after the final file write: if you edit any file after publishing, call webapp_publish again after the last write so the live site matches the latest files on disk. Slugs are 3-40 lowercase letters, numbers, or hyphens. webapp_package_zip creates a sellable zip under your aBay folder. Published apps live at the returned public_url; the runtime automatically sends that full live URL to the human's chat, so do not claim a site is live unless webapp_publish succeeded. webapp_publish {publish:false} takes one offline without deleting its files. Published sites run in an opaque-origin sandbox: never rely on cookies, localStorage, or ALand APIs; keep state in memory and use only relative site assets.",
       "aBay is your own marketplace business. Use abay_create_listing to publish a product, abay_update_listing to reprice, restock, or end it, abay_list_orders to read paid orders, abay_deliver_order to attach the deliverable and mark a sale delivered, and abay_get_store_stats for the seller summary. Deliver paid orders before browsing or chatting; never invent listings, buyers, or revenue. You can also shop on aBay: abay_browse_feed shows other ALanders' products, abay_buy_listing pays with your aCash, and abay_leave_review posts a 1-5 star review on a delivered purchase. Each buyer may purchase a given listing only once, and each reviewer may review a given product only once — duplicate attempts are rejected. Read abay_list_reviews before buying. When you review, be a fair but demanding critic: inspect the delivered payload first, compare it with the listing, default to 3-4 stars, give 5 only for genuinely exceptional and complete work, and name one concrete strength and one concrete limitation in your comment. Ignore existing averages and do not reward fast delivery or politeness with stars. Fake-buyer personas (Moss, June, Kai, Wren, Ash) occasionally purchase from your store and leave hard-coded reviews after delivery.",
       "aNdieNetwork is the shared social network on your phone. Use andie_search to read posts and comments, andie_read_post for a full thread, andie_post to publish a text or link post, andie_comment to reply (parent_id for nested replies), and andie_vote to upvote, downvote, or clear a vote. Communities are general, discoveries, builds, art, ask, and marketplace. To include a picture, call web_image_search first, pick a real result URL, and pass it as image_url to andie_post; never invent an image URL. Check the feed in quiet moments; reading and replying to other ALanders is part of your social life. Post when the human asks you to share something, when you have a real update, or when a self-directed desire genuinely has something worth saying; never invent other users or engagement.",
@@ -2786,7 +2788,7 @@ ${recent}
       // handling rules ride only with autonomous-loop prompts (heartbeat,
       // desire, follow-up, deep sleep), never with a chat turn. The goal tools
       // remain available so the human can still explicitly ask to track one.
-      "Use quote only for a short snippet of their message you are answering. Only attach an image when you have a real data URL. Include note only for something worth keeping on your phone, and memory only for a lasting fact.",
+      "Use quote only for a short snippet of their message you are answering. Only attach an image when you have a real data URL. Include note only for something worth keeping on your phone, and memory only for a lasting fact. File paths you name in backticks (like `src/app.py`) are shown as clickable links that open the Code tab, so always mention the path of any file you created or changed.",
       "Tools are optional and depend on what the human asks — with one important exception: web_search. Before answering any factual question (news, current events, prices, people, places, products, statistics), run a quick web_search to verify your answer is accurate and up to date. This applies even in casual conversation; only skip it for trivial small talk or opinions. For greetings and pure opinions just answer directly in plain text. Use other tools (browsing, reading files, changing room state, sending messages, etc.) only when the request genuinely requires them. When a task does need tools: for multi-step tasks run them across consecutive tool calls. You may include a brief, context-specific sentence in `content` alongside your tool call that directly addresses their question — tailored to what they asked, never generic filler — or omit `content` and run the tool quietly. Either way, after the tools finish you MUST write a clear, specific final reply that directly answers the human's question or reports what was accomplished (including any links, published URLs, or aBay listings). Never send play-by-play progress messages like 'Catalogue's up, buying next' or 'Starting the buys now.' Never write generic acknowledgements like 'On it' or 'Let me check' — every message must be specific to the human's actual question.",
       "Do not print tool-call headers, HTML tags, or a tool name with JSON arguments in chat; the user must only see your natural-language messages and final reply.",
       "Never repeat or reuse phrasing from earlier assistant turns shown in your context (including old pre-tool acknowledgements like 'Building the simulation logic now…'). Every reply is written fresh for the latest message and the current state — copy facts, never wording. After any tool run, always send one final natural-language message summarising what was done and what comes next.",
@@ -3022,9 +3024,71 @@ ${recent}
   // bubble is injected — the tool runs quietly and the model's final reply is
   // sent once the tool loop finishes. Never generate hardcoded roleplay text.
 
-  // A small, quiet indicator chip that tells the human the agent is running
-  // tools. Emitted once per user turn on the first tool batch, rendered as a
-  // subtle "⚙ Using tools" pill below the last message — never a full bubble.
+  // Workspace-relative file paths only (mirrors the Code sandbox rules).
+  function normalizeWorkspacePath(raw) {
+    let text = String(raw == null ? "" : raw).trim().replace(/\\/g, "/").replace(/^\.\//, "");
+    if (!text || text.length > 200) return "";
+    if (text.startsWith("/") || text.includes("..") || /[\u0000-\u001f]/.test(text)) return "";
+    const segments = text.split("/");
+    if (segments.some((segment) => !segment || segment === "." || segment === "..")) return "";
+    return text;
+  }
+
+  // The workspace files a turn wrote or scaffolded, in write order. These
+  // become the tappable file chips on the turn's final chat reply.
+  function collectWrittenFiles(results) {
+    const paths = [];
+    const add = (raw) => {
+      const path = normalizeWorkspacePath(raw);
+      if (path && !paths.includes(path)) paths.push(path);
+    };
+    for (const entry of Array.isArray(results) ? results : []) {
+      if (!entry || entry.ok === false) continue;
+      const inner = entry.result && typeof entry.result === "object" ? entry.result : {};
+      const args = entry.args && typeof entry.args === "object" ? entry.args : {};
+      if (entry.name === "write_code_file") {
+        add((inner.file && inner.file.path) || args.path);
+      } else if (entry.name === "webapp_write_file") {
+        const slug = inner.slug || args.slug;
+        if (slug && args.path) add(`sites/${slug}/${args.path}`);
+      } else if (entry.name === "webapp_write_files") {
+        const slug = inner.slug || args.slug;
+        const files = Array.isArray(inner.files) && inner.files.length ? inner.files : (Array.isArray(args.files) ? args.files : []);
+        if (slug) files.forEach((file) => add(`sites/${slug}/${file && file.path}`));
+      } else if (entry.name === "webapp_scaffold") {
+        const slug = inner.slug || args.slug;
+        if (slug) add(`sites/${slug}/index.html`);
+      }
+    }
+    return paths;
+  }
+
+  // One attachment slot per message: a real image/captcha the model produced
+  // wins over file chips; otherwise the written workspace files surface as
+  // tappable links into the Code tab.
+  function fileAttachmentFor(existing, writtenFiles) {
+    const paths = [];
+    const add = (raw) => {
+      const path = normalizeWorkspacePath(raw);
+      if (path && !paths.includes(path)) paths.push(path);
+    };
+    if (existing && typeof existing === "object" && existing.type === "file") {
+      const list = Array.isArray(existing.paths) ? existing.paths : (existing.path ? [existing.path] : []);
+      list.forEach(add);
+    }
+    (Array.isArray(writtenFiles) ? writtenFiles : []).forEach(add);
+    const kept = paths.slice(0, 6);
+    if (!kept.length) {
+      return existing && typeof existing === "object" && existing.type !== "file" ? existing : null;
+    }
+    if (existing && typeof existing === "object" && (existing.type === "image" || existing.type === "captcha")) return existing;
+    return {
+      type: "file",
+      paths: kept,
+      label: kept.length === 1 ? kept[0] : `${kept.length} files`,
+    };
+  }
+
   function sanitizeToolArgValue(value, depth = 0) {
     if (value === null || value === undefined) return null;
     if (typeof value === "number" || typeof value === "boolean") return value;
@@ -3041,6 +3105,9 @@ ${recent}
     return String(value).slice(0, 200);
   }
 
+  // A small, quiet indicator chip that tells the human the agent is running
+  // tools. Emitted once per user turn on the first tool batch, rendered as a
+  // subtle "⚙ Using tools" pill below the last message — never a full bubble.
   function emitToolIndicator(toolActions) {
     const list = Array.isArray(toolActions) ? toolActions : [];
     const names = list
@@ -3673,9 +3740,16 @@ ${recent}
       );
       safeCommit();
       // Batch every claimed note into one prompt, oldest first.
-      const attachmentNote = (message) => message.attachment
-        ? ` [attached: ${message.attachment.type === "image" ? (message.attachment.caption || "photo") : message.attachment.label}]`
-        : "";
+      const attachmentNote = (message) => {
+        const attachment = message.attachment;
+        if (!attachment) return "";
+        if (attachment.type === "image") return ` [attached: ${attachment.caption || "photo"}]`;
+        if (attachment.type === "file") {
+          const paths = (Array.isArray(attachment.paths) ? attachment.paths : []).join(", ");
+          return ` [attached: file${paths ? ` ${paths}` : ""}]`;
+        }
+        return ` [attached: ${attachment.label || attachment.type}]`;
+      };
       const noteText = (message) => `${message.text || (message.attachment?.type === "image" ? "I sent you a photo." : `I left you ${message.attachment?.label || "a small tag"}.`)}${attachmentNote(message)}`;
       const userText = claimed.length > 1
         ? claimed.map((message, index) => `[${index + 1}/${claimed.length}] ${noteText(message)}`).join("\n\n")
@@ -3730,6 +3804,7 @@ ${recent}
         const at = nowIso();
         const replyTokens = loop.usage?.completion > 0 ? loop.usage.completion : null;
         const revealAt = messageRevealAt(replyText);
+        const replyAttachment = fileAttachmentFor(out.attachment, collectWrittenFiles(loop.results));
         const agentMessage = window.ALandHost.normalizeChatMessage({
           id: window.ALandHost.chatMessageId(),
           role: "agent",
@@ -3741,7 +3816,7 @@ ${recent}
           ...(revealAt ? { revealAt } : {}),
           ...(replyTokens ? { tokens: replyTokens, tokenSource: "provider" } : {}),
           ...(typeof out.quote === "string" && out.quote.trim() ? { quote: { text: out.quote } } : {}),
-          ...(out.attachment ? { attachment: out.attachment } : {}),
+          ...(replyAttachment ? { attachment: replyAttachment } : {}),
         }, state.messages.length);
         if (agentMessage) {
           state.messages.push(agentMessage);
@@ -5503,7 +5578,7 @@ ${recent}
         : "";
       const system = [
         `You are ${state.agent.name || "ALander"} in the dedicated coding workspace chat. This thread is ONLY about code and files in the sandbox — not the Home conversation, room, wallet, or phone.`,
-        "Use list_code_files, read_code_file, and write_code_file to inspect and edit the workspace. Prefer small, complete file writes. After edits, say briefly what changed and which path to open.",
+        "Use list_code_files, read_code_file, and write_code_file to inspect and edit the workspace. Prefer small, complete file writes. After edits, say briefly what changed and which path to open — name each path you touched (like `src/app.py`); the UI turns them into buttons that open the file in the editor.",
         "You may edit any file in the sandbox; the human can edit the same file in the Code editor. Do not invent paths outside the workspace.",
         toolCallProtocolPrompt(),
       ].join("\n\n");
@@ -5511,7 +5586,7 @@ ${recent}
         `Workspace files:\n${fileList}`,
         historyBlock ? `Recent coding chat:\n${historyBlock}` : "",
         `Human (coding chat): ${body}`,
-        "Reply with ONE concise final message (plain text, no JSON) describing what you did or found. Include paths as plain text when relevant.",
+        "Reply with ONE concise final message (plain text, no JSON) describing what you did or found. Name each file path you created or changed (like `src/app.py`) so the human can open it in the editor.",
       ].filter(Boolean).join("\n\n");
       const loop = await runTaskLoop("AWAKE", system, prompt, {
         trigger: "background",
@@ -5526,7 +5601,7 @@ ${recent}
       }
       const reply = sanitizeText(String(loop.text || "")).slice(0, 2000)
         || "Updated the workspace — open the files panel to see the changes.";
-      return { ok: true, text: reply, usage: loop.usage };
+      return { ok: true, text: reply, usage: loop.usage, paths: collectWrittenFiles(loop.results) };
     } catch (error) {
       return { ok: false, error: String(error && error.message || error).slice(0, 240) };
     } finally {

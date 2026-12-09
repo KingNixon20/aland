@@ -214,8 +214,29 @@ function normalizeToolArgs(raw) {
   return out;
 }
 
+// Workspace-relative file paths only: no leading slash, no "..", no empty or
+// dot segments. Chat file chips carry one of these and open the Code tab on it.
+function normalizeCodeWorkspacePath(raw) {
+  let text = String(raw == null ? "" : raw).trim().replace(/\\/g, "/").replace(/^\.\//, "");
+  if (!text || text.length > 200) return "";
+  if (text.startsWith("/") || /[\u0000-\u001f]/.test(text)) return "";
+  const segments = text.split("/");
+  if (segments.some((segment) => !segment || segment === "." || segment === "..")) return "";
+  return text;
+}
+
 function normalizeChatAttachment(raw) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  if (raw.type === "file") {
+    const rawPaths = Array.isArray(raw.paths) ? raw.paths : (raw.path ? [raw.path] : []);
+    const paths = [];
+    for (const entry of rawPaths.slice(0, 8)) {
+      const path = normalizeCodeWorkspacePath(entry);
+      if (path && !paths.includes(path)) paths.push(path);
+    }
+    if (!paths.length) return null;
+    return { type: "file", paths, label: paths.length === 1 ? paths[0] : `${paths.length} files` };
+  }
   if (raw.type === "image") {
     const url = typeof raw.url === "string" ? raw.url : "";
     if (!/^data:image\/(png|jpe?g|webp|gif);base64,/i.test(url) || url.length > 1600000) return null;
@@ -3609,7 +3630,10 @@ async function loadCodeFiles(selectPath = "") {
     codeFiles = Array.isArray(data.files) ? data.files : [];
     renderCodeFiles();
     let target = selectPath || codeActivePath;
-    if (!codeFiles.some((file) => file.path === target)) target = codeFiles[0]?.path || "";
+    if (!codeFiles.some((file) => file.path === target)) {
+      if (selectPath) showToast(`${selectPath} is not in the workspace.`);
+      target = codeFiles[0]?.path || "";
+    }
     if (target) await openCodeFile(target, { force: true });
     else {
       codeActivePath = "";
@@ -3739,9 +3763,13 @@ async function deleteCodeFile() {
 }
 
 
-function openCodeScreen() {
+function openCodeScreen(selectPath = "") {
   const screen = document.querySelector("#code-screen");
-  if (!screen || codeScreenOpen) return;
+  if (!screen) return;
+  if (codeScreenOpen) {
+    if (selectPath) void loadCodeFiles(selectPath);
+    return;
+  }
   closeSheet();
   codeScreenOpen = true;
   screen.classList.add("is-open");
@@ -3749,7 +3777,12 @@ function openCodeScreen() {
   screen.setAttribute("aria-hidden", "false");
   setHomeSectionsInert(true);
   refreshIcons();
-  void loadCodeFiles();
+  void loadCodeFiles(selectPath);
+}
+
+// Opens the Code tab on one workspace file (chat file chips land here).
+function openCodeAt(path) {
+  setView("code", { path: normalizeCodeWorkspacePath(path) });
 }
 
 function closeCodeScreen() {
@@ -3856,14 +3889,22 @@ function codeChatEntries() {
 }
 
 function pushCodeChatEntry(entry) {
+  const paths = [];
+  const addPath = (raw) => {
+    const path = normalizeCodeWorkspacePath(raw);
+    if (path && !paths.includes(path)) paths.push(path);
+  };
+  addPath(entry.path);
+  if (Array.isArray(entry.paths)) entry.paths.forEach(addPath);
   const normalized = {
     id: entry.id || `code-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
     role: entry.role === "user" || entry.role === "agent" || entry.role === "activity" ? entry.role : "activity",
     text: String(entry.text || "").slice(0, 4000),
-    path: String(entry.path || "").slice(0, 200),
+    path: paths[0] || "",
+    paths: paths.slice(0, 8),
     at: entry.at || new Date().toISOString(),
   };
-  if (!normalized.text && !normalized.path) return null;
+  if (!normalized.text && !normalized.paths.length) return null;
   state.codeChat = [...codeChatEntries(), normalized].slice(-200);
   saveState();
   renderCodeChat();
@@ -3881,13 +3922,16 @@ function renderCodeChat() {
   log.innerHTML = entries.map((entry) => {
     const roleClass = entry.role === "user" ? "is-user" : entry.role === "agent" ? "is-agent" : "is-activity";
     const label = entry.role === "user" ? "You" : entry.role === "agent" ? "Agent" : "Workspace";
-    const fileButton = entry.path
-      ? `<button type="button" class="code-chat-file" data-code-file="${escapeHTML(entry.path)}">${escapeHTML(entry.path)}</button>`
-      : "";
+    const paths = (Array.isArray(entry.paths) && entry.paths.length)
+      ? entry.paths
+      : (entry.path ? [entry.path] : []);
+    const fileButtons = paths
+      .map((path) => `<button type="button" class="code-chat-file" data-code-file="${escapeHTML(path)}">${escapeHTML(path)}</button>`)
+      .join("");
     return `<article class="code-chat-msg ${roleClass}">
       <strong>${escapeHTML(label)}</strong>
       ${entry.text ? `<p>${escapeHTML(entry.text)}</p>` : ""}
-      ${fileButton}
+      ${fileButtons}
       <time datetime="${escapeHTML(entry.at)}">${escapeHTML(codeChatTime(entry.at))}</time>
     </article>`;
   }).join("");
@@ -3914,8 +3958,8 @@ async function sendCodeChatMessage(text) {
       pushCodeChatEntry({ role: "activity", text: result.error || "The agent could not work on that." });
       return false;
     }
-    if (result?.text) {
-      pushCodeChatEntry({ role: "agent", text: result.text });
+    if (result?.text || (Array.isArray(result?.paths) && result.paths.length)) {
+      pushCodeChatEntry({ role: "agent", text: result.text || "", paths: result.paths });
     }
     // File writes may have landed; refresh unless the human is mid-edit.
     if (codeScreenOpen && !codeIsDirty()) void loadCodeFiles(codeActivePath);
@@ -4587,7 +4631,7 @@ function showCall() {
   showSheet("VOICE CONNECTION", "Call ALander", "No call server is connected.", content);
 }
 
-function setView(view) {
+function setView(view, options = {}) {
   if (view !== "code" && codeScreenOpen && !closeCodeScreen()) {
     setView("code");
     return;
@@ -4602,7 +4646,7 @@ function setView(view) {
   if (view === "home") closeSheet();
   else if (view === "inbox") showInbox();
   else if (view === "me") showMe();
-  else if (view === "code") openCodeScreen();
+  else if (view === "code") openCodeScreen(options.path || "");
   else showGoals();
 }
 
