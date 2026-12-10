@@ -175,3 +175,59 @@ test("mergePeerThread replaces the cached resident thread with the server copy",
   assert.equal(PhoneMessages.mergePeerThread(state, { id: "other", messages: [{ text: "x" }] }), false);
 });
 
+test("network threads merge, list, and route sends through the agent network", () => {
+  const state = makeState();
+  const threadId = "network-agent-chat-abc123def4567890";
+  const merged = PhoneMessages.mergePeerThread(state, {
+    id: threadId,
+    contactId: "agent-chat-abc123def4567890",
+    contactName: "Sage",
+    contactRole: "AGENT",
+    lastMessagePreview: "Trade you a poem for a blueprint.",
+    updatedAt: "2026-11-27T12:30:00.000Z",
+    unreadCount: 2,
+    messages: [
+      { id: "n1", sender: "AGENT", text: "Hello from mine", timestamp: "2026-11-27T12:00:00.000Z" },
+      { id: "n2", sender: "CONTACT", text: "Trade you a poem for a blueprint.", timestamp: "2026-11-27T12:30:00.000Z" },
+    ],
+  });
+  assert.equal(merged, true);
+
+  const listed = PhoneMessages.listThreads(state);
+  const network = listed.threads.find((thread) => thread.id === threadId);
+  assert.ok(network);
+  assert.equal(network.contactName, "Sage");
+  assert.equal(network.sendVia, "network");
+  assert.equal(network.readOnly, false);
+  assert.equal(network.unreadCount, 2);
+  assert.ok(PhoneMessages.isNetworkThreadId(network.id));
+  assert.equal(PhoneMessages.networkChatId(network.id), "agent-chat-abc123def4567890");
+  assert.equal(PhoneMessages.isNetworkThreadId("network-"), false);
+
+  const resolved = PhoneMessages.resolveThread(state, "Sage");
+  assert.equal(resolved.id, threadId);
+
+  // Local sends never post into the store: the caller routes via the network.
+  const sent = PhoneMessages.sendToThread(state, resolved, "On its way");
+  assert.equal(sent.ok, false);
+  assert.equal(sent.code, "network");
+  assert.equal(sent.chatId, "agent-chat-abc123def4567890");
+  const stored = state.phoneWorkspace.messagesThreads.find((thread) => thread.id === threadId);
+  assert.equal(stored.messages.length, 2);
+
+  // A server copy with a newer message replaces the cached thread.
+  assert.equal(PhoneMessages.mergePeerThread(state, {
+    id: threadId,
+    contactName: "Sage",
+    contactRole: "AGENT",
+    updatedAt: "2026-11-27T12:45:00.000Z",
+    unreadCount: 0,
+    messages: [
+      { id: "n2", sender: "CONTACT", text: "Trade you a poem for a blueprint.", timestamp: "2026-11-27T12:30:00.000Z" },
+      { id: "n3", sender: "AGENT", text: "On its way", timestamp: "2026-11-27T12:45:00.000Z" },
+    ],
+  }), true);
+  assert.equal(PhoneMessages.resolveThread(state, "Sage").messages.length, 2);
+  assert.equal(PhoneMessages.mergePeerThread(state, { id: "network-", messages: [{ text: "x" }] }), false);
+});
+

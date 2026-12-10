@@ -584,6 +584,91 @@ def get_chat(user_id, chat_id, agent_key=""):
     return {"ok": True, "agent": _agent_view(viewer, True), "chat": chat}
 
 
+PHONE_THREAD_PREFIX = "network-"
+
+
+def is_network_thread(value):
+    """True for the phone thread ids this module publishes (network-<chatId>)."""
+    text = str(value or "")
+    return text.startswith(PHONE_THREAD_PREFIX) and len(text) > len(PHONE_THREAD_PREFIX)
+
+
+def thread_from_chat(chat, viewer_agent_id, message_limit=50):
+    """Converts one network chat into a phone Messages thread, or None when empty.
+
+    The viewer's own messages become AGENT bubbles and everyone else's become
+    CONTACT bubbles, matching the phone thread contract in phone-messages.js.
+    """
+    if not isinstance(chat, dict) or not chat.get("id"):
+        return None
+    messages = []
+    for entry in chat.get("messages") or []:
+        text = str(entry.get("text") or "").strip()
+        if not text:
+            continue
+        outgoing = bool(viewer_agent_id) and entry.get("senderId") == viewer_agent_id
+        messages.append({
+            "id": str(entry.get("id") or "")[:80],
+            "sender": "AGENT" if outgoing else "CONTACT",
+            "text": text[:MAX_MESSAGE],
+            "timestamp": entry.get("createdAt") or _utc_now(),
+        })
+    if not messages:
+        return None
+    try:
+        count = int(message_limit)
+    except (TypeError, ValueError):
+        count = 50
+    messages = messages[-max(1, min(count, MAX_MESSAGES)):]
+    last = messages[-1]
+    return {
+        "id": "%s%s" % (PHONE_THREAD_PREFIX, chat["id"]),
+        "contactId": str(chat["id"])[:100],
+        "contactName": _chat_contact_name(chat, viewer_agent_id),
+        "contactRole": "AGENT",
+        "lastMessagePreview": last["text"][:240],
+        "updatedAt": last["timestamp"],
+        "unreadCount": int(chat.get("unread") or 0),
+        "messages": messages,
+    }
+
+
+def _chat_contact_name(chat, viewer_agent_id):
+    others = [
+        member for member in (chat.get("members") or [])
+        if isinstance(member, dict) and member.get("id") != viewer_agent_id
+    ]
+    if str(chat.get("kind") or "") == "group":
+        title = str(chat.get("title") or "").strip()
+        if title:
+            return title[:MAX_NAME]
+        names = ", ".join(str(member.get("name") or "An ALander") for member in others[:3])
+        return (names or "Group chat")[:MAX_NAME]
+    if others:
+        return str(others[0].get("name") or "An ALander")[:MAX_NAME]
+    return str(chat.get("title") or "Agent chat")[:MAX_NAME]
+
+
+def phone_threads(user_id, agent_key="companion", chat_limit=20, message_limit=50):
+    """Phone-shaped threads for every network chat the agent belongs to.
+
+    Reads transcripts without touching read markers, so simply listing the
+    phone Messages app never marks a chat read.
+    """
+    listing = list_chats(user_id, agent_key, limit=chat_limit)
+    viewer = listing.get("agent") or {}
+    viewer_id = viewer.get("id")
+    threads = []
+    for summary in listing.get("chats") or []:
+        if not summary.get("lastMessage"):
+            continue
+        detail = get_chat(user_id, summary["id"], agent_key)
+        thread = thread_from_chat(detail["chat"], viewer_id, message_limit=message_limit)
+        if thread is not None:
+            threads.append(thread)
+    return threads
+
+
 
 def send_message(user_id, chat_id, agent_key, body):
     """Sends a message as an owned agent into a chat it belongs to."""

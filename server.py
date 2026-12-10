@@ -6527,6 +6527,12 @@ def peer_agent_payload(user_id):
         thread = peer_agent.thread_from_profile(profile, resident_service.thread_id(agent_id))
         if thread is not None:
             threads.append(thread)
+    try:
+        # Chats with other accounts' agents (and network DMs) live in the agent
+        # network; surface them as phone threads alongside the resident ones.
+        threads.extend(agent_network_service.phone_threads(user_id, "companion"))
+    except (ValueError, OSError, sqlite3.Error):
+        traceback.print_exc()
     primary = residents[0] if residents else peer_agent.public_profile(peer_agent.new_profile())
     primary_thread = None
     if residents:
@@ -6804,11 +6810,11 @@ def peer_agent_claim_bounty(user_id, profile, agent_id=resident_service.LEGACY_I
 
 
 def read_user_state_for_client(user_id):
-    """Returns state with every resident thread merged in.
+    """Returns state with every server-owned phone thread merged in.
 
-    Resident profiles are the source of truth, so a stale client copy can never
-    erase or duplicate a conversation. Threads belonging to deleted residents
-    are dropped from the client copy.
+    Resident profiles and agent-network chats are the source of truth, so a
+    stale client copy can never erase or duplicate a conversation. Threads
+    belonging to deleted residents are dropped from the client copy.
     """
     state = read_user_state(user_id)
     if not isinstance(state, dict):
@@ -6821,15 +6827,30 @@ def read_user_state_for_client(user_id):
             continue
         peer_agent.merge_thread_into_state(state, profile, thread_id)
         live_threads.add(thread_id)
+    network_threads = []
+    try:
+        agent_network_service.configure(DATA)
+        network_threads = agent_network_service.phone_threads(user_id, "companion")
+    except agent_network_service.AgentNetworkError:
+        pass  # the companion is not on the network yet
+    except (ValueError, OSError, sqlite3.Error):
+        traceback.print_exc()
     workspace = state.get("phoneWorkspace")
+    if network_threads:
+        if not isinstance(workspace, dict):
+            workspace = {}
+            state["phoneWorkspace"] = workspace
+        if not isinstance(workspace.get("messagesThreads"), list):
+            workspace["messagesThreads"] = []
     if isinstance(workspace, dict) and isinstance(workspace.get("messagesThreads"), list):
         workspace["messagesThreads"] = [
             thread for thread in workspace["messagesThreads"]
             if isinstance(thread, dict) and (
-                not resident_service.is_resident_thread(thread.get("id"))
+                (not resident_service.is_resident_thread(thread.get("id"))
+                 and not agent_network_service.is_network_thread(thread.get("id")))
                 or thread.get("id") in live_threads
             )
-        ]
+        ] + network_threads
     return state
 
 

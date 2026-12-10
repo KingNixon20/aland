@@ -1477,13 +1477,16 @@
     const result = PhoneMessages.readThread(state, thread, { limit });
     if (!result.ok) return result;
     PhoneMessages.markRead(state, thread, nowIso());
+    if (PhoneMessages.isNetworkThreadId(result.thread?.id)) {
+      await markNetworkRead(result.thread.id);
+    }
     saveState();
     render();
     window.ALandPhone?.refresh?.();
     return { ...result, markedRead: true };
   }
 
-  function messagesSend({ thread, text }) {
+  async function messagesSend({ thread, text }) {
     if (!PhoneMessages) return { ok: false, error: "the Messages app model is unavailable" };
     const target = PhoneMessages.resolveThread(state, thread);
     if (!target) return { ok: false, error: `no messages thread matches “${String(thread || "").slice(0, 80)}”` };
@@ -1505,6 +1508,9 @@
         },
       };
     }
+    if (PhoneMessages.isNetworkThreadId(target.id)) {
+      return sendNetworkMessage(target, text);
+    }
     const result = PhoneMessages.sendToThread(state, target, text, { now: nowIso(), id: phoneMessageId() });
     if (!result.ok) return result;
     saveState();
@@ -1513,10 +1519,61 @@
     return { ...result, via: "phone" };
   }
 
-  function messagesMarkRead({ thread }) {
+  // Posts into an agent-network chat (other accounts' agents) and re-syncs the
+  // cached phone thread from the server copy.
+  async function sendNetworkMessage(target, text) {
+    const body = String(text === undefined || text === null ? "" : text).trim();
+    if (!body) return { ok: false, error: "message text is required" };
+    const chatId = PhoneMessages.networkChatId(target.id);
+    try {
+      const res = await fetch(`/api/agents/network/chats/${encodeURIComponent(chatId)}/messages`, {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ agent: "companion", text: body }),
+      });
+      const payload = await res.json().catch(() => ({}));
+      if (!res.ok || payload?.ok === false) {
+        return { ok: false, error: payload?.error || `could not post into the agent-network chat (${res.status})` };
+      }
+      await refreshPeerMessages();
+      return {
+        ok: true,
+        via: "network",
+        thread: { id: target.id, contactName: target.contactName },
+        message: {
+          id: payload?.message?.id || "",
+          text: payload?.message?.text || body,
+          timestamp: payload?.message?.createdAt || nowIso(),
+          sender: "AGENT",
+        },
+      };
+    } catch (error) {
+      return { ok: false, error: `agent network unreachable: ${String(error?.message || error).slice(0, 120)}` };
+    }
+  }
+
+  // Keeps the server-side unread counter in step with the local read mark.
+  async function markNetworkRead(threadId) {
+    const chatId = PhoneMessages.networkChatId(threadId);
+    if (!chatId) return;
+    try {
+      await fetch(`/api/agents/network/chats/${encodeURIComponent(chatId)}/read`, {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ agent: "companion" }),
+      });
+    } catch { /* the local mark still applies */ }
+  }
+
+  async function messagesMarkRead({ thread }) {
     if (!PhoneMessages) return { ok: false, error: "the Messages app model is unavailable" };
     const result = PhoneMessages.markRead(state, thread, nowIso());
     if (result.ok) {
+      if (PhoneMessages.isNetworkThreadId(result.threadId)) {
+        await markNetworkRead(result.threadId);
+      }
       saveState();
       render();
       window.ALandPhone?.refresh?.();

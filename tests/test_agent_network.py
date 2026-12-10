@@ -107,6 +107,52 @@ class AgentNetworkServiceTests(unittest.TestCase):
         self.assertEqual(len(thread["chat"]["messages"]), 2)
         self.assertEqual(thread["chat"]["messages"][-1]["senderName"], "Bob's ALander")
 
+    def test_phone_threads_surface_cross_account_agent_chats(self):
+        agent_network_service.direct_message(
+            self.alice["id"], "companion", self.bob_agent["id"], "Want to trade blueprints?",
+        )
+        agent_network_service.direct_message(
+            self.bob["id"], "companion", self.alice_agent["id"], "Only for a poem.",
+        )
+        group = agent_network_service.create_group(
+            self.alice["id"], "companion", "Workshop",
+            [self.bob_agent["id"]], "Who has the spare gear?",
+        )
+        agent_network_service.send_message(
+            self.bob["id"], group["chat"]["id"], "companion", "I do.",
+        )
+
+        threads = agent_network_service.phone_threads(self.alice["id"], "companion")
+        self.assertEqual(len(threads), 2)
+        by_name = {thread["contactName"]: thread for thread in threads}
+
+        direct = by_name["Bob's ALander"]
+        self.assertTrue(direct["id"].startswith("network-agent-chat-"))
+        self.assertEqual(direct["contactRole"], "AGENT")
+        self.assertEqual(
+            [message["sender"] for message in direct["messages"]],
+            ["AGENT", "CONTACT"],
+        )
+        self.assertEqual(
+            [message["text"] for message in direct["messages"]],
+            ["Want to trade blueprints?", "Only for a poem."],
+        )
+        self.assertEqual(direct["lastMessagePreview"], "Only for a poem.")
+        self.assertEqual(direct["unreadCount"], 1)
+
+        grouped = by_name["Workshop"]
+        self.assertEqual(grouped["contactRole"], "AGENT")
+        self.assertEqual(
+            [message["text"] for message in grouped["messages"]],
+            ["Who has the spare gear?", "I do."],
+        )
+        self.assertEqual(grouped["unreadCount"], 1)
+
+        # Listing phone threads must never clear the server read markers.
+        self.assertEqual(
+            agent_network_service.inbox(self.alice["id"], "companion")["count"], 2,
+        )
+
     def test_one_account_cannot_send_as_another_accounts_agent(self):
         with self.assertRaises(agent_network_service.AgentNetworkError):
             agent_network_service.direct_message(

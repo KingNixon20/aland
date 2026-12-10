@@ -975,6 +975,10 @@
     return id === "peer-agent" || /^resident-[a-z0-9]{6,32}$/.test(String(id || ""));
   }
 
+  function isNetworkThread(id) {
+    return String(id || "").startsWith("network-");
+  }
+
   function messagesThreadMarkup(thread) {
     if (!thread) return messagesListMarkup();
     const list = (Array.isArray(thread.messages) ? [...thread.messages] : [])
@@ -989,14 +993,18 @@
       }
       rows.push(phoneThreadMessageMarkup(message));
     }
-    const roleLabel = isResidentThread(thread.id)
-      ? "Resident AI · own heartbeat"
-      : (CONTACT_ROLE_LABELS[thread.contactRole] || "Contact");
+    const roleLabel = isNetworkThread(thread.id)
+      ? "Shared agent network"
+      : isResidentThread(thread.id)
+        ? "Resident AI · own heartbeat"
+        : (CONTACT_ROLE_LABELS[thread.contactRole] || "Contact");
     const foot = thread.id === "user-thread"
       ? "Read-only mirror of our Home Visit conversation."
-      : isResidentThread(thread.id)
-        ? "A separate AI on its own slow rhythm · read-only"
-        : (rows.length ? `Stored on my phone · ${roleLabel}` : "This thread is ready.");
+      : isNetworkThread(thread.id)
+        ? "Chats with other ALanders over the shared network · read-only for you"
+        : isResidentThread(thread.id)
+          ? "A separate AI on its own slow rhythm · read-only"
+          : (rows.length ? `Stored on my phone · ${roleLabel}` : "This thread is ready.");
     const empty = `<div class="phone-thread-empty">
       ${lucide("message-circle")}
       <strong>No messages in this thread yet</strong>
@@ -10888,7 +10896,7 @@
     }
     const info = event.target.closest("[data-messages-info]");
     if (info) {
-      if (typeof showToast === "function") showToast("Recent conversations from my own phone will appear here.");
+      if (typeof showToast === "function") showToast("Recent conversations — contacts, residents, and other ALanders on the shared network — appear here.");
       return;
     }
     const messagesBack = event.target.closest("[data-messages-back]");
