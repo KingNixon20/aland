@@ -1487,6 +1487,117 @@ function buildBooks(item) {
   return group;
 }
 
+function buildTrinket(item) {
+  const group = new THREE.Group();
+  const palette = item.palette || {};
+  const variant = item.variant || "SCULPTURE";
+  const body = itemMaterial(palette.primary || "#7d6b57", "ceramic", { repeat: [1, 1] });
+  const trim = itemMaterial(palette.accent || "#c9b291", "matte", { roughness: 0.62, envMapIntensity: 0.3 });
+  const metal = itemMaterial(palette.accent || "#c9b291", "metal", { repeat: [1, 1], roughness: 0.42 });
+
+  if (variant === "GEM_CLUSTER") {
+    const base = addMesh(group, new THREE.IcosahedronGeometry(0.1, 0), trim, [0, 0.05, 0]);
+    base.scale.set(1.3, 0.55, 1.1);
+    const crystals = [
+      { x: 0, z: 0, h: 0.24, r: 0.04, tilt: 0, turn: 0 },
+      { x: 0.058, z: 0.03, h: 0.16, r: 0.03, tilt: 0.38, turn: 0.6 },
+      { x: -0.052, z: 0.038, h: 0.14, r: 0.028, tilt: -0.34, turn: 2.2 },
+      { x: 0.022, z: -0.062, h: 0.12, r: 0.024, tilt: 0.3, turn: 4.1 },
+      { x: -0.048, z: -0.042, h: 0.095, r: 0.02, tilt: -0.26, turn: 5.2 },
+    ];
+    for (const crystal of crystals) {
+      addMesh(group, new THREE.CylinderGeometry(0.005, crystal.r, crystal.h, 6), body,
+        [crystal.x, 0.05 + crystal.h * 0.45, crystal.z],
+        { rotation: [crystal.tilt, crystal.turn, crystal.tilt * 0.4] });
+    }
+    addContactShadow(group, 0.3, 0.2);
+    return group;
+  }
+
+  if (variant === "GLOBE") {
+    addLathe(group, metal, [
+      [0, 0], [0.078, 0], [0.088, 0.01], [0.07, 0.022],
+      [0.03, 0.032], [0.028, 0.052], [0.052, 0.066], [0, 0.068],
+    ], [0, 0, 0], { segments: 36 });
+    addMesh(group, new THREE.SphereGeometry(0.088, 28, 20), body, [0, 0.165, 0]);
+    addRing(group, metal, 0.092, 0.0055, [0, 0.165, 0], { radialSegments: 8, tubularSegments: 40, rotation: [Math.PI / 2, 0, 0.4] });
+    addMesh(group, new THREE.SphereGeometry(0.015, 12, 8), metal, [0, 0.272, 0]);
+    addContactShadow(group, 0.26, 0.2);
+    return group;
+  }
+
+  if (variant === "STONE_STACK") {
+    const stones = [
+      { y: 0.036, rx: 0.118, ry: 0.052, rz: 0.102, turn: 0.2 },
+      { y: 0.116, rx: 0.098, ry: 0.047, rz: 0.088, turn: -0.5 },
+      { y: 0.188, rx: 0.078, ry: 0.041, rz: 0.07, turn: 0.9 },
+      { y: 0.25, rx: 0.057, ry: 0.033, rz: 0.051, turn: -0.3 },
+      { y: 0.302, rx: 0.037, ry: 0.027, rz: 0.033, turn: 0.4 },
+    ];
+    stones.forEach((stone, index) => {
+      const pebble = addMesh(group, new THREE.SphereGeometry(1, 20, 14), index % 2 ? trim : body,
+        [index * 0.005 - 0.01, stone.y, index % 2 ? 0.006 : -0.005], { rotation: [0, stone.turn, 0] });
+      pebble.scale.set(stone.rx, stone.ry, stone.rz);
+    });
+    addContactShadow(group, 0.32, 0.2);
+    return group;
+  }
+
+  if (variant === "TEAPOT") {
+    addLathe(group, body, [
+      [0, 0], [0.082, 0], [0.096, 0.012], [0.112, 0.05], [0.115, 0.09],
+      [0.1, 0.126], [0.076, 0.146], [0.07, 0.15], [0, 0.15],
+    ], [0, 0, 0], { segments: 40 });
+    addLathe(group, trim, [
+      [0, 0], [0.072, 0], [0.066, 0.012], [0.04, 0.03], [0.018, 0.038], [0, 0.04],
+    ], [0, 0.148, 0], { segments: 32 });
+    addMesh(group, new THREE.SphereGeometry(0.016, 12, 8), metal, [0, 0.2, 0]);
+    addTube(group, body, [
+      [0.1, 0.075, 0], [0.155, 0.095, 0], [0.185, 0.135, 0], [0.195, 0.168, 0],
+    ], 0.016, { tubularSegments: 16, radialSegments: 8 });
+    addTube(group, trim, [
+      [-0.1, 0.125, 0], [-0.155, 0.13, 0], [-0.176, 0.09, 0], [-0.155, 0.054, 0], [-0.105, 0.05, 0],
+    ], 0.011, { tubularSegments: 20, radialSegments: 8 });
+    addContactShadow(group, 0.3, 0.2);
+    return group;
+  }
+
+  if (variant === "FIGURINE") {
+    addLathe(group, trim, [
+      [0, 0], [0.085, 0], [0.09, 0.01], [0.075, 0.02], [0, 0.022],
+    ], [0, 0, 0], { segments: 32 });
+    const torso = addMesh(group, new THREE.SphereGeometry(0.075, 20, 14), body, [0, 0.1, 0]);
+    torso.scale.set(1, 1.15, 0.85);
+    const head = addMesh(group, new THREE.SphereGeometry(0.052, 18, 12), body, [0, 0.215, 0.014]);
+    head.scale.set(1, 0.95, 0.95);
+    addMesh(group, new THREE.ConeGeometry(0.02, 0.052, 10), trim, [-0.036, 0.272, -0.002], { rotation: [0.25, 0, 0.35] });
+    addMesh(group, new THREE.ConeGeometry(0.02, 0.052, 10), trim, [0.036, 0.272, -0.002], { rotation: [0.25, 0, -0.35] });
+    addMesh(group, new THREE.SphereGeometry(0.021, 12, 8), trim, [0, 0.206, 0.062]);
+    addTube(group, trim, [
+      [0, 0.09, -0.07], [0.02, 0.122, -0.116], [0.056, 0.162, -0.116],
+    ], 0.012, { tubularSegments: 12, radialSegments: 6 });
+    addContactShadow(group, 0.26, 0.2);
+    return group;
+  }
+
+  // SCULPTURE — a twisted ceramic ribbon rising from a small metal foot.
+  addLathe(group, metal, [
+    [0, 0], [0.11, 0], [0.115, 0.012], [0.1, 0.022], [0, 0.024],
+  ], [0, 0, 0], { segments: 36 });
+  const twist = [];
+  for (let step = 0; step <= 24; step += 1) {
+    const t = step / 24;
+    const angle = t * Math.PI * 2.2;
+    const radius = 0.056 - t * 0.012;
+    twist.push([Math.cos(angle) * radius, 0.026 + t * 0.26, Math.sin(angle) * radius]);
+  }
+  addTube(group, body, twist, 0.016, { tubularSegments: 48, radialSegments: 8 });
+  const tip = twist[twist.length - 1];
+  addMesh(group, new THREE.SphereGeometry(0.026, 16, 12), metal, [tip[0], tip[1] + 0.028, tip[2]]);
+  addContactShadow(group, 0.3, 0.2);
+  return group;
+}
+
 function artworkPhotoUrl(url) {
   const value = String(url || "").trim();
   if (!value) return "";
@@ -1604,6 +1715,7 @@ function buildItem(item) {
     case "CLOCK": return buildClock(item);
     case "CANDLE": return buildCandle(item);
     case "BOOKS": return buildBooks(item);
+    case "TRINKET": return buildTrinket(item);
     default: return null;
   }
 }
@@ -2051,7 +2163,7 @@ function syncItems(room) {
   }
   for (const item of room.items) {
     let entry = itemGroups.get(item.id);
-    const signature = `${item.type}|${JSON.stringify(item.palette || {})}`;
+    const signature = `${item.type}|${item.variant || ""}|${JSON.stringify(item.palette || {})}`;
     if (entry && entry.signature !== signature) {
       scene.remove(entry.group);
       disposeGroup(entry.group);

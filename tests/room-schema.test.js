@@ -16,7 +16,7 @@ function extraItems(count) {
 }
 
 test("new small-object types and photo artwork are supported", () => {
-  for (const type of ["VASE", "CLOCK", "CANDLE", "BOOKS"]) {
+  for (const type of ["VASE", "CLOCK", "CANDLE", "BOOKS", "TRINKET"]) {
     assert.ok(schema.DECOR_TYPES.includes(type), type);
   }
   const room = schema.createInitialRoom();

@@ -561,7 +561,7 @@
     const icons = {
       RUG: "rectangle-horizontal", LAMP: "lamp", LIGHT_FIXTURE: "lightbulb",
       SHELF: "library", PLANT: "leaf", CHAIR: "armchair", ARTWORK: "image", TABLE: "table-2", CABINET: "archive",
-      VASE: "flower-2", CLOCK: "clock-3", CANDLE: "flame", BOOKS: "book-open",
+      VASE: "flower-2", CLOCK: "clock-3", CANDLE: "flame", BOOKS: "book-open", TRINKET: "gem",
     };
     return icons[item.type] || "sparkles";
   }
@@ -573,7 +573,7 @@
   }
 
   function akeaCategoryLabel(category) {
-    return ({ rug: "Rugs", light: "Lights", furniture: "Furniture", decor: "Decor & plants" })[category] || "More";
+    return ({ rug: "Rugs", light: "Lights", furniture: "Furniture", decor: "Decor & plants", trinket: "Trinkets" })[category] || "More";
   }
 
   function akeaFilteredItems() {
@@ -8429,7 +8429,7 @@
 
   function akeaAppMarkup() {
     const items = akeaFilteredItems();
-    const chips = [["all", "All"], ["rug", "Rugs"], ["light", "Lights"], ["furniture", "Furniture"], ["decor", "Decor & plants"]];
+    const chips = [["all", "All"], ["rug", "Rugs"], ["light", "Lights"], ["furniture", "Furniture"], ["decor", "Decor & plants"], ["trinket", "Trinkets"]];
     const purchases = akeaPurchases();
     const history = purchases.length
       ? `<section class="akea-section">

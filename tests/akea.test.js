@@ -3,16 +3,18 @@ const assert = require("node:assert/strict");
 const akea = require("../akea.js");
 const roomSchema = require("../room-schema.js");
 
-test("aKea catalog includes rugs, lights, furniture, plants, objects, and photo art", () => {
+test("aKea catalog includes rugs, lights, furniture, plants, objects, trinkets, and photo art", () => {
   const items = akea.catalog();
-  assert.equal(items.length, 27);
+  assert.equal(items.length, 39);
   assert.equal(items.filter((item) => item.category === "rug").length, 3);
   assert.equal(items.filter((item) => item.category === "light").length, 7);
   assert.equal(items.filter((item) => item.category === "furniture").length, 6);
-  assert.equal(items.filter((item) => item.category === "decor").length, 11);
-  assert.equal(items.filter((item) => item.type === "PLANT").length, 3);
-  assert.equal(items.filter((item) => item.type === "ARTWORK").length, 4);
-  assert.equal(new Set(items.map((item) => item.id)).size, 27);
+  assert.equal(items.filter((item) => item.category === "decor").length, 17);
+  assert.equal(items.filter((item) => item.category === "trinket").length, 6);
+  assert.equal(items.filter((item) => item.type === "PLANT").length, 4);
+  assert.equal(items.filter((item) => item.type === "ARTWORK").length, 5);
+  assert.equal(items.filter((item) => item.type === "TRINKET").length, 6);
+  assert.equal(new Set(items.map((item) => item.id)).size, 39);
   for (const id of [
     "shelf-bara", "plant-gronska", "chair-snurr", "art-ramfjall",
     "table-lisabo", "chair-poang", "shelf-lack", "cabinet-hemnes",
@@ -20,6 +22,10 @@ test("aKea catalog includes rugs, lights, furniture, plants, objects, and photo 
     "object-vase-iris", "object-clock-vacker", "object-candle-laga", "object-books-stack",
     "light-opal-globe", "light-arc-brass", "light-film-sconce",
     "art-cola-1954", "art-dolomites-1928", "art-casino-1920",
+    "object-trinket-lumen-orb", "object-trinket-glimmer-gems", "object-trinket-stilla-stones",
+    "object-trinket-brygga-teapot", "object-trinket-van-figurine", "object-trinket-snarta-sculpture",
+    "object-candle-tealights", "object-candle-taper", "object-vase-lerga",
+    "object-books-diktsamling", "plant-hangsbro", "art-nattgeometri",
   ]) {
     const item = akea.find(id);
     assert.ok(item, id);
@@ -49,6 +55,20 @@ test("photo artwork keeps its image URL when placed in the room", () => {
   assert.equal(placed.item.type, "ARTWORK");
   assert.match(placed.item.imageUrl, /^https:\/\/upload\.wikimedia\.org\//);
   assert.equal(placed.item.imageAspect, 0.585);
+});
+
+test("trinket purchases keep their variant when placed in the room", () => {
+  const room = roomSchema.createInitialRoom();
+  const placed = akea.decorate(room, "object-trinket-glimmer-gems", "place", {
+    owned: ["object-trinket-glimmer-gems"],
+    placements: [],
+    status: "AWAKE",
+    now: "2026-11-26T12:00:00.000Z",
+  });
+  assert.equal(placed.ok, true);
+  assert.equal(placed.item.type, "TRINKET");
+  assert.equal(placed.item.variant, "GEM_CLUSTER");
+  assert.ok(roomSchema.TRINKET_VARIANTS.includes(placed.item.variant));
 });
 
 test("purchase charges aCash and marks the item owned without placing it", () => {

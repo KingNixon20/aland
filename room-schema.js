@@ -18,7 +18,8 @@
 
   const ROOM_SURFACES = ["FLOOR", "WALL_BACK", "WALL_LEFT", "WALL_RIGHT", "CEILING"];
   const DECOR_TYPES = ["CHAIR", "LAMP", "PLANT", "RUG", "TABLE", "SHELF", "CABINET", "ARTWORK", "LIGHT_FIXTURE",
-    "VASE", "CLOCK", "CANDLE", "BOOKS"];
+    "VASE", "CLOCK", "CANDLE", "BOOKS", "TRINKET"];
+  const TRINKET_VARIANTS = ["SCULPTURE", "GEM_CLUSTER", "GLOBE", "STONE_STACK", "TEAPOT", "FIGURINE"];
   const MOOD_LIGHTING = ["REST_DIM", "DAYLIGHT_SOFT", "WARM_EVENING", "DREAM_TINT"];
   const FLOOR_TEXTURES = ["POLISHED", "WOOD", "TILE", "CARPET", "STONE"];
   const PLACED_BY = ["SYSTEM_INIT", "USER", "AGENT"];
@@ -60,13 +61,14 @@
   const DEFAULT_SURFACE = Object.freeze({
     CHAIR: "FLOOR", LAMP: "FLOOR", PLANT: "FLOOR", RUG: "FLOOR", TABLE: "FLOOR",
     SHELF: "WALL_BACK", CABINET: "FLOOR", ARTWORK: "WALL_BACK", LIGHT_FIXTURE: "CEILING",
-    VASE: "FLOOR", CLOCK: "WALL_BACK", CANDLE: "FLOOR", BOOKS: "FLOOR",
+    VASE: "FLOOR", CLOCK: "WALL_BACK", CANDLE: "FLOOR", BOOKS: "FLOOR", TRINKET: "FLOOR",
   });
 
   const DEFAULT_NAMES = Object.freeze({
     CHAIR: "Lounge chair", LAMP: "Standing lamp", PLANT: "Potted plant", RUG: "Soft rug",
     TABLE: "Side table", SHELF: "Wall shelf", CABINET: "Dresser", ARTWORK: "Framed artwork", LIGHT_FIXTURE: "Light fixture",
     VASE: "Ceramic vase", CLOCK: "Wall clock", CANDLE: "Candle holder", BOOKS: "Book stack",
+    TRINKET: "Tabletop trinket",
   });
 
   const DEFAULT_PALETTES = Object.freeze({
@@ -83,6 +85,7 @@
     CLOCK: { primary: "#3b3a3e", accent: "#b98c52" },
     CANDLE: { primary: "#c6a46a", accent: "#f2dfb8", emissive: "#ffc477" },
     BOOKS: { primary: "#7a3f36", accent: "#c7a766" },
+    TRINKET: { primary: "#7d6b57", accent: "#c9b291" },
   });
 
   const STATUS_MOOD = Object.freeze({
@@ -211,6 +214,11 @@
     return Math.round(clamp(value, 0.25, 4) * 1000) / 1000;
   }
 
+  function normalizeVariant(raw, type) {
+    if (type !== "TRINKET") return "";
+    return TRINKET_VARIANTS.includes(raw) ? raw : "SCULPTURE";
+  }
+
   function normalizeItem(raw, index) {
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
     const type = DECOR_TYPES.includes(raw.type) ? raw.type : null;
@@ -237,6 +245,7 @@
       rotation: normalizeRotation(raw.rotation, surface),
       scale: normalizeScale(raw.scale),
       palette: normalizePalette(raw.palette, type),
+      variant: normalizeVariant(raw.variant, type),
       imageUrl: normalizeImageUrl(raw.imageUrl),
       imageAspect: normalizeImageAspect(raw.imageAspect),
       locked: raw.locked === true,
@@ -358,6 +367,9 @@
     if (paletteError) return { error: paletteError };
     if (args.name !== undefined && (typeof args.name !== "string" || args.name.length > 40)) return { error: "name must be a string of 40 characters or fewer" };
     if (args.imageUrl !== undefined && !normalizeImageUrl(args.imageUrl)) return { error: "imageUrl must be a public http(s) address" };
+    if (args.variant !== undefined && !TRINKET_VARIANTS.includes(args.variant)) {
+      return { error: `variant must be one of ${TRINKET_VARIANTS.join(", ")}` };
+    }
     const item = normalizeItem({
       id: newId(args.type),
       type: args.type,
@@ -367,6 +379,7 @@
       rotation: args.rotation,
       scale: args.scale,
       palette: args.palette,
+      variant: args.variant,
       imageUrl: args.imageUrl,
       imageAspect: args.imageAspect,
       locked: false,
@@ -376,7 +389,7 @@
     return item ? { item } : { error: "could not build a valid item" };
   }
 
-  const PLACE_FIELDS = ["type", "surface", "position", "rotation", "scale", "palette", "name", "imageUrl", "imageAspect"];
+  const PLACE_FIELDS = ["type", "surface", "position", "rotation", "scale", "palette", "name", "variant", "imageUrl", "imageAspect"];
   const MOVE_FIELDS = ["id", "surface", "position", "rotation", "scale"];
   const LIGHT_FIELDS = ["moodLighting", "lampOn", "lightColor", "ambientColor"];
   const WALL_FIELDS = ["color"];
@@ -524,7 +537,7 @@
   const TOOL_DEFINITIONS = [
     {
       name: "place_decor_item",
-      description: "Place one new decor item in your room. Positions are world-space metres and snap to the chosen surface. The starter chair and lamp are protected and should not be duplicated.",
+      description: "Place one new decor item in your room. Positions are world-space metres and snap to the chosen surface. TRINKET items accept a variant (SCULPTURE, GEM_CLUSTER, GLOBE, STONE_STACK, TEAPOT, FIGURINE) that picks the small-object shape. The starter chair and lamp are protected and should not be duplicated.",
       parameters: {
         type: "object",
         additionalProperties: false,
@@ -537,6 +550,7 @@
           scale: VECTOR3,
           palette: PALETTE_SCHEMA,
           name: { type: "string", maxLength: 40 },
+          variant: { type: "string", enum: TRINKET_VARIANTS },
           imageUrl: { type: "string", maxLength: 1000 },
           imageAspect: { type: "number", minimum: 0.25, maximum: 4 },
         },
@@ -630,6 +644,7 @@
     ROOM_BOUNDS,
     ROOM_SURFACES,
     DECOR_TYPES,
+    TRINKET_VARIANTS,
     MOOD_LIGHTING,
     FLOOR_TEXTURES,
     DEFAULT_FINISHES,
