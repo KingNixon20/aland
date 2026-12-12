@@ -1,13 +1,13 @@
-"""Autonomous resident agents for one ALand world.
+"""Autonomous resident agents for the one shared ALand world.
 
-The original resident keeps its historic home at
-``data/users/<uid>/peer_agent.json`` (agent id ``peer``, phone thread
+Every account sees the same roster. The original resident keeps its historic
+home at ``<world root>/peer_agent.json`` (agent id ``peer``, phone thread
 ``peer-agent``) so existing worlds keep their identity, memories, and thread.
 
 Additional residents live in
-``data/users/<uid>/residents/<agent id>/peer_agent.json`` and use their agent id
+``<world root>/residents/<agent id>/peer_agent.json`` and use their agent id
 as the phone thread id. The companion on the phone is not stored here: it is
-the human's own agent and is never added or removed from this roster.
+each human's own agent and is never added or removed from this roster.
 
 Every resident runs the unchanged ``peer_agent.PeerAgent`` runtime against its
 own directory, so identities, memories, and conversations stay isolated.
@@ -100,11 +100,13 @@ def _next_new_id(user_root):
     raise ValueError("could not allocate a resident id")
 
 
-def create(user_root, options=None):
+def create(user_root, options=None, owner_id=""):
     """Creates one resident. Returns (agent_id, profile).
 
     There is no cap: a world can add as many autonomous agents as its machine
     can keep up with. Each one has its own isolated profile directory.
+    ``owner_id`` is the creating account; those residents are removed with the
+    account on zero-state reset or delete.
     """
     options = options if isinstance(options, dict) else {}
     agent_id = _next_new_id(user_root)
@@ -125,6 +127,9 @@ def create(user_root, options=None):
         raw_prompt = options.get("systemPrompt", options.get("system_prompt"))
         text = "" if raw_prompt is None else str(raw_prompt).replace("\r\n", "\n").strip()[:4000]
         profile["systemPrompt"] = text
+    owner = str(owner_id or "").strip()[:64]
+    if owner:
+        profile["createdBy"] = owner
     profile["nextBeatAt"] = now
     save(user_root, agent_id, profile)
     return agent_id, profile
@@ -181,6 +186,19 @@ def update(user_root, agent_id, options):
         profile["nextBeatAt"] = _next_beat_at(now, config["intervalSec"])
     save(user_root, agent_id, profile)
     return profile
+
+
+def list_owned_ids(user_root, owner_id):
+    """Resident ids created by ``owner_id``. Unowned/world agents are excluded."""
+    owner = str(owner_id or "").strip()
+    if not owner:
+        return []
+    owned = []
+    for agent_id in list_ids(user_root):
+        profile = load(user_root, agent_id)
+        if str(profile.get("createdBy") or "").strip() == owner:
+            owned.append(agent_id)
+    return owned
 
 
 def delete(user_root, agent_id):

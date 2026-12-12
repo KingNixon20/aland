@@ -238,7 +238,7 @@ class DevDashboardTests(unittest.TestCase):
         self.assertEqual(status, 200, payload)
 
     def seed_resident(self):
-        root = server.user_dir(self.user_id)
+        root = server.world_root()
         agent_id, profile = resident_service.create(root, {"name": "Sprout"})
         profile["lastBeatAt"] = "2026-01-01T00:01:00.000Z"
         profile["beatCount"] = 4
@@ -370,13 +370,13 @@ class DevDashboardTests(unittest.TestCase):
             "user": self.user_id, "agent": agent_id, "action": "sleep"})
         self.assertEqual(status, 200, payload)
         self.assertTrue(payload["ok"])
-        profile = server.user_resident_profile(self.user_id, agent_id)
+        profile = server.world_resident_profile(agent_id)
         self.assertFalse(profile["config"]["enabled"])
 
         status, payload, _ = self.request("/api/dev/control", "POST", {
             "user": self.user_id, "agent": agent_id, "action": "wake"})
         self.assertEqual(status, 200, payload)
-        profile = server.user_resident_profile(self.user_id, agent_id)
+        profile = server.world_resident_profile(agent_id)
         self.assertTrue(profile["config"]["enabled"])
         self.assertTrue(profile["nextBeatAt"])
 

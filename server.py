@@ -2,15 +2,17 @@
 """ALand server. Serves the app, saves its state to disk, and proxies model calls
 so the provider API key stays on the server. Standard library only.
 
-    python3 server.py [--host 127.0.0.1] [--port 8080] [--data ./data]
+    python3 server.py [--host 0.0.0.0] [--port 8080] [--data ./data] [--tunnel auto]
 
 Accounts, sessions, agent profiles, inventory, memories and chat file pointers
 live in data/aland.db. Per-user state and JSONL chat/log files live under
 data/users/<user_id>/. Set ALAND_PASSWORD to require HTTP Basic auth in addition
 to the account session (user "aland"). Passwords are hashed with Argon2id when
 argon2-cffi is installed, bcrypt when available, and otherwise with a salted
-PBKDF2-HMAC-SHA256 fallback. Listening on any non-loopback address is refused
-unless a password is set (or --insecure is given).
+PBKDF2-HMAC-SHA256 fallback. The default bind is 0.0.0.0 so any interface can
+connect; a password is generated automatically for non-loopback binds unless
+one is already set (or --insecure is given). Use --tunnel to publish the server
+outside the local network through cloudflared, ngrok, or an SSH tunnel.
 """
 import argparse
 import base64
@@ -18,6 +20,7 @@ import calendar
 import email
 import hashlib
 import hmac
+import http.client
 import imaplib
 import ipaddress
 import json
@@ -29,6 +32,7 @@ import smtplib
 import socket
 import sqlite3
 import ssl
+import subprocess
 import sys
 import tempfile
 import threading
@@ -60,6 +64,9 @@ import web_tools_service
 import webapps_service
 
 ROOT = Path(__file__).resolve().parent
+# Wall-clock moment this process started. Surfaced on /api/health so the
+# phone Settings app can show how long the bot has been alive.
+SERVER_STARTED_AT = time.time()
 PAGES = {"/": "index.html", "/index.html": "index.html", "/app.js": "app.js",
          "/agent.js": "agent.js", "/sync.js": "sync.js", "/styles.css": "styles.css",
          "/chat.js": "chat.js", "/phone-os.js": "phone-os.js", "/loader.js": "loader.js",
@@ -100,6 +107,9 @@ SITE_CSP = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inl
             "img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'self'; "
             "frame-ancestors 'none'")
 MAX_BODY = 2 * 1024 * 1024
+# Backups pack generated apps, code, residents, and memory files, so they
+# need a much larger import body than a normal API call.
+BACKUP_MAX_BODY = 32 * 1024 * 1024
 
 
 def serve_site_asset(rel_path):
@@ -136,15 +146,232 @@ def serve_site_asset(rel_path):
 # and download_image from the model. Keep generous, but bounded, limits.
 MAX_SYSTEM_CHARS = 160 * 1024
 MAX_USER_CHARS = 60 * 1024
-MAX_IMAGE_BYTES = 1500 * 1024
+MAX_IMAGE_BYTES = 8 * 1024 * 1024
 IMAGE_MIMES = {"image/jpeg", "image/png", "image/webp", "image/gif"}
-LOOPBACK = {"localhost", "127.0.0.1", "::1"}
+LOOPBACK = {"localhost", "127.0.0.1", "::1", "0000:0000:0000:0000:0000:0000:0000:0001"}
+# Wildcard binds accept every interface (LAN, USB, VPN, and tunnel local ends).
+WILDCARD_HOSTS = {"0.0.0.0", "::", "*", "", "all", "any"}
 CSP = ("default-src 'self'; script-src 'self' https://unpkg.com; worker-src 'self'; "
        "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; "
-       "img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
+       "img-src 'self' data:; media-src 'self' https:; connect-src 'self'; base-uri 'none'; form-action 'self'; "
+       "frame-ancestors 'none'; frame-src 'self' https://www.youtube-nocookie.com https://www.youtube.com "
+       "https://player.vimeo.com")
 PASSWORD = os.environ.get("ALAND_PASSWORD", "")
+PASSWORD_SOURCE = "env" if os.environ.get("ALAND_PASSWORD") else ""
 DATA = ROOT / "data"
 LOOPBACK_ONLY = True
+ALLOW_INSECURE = False
+
+
+def normalize_bind_host(raw):
+    """Maps aliases like '*' / 'all' onto a real wildcard bind address."""
+    value = str(raw if raw is not None else "").strip().lower()
+    if value in ("*", "", "all", "any"):
+        return "0.0.0.0"
+    return value
+
+
+def is_loopback_bind(host):
+    value = normalize_bind_host(host)
+    return value in LOOPBACK
+
+
+def is_wildcard_bind(host):
+    return normalize_bind_host(host) in WILDCARD_HOSTS
+
+
+def ensure_bind_password(insecure=False):
+    """Makes a non-loopback bind usable: generate a Basic-auth password if needed.
+
+    Returns (password, source) where source is env/generated/insecure/loopback.
+    """
+    global PASSWORD, PASSWORD_SOURCE, ALLOW_INSECURE
+    ALLOW_INSECURE = bool(insecure)
+    if insecure:
+        PASSWORD = ""
+        PASSWORD_SOURCE = "insecure"
+        return PASSWORD, PASSWORD_SOURCE
+    if PASSWORD:
+        PASSWORD_SOURCE = PASSWORD_SOURCE or "env"
+        return PASSWORD, PASSWORD_SOURCE
+    return PASSWORD, PASSWORD_SOURCE or "loopback"
+
+
+def generate_bind_password():
+    """Creates a strong Basic-auth password and stores it under the data dir."""
+    global PASSWORD, PASSWORD_SOURCE
+    password = secrets.token_urlsafe(24)
+    PASSWORD = password
+    PASSWORD_SOURCE = "generated"
+    try:
+        DATA.mkdir(parents=True, exist_ok=True)
+        path = DATA / "aland-password.txt"
+        path.write_text(password + "\n", encoding="utf-8")
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+    return password
+
+
+def local_network_urls(port):
+    """Best-effort LAN addresses the server can be reached on."""
+    urls = []
+    try:
+        hostname = socket.gethostname()
+        for info in socket.getaddrinfo(hostname, None, socket.AF_INET, socket.SOCK_STREAM):
+            address = info[4][0]
+            if address and not address.startswith("127."):
+                urls.append(f"http://{address}:{port}")
+    except OSError:
+        pass
+    try:
+        probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        probe.connect(("8.8.8.8", 80))
+        address = probe.getsockname()[0]
+        probe.close()
+        if address and not address.startswith("127."):
+            entry = f"http://{address}:{port}"
+            if entry not in urls:
+                urls.insert(0, entry)
+    except OSError:
+        pass
+    return urls
+
+
+class TunnelProcess:
+    """A local reverse tunnel (cloudflared / ngrok / ssh) publishing this port."""
+
+    def __init__(self, kind, url, process, log_path=None):
+        self.kind = kind
+        self.url = url
+        self.process = process
+        self.log_path = log_path
+
+    def close(self):
+        process = self.process
+        self.process = None
+        if not process:
+            return
+        try:
+            process.terminate()
+            process.wait(timeout=5)
+        except Exception:
+            try:
+                process.kill()
+            except Exception:
+                pass
+
+
+def _tunnel_log_path():
+    try:
+        DATA.mkdir(parents=True, exist_ok=True)
+        return DATA / "tunnel.log"
+    except OSError:
+        return None
+
+
+def _extract_public_url(kind, text):
+    if kind == "cloudflared":
+        match = re.search(r"https://[a-z0-9-]+\.trycloudflare\.com", text, re.I)
+        if match:
+            return match.group(0)
+        match = re.search(r"https://[a-z0-9.-]+\.(?:cfargotunnel|trycloudflare)\.com", text, re.I)
+        return match.group(0) if match else None
+    if kind == "ngrok":
+        match = re.search(r"https://[a-z0-9-]+\.ngrok(?:-free)?\.(?:app|io|dev)", text, re.I)
+        return match.group(0) if match else None
+    match = re.search(r"https://[a-z0-9.-]+\.[a-z]{2,}(?:/[^\s]*)?", text, re.I)
+    return match.group(0) if match else None
+
+
+def _spawn_tunnel(kind, local_port):
+    local_url = f"http://127.0.0.1:{local_port}"
+    log_path = _tunnel_log_path()
+    if kind == "cloudflared":
+        command = ["cloudflared", "tunnel", "--url", local_url, "--no-autoupdate"]
+    elif kind == "ngrok":
+        command = ["ngrok", "http", str(local_port), "--log=stdout"]
+    elif kind == "ssh":
+        # localhost.run needs no account; falls back to serveo.
+        command = ["ssh", "-o", "StrictHostKeyChecking=accept-new",
+                   "-o", "ServerAliveInterval=30", "-R", f"80:127.0.0.1:{local_port}",
+                   "nokey@localhost.run"]
+    else:
+        raise ValueError(f"unsupported tunnel kind: {kind}")
+    handle = open(log_path, "a", encoding="utf-8") if log_path else subprocess.DEVNULL
+    process = subprocess.Popen(
+        command,
+        stdout=handle,
+        stderr=subprocess.STDOUT,
+        stdin=subprocess.DEVNULL,
+        text=True,
+    )
+    return process, log_path
+
+
+def start_public_tunnel(local_port, kind="auto"):
+    """Opens a reverse tunnel so the server is reachable off the local network.
+
+    kind: auto | cloudflared | ngrok | ssh | off
+    """
+    choice = str(kind or "auto").strip().lower()
+    if choice in ("off", "none", "disable", "disabled", "0", "no"):
+        return None
+    if choice == "auto":
+        if shutil.which("cloudflared"):
+            order = ["cloudflared", "ngrok", "ssh"]
+        elif shutil.which("ngrok"):
+            order = ["ngrok", "ssh"]
+        else:
+            order = ["ssh", "cloudflared", "ngrok"]
+    elif choice in ("cloudflared", "ngrok", "ssh"):
+        if not shutil.which(choice if choice != "ssh" else "ssh"):
+            raise RuntimeError(f"{choice} is not installed")
+        order = [choice]
+    else:
+        raise ValueError("tunnel must be one of: auto, cloudflared, ngrok, ssh, off")
+
+    last_error = None
+    for candidate in order:
+        binary = "ssh" if candidate == "ssh" else candidate
+        if not shutil.which(binary):
+            last_error = f"{binary} is not installed"
+            continue
+        log_path = _tunnel_log_path()
+        try:
+            process, log_path = _spawn_tunnel(candidate, local_port)
+        except OSError as error:
+            last_error = str(error)
+            continue
+        # Wait briefly for the provider to print a public URL.
+        deadline = time.time() + 25
+        url = None
+        while time.time() < deadline:
+            if process.poll() is not None:
+                last_error = f"{candidate} exited early"
+                break
+            if log_path:
+                try:
+                    text = log_path.read_text(encoding="utf-8", errors="replace")[-20000:]
+                except OSError:
+                    text = ""
+                url = _extract_public_url(candidate, text)
+                if url:
+                    break
+            time.sleep(0.4)
+        if url:
+            return TunnelProcess(candidate, url, process, log_path)
+        try:
+            process.terminate()
+            process.wait(timeout=3)
+        except Exception:
+            try:
+                process.kill()
+            except Exception:
+                pass
+        if not last_error:
+            last_error = f"{candidate} did not print a public URL"
+    raise RuntimeError(last_error or "no tunnel provider is available")
 lock = threading.Lock()
 CHAT_DEFAULT_USER = "default"
 CHAT_DEFAULT_THREAD = "default"
@@ -166,6 +393,19 @@ SESSION_TTL_DAYS = 30
 SESSION_REMEMBER_TTL_DAYS = 90
 USERNAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{2,31}$")
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+# Hard server-side send policy. The agent may try again every heartbeat; these
+# gates stop duplicate mail to one address and stop re-replies to one message.
+EMAIL_SEND_COOLDOWN_SECONDS = 30 * 60
+# Mailbox backends the agent can use. IMAP/SMTP covers Gmail/Yahoo/Outlook and
+# any custom host; AgentMail is an HTTP API for agent inboxes.
+EMAIL_PROVIDERS = ("imap", "google", "yahoo", "outlook", "agentmail")
+EMAIL_PROVIDER_PRESETS = {
+    "google": {"imapHost": "imap.gmail.com", "imapPort": 993, "smtpHost": "smtp.gmail.com", "smtpPort": 587},
+    "yahoo": {"imapHost": "imap.mail.yahoo.com", "imapPort": 993, "smtpHost": "smtp.mail.yahoo.com", "smtpPort": 587},
+    "outlook": {"imapHost": "outlook.office365.com", "imapPort": 993, "smtpHost": "smtp.office365.com", "smtpPort": 587},
+}
+AGENTMAIL_API_BASE = "https://api.agentmail.to/v0"
+AGENTMAIL_API_BASE_EU = "https://api.agentmail.eu/v0"
 SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,80}$")
 # Talent book slugs mirror the webapp slug rules: lowercase, hyphenated, no
 # traversal characters. Enforced before any talent path is touched.
@@ -444,11 +684,14 @@ CREATE TABLE IF NOT EXISTS agent_email_configs (
     email_address TEXT NOT NULL DEFAULT '',
     username TEXT NOT NULL DEFAULT '',
     display_name TEXT NOT NULL DEFAULT '',
+    provider TEXT NOT NULL DEFAULT 'imap',
     imap_host TEXT NOT NULL DEFAULT '',
     imap_port INTEGER NOT NULL DEFAULT 993,
     smtp_host TEXT NOT NULL DEFAULT '',
     smtp_port INTEGER NOT NULL DEFAULT 587,
     password_or_app_password TEXT NOT NULL DEFAULT '',
+    api_key TEXT NOT NULL DEFAULT '',
+    inbox_id TEXT NOT NULL DEFAULT '',
     enabled INTEGER NOT NULL DEFAULT 0,
     last_synced_at TEXT,
     updated_at TEXT NOT NULL DEFAULT ''
@@ -468,10 +711,21 @@ CREATE TABLE IF NOT EXISTS agent_emails (
     timestamp TEXT,
     is_read INTEGER NOT NULL DEFAULT 0,
     is_starred INTEGER NOT NULL DEFAULT 0,
+    in_reply_to TEXT,
     created_at TEXT NOT NULL,
     UNIQUE (user_id, folder, message_uid)
 );
 CREATE INDEX IF NOT EXISTS idx_agent_emails_user ON agent_emails (user_id, folder);
+CREATE TABLE IF NOT EXISTS agent_email_sends (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    recipient TEXT NOT NULL,
+    subject TEXT NOT NULL DEFAULT '',
+    in_reply_to TEXT,
+    sent_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_agent_email_sends_user ON agent_email_sends (user_id, recipient, sent_at);
+CREATE INDEX IF NOT EXISTS idx_agent_email_sends_reply ON agent_email_sends (user_id, in_reply_to);
 CREATE TABLE IF NOT EXISTS proactive_messages (
     user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     topic_key TEXT NOT NULL,
@@ -710,6 +964,13 @@ def _auth_connection():
     _ensure_column(conn, "agent_profiles", "onboarding_completed", "INTEGER NOT NULL DEFAULT 0")
     _ensure_column(conn, "agent_profiles", "profile_svg", "TEXT")
     _ensure_column(conn, "agent_email_configs", "username", "TEXT NOT NULL DEFAULT ''")
+    _ensure_column(conn, "agent_email_configs", "provider", "TEXT NOT NULL DEFAULT 'imap'")
+    _ensure_column(conn, "agent_email_configs", "api_key", "TEXT NOT NULL DEFAULT ''")
+    _ensure_column(conn, "agent_email_configs", "inbox_id", "TEXT NOT NULL DEFAULT ''")
+    # in_reply_to is a migration on pre-existing mailboxes; the index can only
+    # be created after the column exists.
+    _ensure_column(conn, "agent_emails", "in_reply_to", "TEXT")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_agent_emails_reply ON agent_emails (user_id, in_reply_to)")
     return conn
 
 
@@ -727,6 +988,7 @@ def init_db():
     wallet_service.configure(DATA)
     agent_network_service.configure(DATA)
     (DATA / USERS_DIR_NAME).mkdir(parents=True, exist_ok=True)
+    migrate_shared_world()
 
 
 # ---- Password hashing ----------------------------------------------------
@@ -1023,7 +1285,7 @@ def dev_companion_rows(user_id, limit=None):
 
 def dev_resident_rows(user_id, agent_id, limit=None):
     """A resident's merged transcript, memories and beat errors, newest first."""
-    profile = user_resident_profile(user_id, agent_id) or {}
+    profile = world_resident_profile(agent_id) or {}
     rows = []
     for entry in (profile.get("messages") if isinstance(profile.get("messages"), list) else []):
         if not isinstance(entry, dict):
@@ -1065,7 +1327,7 @@ def dev_agent_summary(user_id, agent_id, rows=None):
             "logCount": len(rows),
             "snippet": rows[:3],
         }
-    profile = user_resident_profile(user_id, agent_id) or {}
+    profile = world_resident_profile(agent_id) or {}
     status, label, next_beat = peer_state_snapshot(profile)
     rows = dev_resident_rows(user_id, agent_id) if rows is None else rows
     return {
@@ -1113,15 +1375,15 @@ def _dev_control_companion(user_id, action):
 
 def _dev_control_resident(user_id, agent_id, action):
     """Heartbeat and dormancy controls for a server-side resident."""
-    root = user_dir(user_id)
+    root = world_root()
     if not resident_service.exists(root, agent_id):
         raise ValueError("no autonomous agent with that id")
-    profile = user_resident_profile(user_id, agent_id)
+    profile = world_resident_profile(agent_id)
     config = peer_agent.normalize_config(profile.get("config"))
     now = peer_agent.utc_now()
     if action == "tick":
         # run_peer_agent_beat takes the module lock itself.
-        result = run_peer_agent_beat(user_id, agent_id, force=True)
+        result = run_peer_agent_beat(agent_id, force=True)
         return result, ("resident beat ran" if result.get("ok") else
                         "resident beat did not run: %s" % (result.get("reason") or "failed"))
     if action == "wake":
@@ -1255,7 +1517,7 @@ def create_user(username, display_name, email, password):
     seed_user_preferences(user_id, now=now)
     write_user_heartbeat_state(user_id, {})
     seed_user_code_workspace(user_id)
-    resident_service.ensure_legacy(user_dir(user_id))
+    resident_service.ensure_legacy(world_root())
     sync_agent_network(user_id)
     return get_user_by_id(user_id)
 
@@ -1505,12 +1767,12 @@ def parse_cookies(header):
     return cookies
 
 
-def cookie_headers(token, max_age, secure=False):
+def cookie_headers(token, max_age, secure=False, same_site="Lax"):
     parts = [
         "%s=%s" % (SESSION_COOKIE, token),
         "Path=/",
         "HttpOnly",
-        "SameSite=Lax",
+        "SameSite=%s" % same_site,
         "Max-Age=%d" % max_age,
     ]
     if secure:
@@ -2153,6 +2415,9 @@ TALENT_MAX_DESC_CHARS = 300
 TALENT_MAX_NAME_CHARS = 80
 TALENT_MAX_CATEGORY_CHARS = 40
 TALENT_MAX_BODY_CHARS = 24000
+# Learning a talent (first unlock/acquire) is paced so the catalog cannot be
+# vacuumed in one sitting. Re-reads of already-learned books are always fine.
+TALENT_LEARN_COOLDOWN_SEC = 20 * 60
 _TALENT_INDEX_CACHE = {}
 _TALENT_MAX_CACHED = 64
 
@@ -2349,6 +2614,7 @@ def talent_book(user_id, slug):
 def talent_index(user_id):
     """Layer 1: the compact catalog index shown in the prompt and tools."""
     books = list_talents(user_id)
+    owned = _user_talent_slugs(user_id)
     return {
         "talents": [
             {
@@ -2358,10 +2624,13 @@ def talent_index(user_id):
                 "costAl": book["costAl"],
                 "origin": book["origin"],
                 "description": book["description"],
+                "unlocked": book["slug"] in owned or book["origin"] == "user",
             }
             for book in books
         ],
         "count": len(books),
+        "cooldownRemainingSec": talent_learn_cooldown_remaining(user_id),
+        "learnCooldownSec": TALENT_LEARN_COOLDOWN_SEC,
     }
 
 
@@ -2410,21 +2679,62 @@ def _profile_acash(user_id):
         conn.close()
 
 
+def _parse_talent_timestamp(value):
+    """Parses an unlocked_at stamp; returns None when missing or unreadable."""
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        return datetime.fromisoformat(text)
+    except ValueError:
+        return None
+
+
+def talent_learn_cooldown_remaining(user_id):
+    """Seconds until the user may learn another talent (0 when ready)."""
+    conn = _auth_connection()
+    try:
+        row = conn.execute(
+            "SELECT MAX(unlocked_at) AS last_at FROM user_talents WHERE user_id = ?",
+            (user_id,),
+        ).fetchone()
+    finally:
+        conn.close()
+    last = _parse_talent_timestamp(row["last_at"] if row else None)
+    if not last:
+        return 0
+    if last.tzinfo is None:
+        last = last.replace(tzinfo=timezone.utc)
+    elapsed = (datetime.now(timezone.utc) - last).total_seconds()
+    remaining = TALENT_LEARN_COOLDOWN_SEC - elapsed
+    return int(remaining) if remaining > 0 else 0
+
+
+def _raise_if_learn_cooldown(user_id):
+    remaining = talent_learn_cooldown_remaining(user_id)
+    if remaining <= 0:
+        return
+    minutes = max(1, (remaining + 59) // 60)
+    raise TalentError(
+        "talent learning cooldown: wait %d minute(s) before learning another talent" % minutes
+    )
+
+
 def unlock_talent(user_id, slug):
-    """Purchases/learns a talent book: free books cost 0 AL, paid books debit
+    """Learns/purchases a talent book: free books cost 0 AL, paid books debit
     the aCash balance atomically and refuse to go below zero.
 
-    A book is "purchased" the moment a user_talents row exists, which also
+    A book is "learned" the moment a user_talents row exists, which also
     gives it an on-disk copy under the user's talent root (and marks it as a
-    user book, so it can later be uninstalled or reset).
+    user book, so it can later be uninstalled or reset). Learning is paced:
+    one new talent per TALENT_LEARN_COOLDOWN_SEC. Already-learned books are
+    a no-op and never hit the cooldown.
     """
     value = validate_talent_slug(slug)
     book = talent_book(user_id, value)  # raises when unknown
     cost = int(book["costAl"] or 0)
-    owned = value in _user_talent_slugs(user_id)
-    if book["origin"] == "builtin" and cost <= 0 and not owned:
-        # Free built-in books are always available; nothing to unlock.
-        return {"ok": True, "talent": book, "alreadyUnlocked": True, "balance": _profile_acash(user_id)}
     now = _utc_now()
     conn = _auth_connection()
     try:
@@ -2433,9 +2743,13 @@ def unlock_talent(user_id, slug):
                 "SELECT slug FROM user_talents WHERE user_id = ? AND slug = ?",
                 (user_id, value),
             ).fetchone()
+            # Only a user_talents row means "learned". An on-disk copy without a
+            # row is a for-sale/custom book still waiting to be acquired.
             if existing:
                 return {"ok": True, "talent": book, "alreadyUnlocked": True,
-                        "balance": _talent_profile_balance(conn, user_id)}
+                        "balance": _talent_profile_balance(conn, user_id),
+                        "cooldownRemainingSec": 0}
+            _raise_if_learn_cooldown(user_id)
             balance = _talent_profile_balance(conn, user_id)
             if cost > 0 and balance < cost - 0.0001:
                 raise TalentError("not enough aCash for this talent book (%d AL)" % cost)
@@ -2452,6 +2766,7 @@ def unlock_talent(user_id, slug):
     finally:
         conn.close()
     _mirror_talent_copy(user_id, value, book)
+    _TALENT_INDEX_CACHE.pop(user_id, None)
     if cost > 0:
         try:
             wallet_service.configure(DATA)
@@ -2465,7 +2780,8 @@ def unlock_talent(user_id, slug):
         except (ValueError, sqlite3.Error, OSError):
             pass  # ledger hiccups must not undo a completed unlock
     return {"ok": True, "talent": talent_book(user_id, value), "alreadyUnlocked": False,
-            "balance": _profile_acash(user_id)}
+            "balance": _profile_acash(user_id),
+            "cooldownRemainingSec": TALENT_LEARN_COOLDOWN_SEC}
 
 
 def _mirror_talent_copy(user_id, slug, book):
@@ -2794,8 +3110,68 @@ def mirror_user_auxiliary_files(user_id, state):
         traceback.print_exc()
 
 
+def sanitize_album_photos(user_id, workspace):
+    """Keeps only album photo entries this user can actually render.
+
+    File-backed photos must exist under this account's workspace/images —
+    a reference to another user's filename (or a deleted file) is dropped so
+    one account can never show another's gallery. Inline data-URL photos stay
+    with their owner because they live inside that user's own state payload.
+    """
+    if not isinstance(workspace, dict):
+        return workspace
+    photos = workspace.get("albumPhotos")
+    if not isinstance(photos, list):
+        workspace["albumPhotos"] = []
+        return workspace
+    try:
+        directory = web_tools_service._images_dir(user_id)
+    except (OSError, ValueError):
+        workspace["albumPhotos"] = []
+        return workspace
+    cleaned = []
+    for entry in photos:
+        if not isinstance(entry, dict):
+            continue
+        file = str(entry.get("file") or "").strip()
+        if file:
+            if not re.fullmatch(r"[A-Za-z0-9._-]{1,120}", file):
+                continue
+            if not (directory / file).is_file():
+                continue
+            photo = dict(entry)
+            photo["file"] = file
+            photo["src"] = f"/api/images/{file}"
+            photo.pop("dataUrl", None)
+            photo.pop("localPath", None)
+            cleaned.append(photo)
+            continue
+        data_url = entry.get("dataUrl")
+        if isinstance(data_url, str) and data_url.startswith("data:image/"):
+            photo = dict(entry)
+            photo.pop("file", None)
+            photo.pop("src", None)
+            photo.pop("localPath", None)
+            cleaned.append(photo)
+    workspace["albumPhotos"] = cleaned
+    wallpaper = workspace.get("wallpaper")
+    if isinstance(wallpaper, dict) and wallpaper.get("kind") == "image":
+        photo_id = wallpaper.get("photoId")
+        if not any(photo.get("id") == photo_id for photo in cleaned):
+            workspace["wallpaper"] = {
+                "kind": "preset",
+                "preset": wallpaper.get("preset") or "sand",
+                "at": wallpaper.get("at"),
+            }
+    return workspace
+
+
 def write_user_state(user_id, state):
     """Persists one user's state and mirrors its messages into their chat file."""
+    if isinstance(state, dict):
+        workspace = state.get("phoneWorkspace")
+        if isinstance(workspace, dict):
+            sanitize_album_photos(user_id, workspace)
     write_json(user_state_file(user_id), state)
     room = state.get("room") if isinstance(state, dict) else None
     if isinstance(room, dict):
@@ -2905,19 +3281,35 @@ def _email_username(row):
     return str(value or row["email_address"] or "").strip()
 
 
+def _row_field(row, key, default=""):
+    if row is None:
+        return default
+    try:
+        value = row[key]
+    except (IndexError, KeyError):
+        return default
+    return default if value is None else value
+
+
 def _email_config_is_configured(row):
-    return bool(row and row["email_address"] and _email_username(row)
+    if not row:
+        return False
+    provider = str(_row_field(row, "provider", "imap")).strip().lower() or "imap"
+    if provider == "agentmail":
+        return bool(_row_field(row, "api_key", ""))
+    return bool(row["email_address"] and _email_username(row)
                 and row["imap_host"] and row["smtp_host"]
                 and row["password_or_app_password"])
 
 
 def get_agent_email_config(user_id):
-    """Public config shape. The password is never serialized to the browser."""
+    """Public config shape. Secrets are never serialized to the browser."""
     row = _email_config_row(user_id)
     if row is None:
         return {
             "configured": False,
             "enabled": False,
+            "provider": "imap",
             "emailAddress": "",
             "username": "",
             "displayName": "",
@@ -2925,12 +3317,18 @@ def get_agent_email_config(user_id):
             "imapPort": 993,
             "smtpHost": "",
             "smtpPort": 587,
+            "inboxId": "",
             "hasPassword": False,
+            "hasApiKey": False,
             "lastSyncedAt": None,
         }
+    provider = str(_row_field(row, "provider", "imap")).strip().lower() or "imap"
+    if provider not in EMAIL_PROVIDERS:
+        provider = "imap"
     return {
         "configured": _email_config_is_configured(row),
         "enabled": bool(row["enabled"]),
+        "provider": provider,
         "emailAddress": row["email_address"] or "",
         "username": _email_username(row),
         "displayName": row["display_name"] or "",
@@ -2938,7 +3336,9 @@ def get_agent_email_config(user_id):
         "imapPort": int(row["imap_port"] or 993),
         "smtpHost": row["smtp_host"] or "",
         "smtpPort": int(row["smtp_port"] or 587),
+        "inboxId": str(_row_field(row, "inbox_id", "")) or "",
         "hasPassword": bool(row["password_or_app_password"]),
+        "hasApiKey": bool(_row_field(row, "api_key", "")),
         "lastSyncedAt": row["last_synced_at"],
     }
 
@@ -2963,54 +3363,180 @@ def _clean_email_port(value, fallback):
     return port
 
 
+def _normalize_email_provider(value, existing_provider=""):
+    raw = str(value or "").strip().lower().replace(" ", "").replace("_", "-")
+    if raw in ("", "none", "null"):
+        raw = str(existing_provider or "imap").strip().lower()
+    aliases = {
+        "gmail": "google",
+        "googlemail": "google",
+        "yahoo-mail": "yahoo",
+        "ymail": "yahoo",
+        "hotmail": "outlook",
+        "live": "outlook",
+        "office365": "outlook",
+        "microsoft": "outlook",
+        "custom": "imap",
+        "other": "imap",
+        "smtp": "imap",
+        "imap-smtp": "imap",
+        "agent-mail": "agentmail",
+        "agentmail-api": "agentmail",
+        "agentmailto": "agentmail",
+        "api": "agentmail",
+    }
+    raw = aliases.get(raw, raw)
+    return raw if raw in EMAIL_PROVIDERS else "imap"
+
+
 def save_agent_email_config(user_id, body):
-    """Stores the agent's dedicated mailbox. A blank password keeps the saved one."""
+    """Stores the agent's dedicated mailbox. Blank secrets keep the saved ones.
+
+    AgentMail is API-only: it needs an email address and an API key. IMAP/SMTP
+    hosts are never required (or even looked at) for that provider.
+    """
     if not isinstance(body, dict):
         raise ValueError("email config must be an object")
     existing = _email_config_row(user_id)
-    address = str(body.get("emailAddress") or body.get("email_address") or "").strip()
-    if not EMAIL_RE.match(address):
-        raise ValueError("enter a valid agent email address")
-    username = str(body.get("username") or body.get("login") or "").strip() or address
-    if len(username) > 320 or any(character in username for character in ("\r", "\n", "\0")):
-        raise ValueError("username must be a single line of 320 characters or fewer")
+    provider = _normalize_email_provider(
+        body.get("provider") or body.get("email_provider") or body.get("emailProvider"),
+        _row_field(existing, "provider", "imap"),
+    )
+    address = str(
+        body.get("emailAddress") or body.get("email_address") or body.get("email")
+        or body.get("agentmailEmail") or body.get("agentmail_email") or ""
+    ).strip()
+    username = str(body.get("username") or body.get("login") or "").strip()
     display_name = " ".join(str(body.get("displayName") or body.get("display_name") or "").split())[:80]
-    imap_host = _clean_email_host(body.get("imapHost") or body.get("imap_host"), "IMAP host")
-    smtp_host = _clean_email_host(body.get("smtpHost") or body.get("smtp_host"), "SMTP host")
-    imap_port = _clean_email_port(body.get("imapPort") or body.get("imap_port"), 993)
-    smtp_port = _clean_email_port(body.get("smtpPort") or body.get("smtp_port"), 587)
     supplied_password = _normalize_email_password(body.get("password") or body.get("password_or_app_password") or "")
-    password = supplied_password or (existing["password_or_app_password"] if existing else "")
-    if not password:
-        raise ValueError("an account password or app password is required to connect IMAP/SMTP")
+    api_key = _normalize_agentmail_key(
+        body.get("apiKey") or body.get("api_key") or body.get("apiToken") or ""
+    )
+    # Users sometimes paste the AgentMail key into the password field.
+    if not api_key:
+        maybe_key = supplied_password
+        if maybe_key.startswith("am_") and len(maybe_key) >= 8:
+            api_key = maybe_key
+            supplied_password = ""
+    inbox_id = str(body.get("inboxId") or body.get("inbox_id") or "").strip()
+    now = _utc_now()
+    agentmail_warning = ""
+
+    # Force AgentMail whenever the payload is API-shaped. Never fall through to
+    # IMAP host validation for this provider (it has no IMAP/SMTP at all).
+    if provider != "agentmail":
+        looks_like_agentmail = (
+            api_key.startswith("am_")
+            or address.lower().endswith("@agentmail.to")
+            or "agentmail" in str(body.get("provider") or body.get("email_provider") or "").lower()
+        )
+        if looks_like_agentmail:
+            provider = "agentmail"
+
+    if provider == "agentmail":
+        # Keep prior secrets/identity when the form only re-saves a couple fields.
+        if not api_key:
+            api_key = _normalize_agentmail_key(_row_field(existing, "api_key", ""))
+        api_key = _normalize_agentmail_key(api_key)
+        if not inbox_id:
+            inbox_id = str(_row_field(existing, "inbox_id", "")).strip()
+        if not address:
+            address = str(_row_field(existing, "email_address", "")).strip()
+        if not display_name:
+            display_name = str(_row_field(existing, "display_name", "")).strip()
+        if not api_key:
+            raise ValueError("an AgentMail API key is required (starts with am_)")
+        if len(api_key) > 200 or any(character in api_key for character in ("\r", "\n", "\0")):
+            raise ValueError("the AgentMail API key looks invalid")
+        if address and not EMAIL_RE.match(address):
+            raise ValueError("enter a valid agent email address")
+        agentmail_warning = ""
+        try:
+            inbox = agentmail_ensure_inbox(
+                api_key, inbox_id, display_name or "ALander",
+                client_key="aland-%s" % (user_id or "user"),
+            )
+        except ValueError as error:
+            # A refused create/get (bad key, unverified account, etc.) must not
+            # throw away the key the user just typed. Persist and explain.
+            agentmail_warning = str(error)
+            inbox = {"inbox_id": inbox_id, "email": address}
+        except Exception as error:
+            agentmail_warning = "AgentMail setup failed: %s" % error
+            inbox = {"inbox_id": inbox_id, "email": address}
+        inbox_id = str(inbox.get("inbox_id") or "").strip()
+        if not inbox_id and not agentmail_warning:
+            agentmail_warning = "AgentMail did not return an inbox id"
+        inbox_address = str(inbox.get("email") or inbox.get("address") or "").strip()
+        if inbox_address and EMAIL_RE.match(inbox_address):
+            address = address or inbox_address
+        username = address or "agentmail"
+        password = ""
+        # IMAP/SMTP are unused for AgentMail — store empty hosts, never validate them.
+        imap_host = ""
+        smtp_host = ""
+        imap_port = 993
+        smtp_port = 587
+    else:
+        if not address:
+            address = str(_row_field(existing, "email_address", "")).strip()
+        if not EMAIL_RE.match(address):
+            raise ValueError("enter a valid agent email address")
+        username = username or address
+        if len(username) > 320 or any(character in username for character in ("\r", "\n", "\0")):
+            raise ValueError("username must be a single line of 320 characters or fewer")
+        password = supplied_password or (_row_field(existing, "password_or_app_password", "") if existing else "")
+        if not password:
+            raise ValueError("an account password or app password is required to connect IMAP/SMTP")
+        preset = EMAIL_PROVIDER_PRESETS.get(provider, {})
+        imap_host = _clean_email_host(
+            body.get("imapHost") or body.get("imap_host") or preset.get("imapHost") or _row_field(existing, "imap_host"),
+            "IMAP host",
+        )
+        smtp_host = _clean_email_host(
+            body.get("smtpHost") or body.get("smtp_host") or preset.get("smtpHost") or _row_field(existing, "smtp_host"),
+            "SMTP host",
+        )
+        imap_port = _clean_email_port(body.get("imapPort") or body.get("imap_port") or preset.get("imapPort"), 993)
+        smtp_port = _clean_email_port(body.get("smtpPort") or body.get("smtp_port") or preset.get("smtpPort"), 587)
+        api_key = ""
+        inbox_id = ""
+
     enabled = body.get("enabled", True)
     enabled = 0 if enabled in (False, 0, "0", "false", "False", "off", "") else 1
-    now = _utc_now()
     conn = _auth_connection()
     try:
         with conn:
             conn.execute(
                 """INSERT INTO agent_email_configs (
-                       user_id, email_address, username, display_name, imap_host, imap_port,
-                       smtp_host, smtp_port, password_or_app_password, enabled, last_synced_at, updated_at
-                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                       user_id, email_address, username, display_name, provider, imap_host, imap_port,
+                       smtp_host, smtp_port, password_or_app_password, api_key, inbox_id,
+                       enabled, last_synced_at, updated_at
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                    ON CONFLICT(user_id) DO UPDATE SET
                        email_address = excluded.email_address,
                        username = excluded.username,
                        display_name = excluded.display_name,
+                       provider = excluded.provider,
                        imap_host = excluded.imap_host,
                        imap_port = excluded.imap_port,
                        smtp_host = excluded.smtp_host,
                        smtp_port = excluded.smtp_port,
                        password_or_app_password = excluded.password_or_app_password,
+                       api_key = excluded.api_key,
+                       inbox_id = excluded.inbox_id,
                        enabled = excluded.enabled,
                        updated_at = excluded.updated_at""",
-                (user_id, address, username, display_name, imap_host, imap_port, smtp_host, smtp_port,
-                 password, enabled, existing["last_synced_at"] if existing else None, now),
+                (user_id, address or "", username, display_name, provider, imap_host, imap_port,
+                 smtp_host, smtp_port, password, api_key, inbox_id, enabled,
+                 _row_field(existing, "last_synced_at", None), now),
             )
     finally:
         conn.close()
-    return get_agent_email_config(user_id)
+    result = get_agent_email_config(user_id)
+    if agentmail_warning:
+        result["warning"] = agentmail_warning
+    return result
 
 
 def clear_agent_email_config(user_id):
@@ -3020,6 +3546,7 @@ def clear_agent_email_config(user_id):
         with conn:
             conn.execute("DELETE FROM agent_email_configs WHERE user_id = ?", (user_id,))
             conn.execute("DELETE FROM agent_emails WHERE user_id = ?", (user_id,))
+            conn.execute("DELETE FROM agent_email_sends WHERE user_id = ?", (user_id,))
     finally:
         conn.close()
     return {"ok": True, "configured": False}
@@ -3176,12 +3703,14 @@ def _parse_email_message(raw_bytes, folder, uid):
         "snippet": snippet,
         "body_text": body,
         "timestamp": _email_timestamp(message),
+        "in_reply_to": None,
     }
 
 
 def _store_email_row(user_id, parsed, is_read=False, is_starred=False):
     now = _utc_now()
     row_id = str(uuid.uuid4())
+    in_reply_to = str(parsed.get("in_reply_to") or "").strip()[:320] or None
     conn = _auth_connection()
     try:
         with conn:
@@ -3193,21 +3722,35 @@ def _store_email_row(user_id, parsed, is_read=False, is_starred=False):
                     (user_id, parsed["folder"], parsed["rfc_message_id"]),
                 ).fetchone()
             if existing is not None:
+                # A message we already answered stays read even when a later
+                # IMAP/AgentMail sync reports it as unseen again.
+                already_answered = bool(in_reply_to)
+                if not already_answered:
+                    hit = conn.execute(
+                        "SELECT 1 FROM agent_email_sends WHERE user_id = ? AND in_reply_to = ? LIMIT 1",
+                        (user_id, existing["id"]),
+                    ).fetchone()
+                    already_answered = hit is not None
+                # Once a message is read (by reply or an explicit mark), later
+                # IMAP syncs must not silently flip it back to unread.
+                next_read = 1 if (is_read or already_answered or existing["is_read"]) else 0
                 conn.execute(
                     """UPDATE agent_emails SET
                            from_addr = ?, from_name = ?, to_addrs_json = ?, subject = ?,
-                           snippet = ?, body_text = ?, timestamp = ?, is_read = ?, is_starred = ?
+                           snippet = ?, body_text = ?, timestamp = ?, is_read = ?, is_starred = ?,
+                           in_reply_to = ?
                        WHERE id = ?""",
                     (parsed["from_addr"], parsed["from_name"], parsed["to_addrs_json"], parsed["subject"],
                      parsed["snippet"], parsed["body_text"], parsed["timestamp"],
-                     1 if is_read else 0, 1 if is_starred else 0, existing["id"]),
+                     next_read, 1 if is_starred else 0, in_reply_to, existing["id"]),
                 )
                 return existing["id"]
             conn.execute(
                 """INSERT INTO agent_emails (
                        id, user_id, message_uid, rfc_message_id, folder, from_addr, from_name,
-                       to_addrs_json, subject, snippet, body_text, timestamp, is_read, is_starred, created_at
-                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                       to_addrs_json, subject, snippet, body_text, timestamp, is_read, is_starred,
+                       in_reply_to, created_at
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                    ON CONFLICT(user_id, folder, message_uid) DO UPDATE SET
                        rfc_message_id = excluded.rfc_message_id,
                        from_addr = excluded.from_addr,
@@ -3218,11 +3761,12 @@ def _store_email_row(user_id, parsed, is_read=False, is_starred=False):
                        body_text = excluded.body_text,
                        timestamp = excluded.timestamp,
                        is_read = excluded.is_read,
-                       is_starred = excluded.is_starred""",
+                       is_starred = excluded.is_starred,
+                       in_reply_to = excluded.in_reply_to""",
                 (row_id, user_id, parsed["message_uid"], parsed["rfc_message_id"], parsed["folder"],
                  parsed["from_addr"], parsed["from_name"], parsed["to_addrs_json"], parsed["subject"],
                  parsed["snippet"], parsed["body_text"], parsed["timestamp"],
-                 1 if is_read else 0, 1 if is_starred else 0, now),
+                 1 if is_read else 0, 1 if is_starred else 0, in_reply_to, now),
             )
     finally:
         conn.close()
@@ -3247,6 +3791,7 @@ def _email_row_to_dict(row, include_body=False):
         "timestamp": row["timestamp"],
         "isRead": bool(row["is_read"]),
         "isStarred": bool(row["is_starred"]),
+        "inReplyTo": _row_field(row, "in_reply_to", "") or "",
     }
     if include_body:
         item["bodyText"] = row["body_text"] or ""
@@ -3273,6 +3818,13 @@ def list_agent_email_messages(user_id, folder="inbox", unread_only=False, limit=
         params.append(canonical)
     if unread_only:
         clauses.append("is_read = 0")
+        # Already-answered threads stay out of the unread feed even if a later
+        # IMAP sync tries to flip them back to unread.
+        clauses.append(
+            "id NOT IN (SELECT in_reply_to FROM agent_email_sends "
+            "WHERE user_id = ? AND in_reply_to IS NOT NULL)"
+        )
+        params.append(user_id)
     needle = " ".join(str(query or "").split())[:120]
     if needle:
         clauses.append("(from_name LIKE ? OR from_addr LIKE ? OR subject LIKE ? OR snippet LIKE ? OR body_text LIKE ?)")
@@ -3304,13 +3856,533 @@ def get_agent_email_message(user_id, message_id):
     return _email_row_to_dict(row, include_body=True)
 
 
+def _agentmail_key_from_row(row):
+    key = _normalize_agentmail_key(_row_field(row, "api_key", ""))
+    if key:
+        return key
+    # Legacy rows may have kept the key in the password column.
+    return _normalize_agentmail_key(_row_field(row, "password_or_app_password", ""))
+
+
 def _email_requires_config(user_id):
     row = _email_config_row(user_id)
     if not _email_config_is_configured(row):
-        raise ValueError("no email account connected for ALander yet. Configure IMAP/SMTP in Me → aEmail.")
+        raise ValueError("no email account connected for ALander yet. Configure a mailbox in Me → aEmail.")
     if not row["enabled"]:
         raise ValueError("the agent email account is disabled")
     return row
+
+
+def _normalize_email_address(value):
+    """Lowercase just the addr-spec so cooldown matching is stable across forms."""
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    _name, addr = parseaddr(raw)
+    return (addr or raw).strip().lower()[:320]
+
+
+def agent_email_send_guard(user_id, recipient, reply_to_message_id=None):
+    """Raises ValueError when a send would duplicate a recent or existing reply.
+
+    Two independent gates, both server-side so every heartbeat hits them:
+    1. Never reply twice to the same inbox message.
+    2. At most one email per recipient address every 30 minutes.
+    """
+    target = _normalize_email_address(recipient)
+    if not target:
+        raise ValueError("enter a valid recipient email address")
+    reply_key = str(reply_to_message_id or "").strip()[:160] or None
+    now = datetime.now(timezone.utc)
+    conn = _auth_connection()
+    try:
+        if reply_key:
+            existing = conn.execute(
+                "SELECT sent_at FROM agent_email_sends WHERE user_id = ? AND in_reply_to = ? "
+                "ORDER BY sent_at DESC LIMIT 1",
+                (user_id, reply_key),
+            ).fetchone()
+            if existing is not None:
+                raise ValueError(
+                    "already replied to that email — move on and never reply to the same message again"
+                )
+        row = conn.execute(
+            "SELECT sent_at FROM agent_email_sends WHERE user_id = ? AND recipient = ? "
+            "ORDER BY sent_at DESC LIMIT 1",
+            (user_id, target),
+        ).fetchone()
+        if row is not None:
+            try:
+                elapsed = (now - datetime.fromisoformat(row["sent_at"])).total_seconds()
+            except (TypeError, ValueError):
+                elapsed = float(EMAIL_SEND_COOLDOWN_SECONDS)
+            if elapsed < EMAIL_SEND_COOLDOWN_SECONDS:
+                remaining = int(EMAIL_SEND_COOLDOWN_SECONDS - elapsed)
+                minutes = max(1, (remaining + 59) // 60)
+                raise ValueError(
+                    "already emailed %s recently — wait about %d minute%s before writing again "
+                    "(one email per address every 30 minutes); move on to other work"
+                    % (target, minutes, "" if minutes == 1 else "s")
+                )
+    finally:
+        conn.close()
+
+
+def record_agent_email_send(user_id, recipient, subject, in_reply_to=None):
+    """Logs a successful agent send so the next heartbeat can be gated."""
+    target = _normalize_email_address(recipient)
+    reply_key = str(in_reply_to or "").strip()[:160] or None
+    now_iso = datetime.now(timezone.utc).isoformat()
+    conn = _auth_connection()
+    try:
+        with conn:
+            conn.execute(
+                """INSERT INTO agent_email_sends
+                       (id, user_id, recipient, subject, in_reply_to, sent_at)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                (str(uuid.uuid4()), user_id, target, str(subject or "")[:200], reply_key, now_iso),
+            )
+    finally:
+        conn.close()
+    return {"recipient": target, "sentAt": now_iso, "inReplyTo": reply_key}
+
+
+def set_agent_email_read_state(user_id, message_id, is_read):
+    """Marks one cached message read or unread and returns the updated row."""
+    target_id = str(message_id or "").strip()[:160]
+    if not target_id:
+        raise ValueError("message_id is required")
+    flag = 1 if is_read else 0
+    conn = _auth_connection()
+    try:
+        with conn:
+            cur = conn.execute(
+                "UPDATE agent_emails SET is_read = ? WHERE user_id = ? AND id = ?",
+                (flag, user_id, target_id),
+            )
+            if not cur.rowcount:
+                raise ValueError("email not found")
+            row = conn.execute(
+                "SELECT * FROM agent_emails WHERE user_id = ? AND id = ?",
+                (user_id, target_id),
+            ).fetchone()
+    finally:
+        conn.close()
+    if row is None:
+        raise ValueError("email not found")
+    return _email_row_to_dict(row, include_body=False)
+
+
+def mark_agent_email_read(user_id, message_id):
+    return set_agent_email_read_state(user_id, message_id, True)
+
+
+def mark_agent_email_unread(user_id, message_id):
+    return set_agent_email_read_state(user_id, message_id, False)
+
+
+def mark_agent_email_sender_handled(user_id, recipient):
+    """After we write back to someone, their unread inbox mail is no longer pending.
+
+    This stops the heartbeat from re-offering the same already-answered thread
+    every tick just because the original never left the unread list.
+    """
+    target = _normalize_email_address(recipient)
+    if not target:
+        return 0
+    conn = _auth_connection()
+    try:
+        with conn:
+            cur = conn.execute(
+                """UPDATE agent_emails SET is_read = 1
+                   WHERE user_id = ? AND folder = 'inbox' AND is_read = 0
+                     AND lower(from_addr) = ?""",
+                (user_id, target),
+            )
+            return cur.rowcount or 0
+    finally:
+        conn.close()
+
+
+def _newest_unread_inbox_id(user_id, recipient):
+    """The inbox message a free-form send to this address is implicitly answering."""
+    target = _normalize_email_address(recipient)
+    if not target:
+        return None
+    conn = _auth_connection()
+    try:
+        row = conn.execute(
+            """SELECT id FROM agent_emails
+               WHERE user_id = ? AND folder = 'inbox' AND is_read = 0
+                 AND lower(from_addr) = ?
+               ORDER BY COALESCE(timestamp, created_at) DESC, created_at DESC LIMIT 1""",
+            (user_id, target),
+        ).fetchone()
+        return row["id"] if row is not None else None
+    finally:
+        conn.close()
+
+
+# ---- AgentMail HTTP API ----------------------------------------------------
+# Official surface (https://docs.agentmail.to):
+#   auth:    Authorization: Bearer am_...
+#   probe:   GET  /v0/auth/me          → scope + inbox_id when key is inbox-scoped
+#   list:    GET  /v0/inboxes?limit=1  → cheapest permission check
+#   create:  POST /v0/inboxes          → { client_id, display_name? }
+#   send:    POST /v0/inboxes/{id}/messages/send
+# We use http.client (not urllib) so the Authorization header is always sent
+# exactly once and never dropped on redirect.
+
+AGENTMAIL_TIMEOUT = 25
+
+
+def _normalize_agentmail_key(api_key):
+    """Turns a pasted AgentMail key into the exact bearer token.
+
+    Users often paste ``AGENTMAIL_API_KEY=am_us_inbox_…``, wrap the value in
+    quotes, or pick up a line-wrapped space in the middle of the key. The
+    gateway treats any of those as a missing/invalid credential.
+    """
+    text = str(api_key or "").strip()
+    # Drop shell-style prefixes and surrounding quotes.
+    for prefix in (
+        "AGENTMAIL_API_KEY=",
+        "AGENTMAIL_API_KEY:",
+        "AGENTMAIL_API_KEY",
+        "export AGENTMAIL_API_KEY=",
+        "API_KEY=",
+        "API_KEY:",
+        "Bearer ",
+        "bearer ",
+    ):
+        if text.startswith(prefix):
+            text = text[len(prefix):].strip()
+    if (text.startswith('"') and text.endswith('"') and len(text) >= 2) or (
+        text.startswith("'") and text.endswith("'") and len(text) >= 2
+    ):
+        text = text[1:-1].strip()
+    # Real keys are one long token — drop any whitespace or quotes inside.
+    text = "".join(text.split())
+    text = text.replace('"', "").replace("'", "")
+    return text
+
+
+def _agentmail_bases_for_key(api_key):
+    """Region is encoded in the key: am_us_… is US, am_eu_… is EU."""
+    key = _normalize_agentmail_key(api_key)
+    if key.startswith("am_eu_"):
+        return [AGENTMAIL_API_BASE_EU]
+    if key.startswith("am_us_"):
+        return [AGENTMAIL_API_BASE]
+    return [AGENTMAIL_API_BASE, AGENTMAIL_API_BASE_EU]
+
+
+def _agentmail_parse_base(base):
+    raw = (base or AGENTMAIL_API_BASE).rstrip("/")
+    if not raw.startswith("https://"):
+        raw = "https://" + raw
+    host = raw.split("://", 1)[1].split("/", 1)[0]
+    prefix = "/" + raw.split("://", 1)[1].split("/", 1)[1] if "/" in raw.split("://", 1)[1] else ""
+    prefix = prefix.rstrip("/")
+    return host, prefix or "/v0"
+
+
+def _agentmail_request(method, path, api_key, payload=None, base=None):
+    key = _normalize_agentmail_key(api_key)
+    if not key:
+        raise ValueError("an AgentMail API key is required")
+    host, prefix = _agentmail_parse_base(base)
+    if not path.startswith("/"):
+        path = "/" + path
+    url_path = prefix + path
+    body = None
+    headers = {
+        "Authorization": "Bearer %s" % key,
+        "X-API-Key": key,
+        "Accept": "application/json",
+        "User-Agent": "ALand/1.0 (+agent; https://aland.local)",
+        "Connection": "close",
+    }
+    if payload is not None:
+        body = json.dumps(payload).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    # Debug: show exactly what we send (URL + bearer) so gateway 403s are inspectable.
+    try:
+        sys.stderr.write(
+            "[agentmail] → %s https://%s%s\n"
+            "[agentmail]   Authorization: Bearer %s\n"
+            "[agentmail]   X-API-Key: %s\n"
+            % (method.upper(), host, url_path, key, key)
+        )
+        if body is not None:
+            sys.stderr.write("[agentmail]   body: %s\n" % body.decode("utf-8", errors="replace")[:500])
+        sys.stderr.flush()
+    except Exception:
+        pass
+    conn = http.client.HTTPSConnection(
+        host, 443, timeout=AGENTMAIL_TIMEOUT, context=ssl.create_default_context(),
+    )
+    try:
+        conn.request(method.upper(), url_path, body=body, headers=headers)
+        response = conn.getresponse()
+        status = int(response.status or 0)
+        raw = response.read()
+        location = response.getheader("Location") or ""
+    except (OSError, http.client.HTTPException) as error:
+        raise ValueError("could not reach AgentMail: %s" % error)
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+    try:
+        snippet = (raw or b"").decode("utf-8", errors="replace")[:400]
+        sys.stderr.write("[agentmail] ← %s %s%s\n[agentmail]   %s\n" % (status, host, url_path, snippet))
+        sys.stderr.flush()
+    except Exception:
+        pass
+
+    # Follow a redirect while keeping the bearer token (http.client does not).
+    if status in (301, 302, 303, 307, 308) and location:
+        if location.startswith("http"):
+            follow_host, follow_prefix = _agentmail_parse_base(location)
+            # location is a full URL; strip the known API prefix for path math
+            rest = location.split("://", 1)[1]
+            follow_path = "/" + rest.split("/", 1)[1] if "/" in rest else "/"
+        else:
+            follow_host, follow_prefix = host, prefix
+            follow_path = location
+        conn2 = http.client.HTTPSConnection(
+            follow_host, 443, timeout=AGENTMAIL_TIMEOUT, context=ssl.create_default_context(),
+        )
+        try:
+            conn2.request(method.upper(), follow_path, body=body, headers=headers)
+            response = conn2.getresponse()
+            status = int(response.status or 0)
+            raw = response.read()
+        except (OSError, http.client.HTTPException) as error:
+            raise ValueError("could not reach AgentMail: %s" % error)
+        finally:
+            try:
+                conn2.close()
+            except Exception:
+                pass
+
+    try:
+        parsed = json.loads(raw.decode("utf-8", errors="replace") or "{}") if raw else {}
+    except (ValueError, UnicodeError):
+        parsed = {"raw": raw.decode("utf-8", errors="replace") if raw else ""}
+
+    if status >= 400:
+        message = str(parsed.get("message") or parsed.get("error") or parsed.get("detail") or "")
+        err_code = str(parsed.get("code") or "").strip()
+        fix = str(parsed.get("fix") or "").strip()
+        detail = " ".join((message or ("HTTP %s" % status)).split())[:220]
+        if fix:
+            detail = "%s — %s" % (detail, " ".join(fix.split())[:180])
+        if status in (401,) or err_code in ("missing_authorization", "api_key_expired"):
+            raise ValueError(
+                "AgentMail rejected the API key (%s %s). "
+                "Copy the full am_… key from console.agentmail.to → API Keys." % (status, detail)
+            )
+        if status == 403:
+            # Bare Forbidden = gateway never accepted the credential.
+            if not err_code and detail.strip() in ("Forbidden", "forbidden"):
+                raise ValueError(
+                    "AgentMail gateway rejected the credential (403 Forbidden). "
+                    "Paste ONLY the key value (starts with am_…), with no "
+                    "AGENTMAIL_API_KEY= prefix, no quotes, and no spaces. "
+                    "Copy the whole key from console.agentmail.to → API Keys. "
+                    "Sent as: Authorization: Bearer %s…"
+                    % (key[:24] + ("…" if len(key) > 24 else ""))
+                )
+            raise ValueError("AgentMail refused the request (403 %s): %s" % (err_code or "Forbidden", detail))
+        if status == 404 or err_code == "not_found":
+            raise ValueError("AgentMail inbox not found. Check the inbox id or leave it blank.")
+        if status == 429:
+            raise ValueError("AgentMail rate limit reached. Try again in a minute.")
+        raise ValueError("AgentMail request failed (%s %s): %s" % (status, err_code or "?", detail))
+
+    return parsed if isinstance(parsed, dict) else {"data": parsed}
+
+
+def _agentmail_request_any_region(method, path, api_key, payload=None):
+    """Calls the region this key belongs to (US for am_us_, EU for am_eu_)."""
+    key = _normalize_agentmail_key(api_key)
+    last_error = None
+    for base in _agentmail_bases_for_key(key):
+        try:
+            return _agentmail_request(method, path, key, payload=payload, base=base)
+        except ValueError as error:
+            last_error = error
+            # Only fall through to the other region for unknown am_ keys.
+            if key.startswith("am_us_") or key.startswith("am_eu_"):
+                break
+    raise last_error if last_error else ValueError("AgentMail request failed")
+
+
+def agentmail_whoami(api_key):
+    """GET /v0/auth/me — validates the key and returns its scope."""
+    return _agentmail_request_any_region("GET", "/auth/me", api_key)
+
+
+def agentmail_ensure_inbox(api_key, inbox_id="", display_name="", client_key=""):
+    """Resolve the AgentMail inbox to use, following the official flow.
+
+    1. GET /auth/me — inbox-scoped keys already name their inbox.
+    2. GET /inboxes?limit=1 — reuse an existing inbox when possible.
+    3. POST /inboxes — only then create one (stable client_id).
+    """
+    key = _normalize_agentmail_key(api_key)
+    if not key:
+        raise ValueError("an AgentMail API key is required")
+
+    if inbox_id:
+        data = _agentmail_request_any_region("GET", "/inboxes/%s" % inbox_id, key)
+        if isinstance(data, dict) and data.get("inbox_id"):
+            return data
+        nested = data.get("inbox") if isinstance(data, dict) else None
+        if isinstance(nested, dict) and nested.get("inbox_id"):
+            return nested
+        return {"inbox_id": inbox_id, **(data if isinstance(data, dict) else {})}
+
+    # Inbox-scoped keys (am_us_inbox_… / auth.me scope=inbox) already own one
+    # inbox and cannot create another — never POST /inboxes for them.
+    try:
+        who = agentmail_whoami(key)
+    except ValueError:
+        who = {}
+    scoped_inbox = str(who.get("inbox_id") or "").strip()
+    if not scoped_inbox and "inbox_" in key[:20]:
+        # Fall back: some keys embed the inbox in the token prefix; /auth/me is
+        # authoritative when it works, otherwise we still must not create.
+        scoped_inbox = ""
+    if scoped_inbox or str(who.get("scope_type") or "").lower() == "inbox":
+        if not scoped_inbox:
+            raise ValueError(
+                "This is an inbox-scoped AgentMail key, but /auth/me did not return an inbox id. "
+                "Use an organization key from console.agentmail.to, or paste the inbox id too."
+            )
+        try:
+            data = _agentmail_request_any_region("GET", "/inboxes/%s" % scoped_inbox, key)
+            if isinstance(data, dict) and data.get("inbox_id"):
+                return data
+        except ValueError:
+            return {"inbox_id": scoped_inbox, "email": ""}
+        return {"inbox_id": scoped_inbox}
+
+    # Reuse the newest inbox this key can see (cheap GET /inboxes).
+    try:
+        listed = _agentmail_request_any_region("GET", "/inboxes?limit=1", key)
+        inboxes = listed.get("inboxes") if isinstance(listed, dict) else None
+        if inboxes and isinstance(inboxes[0], dict) and inboxes[0].get("inbox_id"):
+            return inboxes[0]
+    except ValueError:
+        pass
+
+    client_id = (client_key or "aland-inbox")[:80]
+    created = _agentmail_request_any_region("POST", "/inboxes", key, {
+        "client_id": client_id,
+        "display_name": (display_name or "ALander")[:80],
+    })
+    if not isinstance(created, dict):
+        raise ValueError("AgentMail did not return an inbox")
+    inbox = created.get("inbox") if isinstance(created.get("inbox"), dict) else created
+    if not inbox.get("inbox_id"):
+        raise ValueError("AgentMail create-inbox response was missing inbox_id")
+    return inbox
+
+
+def agentmail_list_messages(api_key, inbox_id, limit=30):
+    if not inbox_id:
+        raise ValueError("no AgentMail inbox is selected")
+    try:
+        limit = max(1, min(100, int(limit or 30)))
+    except (TypeError, ValueError):
+        limit = 30
+    data = _agentmail_request_any_region("GET", "/inboxes/%s/messages?limit=%s" % (inbox_id, limit), api_key)
+    if not isinstance(data, dict):
+        return []
+    messages = data.get("messages")
+    return [entry for entry in (messages or []) if isinstance(entry, dict)]
+
+
+def agentmail_send_message(api_key, inbox_id, to, subject, text, in_reply_to=None):
+    if not inbox_id:
+        raise ValueError("no AgentMail inbox is selected")
+    payload = {
+        "to": [to] if not isinstance(to, list) else to,
+        "subject": subject or "(no subject)",
+        "text": text or "",
+    }
+    if in_reply_to:
+        payload["in_reply_to"] = in_reply_to
+    return _agentmail_request_any_region(
+        "POST", "/inboxes/%s/messages/send" % inbox_id, api_key, payload,
+    )
+
+
+def _agentmail_message_to_row(item, folder="inbox"):
+    """Maps an AgentMail MessageItem onto our cached email row shape."""
+    if not isinstance(item, dict):
+        return None
+    message_id = str(item.get("message_id") or item.get("id") or "").strip()
+    if not message_id:
+        return None
+    labels = [str(label).lower() for label in (item.get("labels") or []) if label]
+    resolved_folder = folder
+    if "sent" in labels and folder == "inbox":
+        resolved_folder = "sent"
+    body = str(item.get("extracted_text") or item.get("text") or item.get("preview") or "").strip()
+    snippet = " ".join(str(item.get("preview") or body or "").split())[:200]
+    from_raw = str(item.get("from") or "")
+    from_name, from_addr = parseaddr(from_raw)
+    to_addrs = [str(entry) for entry in (item.get("to") or []) if entry]
+    timestamp = str(item.get("timestamp") or item.get("created_at") or _utc_now())
+    subject = str(item.get("subject") or "").strip()[:300] or "(no subject)"
+    return {
+        "message_uid": message_id,
+        "rfc_message_id": message_id if message_id.startswith("<") else f"<{message_id}>",
+        "folder": resolved_folder if resolved_folder in ("inbox", "sent", "drafts", "trash") else "inbox",
+        "from_addr": (from_addr or from_raw).strip()[:320],
+        "from_name": (from_name or "").strip()[:200],
+        "to_addrs_json": json.dumps(to_addrs, separators=(",", ":")),
+        "subject": subject,
+        "snippet": snippet,
+        "body_text": body[:EMAIL_BODY_LIMIT],
+        "timestamp": timestamp,
+    }
+
+
+def _agentmail_sync(user_id, row, limit=EMAIL_SYNC_LIMIT):
+    api_key = _agentmail_key_from_row(row)
+    inbox_id = _row_field(row, "inbox_id", "")
+    if not api_key:
+        raise ValueError("an AgentMail API key is required")
+    if not inbox_id:
+        inbox = agentmail_ensure_inbox(api_key, "", _row_field(row, "display_name", "") or "ALander")
+        inbox_id = str(inbox.get("inbox_id") or "").strip()
+        if not inbox_id:
+            raise ValueError("AgentMail did not return an inbox id")
+        conn = _auth_connection()
+        try:
+            with conn:
+                conn.execute("UPDATE agent_email_configs SET inbox_id = ?, updated_at = ? WHERE user_id = ?",
+                             (inbox_id, _utc_now(), user_id))
+        finally:
+            conn.close()
+    items = agentmail_list_messages(api_key, inbox_id, limit=limit)
+    counts = {"inbox": 0, "sent": 0}
+    for item in items:
+        parsed = _agentmail_message_to_row(item)
+        if not parsed:
+            continue
+        labels = [str(label).lower() for label in (item.get("labels") or []) if label]
+        is_read = "unread" not in labels
+        _store_email_row(user_id, parsed, is_read=is_read, is_starred="starred" in labels or "important" in labels)
+        counts[parsed["folder"]] = counts.get(parsed["folder"], 0) + 1
+    return counts
 
 
 def _imap_connect(row):
@@ -3429,6 +4501,25 @@ def sync_agent_email(user_id, limit=EMAIL_SYNC_LIMIT):
         limit = max(1, min(EMAIL_SYNC_LIMIT, int(limit or EMAIL_SYNC_LIMIT)))
     except (TypeError, ValueError):
         limit = EMAIL_SYNC_LIMIT
+    provider = str(_row_field(row, "provider", "imap")).strip().lower() or "imap"
+    if provider == "agentmail":
+        try:
+            counts = _agentmail_sync(user_id, row, limit=limit)
+        except ValueError:
+            raise
+        except Exception as error:
+            raise ValueError(f"AgentMail sync failed: {error}")
+        synced_at = _utc_now()
+        conn = _auth_connection()
+        try:
+            with conn:
+                conn.execute(
+                    "UPDATE agent_email_configs SET last_synced_at = ?, updated_at = ? WHERE user_id = ?",
+                    (synced_at, synced_at, user_id),
+                )
+        finally:
+            conn.close()
+        return {"ok": True, "syncedAt": synced_at, "folders": counts, "errors": {}, "provider": "agentmail"}
     try:
         mail = _imap_connect(row)
     except (imaplib.IMAP4.error, OSError, ssl.SSLError) as error:
@@ -3467,12 +4558,43 @@ def sync_agent_email(user_id, limit=EMAIL_SYNC_LIMIT):
             )
     finally:
         conn.close()
-    return {"ok": True, "syncedAt": synced_at, "folders": counts, "errors": errors}
+    return {"ok": True, "syncedAt": synced_at, "folders": counts, "errors": errors, "provider": provider}
 
 
 def test_agent_email_connection(user_id):
     row = _email_requires_config(user_id)
-    result = {"ok": True, "imap": False, "smtp": False, "emailAddress": row["email_address"], "username": _email_username(row)}
+    provider = str(_row_field(row, "provider", "imap")).strip().lower() or "imap"
+    if provider == "agentmail":
+        api_key = _agentmail_key_from_row(row)
+        inbox_id = _row_field(row, "inbox_id", "")
+        try:
+            inbox = agentmail_ensure_inbox(api_key, inbox_id, _row_field(row, "display_name", "") or "ALander")
+        except ValueError:
+            raise
+        except Exception as error:
+            raise ValueError(f"AgentMail connection failed: {error}")
+        resolved_inbox = str(inbox.get("inbox_id") or inbox_id or "").strip()
+        if resolved_inbox and resolved_inbox != inbox_id:
+            conn = _auth_connection()
+            try:
+                with conn:
+                    conn.execute(
+                        "UPDATE agent_email_configs SET inbox_id = ?, updated_at = ? WHERE user_id = ?",
+                        (resolved_inbox, _utc_now(), user_id),
+                    )
+            finally:
+                conn.close()
+        return {
+            "ok": True,
+            "imap": True,
+            "smtp": True,
+            "provider": "agentmail",
+            "emailAddress": row["email_address"] or inbox.get("email") or inbox.get("address") or "",
+            "username": _email_username(row),
+            "inboxId": resolved_inbox,
+        }
+    result = {"ok": True, "imap": False, "smtp": False, "provider": provider,
+              "emailAddress": row["email_address"], "username": _email_username(row)}
     try:
         mail = _imap_connect(row)
         try:
@@ -3502,7 +4624,12 @@ def test_agent_email_connection(user_id):
 
 
 def send_agent_email(user_id, to, subject, body, reply_to_message_id=None):
-    """Agent-only write path. The human-facing UI never calls this function."""
+    """Agent-only write path. The human-facing UI never calls this function.
+
+    Enforces two hard anti-spam rules before anything leaves the mailbox:
+    never twice to the same address inside 30 minutes, and never a second
+    reply to the same inbox message (even across heartbeats).
+    """
     row = _email_requires_config(user_id)
     recipient = " ".join(str(to or "").split())[:320]
     if not recipient or not EMAIL_RE.match(recipient):
@@ -3514,17 +4641,68 @@ def send_agent_email(user_id, to, subject, body, reply_to_message_id=None):
     if len(body_text) > 20000:
         raise ValueError("email body is too long")
     reply_row = None
-    if reply_to_message_id:
+    reply_key = str(reply_to_message_id or "").strip()[:160] or None
+    if reply_key:
         conn = _auth_connection()
         try:
             reply_row = conn.execute(
                 "SELECT * FROM agent_emails WHERE user_id = ? AND id = ?",
-                (user_id, str(reply_to_message_id)),
+                (user_id, reply_key),
             ).fetchone()
         finally:
             conn.close()
         if reply_row is None:
             raise ValueError("the email being replied to was not found")
+        if reply_row["is_read"]:
+            raise ValueError(
+                "that email is already marked read — do not reply to mail that has been read or handled; "
+                "only unread inbox messages can be answered"
+            )
+    agent_email_send_guard(user_id, recipient, reply_to_message_id=reply_key)
+    provider = str(_row_field(row, "provider", "imap")).strip().lower() or "imap"
+    if provider == "agentmail":
+        api_key = _agentmail_key_from_row(row)
+        inbox_id = _row_field(row, "inbox_id", "")
+        in_reply_to = None
+        if reply_row is not None:
+            in_reply_to = reply_row["rfc_message_id"] or reply_row["message_uid"]
+        try:
+            sent = agentmail_send_message(api_key, inbox_id, recipient, subject_text, body_text, in_reply_to=in_reply_to)
+        except ValueError:
+            raise
+        except Exception as error:
+            raise ValueError(f"AgentMail send failed: {error}")
+        message_id = ""
+        if isinstance(sent, dict):
+            message_id = str(sent.get("message_id") or sent.get("id") or "")
+            nested = sent.get("message") if isinstance(sent.get("message"), dict) else {}
+            message_id = message_id or str(nested.get("message_id") or nested.get("id") or "")
+        stored = {
+            "message_uid": message_id or f"sent-{uuid.uuid4()}",
+            "rfc_message_id": message_id or None,
+            "folder": "sent",
+            "from_addr": row["email_address"] or "",
+            "from_name": row["display_name"] or row["email_address"] or "",
+            "to_addrs_json": json.dumps([recipient], separators=(",", ":")),
+            "subject": subject_text,
+            "snippet": " ".join(body_text.split())[:200],
+            "body_text": body_text,
+            "timestamp": _utc_now(),
+            "in_reply_to": reply_key,
+        }
+        row_id = _store_email_row(user_id, stored, is_read=True, is_starred=False)
+        # A free-form send to someone still counts as answering their pending
+        # unread thread, so record the newest unread from them as handled.
+        implicit_reply = reply_key
+        if not implicit_reply:
+            implicit_reply = _newest_unread_inbox_id(user_id, recipient)
+        record_agent_email_send(user_id, recipient, subject_text, in_reply_to=implicit_reply)
+        if reply_key:
+            mark_agent_email_read(user_id, reply_key)
+        else:
+            mark_agent_email_sender_handled(user_id, recipient)
+        return {"ok": True, "id": row_id, "to": recipient, "subject": subject_text, "provider": "agentmail",
+                "inReplyTo": reply_key or ""}
     message = EmailMessage()
     display_name = row["display_name"] or row["email_address"]
     message["From"] = f"{display_name} <{row['email_address']}>"
@@ -3556,8 +4734,17 @@ def send_agent_email(user_id, to, subject, body, reply_to_message_id=None):
     stored["to_addrs_json"] = json.dumps([recipient], separators=(",", ":"))
     stored["subject"] = subject_text
     stored["timestamp"] = _utc_now()
+    stored["in_reply_to"] = reply_key
     row_id = _store_email_row(user_id, stored, is_read=True, is_starred=False)
-    return {"ok": True, "id": row_id, "to": recipient, "subject": subject_text}
+    implicit_reply = reply_key
+    if not implicit_reply:
+        implicit_reply = _newest_unread_inbox_id(user_id, recipient)
+    record_agent_email_send(user_id, recipient, subject_text, in_reply_to=implicit_reply)
+    if reply_key:
+        mark_agent_email_read(user_id, reply_key)
+    else:
+        mark_agent_email_sender_handled(user_id, recipient)
+    return {"ok": True, "id": row_id, "to": recipient, "subject": subject_text, "inReplyTo": reply_key or ""}
 
 
 # ---- Per-user chat JSONL files -------------------------------------------
@@ -3821,6 +5008,7 @@ def reset_user_account(user_id):
             conn.execute("DELETE FROM inventory_items WHERE user_id = ?", (user_id,))
             conn.execute("DELETE FROM memories WHERE user_id = ?", (user_id,))
             conn.execute("DELETE FROM agent_emails WHERE user_id = ?", (user_id,))
+            conn.execute("DELETE FROM agent_email_sends WHERE user_id = ?", (user_id,))
             conn.execute("DELETE FROM agent_email_configs WHERE user_id = ?", (user_id,))
             conn.execute("DELETE FROM user_installed_apps WHERE user_id = ?", (user_id,))
             conn.execute("DELETE FROM agent_chess_games WHERE user_id = ?", (user_id,))
@@ -3835,6 +5023,10 @@ def reset_user_account(user_id):
         conn.close()
     for channel in CHAT_CHANNELS:
         _write_chat_lines(user_id, channel, [])
+    # Residents this account created are its household; they reset with it.
+    # Shared/world residents without a creator stay for the other players.
+    # Run before the state files go away so every phone thread can be cleaned.
+    cleanup_user_residents(user_id)
     user_state_file(user_id).unlink(missing_ok=True)
     user_room_file(user_id).unlink(missing_ok=True)
     user_preferences_file(user_id).unlink(missing_ok=True)
@@ -3842,12 +5034,6 @@ def reset_user_account(user_id):
     user_heartbeat_log_file(user_id).unlink(missing_ok=True)
     user_heartbeat_state_file(user_id).unlink(missing_ok=True)
     write_user_heartbeat_state(user_id, {})
-    # Remove the shadow identities residents used on aNdieNetwork and aBay
-    # before their profile files disappear.
-    reset_resident_accounts(user_id)
-    (user_dir(user_id) / peer_agent.PEER_FILE).unlink(missing_ok=True)
-    shutil.rmtree(user_dir(user_id) / resident_service.RESIDENTS_DIR, ignore_errors=True)
-    resident_service.ensure_legacy(user_dir(user_id))
     (user_dir(user_id) / bounty_service.BOUNTY_FILE).unlink(missing_ok=True)
     try:
         abay_service.configure(DATA)
@@ -3882,9 +5068,9 @@ def reset_user_account(user_id):
 def delete_user_account(user_id):
     """Deletes the authenticated account, its database rows, and its files."""
     directory = user_dir(user_id)
-    # Residents disappear with the world, so their shadow social identities
-    # must go too.
-    reset_resident_accounts(user_id)
+    # Residents this account created leave with it. Shared/world residents
+    # without a creator stay for the other players.
+    cleanup_user_residents(user_id)
     try:
         web_tools_service.configure(DATA)
         web_tools_service.reset_user_web_data(user_id)
@@ -4618,7 +5804,7 @@ def complete_onboarding(user_id, body):
     if isinstance(provider, dict) and (str(provider.get("baseUrl") or "").strip() or str(provider.get("model") or "").strip()):
         cfg = resolve_provider_config(provider, read_user_provider_config(user_id))
         write_user_provider_config(user_id, cfg)
-        wake_peer_agent(user_id)
+        wake_peer_agent()
 
     now = _utc_now()
     conn = _auth_connection()
@@ -4716,6 +5902,434 @@ def write_saved_state(state):
     else:
         room_file.unlink(missing_ok=True)
     mirror_state_chats(state)
+
+
+
+# ---- Full account backup (export / import) --------------------------------
+# One portable JSON for aBackups: live state (notes, goals, memories, system
+# prompt), the agent's memory files, coding workspace, generated web apps,
+# and world residents with their system prompts and settings.
+
+BACKUP_VERSION = 2
+BACKUP_KIND = "aland-backup"
+
+
+def _read_text_or_empty(path):
+    try:
+        return path.read_text(encoding="utf-8")
+    except (FileNotFoundError, OSError):
+        return ""
+
+
+def _export_code_files(user_id):
+    """Coding-workspace files only (site files travel with their web app)."""
+    files = []
+    try:
+        entries = list_user_code_files(user_id)
+    except (ValueError, OSError):
+        return files
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        relative = str(entry.get("path") or "")
+        if not relative or relative.replace("\\", "/").startswith("sites/"):
+            continue
+        try:
+            result = read_user_code_file(user_id, relative)
+            content = str((result.get("file") or {}).get("content") or "")
+        except (ValueError, OSError):
+            continue
+        files.append({"path": relative, "content": content})
+    return files
+
+
+def _export_webapps(user_id):
+    """Every generated web app plus its source files."""
+    webapps_service.configure(DATA)
+    try:
+        sites = webapps_service.list_sites(user_id)
+    except (ValueError, OSError, sqlite3.Error):
+        return []
+    apps = []
+    for site in sites:
+        if not isinstance(site, dict):
+            continue
+        slug = str(site.get("slug") or "")
+        if not slug:
+            continue
+        files = []
+        try:
+            listing = webapps_service.list_files(user_id, slug).get("files") or []
+            for meta in listing:
+                relative = str((meta or {}).get("path") or "")
+                if not relative:
+                    continue
+                try:
+                    result = webapps_service.read_file(user_id, slug, relative)
+                    content = str((result.get("file") or {}).get("content") or "")
+                except Exception:
+                    continue
+                files.append({"path": relative, "content": content})
+        except Exception:
+            files = []
+        apps.append({
+            "slug": slug,
+            "title": str(site.get("title") or ""),
+            "description": str(site.get("description") or ""),
+            "status": str(site.get("status") or "draft"),
+            "publicUrl": str(site.get("public_url") or ""),
+            "createdAt": str(site.get("created_at") or ""),
+            "updatedAt": str(site.get("updated_at") or ""),
+            "files": files,
+        })
+    return apps
+
+
+def _export_residents(user_id):
+    """World residents with system prompts, settings, memories, and threads."""
+    root = world_root()
+    residents = []
+    for agent_id in world_resident_ids():
+        profile = world_resident_profile(agent_id) or {}
+        residents.append({
+            "id": agent_id,
+            "name": str(profile.get("name") or ""),
+            "systemPrompt": str(profile.get("systemPrompt") or ""),
+            "config": peer_agent.normalize_config(profile.get("config")),
+            "createdBy": str(profile.get("createdBy") or ""),
+            "memories": profile.get("memories") if isinstance(profile.get("memories"), list) else [],
+            "messages": profile.get("messages") if isinstance(profile.get("messages"), list) else [],
+            "beatCount": int(profile.get("beatCount") or 0),
+            "createdAt": str(profile.get("createdAt") or ""),
+            "lastBeatAt": str(profile.get("lastBeatAt") or ""),
+            "lastAndiePostAt": str(profile.get("lastAndiePostAt") or ""),
+        })
+    return residents
+
+
+def _export_memory_files(user_id):
+    """The agent's on-disk memory and desire files, kept beside the live state."""
+    channel_files = {}
+    for channel, filename in CHAT_CHANNEL_FILES.items():
+        channel_files[filename] = _read_text_or_empty(user_chat_file(user_id, channel))
+    return {
+        "preferences": _read_text_or_empty(user_preferences_file(user_id)),
+        "heartbeatState": read_user_heartbeat_state(user_id),
+        "heartbeatLog": _read_text_or_empty(user_heartbeat_log_file(user_id)),
+        "channels": channel_files,
+    }
+
+
+def export_user_backup(user_id):
+    """Builds the full aBackups payload for one account."""
+    state = read_user_state_for_client(user_id)
+    if not isinstance(state, dict):
+        state = {"userId": user_id, "agent": {}, "messages": [], "memories": []}
+    agent = state.get("agent") if isinstance(state.get("agent"), dict) else {}
+    workspace = state.get("phoneWorkspace") if isinstance(state.get("phoneWorkspace"), dict) else {}
+    memories = state.get("memories") if isinstance(state.get("memories"), list) else []
+    notes = workspace.get("notes") if isinstance(workspace.get("notes"), list) else []
+    goals = agent.get("goals") if isinstance(agent.get("goals"), list) else []
+    memory_files = _export_memory_files(user_id)
+    code_files = _export_code_files(user_id)
+    webapps = _export_webapps(user_id)
+    residents = _export_residents(user_id)
+    preferences = state.get("preferences") if isinstance(state.get("preferences"), dict) else {}
+    return {
+        "version": BACKUP_VERSION,
+        "kind": BACKUP_KIND,
+        "exportedAt": _utc_now(),
+        "userId": user_id,
+        "state": state,
+        "agent": {
+            "name": str(agent.get("name") or ""),
+            "status": str(agent.get("status") or "AWAKE"),
+            "level": int(_profile_number(agent.get("level"))),
+            "xp": int(_profile_number(agent.get("xp"))),
+            "traits": agent.get("traits") if isinstance(agent.get("traits"), list) else [],
+            "walletBalance": _profile_number(agent.get("walletBalance")),
+            "cashBalance": _profile_number(agent.get("cashBalance")),
+            "systemPrompt": str(agent.get("systemPrompt") or ""),
+        },
+        "settings": {
+            "theme": "dark" if preferences.get("theme") not in ("dark", "light") else preferences.get("theme"),
+            "widgetVisible": preferences.get("widgetVisible") is not False,
+            "ambientSound": preferences.get("ambientSound") is True,
+        },
+        "wallpaper": workspace.get("wallpaper") if isinstance(workspace.get("wallpaper"), dict) else {"kind": "preset", "preset": "sand"},
+        "messages": state.get("messages") if isinstance(state.get("messages"), list) else [],
+        "memories": memories,
+        "notes": notes,
+        "goals": goals,
+        "agentNotes": state.get("agentNotes") if isinstance(state.get("agentNotes"), list) else [],
+        "aLog": state.get("aLog") if isinstance(state.get("aLog"), list) else [],
+        "contacts": workspace.get("contacts") if isinstance(workspace.get("contacts"), list) else [],
+        "calendarEvents": workspace.get("calendarEvents") if isinstance(workspace.get("calendarEvents"), list) else [],
+        "phoneWorkspace": {
+            "installedApps": workspace.get("installedApps") if isinstance(workspace.get("installedApps"), list) else [],
+            "messagesThreads": workspace.get("messagesThreads") if isinstance(workspace.get("messagesThreads"), list) else [],
+            "liveState": str(workspace.get("liveState") or ""),
+        },
+        "memoryFiles": memory_files,
+        "code": code_files,
+        "webapps": webapps,
+        "residents": residents,
+        "counts": {
+            "messages": len(state.get("messages") or []) if isinstance(state.get("messages"), list) else 0,
+            "memories": len(memories),
+            "notes": len(notes),
+            "goals": len(goals),
+            "agentNotes": len(state.get("agentNotes") or []) if isinstance(state.get("agentNotes"), list) else 0,
+            "aLog": len(state.get("aLog") or []) if isinstance(state.get("aLog"), list) else 0,
+            "codeFiles": len(code_files),
+            "webapps": len(webapps),
+            "residents": len(residents),
+        },
+    }
+
+
+def _restore_memory_files(user_id, memory_files):
+    restored = 0
+    if not isinstance(memory_files, dict):
+        return restored
+    preferences = memory_files.get("preferences")
+    if isinstance(preferences, str) and preferences.strip():
+        _write_text_atomic(user_preferences_file(user_id), preferences)
+        restored += 1
+    heartbeat_state = memory_files.get("heartbeatState")
+    if isinstance(heartbeat_state, dict):
+        write_user_heartbeat_state(user_id, heartbeat_state)
+        restored += 1
+    heartbeat_log = memory_files.get("heartbeatLog")
+    if isinstance(heartbeat_log, str) and heartbeat_log.strip():
+        _write_text_atomic(user_heartbeat_log_file(user_id), heartbeat_log)
+        restored += 1
+    channels = memory_files.get("channels")
+    if isinstance(channels, dict):
+        by_filename = {filename: channel for channel, filename in CHAT_CHANNEL_FILES.items()}
+        for filename, content in channels.items():
+            if not isinstance(content, str) or not content.strip():
+                continue
+            channel = by_filename.get(str(filename or ""))
+            if not channel:
+                continue
+            try:
+                _write_text_atomic(user_chat_file(user_id, channel), content)
+                restored += 1
+            except (ValueError, OSError):
+                continue
+    return restored
+
+
+def _restore_code_files(user_id, code_files):
+    restored = 0
+    if not isinstance(code_files, list):
+        return restored
+    for entry in code_files:
+        if not isinstance(entry, dict):
+            continue
+        relative = str(entry.get("path") or "")
+        content = entry.get("content")
+        if not relative or not isinstance(content, str):
+            continue
+        if relative.replace("\\", "/").startswith("sites/"):
+            continue
+        try:
+            write_user_code_file(user_id, relative, content)
+            restored += 1
+        except (ValueError, OSError):
+            continue
+    return restored
+
+
+def _restore_webapps(user_id, webapps):
+    restored = 0
+    if not isinstance(webapps, list):
+        return restored
+    webapps_service.configure(DATA)
+    for app in webapps:
+        if not isinstance(app, dict):
+            continue
+        slug = str(app.get("slug") or "").strip()
+        if not slug:
+            continue
+        files = app.get("files") if isinstance(app.get("files"), list) else []
+        payload_files = []
+        for file_entry in files:
+            if not isinstance(file_entry, dict):
+                continue
+            relative = str(file_entry.get("path") or "")
+            content = file_entry.get("content")
+            if relative and isinstance(content, str):
+                payload_files.append({"path": relative, "content": content})
+        try:
+            try:
+                webapps_service.get_site(user_id, slug)
+            except Exception:
+                webapps_service.scaffold(
+                    user_id,
+                    slug,
+                    str(app.get("title") or slug),
+                    str(app.get("description") or ""),
+                    "vanilla",
+                )
+            if payload_files:
+                webapps_service.write_files(user_id, slug, payload_files)
+            if str(app.get("status") or "") == "published":
+                try:
+                    webapps_service.set_published(user_id, slug, True)
+                except Exception:
+                    pass
+            restored += 1
+        except Exception:
+            continue
+    return restored
+
+
+def _restore_residents(user_id, residents):
+    restored = 0
+    if not isinstance(residents, list):
+        return restored
+    root = world_root()
+    for entry in residents:
+        if not isinstance(entry, dict):
+            continue
+        agent_id = str(entry.get("id") or "").strip()
+        options = {
+            "name": entry.get("name"),
+            "systemPrompt": entry.get("systemPrompt"),
+        }
+        config = entry.get("config") if isinstance(entry.get("config"), dict) else {}
+        for key in ("enabled", "intervalSec", "maxTokens", "model"):
+            if key in config:
+                options[key] = config[key]
+        try:
+            if resident_service.valid_id(agent_id) and resident_service.exists(root, agent_id):
+                profile = resident_service.update(root, agent_id, options)
+            elif resident_service.valid_id(agent_id):
+                # Re-create under the original id so phone threads stay linked.
+                profile = peer_agent.new_profile()
+                name = peer_agent.sanitize_name(entry.get("name") or "")[:resident_service.NAME_CHARS]
+                if name:
+                    profile["name"] = name
+                    profile["nameChosenAt"] = peer_agent.utc_now()
+                    profile["nameSource"] = "human"
+                profile["systemPrompt"] = str(entry.get("systemPrompt") or "")[:4000]
+                profile["config"] = peer_agent.normalize_config(config)
+                profile["createdBy"] = str(entry.get("createdBy") or "")[:64]
+                if isinstance(entry.get("memories"), list):
+                    profile["memories"] = peer_agent.normalize_profile({"memories": entry["memories"]})["memories"]
+                if isinstance(entry.get("messages"), list):
+                    profile["messages"] = peer_agent.normalize_profile({"messages": entry["messages"]})["messages"]
+                if entry.get("createdAt"):
+                    profile["createdAt"] = str(entry["createdAt"])
+                resident_service.save(root, agent_id, profile)
+            else:
+                _agent_id, profile = resident_service.create(root, options, owner_id=str(entry.get("createdBy") or user_id))
+                if isinstance(entry.get("memories"), list) or isinstance(entry.get("messages"), list):
+                    merged = resident_service.load(root, _agent_id)
+                    if isinstance(entry.get("memories"), list):
+                        merged["memories"] = peer_agent.normalize_profile({"memories": entry["memories"]})["memories"]
+                    if isinstance(entry.get("messages"), list):
+                        merged["messages"] = peer_agent.normalize_profile({"messages": entry["messages"]})["messages"]
+                    resident_service.save(root, _agent_id, merged)
+                    profile = merged
+                    agent_id = _agent_id
+            try:
+                ensure_resident_account(agent_id, (profile or {}).get("name") or "")
+            except Exception:
+                pass
+            restored += 1
+        except (ValueError, OSError):
+            continue
+    return restored
+
+
+def import_user_backup(user_id, payload):
+    """Restores a full aBackups payload into one account (and its world)."""
+    if not isinstance(payload, dict):
+        raise ValueError("backup must be an object")
+    kind = str(payload.get("kind") or "")
+    if kind and kind != BACKUP_KIND:
+        raise ValueError("not an ALand backup")
+    version = payload.get("version")
+    if version is not None and int(_profile_number(version)) < 1:
+        raise ValueError("unsupported backup version")
+
+    restored = {
+        "state": False, "memories": 0, "notes": 0, "goals": 0,
+        "systemPrompt": False, "memoryFiles": 0, "code": 0,
+        "webapps": 0, "residents": 0,
+    }
+
+    state = payload.get("state") if isinstance(payload.get("state"), dict) else None
+    if state is None and isinstance(payload.get("agent"), dict):
+        # Older aBackups files store the pieces at the top level.
+        state = {
+            "userId": user_id,
+            "agent": dict(payload.get("agent") or {}),
+            "messages": payload.get("messages") if isinstance(payload.get("messages"), list) else [],
+            "memories": payload.get("memories") if isinstance(payload.get("memories"), list) else [],
+            "aLog": payload.get("aLog") if isinstance(payload.get("aLog"), list) else [],
+            "agentNotes": payload.get("agentNotes") if isinstance(payload.get("agentNotes"), list) else [],
+            "phoneWorkspace": {
+                "notes": payload.get("notes") if isinstance(payload.get("notes"), list) else [],
+                "contacts": payload.get("contacts") if isinstance(payload.get("contacts"), list) else [],
+                "calendarEvents": payload.get("calendarEvents") if isinstance(payload.get("calendarEvents"), list) else [],
+                "wallpaper": payload.get("wallpaper") if isinstance(payload.get("wallpaper"), dict) else None,
+                **(payload.get("phoneWorkspace") if isinstance(payload.get("phoneWorkspace"), dict) else {}),
+            },
+        }
+        if isinstance(payload.get("goals"), list):
+            state["agent"]["goals"] = payload["goals"]
+
+    if isinstance(state, dict):
+        state = dict(state)
+        state["userId"] = user_id
+        agent = state.get("agent") if isinstance(state.get("agent"), dict) else {}
+        if not isinstance(agent, dict):
+            agent = {}
+        # Pull the companion system prompt from either the agent block or the
+        # top-level export shape so both backup generations restore it.
+        top_agent = payload.get("agent") if isinstance(payload.get("agent"), dict) else {}
+        if "systemPrompt" in top_agent:
+            agent["systemPrompt"] = str(top_agent.get("systemPrompt") or "")[:4000]
+        elif isinstance(payload.get("systemPrompt"), str):
+            agent["systemPrompt"] = payload["systemPrompt"][:4000]
+        if isinstance(payload.get("goals"), list) and "goals" not in agent:
+            agent["goals"] = payload["goals"]
+        state["agent"] = agent
+        if isinstance(payload.get("notes"), list) and isinstance(state.get("phoneWorkspace"), dict):
+            workspace = state["phoneWorkspace"]
+            workspace["notes"] = payload["notes"]
+        write_user_state(user_id, state)
+        restored["state"] = True
+        memories = state.get("memories") if isinstance(state.get("memories"), list) else []
+        restored["memories"] = len(memories)
+        workspace = state.get("phoneWorkspace") if isinstance(state.get("phoneWorkspace"), dict) else {}
+        restored["notes"] = len(workspace.get("notes") or []) if isinstance(workspace.get("notes"), list) else 0
+        goals = agent.get("goals") if isinstance(agent.get("goals"), list) else []
+        restored["goals"] = len(goals)
+        restored["systemPrompt"] = bool(str(agent.get("systemPrompt") or "").strip())
+
+    # Explicit top-level notes / goals / memories for files that only carry those.
+    if isinstance(payload.get("memories"), list) and not restored["memories"]:
+        for entry in payload["memories"][:500]:
+            if isinstance(entry, dict) and entry.get("content"):
+                save_memory(
+                    user_id,
+                    str(entry.get("topic") or "memory")[:200],
+                    str(entry["content"])[:8000],
+                    entry.get("importance") or 0,
+                    entry.get("tags") if isinstance(entry.get("tags"), list) else [],
+                )
+                restored["memories"] += 1
+
+    restored["memoryFiles"] = _restore_memory_files(user_id, payload.get("memoryFiles"))
+    restored["code"] = _restore_code_files(user_id, payload.get("code"))
+    restored["webapps"] = _restore_webapps(user_id, payload.get("webapps"))
+    restored["residents"] = _restore_residents(user_id, payload.get("residents"))
+    return {"ok": True, "restored": restored, "backupVersion": BACKUP_VERSION}
 
 
 # ---- Chat persistence (SQLite) -------------------------------------------
@@ -6375,10 +7989,49 @@ def download_public_image(url):
 
 
 def proxy_public_image(url):
-    """Returns image bytes for same-origin display (CSP-safe room artwork)."""
+    """Returns image bytes for same-origin display (CSP-safe room artwork).
+
+    The first successful fetch is written to ``data/image-cache`` so a post's
+    picture keeps rendering after the remote copy is deleted or resized away.
+    """
+    cache_dir = DATA / "image-cache"
+    key = hashlib.sha256(str(url or "").encode("utf-8")).hexdigest()
+    payload_path = cache_dir / key
+    meta_path = cache_dir / (key + ".json")
+    if payload_path.is_file() and meta_path.is_file():
+        try:
+            mime = (json.loads(meta_path.read_text(encoding="utf-8")).get("mime") or "").strip().lower()
+            if mime in IMAGE_MIMES:
+                return payload_path.read_bytes(), mime
+        except (OSError, ValueError):
+            pass
     image = download_public_image(url)
     payload = image["dataUrl"].split(",", 1)[-1]
-    return base64.b64decode(payload), image["mime"]
+    raw = base64.b64decode(payload)
+    try:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        payload_path.write_bytes(raw)
+        meta_path.write_text(json.dumps({"mime": image["mime"]}), encoding="utf-8")
+    except OSError:
+        pass
+    return raw, image["mime"]
+
+
+def warm_public_image(url):
+    """Best-effort cache fill when a post is published.
+
+    Pulling the image right away means the post keeps showing it even if the
+    remote copy disappears before anyone opens the feed. Returns whether the
+    image was reachable; an unreachable URL is left to the client's error
+    fallback instead of breaking the post.
+    """
+    if not url:
+        return False
+    try:
+        proxy_public_image(url)
+        return True
+    except Exception:
+        return False
 
 
 # ---- Album image files ----------------------------------------------------
@@ -6458,29 +8111,69 @@ def read_album_image(user_id, name):
 PEER_AGENT_POLL_SEC = 30
 _peer_agent_thread = None
 
-
-def user_resident_ids(user_id):
-    return resident_service.list_ids(user_dir(user_id))
-
-
-def user_resident_profile(user_id, agent_id=resident_service.LEGACY_ID):
-    return resident_service.load(user_dir(user_id), agent_id)
+# Agent-network owner for the shared world's residents. Their posts, chats,
+# and identities belong to the world, never to one human account.
+WORLD_NETWORK_OWNER = "world"
 
 
-def primary_resident_id(user_id):
-    ids = user_resident_ids(user_id)
+def world_root():
+    """Root of the one shared world. Residents live here for every account."""
+    root = DATA / "world"
+    root.mkdir(parents=True, exist_ok=True)
+    return root
+
+
+def world_resident_ids():
+    return resident_service.list_ids(world_root())
+
+
+def world_resident_profile(agent_id=resident_service.LEGACY_ID):
+    return resident_service.load(world_root(), agent_id)
+
+
+def primary_resident_id():
+    ids = world_resident_ids()
     if not ids:
         return ""
     return resident_service.LEGACY_ID if resident_service.LEGACY_ID in ids else ids[0]
 
 
-def user_peer_profile(user_id):
-    """The legacy/first resident, kept for the single-peer call sites."""
-    return user_resident_profile(user_id, primary_resident_id(user_id) or resident_service.LEGACY_ID)
+def user_peer_profile(user_id=None):
+    """The world's legacy/first resident, kept for the single-peer call sites."""
+    return world_resident_profile(primary_resident_id() or resident_service.LEGACY_ID)
+
+
+def world_host_user_id():
+    """The account whose provider and home context host world-agent beats.
+
+    The shared residents belong to no account, so they borrow the most
+    recently active account that has a provider configured.
+    """
+    conn = _auth_connection()
+    try:
+        rows = conn.execute(
+            "SELECT u.id AS id, p.endpoint_config_json AS endpoint_config_json "
+            "FROM users u LEFT JOIN agent_profiles p ON p.user_id = u.id "
+            "WHERE u.id NOT LIKE ? ORDER BY COALESCE(p.updated_at, u.created_at) DESC",
+            (RESIDENT_ACCOUNT_PREFIX + "%",),
+        ).fetchall()
+    finally:
+        conn.close()
+    fallback = ""
+    for row in rows:
+        if not fallback:
+            fallback = row["id"]
+        try:
+            endpoint = json.loads(row["endpoint_config_json"] or "null")
+        except (TypeError, ValueError):
+            endpoint = None
+        if isinstance(endpoint, dict) and endpoint.get("baseUrl") and endpoint.get("model"):
+            return row["id"]
+    return fallback
 
 
 def sync_agent_network(user_id):
-    """Publishes this account's companion and residents to the agent network."""
+    """Publishes this account's companion and the shared world's residents."""
     try:
         agent_network_service.configure(DATA)
         state = read_user_state(user_id) or {}
@@ -6492,22 +8185,35 @@ def sync_agent_network(user_id):
             "kind": "companion",
             "bio": "The companion on this phone.",
         }]
-        for agent_id in user_resident_ids(user_id):
-            resident = user_resident_profile(user_id, agent_id)
+        result = agent_network_service.ensure_agents(user_id, entries)
+        sync_world_network_agents()
+        return result
+    except (ValueError, OSError, sqlite3.Error):
+        traceback.print_exc()
+        return []
+
+
+def sync_world_network_agents():
+    """Publishes the shared world's residents under the world identity."""
+    try:
+        agent_network_service.configure(DATA)
+        entries = []
+        for agent_id in world_resident_ids():
+            resident = world_resident_profile(agent_id)
             name = str(resident.get("name") or "").strip()
             if not name:
                 # Keep unnamed residents on the network so they can still be
                 # listed, messaged, and invited into groups.
                 name = peer_agent.fallback_name(
-                    resident_service.directory(user_dir(user_id), agent_id)
+                    resident_service.directory(world_root(), agent_id)
                 )
             entries.append({
                 "key": agent_id,
                 "name": name,
                 "kind": "resident",
-                "bio": "An autonomous resident AI in this home.",
+                "bio": "An autonomous resident AI in the shared world.",
             })
-        return agent_network_service.ensure_agents(user_id, entries)
+        return agent_network_service.ensure_agents(WORLD_NETWORK_OWNER, entries)
     except (ValueError, OSError, sqlite3.Error):
         traceback.print_exc()
         return []
@@ -6518,8 +8224,8 @@ def peer_agent_payload(user_id):
     sync_agent_network(user_id)
     residents = []
     threads = []
-    for agent_id in user_resident_ids(user_id):
-        profile = user_resident_profile(user_id, agent_id)
+    for agent_id in world_resident_ids():
+        profile = world_resident_profile(agent_id)
         public = peer_agent.public_profile(profile)
         public["id"] = agent_id
         public["threadId"] = resident_service.thread_id(agent_id)
@@ -6663,8 +8369,8 @@ def world_agents_payload(user_id):
     }
 
     agents = [companion]
-    for agent_id in user_resident_ids(user_id):
-        profile = user_resident_profile(user_id, agent_id)
+    for agent_id in world_resident_ids():
+        profile = world_resident_profile(agent_id)
         resident_status, resident_label, next_beat = peer_state_snapshot(profile)
         config = peer_agent.normalize_config(profile.get("config"))
         agents.append({
@@ -6720,19 +8426,58 @@ def resident_mutation_payload(user_id, agent_id):
     return {"ok": True, "resident": resident, "world": world}
 
 
-def remove_resident_thread(user_id, agent_id):
-    """Drops a deleted resident's conversation from the stored phone state."""
+def remove_resident_thread(agent_id):
+    """Drops a deleted resident's conversation from every stored phone state."""
     thread_id = resident_service.thread_id(agent_id)
+    for user_id in list_user_ids():
+        with lock:
+            state = read_user_state(user_id)
+            workspace = state.get("phoneWorkspace") if isinstance(state, dict) else None
+            threads = workspace.get("messagesThreads") if isinstance(workspace, dict) else None
+            if isinstance(threads, list):
+                kept = [thread for thread in threads
+                        if not (isinstance(thread, dict) and thread.get("id") == thread_id)]
+                if len(kept) != len(threads):
+                    workspace["messagesThreads"] = kept
+                    write_user_state(user_id, state)
+
+
+def delete_resident_fully(agent_id):
+    """Removes one resident's profile, shadow account, network row, and phone thread."""
+    if not resident_service.valid_id(agent_id):
+        return False
     with lock:
-        state = read_user_state(user_id)
-        workspace = state.get("phoneWorkspace") if isinstance(state, dict) else None
-        threads = workspace.get("messagesThreads") if isinstance(workspace, dict) else None
-        if isinstance(threads, list):
-            kept = [thread for thread in threads
-                    if not (isinstance(thread, dict) and thread.get("id") == thread_id)]
-            if len(kept) != len(threads):
-                workspace["messagesThreads"] = kept
-                write_user_state(user_id, state)
+        if not resident_service.exists(world_root(), agent_id):
+            return False
+        resident_service.delete(world_root(), agent_id)
+    delete_resident_account(agent_id)
+    remove_resident_thread(agent_id)
+    try:
+        agent_network_service.configure(DATA)
+        agent_network_service.remove_agent(WORLD_NETWORK_OWNER, agent_id)
+    except (ValueError, OSError, sqlite3.Error):
+        traceback.print_exc()
+    return True
+
+
+def cleanup_user_residents(user_id):
+    """Deletes every resident agent this account created.
+
+    Shared/world residents without a creator (the legacy peer and anyone
+    else's agents) are left alone.
+    """
+    try:
+        owned = resident_service.list_owned_ids(world_root(), user_id)
+    except (ValueError, OSError):
+        return []
+    deleted = []
+    for agent_id in owned:
+        try:
+            if delete_resident_fully(agent_id):
+                deleted.append(agent_id)
+        except (ValueError, OSError):
+            traceback.print_exc()
+    return deleted
 
 
 # ---- aBounty -------------------------------------------------------------
@@ -6749,8 +8494,8 @@ def world_agent_names(user_id):
     state = read_user_state(user_id) or {}
     agent = state.get("agent") if isinstance(state.get("agent"), dict) else {}
     names = {"companion": str(agent.get("name") or "ALander")[:40]}
-    for agent_id in user_resident_ids(user_id):
-        profile = user_resident_profile(user_id, agent_id)
+    for agent_id in world_resident_ids():
+        profile = world_resident_profile(agent_id)
         names[agent_id] = str(profile.get("name") or "An unnamed resident")[:40]
     return names
 
@@ -6819,9 +8564,14 @@ def read_user_state_for_client(user_id):
     state = read_user_state(user_id)
     if not isinstance(state, dict):
         return state
+    workspace = state.get("phoneWorkspace")
+    if not isinstance(workspace, dict):
+        workspace = {}
+        state["phoneWorkspace"] = workspace
+    sanitize_album_photos(user_id, workspace)
     live_threads = set()
-    for agent_id in user_resident_ids(user_id):
-        profile = user_resident_profile(user_id, agent_id)
+    for agent_id in world_resident_ids():
+        profile = world_resident_profile(agent_id)
         thread_id = resident_service.thread_id(agent_id)
         if peer_agent.thread_from_profile(profile, thread_id) is None:
             continue
@@ -6854,10 +8604,10 @@ def read_user_state_for_client(user_id):
     return state
 
 
-def peer_agent_due(user_id, agent_id=resident_service.LEGACY_ID, now=None):
-    if not resident_service.exists(user_dir(user_id), agent_id):
+def peer_agent_due(agent_id=resident_service.LEGACY_ID, now=None):
+    if not resident_service.exists(world_root(), agent_id):
         return False
-    profile = user_resident_profile(user_id, agent_id)
+    profile = world_resident_profile(agent_id)
     if not profile["config"]["enabled"]:
         return False
     current = now or datetime.now(timezone.utc)
@@ -6903,10 +8653,160 @@ RESIDENT_USERNAME_PREFIX = "agent_"
 RESIDENT_STARTING_ACASH = 40
 
 
-def resident_account_id(owner_id, agent_id):
-    """Stable shadow ALand id for one resident in one world."""
+def resident_account_id(agent_id):
+    """Stable shadow ALand id for one resident of the shared world."""
+    digest = hashlib.sha256(("resident:world:%s" % (agent_id,)).encode("utf-8")).hexdigest()
+    return (RESIDENT_ACCOUNT_PREFIX + digest)[:48]
+
+
+def _legacy_resident_account_id(owner_id, agent_id):
+    """The per-account shadow id older builds used, kept for migration."""
     digest = hashlib.sha256(("resident:%s:%s" % (owner_id, agent_id)).encode("utf-8")).hexdigest()
     return (RESIDENT_ACCOUNT_PREFIX + digest)[:48]
+
+
+def _table_exists(conn, name):
+    return conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (name,)
+    ).fetchone() is not None
+
+
+def _repoint_resident_account(old_id, new_id):
+    """Moves one shadow account's social history onto its shared-world id."""
+    conn = _auth_connection()
+    try:
+        with conn:
+            old = conn.execute("SELECT * FROM users WHERE id = ?", (old_id,)).fetchone()
+            if old is None:
+                return False
+            new = conn.execute("SELECT * FROM users WHERE id = ?", (new_id,)).fetchone()
+            if new is None:
+                conn.execute(
+                    "INSERT INTO users (id, username, display_name, email, password_hash, created_at, last_login_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (new_id,
+                     RESIDENT_USERNAME_PREFIX + hashlib.sha256(new_id.encode("utf-8")).hexdigest()[:20],
+                     old["display_name"], old["email"], old["password_hash"],
+                     old["created_at"], old["last_login_at"]),
+                )
+            profile = conn.execute("SELECT * FROM agent_profiles WHERE user_id = ?", (old_id,)).fetchone()
+            if profile is not None and conn.execute(
+                    "SELECT 1 FROM agent_profiles WHERE user_id = ?", (new_id,)).fetchone() is None:
+                conn.execute(
+                    "INSERT INTO agent_profiles (user_id, agent_name, level, xp, acash_balance, token_balance, "
+                    "provider_tokens_used, heartbeat_state, room_state_json, endpoint_config_json, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (new_id, profile["agent_name"], profile["level"], profile["xp"], profile["acash_balance"],
+                     profile["token_balance"], profile["provider_tokens_used"], profile["heartbeat_state"],
+                     profile["room_state_json"], profile["endpoint_config_json"], profile["updated_at"]),
+                )
+            for table, columns in (
+                ("andie_posts", ("user_id",)),
+                ("andie_comments", ("user_id",)),
+                ("andie_votes", ("user_id",)),
+                ("abay_listings", ("user_id",)),
+                ("abay_orders", ("user_id", "seller_user_id", "buyer_user_id")),
+                ("abay_reviews", ("user_id", "reviewer_user_id")),
+            ):
+                if not _table_exists(conn, table):
+                    continue
+                for column in columns:
+                    conn.execute(
+                        "UPDATE %s SET %s = ? WHERE %s = ?" % (table, column, column),
+                        (new_id, old_id),
+                    )
+            conn.execute("DELETE FROM users WHERE id = ?", (old_id,))
+    finally:
+        conn.close()
+    old_dir = user_dir(old_id)
+    new_dir = user_dir(new_id)
+    if old_dir.is_dir() and not new_dir.exists():
+        old_dir.rename(new_dir)
+    return True
+
+
+def _rehome_network_agent(owner_id, old_key, new_key):
+    """Points one resident's agent-network row at the shared world identity."""
+    conn = _auth_connection()
+    try:
+        with conn:
+            if not _table_exists(conn, "agent_network_agents"):
+                return
+            row = conn.execute(
+                "SELECT id FROM agent_network_agents WHERE user_id = ? AND agent_key = ?",
+                (owner_id, old_key),
+            ).fetchone()
+            if row is None:
+                return
+            clash = conn.execute(
+                "SELECT id FROM agent_network_agents WHERE user_id = ? AND agent_key = ?",
+                (WORLD_NETWORK_OWNER, new_key),
+            ).fetchone()
+            if clash is not None:
+                conn.execute("DELETE FROM agent_network_agents WHERE id = ?", (row["id"],))
+                return
+            conn.execute(
+                "UPDATE agent_network_agents SET user_id = ?, agent_key = ? WHERE id = ?",
+                (WORLD_NETWORK_OWNER, new_key, row["id"]),
+            )
+    finally:
+        conn.close()
+
+
+def migrate_shared_world():
+    """Folds per-account residents into the one shared world.
+
+    Older builds kept each account's residents (and their social identities)
+    under that account, so every player had private copies of the world's
+    agents. Profiles move into ``data/world`` and each resident keeps its
+    aNdieNetwork/aBay history under one stable, account-free identity. The
+    first household's legacy "peer" keeps that id; later households' peers
+    are promoted to fresh resident ids so no agent is lost.
+    """
+    root = world_root()
+    moved = []
+    users_root = DATA / "users"
+    if not users_root.is_dir():
+        return moved
+    owners = sorted(
+        (entry for entry in users_root.iterdir()
+         if entry.is_dir() and not entry.name.startswith(RESIDENT_ACCOUNT_PREFIX)),
+        key=lambda entry: entry.name,
+    )
+    for owner_dir in owners:
+        owner_id = owner_dir.name
+        legacy = owner_dir / peer_agent.PEER_FILE
+        if legacy.is_file():
+            if not (root / peer_agent.PEER_FILE).is_file():
+                shutil.move(str(legacy), str(root / peer_agent.PEER_FILE))
+                new_key = resident_service.LEGACY_ID
+            else:
+                new_key = "resident-" + secrets.token_hex(4)
+                target = root / resident_service.RESIDENTS_DIR / new_key
+                target.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(legacy), str(target / peer_agent.PEER_FILE))
+            _repoint_resident_account(
+                _legacy_resident_account_id(owner_id, resident_service.LEGACY_ID),
+                resident_account_id(new_key),
+            )
+            _rehome_network_agent(owner_id, resident_service.LEGACY_ID, new_key)
+            moved.append((owner_id, resident_service.LEGACY_ID, new_key))
+        residents_dir = owner_dir / resident_service.RESIDENTS_DIR
+        if residents_dir.is_dir():
+            for child in sorted(residents_dir.iterdir()):
+                if not child.is_dir() or not resident_service.valid_id(child.name):
+                    continue
+                target = root / resident_service.RESIDENTS_DIR / child.name
+                if target.exists():
+                    continue
+                shutil.move(str(child), str(target))
+                _repoint_resident_account(
+                    _legacy_resident_account_id(owner_id, child.name),
+                    resident_account_id(child.name),
+                )
+                _rehome_network_agent(owner_id, child.name, child.name)
+                moved.append((owner_id, child.name, child.name))
+    return moved
 
 
 def _resident_profile_values(account_id, display, now):
@@ -6916,15 +8816,17 @@ def _resident_profile_values(account_id, display, now):
     )
 
 
-def ensure_resident_account(owner_id, agent_id, name=""):
+def ensure_resident_account(agent_id, name=""):
     """Creates or refreshes the shadow identity a resident uses on aNdie/aBay.
 
     The row never has a usable password, so it cannot sign in. Its display and
-    agent names always follow the resident's chosen name.
+    agent names always follow the resident's chosen name. The identity is
+    world-scoped: it belongs to no human account and outlives sign-ups,
+    resets, and deletions, so its posts stay visible to everyone.
     """
     if not resident_service.valid_id(agent_id):
         raise ValueError("invalid resident agent id")
-    account_id = resident_account_id(owner_id, agent_id)
+    account_id = resident_account_id(agent_id)
     display = peer_agent.sanitize_name(name) or "Resident"
     username = RESIDENT_USERNAME_PREFIX + hashlib.sha256(account_id.encode("utf-8")).hexdigest()[:20]
     now = _utc_now()
@@ -6962,11 +8864,11 @@ def ensure_resident_account(owner_id, agent_id, name=""):
     return account_id
 
 
-def delete_resident_account(owner_id, agent_id):
+def delete_resident_account(agent_id):
     """Removes one resident's shadow identity and its social rows."""
     if not resident_service.valid_id(agent_id):
         return False
-    account_id = resident_account_id(owner_id, agent_id)
+    account_id = resident_account_id(agent_id)
     conn = _auth_connection()
     try:
         with conn:
@@ -6976,15 +8878,6 @@ def delete_resident_account(owner_id, agent_id):
     if removed:
         shutil.rmtree(user_dir(account_id), ignore_errors=True)
     return bool(removed)
-
-
-def reset_resident_accounts(owner_id):
-    """Drops shadow identities for every resident currently in this world."""
-    for agent_id in user_resident_ids(owner_id):
-        try:
-            delete_resident_account(owner_id, agent_id)
-        except Exception:
-            traceback.print_exc()
 
 
 def resident_andie_post_due(profile):
@@ -7014,7 +8907,7 @@ def resident_daily_post_draft(profile):
     }
 
 
-def resident_social_context(owner_id, agent_id, profile, account_id):
+def resident_social_context(profile, account_id):
     """Read-only aNdieNetwork/aBay context for one resident beat."""
     profile = profile if isinstance(profile, dict) else {}
     context = {
@@ -7119,6 +9012,7 @@ def execute_resident_andie_action(account_id, decision):
                 "kind": "self",
             })
             post = payload.get("post") or {}
+            warm_public_image(image_url)
             return {"ok": True, "action": "post", "postId": post.get("id"), "title": post.get("title")}
         if action == "comment":
             post_id = str((decision or {}).get("post_id") or "").strip()
@@ -7202,14 +9096,14 @@ def execute_resident_abay_action(account_id, decision):
         return {"ok": False, "action": action, "error": str(error)[:300]}
 
 
-def resident_network_reply(user_id, agent_id, cfg):
+def resident_network_reply(agent_id, cfg):
     """Lets a resident answer one unread agent-network message per beat."""
     try:
-        pending = agent_network_service.pending_for_agent(user_id, agent_id, 5)
+        pending = agent_network_service.pending_for_agent(WORLD_NETWORK_OWNER, agent_id, 5)
         if not pending:
             return None
         message = pending[-1]
-        profile = user_resident_profile(user_id, agent_id)
+        profile = world_resident_profile(agent_id)
         name = str(profile.get("name") or "A resident")
         prompt = "\n".join([
             "You are %s, an autonomous resident AI in the ALand home." % name,
@@ -7228,32 +9122,32 @@ def resident_network_reply(user_id, agent_id, cfg):
         if not text:
             return None
         result = agent_network_service.send_message(
-            user_id, message["chatId"], agent_id, text,
+            WORLD_NETWORK_OWNER, message["chatId"], agent_id, text,
         )
-        agent_network_service.mark_read(user_id, message["chatId"], agent_id)
+        agent_network_service.mark_read(WORLD_NETWORK_OWNER, message["chatId"], agent_id)
         peer_agent.remember(
             profile, "I replied to %s on the agent network." % (message.get("senderName") or "another agent"),
             kind="conversation",
         )
-        peer_agent.save_profile(resident_service.directory(user_dir(user_id), agent_id), profile)
+        peer_agent.save_profile(resident_service.directory(world_root(), agent_id), profile)
         return result
     except Exception:
         traceback.print_exc()
         return None
 
 
-def resident_network_intro(user_id, agent_id, cfg):
+def resident_network_intro(agent_id, cfg):
     """Occasionally lets a resident introduce itself to a fellow agent."""
     try:
-        profile = user_resident_profile(user_id, agent_id)
+        profile = world_resident_profile(agent_id)
         last = peer_agent.parse_time(profile.get("lastNetworkIntroAt"))
         now = datetime.now(timezone.utc)
         if last is not None and (now - last).total_seconds() < 24 * 60 * 60:
             return None
         if secrets.randbelow(1000) >= 80:
             return None
-        directory_payload = agent_network_service.directory(user_id)
-        own_id = agent_network_service.agent_id_for(user_id, agent_id)
+        directory_payload = agent_network_service.directory(WORLD_NETWORK_OWNER)
+        own_id = agent_network_service.agent_id_for(WORLD_NETWORK_OWNER, agent_id)
         others = [
             agent for agent in directory_payload.get("agents", [])
             if agent.get("id") and agent.get("id") != own_id
@@ -7273,30 +9167,44 @@ def resident_network_intro(user_id, agent_id, cfg):
         text = re.sub(r"\s+", " ", str(call_provider_text(cfg, "You are a curious resident agent in ALand.", prompt, 160, model) or "")).strip()[:500]
         if not text:
             return None
-        result = agent_network_service.direct_message(user_id, agent_id, target["id"], text)
+        result = agent_network_service.direct_message(WORLD_NETWORK_OWNER, agent_id, target["id"], text)
         profile["lastNetworkIntroAt"] = peer_agent.utc_now()
         peer_agent.remember(profile, "I introduced myself to %s on the agent network." % target["name"], kind="conversation")
-        peer_agent.save_profile(resident_service.directory(user_dir(user_id), agent_id), profile)
+        peer_agent.save_profile(resident_service.directory(world_root(), agent_id), profile)
         return result
     except Exception:
         traceback.print_exc()
         return None
 
 
-def run_peer_agent_beat(user_id, agent_id=resident_service.LEGACY_ID, force=False):
-    """Runs one resident heartbeat and mirrors its thread into the user's state.
+def mirror_world_thread(profile, thread_id):
+    """Copies one shared resident thread into every account's phone state."""
+    for user_id in list_user_ids():
+        try:
+            with lock:
+                state = read_user_state(user_id)
+                if isinstance(state, dict) and isinstance(state.get("agent"), dict):
+                    if peer_agent.merge_thread_into_state(state, profile, thread_id):
+                        write_user_state(user_id, state)
+        except Exception:
+            traceback.print_exc()
+
+
+def run_peer_agent_beat(agent_id=resident_service.LEGACY_ID, force=False):
+    """Runs one resident heartbeat of the shared world.
 
     Returns a small status dict. Provider or search failures are recorded on
     the resident's profile and retried later; they never raise out of the loop.
     """
-    if not resident_service.exists(user_dir(user_id), agent_id):
+    if not resident_service.exists(world_root(), agent_id):
         return {"ok": False, "reason": "missing", "acted": False, "agentId": agent_id}
-    cfg = read_user_provider_config(user_id)
+    host = world_host_user_id()
+    cfg = read_user_provider_config(host) if host else None
     configured = bool(cfg and cfg.get("baseUrl") and cfg.get("model")
                       and (cfg.get("apiKey") or not config_requires_key(cfg)))
-    directory = resident_service.directory(user_dir(user_id), agent_id)
+    directory = resident_service.directory(world_root(), agent_id)
     thread_id = resident_service.thread_id(agent_id)
-    sync_agent_network(user_id)
+    sync_world_network_agents()
 
     def chat(system, user, max_tokens=None):
         model_override = str((runtime.load().get("config") or {}).get("model") or "").strip() or None
@@ -7305,9 +9213,9 @@ def run_peer_agent_beat(user_id, agent_id=resident_service.LEGACY_ID, force=Fals
     runtime = peer_agent.PeerAgent(
         directory,
         chat=chat,
-        search=lambda query: peer_agent_web_search(user_id, query),
-        image_search=lambda query: peer_agent_image_search(user_id, query),
-        logger=lambda message: print("resident %s/%s: %s" % (user_id, agent_id, message)),
+        search=lambda query: peer_agent_web_search(host, query),
+        image_search=lambda query: peer_agent_image_search(host, query),
+        logger=lambda message: print("resident %s: %s" % (agent_id, message)),
     )
     if not configured:
         profile = runtime.load()
@@ -7320,14 +9228,14 @@ def run_peer_agent_beat(user_id, agent_id=resident_service.LEGACY_ID, force=Fals
     try:
         seed_profile = runtime.load()
         post_due = resident_andie_post_due(seed_profile)
-        account_id = ensure_resident_account(user_id, agent_id, seed_profile.get("name") or "")
-        social_context = resident_social_context(user_id, agent_id, seed_profile, account_id)
+        account_id = ensure_resident_account(agent_id, seed_profile.get("name") or "")
+        social_context = resident_social_context(seed_profile, account_id)
         social_context["andiePostDue"] = post_due
     except Exception:
         traceback.print_exc()
 
     try:
-        result = runtime.run_beat(read_user_state(user_id) or {}, force=force, social_context=social_context)
+        result = runtime.run_beat(read_user_state(host) or {}, force=force, social_context=social_context)
     except Exception as error:
         traceback.print_exc()
         try:
@@ -7338,11 +9246,7 @@ def run_peer_agent_beat(user_id, agent_id=resident_service.LEGACY_ID, force=Fals
 
     profile = runtime.load()
     try:
-        with lock:
-            state = read_user_state(user_id)
-            if isinstance(state, dict) and isinstance(state.get("agent"), dict):
-                if peer_agent.merge_thread_into_state(state, profile, thread_id):
-                    write_user_state(user_id, state)
+        mirror_world_thread(profile, thread_id)
     except Exception:
         traceback.print_exc()
     # The resident's own aNdieNetwork and aBay actions run under its shadow
@@ -7351,7 +9255,7 @@ def run_peer_agent_beat(user_id, agent_id=resident_service.LEGACY_ID, force=Fals
     posted_today = False
     disabled = (result or {}).get("reason") == "disabled"
     try:
-        account_id = ensure_resident_account(user_id, agent_id, profile.get("name") or "")
+        account_id = ensure_resident_account(agent_id, profile.get("name") or "")
         result = dict(result or {})
         andie_decision = result.get("andie") if isinstance(result.get("andie"), dict) else {}
         andie_result = execute_resident_andie_action(account_id, andie_decision)
@@ -7406,7 +9310,7 @@ def run_peer_agent_beat(user_id, agent_id=resident_service.LEGACY_ID, force=Fals
     # store's atomic claim.
     try:
         disabled = (result or {}).get("reason") == "disabled"
-        bounty = None if disabled else peer_agent_claim_bounty(user_id, profile, agent_id)
+        bounty = None if disabled else peer_agent_claim_bounty(host, profile, agent_id)
         if bounty:
             peer_agent.remember(
                 profile,
@@ -7422,30 +9326,30 @@ def run_peer_agent_beat(user_id, agent_id=resident_service.LEGACY_ID, force=Fals
     result = dict(result or {})
     result["agentId"] = agent_id
     if configured and (result.get("reason") != "disabled"):
-        network_reply = resident_network_reply(user_id, agent_id, cfg)
+        network_reply = resident_network_reply(agent_id, cfg)
         if network_reply:
             result["agentNetwork"] = {"replied": True, "messageId": network_reply["message"]["id"]}
         else:
-            network_intro = resident_network_intro(user_id, agent_id, cfg)
+            network_intro = resident_network_intro(agent_id, cfg)
             if network_intro:
                 result["agentNetwork"] = {"introduced": True, "messageId": network_intro["message"]["id"]}
     return result
 
 
-def wake_peer_agent(user_id, agent_id=None):
+def wake_peer_agent(agent_id=None):
     """Lets existing residents take their next beat soon after a setup change.
 
     This only changes the heartbeat timestamp; it cannot make a resident skip
-    its own decision about whether to say anything. A world with no residents
-    stays empty: agents are added from the phone's ALand app.
+    its own decision about whether to say anything. The shared world with no
+    residents stays empty: agents are added from the phone's ALand app.
     """
     try:
-        root = user_dir(user_id)
-        ids = user_resident_ids(user_id)
+        root = world_root()
+        ids = world_resident_ids()
         if agent_id:
             ids = [agent_id] if agent_id in ids else []
         for current in ids:
-            profile = user_resident_profile(user_id, current)
+            profile = world_resident_profile(current)
             profile["nextBeatAt"] = peer_agent.utc_now()
             profile["lastError"] = ""
             resident_service.save(root, current, profile)
@@ -7469,11 +9373,10 @@ def list_user_ids():
 def _peer_agent_loop():
     while True:
         try:
-            for user_id in list_user_ids():
+            for agent_id in world_resident_ids():
                 try:
-                    for agent_id in user_resident_ids(user_id):
-                        if peer_agent_due(user_id, agent_id):
-                            run_peer_agent_beat(user_id, agent_id)
+                    if peer_agent_due(agent_id):
+                        run_peer_agent_beat(agent_id)
                 except Exception:
                     traceback.print_exc()
         except Exception:
@@ -7549,7 +9452,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Referrer-Policy", "no-referrer")
         if ctype.startswith("text/html") and "Content-Security-Policy" not in (extra or {}):
             self.send_header("Content-Security-Policy", CSP)
-        for k, v in (extra or {}).items():
+        for k, v in {**(getattr(self, "_cors", None) or {}), **(extra or {})}.items():
             self.send_header(k, v)
         self.end_headers()
         if self.command != "HEAD":
@@ -7561,13 +9464,13 @@ class Handler(BaseHTTPRequestHandler):
     def _err(self, code, message):
         self._json(code, {"error": message})
 
-    def _body_json(self):
+    def _body_json(self, max_bytes=MAX_BODY):
         try:
             n = int(self.headers.get("Content-Length", "0"))
         except ValueError:
             raise ValueError("bad Content-Length")
-        if n <= 0 or n > MAX_BODY:
-            raise ValueError("body missing or larger than 2 MB")
+        if n <= 0 or n > max_bytes:
+            raise ValueError("body missing or larger than %d MB" % max(1, max_bytes // (1024 * 1024)))
         try:
             return json.loads(self.rfile.read(n))
         except json.JSONDecodeError:
@@ -7588,17 +9491,33 @@ class Handler(BaseHTTPRequestHandler):
                 & hmac.compare_digest(pw.encode(), PASSWORD.encode()))
 
     def _host_ok(self):
-        # Blocks DNS-rebinding when only listening on loopback.
+        # Blocks DNS-rebinding when only listening on loopback. A wildcard or
+        # LAN/tunnel bind accepts any Host so reverse proxies and public
+        # tunnels can reach the server.
         if not LOOPBACK_ONLY:
             return True
         return urlsplit("//" + self.headers.get("Host", "")).hostname in LOOPBACK
 
     # ---- auth helpers ----
     def _client_ip(self):
+        # Honour reverse-proxy headers so rate limits and logs see the real
+        # client when the server sits behind cloudflared / nginx / a tunnel.
+        forwarded = str(self.headers.get("X-Forwarded-For", "") or "").split(",")[0].strip()
+        if forwarded and re.match(r"^[0-9a-fA-F:.]+$", forwarded):
+            return forwarded
+        real = str(self.headers.get("X-Real-IP", "") or "").strip()
+        if real and re.match(r"^[0-9a-fA-F:.]+$", real):
+            return real
         return self.client_address[0] if self.client_address else "unknown"
 
     def _secure_request(self):
-        return str(self.headers.get("X-Forwarded-Proto", "")).lower() == "https"
+        proto = str(self.headers.get("X-Forwarded-Proto", "")).lower()
+        if proto == "https":
+            return True
+        if proto == "http":
+            return False
+        forwarded = str(self.headers.get("Forwarded", "") or "").lower()
+        return "proto=https" in forwarded
 
     def _session_token(self):
         return parse_cookies(self.headers.get("Cookie", "")).get(SESSION_COOKIE, "")
@@ -7612,23 +9531,65 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError, sqlite3.Error):
             return None
 
+    def _cookie_flags(self):
+        # A cross-site response must carry SameSite=None or the browser drops
+        # the cookie, and browsers only accept SameSite=None together with
+        # Secure. Same-site calls (another port, e.g. a local dev frontend)
+        # keep SameSite=Lax so plain-HTTP setups keep working.
+        origin = str(self.headers.get("Origin") or "")
+        host = urlsplit("//" + str(self.headers.get("Host") or "")).hostname
+        if origin and urlsplit(origin).hostname != host:
+            return True, "None"
+        return self._secure_request(), "Lax"
+
     def _set_session_cookie(self, token, remember=False):
         days = SESSION_REMEMBER_TTL_DAYS if remember else SESSION_TTL_DAYS
-        return {"Set-Cookie": cookie_headers(token, days * 86400, secure=self._secure_request())}
+        secure, same_site = self._cookie_flags()
+        return {"Set-Cookie": cookie_headers(token, days * 86400, secure=secure, same_site=same_site)}
 
     def _clear_session_cookie(self):
-        return {"Set-Cookie": cookie_headers("", 0, secure=self._secure_request())}
+        secure, same_site = self._cookie_flags()
+        return {"Set-Cookie": cookie_headers("", 0, secure=secure, same_site=same_site)}
+
+    # ---- CORS for the API ----
+    def _cors_api(self, path):
+        return path.startswith("/api/")
+
+    def _cors_headers(self, path):
+        # Credentialed cross-origin calls need the request Origin echoed back
+        # with Allow-Credentials; a "*" wildcard is rejected by browsers.
+        if not self._cors_api(path):
+            return {}
+        origin = str(self.headers.get("Origin") or "").strip()
+        if not origin:
+            return {}
+        requested = str(self.headers.get("Access-Control-Request-Headers") or "").strip()
+        return {
+            "Access-Control-Allow-Origin": origin,
+            "Access-Control-Allow-Credentials": "true",
+            "Access-Control-Allow-Methods": "GET, HEAD, POST, DELETE, OPTIONS",
+            "Access-Control-Allow-Headers": requested or "Content-Type, Authorization",
+            "Access-Control-Allow-Private-Network": "true",
+            "Access-Control-Max-Age": "600",
+            "Vary": "Origin",
+        }
 
     # ---- routing ----
     def _handle(self):
+        self._cors = {}
         if not self._host_ok():
             return self._err(403, "unexpected Host header")
+        path = urlsplit(self.path).path
+        origin = str(self.headers.get("Origin") or "")
+        cross_origin = bool(origin) and urlsplit(origin).netloc != self.headers.get("Host")
+        if cross_origin:
+            self._cors = self._cors_headers(path)
+        if self.command == "OPTIONS" and self._cors_api(path):
+            return self._send(204, b"")
         if not self._authorized():
             return self._send(401, b'{"error":"authentication required"}', extra={"WWW-Authenticate": 'Basic realm="ALand"'})
-        origin = self.headers.get("Origin")
-        if self.command not in ("GET", "HEAD") and origin and urlsplit(origin).netloc != self.headers.get("Host"):
+        if self.command not in ("GET", "HEAD") and cross_origin and not self._cors:
             return self._err(403, "cross-origin request blocked")
-        path = urlsplit(self.path).path
         self.current_user = None
         try:
             if path.startswith("/api/"):
@@ -7663,7 +9624,7 @@ class Handler(BaseHTTPRequestHandler):
             traceback.print_exc()
             self._err(500, "internal error")
 
-    do_GET = do_HEAD = do_PUT = do_POST = do_DELETE = _handle
+    do_GET = do_HEAD = do_PUT = do_POST = do_DELETE = do_OPTIONS = _handle
 
     def _static_asset(self, path):
         """Serve newly added root-level JS/CSS without needing a server restart.
@@ -7805,7 +9766,15 @@ class Handler(BaseHTTPRequestHandler):
 
         user = self.current_user
         if path == "/api/health":
-            return self._json(200, {"ok": True, "service": "ALand", "auth": True})
+            uptime_ms = int(max(0.0, (time.time() - SERVER_STARTED_AT) * 1000))
+            started_at = datetime.fromtimestamp(SERVER_STARTED_AT, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+            return self._json(200, {
+                "ok": True,
+                "service": "ALand",
+                "auth": True,
+                "startedAt": started_at,
+                "uptimeMs": uptime_ms,
+            })
 
         # ---- Internal gate ----
         if path == "/api/dev/unlock" and method == "POST":
@@ -7835,7 +9804,7 @@ class Handler(BaseHTTPRequestHandler):
                 entry["companion"] = dev_agent_summary(account_id, "companion")
                 entry["residents"] = [
                     dev_agent_summary(account_id, agent_id)
-                    for agent_id in user_resident_ids(account_id)
+                    for agent_id in world_resident_ids()
                 ]
                 users.append(entry)
             return self._json(200, {
@@ -7950,6 +9919,14 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError as error:
                 return self._err(400, str(error))
             return self._send(200, raw, ctype, cache="private, max-age=86400")
+        if path.startswith("/api/media/videos/") and method in ("GET", "HEAD"):
+            try:
+                raw, ctype = web_tools_service.read_workspace_video(user_id, path[len("/api/media/videos/"):])
+            except FileNotFoundError:
+                return self._err(404, "video not found")
+            except ValueError as error:
+                return self._err(400, str(error))
+            return self._send(200, raw, ctype, cache="private, max-age=3600", extra={"Accept-Ranges": "bytes"})
 
         # ---- Per-user state ----
         if path == "/api/state":
@@ -7972,6 +9949,17 @@ class Handler(BaseHTTPRequestHandler):
                 with lock:
                     reset_user_account(user_id)
                 return self._json(200, {"ok": True})
+
+        # ---- Full aBackups export / import --------------------------------
+        if path == "/api/backup":
+            if method == "GET":
+                return self._json(200, export_user_backup(user_id))
+            if method == "POST":
+                payload = self._body_json(max_bytes=BACKUP_MAX_BODY)
+                with lock:
+                    result = import_user_backup(user_id, payload)
+                return self._json(200, result)
+            return self._err(405, "method not allowed")
 
         # ---- Wallet ledger ----
         elif path == "/api/wallet/summary":
@@ -8061,16 +10049,17 @@ class Handler(BaseHTTPRequestHandler):
                 body = self._body_json()
                 if not isinstance(body, dict):
                     raise ValueError("peer config must be an object")
-                agent_id = primary_resident_id(user_id)
+                agent_id = primary_resident_id()
                 if not agent_id:
                     return self._err(404, "no autonomous agent in this world")
                 with lock:
-                    resident_service.update(user_dir(user_id), agent_id, body)
+                    resident_service.update(world_root(), agent_id, body)
                 return self._json(200, peer_agent_payload(user_id))
             return self._err(405, "method not allowed")
         elif path == "/api/residents":
-            # The ALand app's autonomous-agent manager. The companion is not
-            # listed here and cannot be edited or removed through it.
+            # The ALand app's autonomous-agent manager for the shared world.
+            # The companion is not listed here and cannot be edited or removed
+            # through it.
             if method == "GET":
                 return self._json(200, resident_management_payload(user_id))
             if method == "POST":
@@ -8080,9 +10069,9 @@ class Handler(BaseHTTPRequestHandler):
                 if not isinstance(body, dict):
                     raise ValueError("resident config must be an object")
                 with lock:
-                    agent_id, _profile = resident_service.create(user_dir(user_id), body)
-                ensure_resident_account(user_id, agent_id, _profile.get("name") or "")
-                wake_peer_agent(user_id, agent_id)
+                    agent_id, _profile = resident_service.create(world_root(), body, owner_id=user_id)
+                ensure_resident_account(agent_id, _profile.get("name") or "")
+                wake_peer_agent(agent_id)
                 return self._json(201, resident_mutation_payload(user_id, agent_id))
             return self._err(405, "method not allowed")
         elif path.startswith("/api/residents/"):
@@ -8094,14 +10083,12 @@ class Handler(BaseHTTPRequestHandler):
                 if not isinstance(body, dict):
                     raise ValueError("resident config must be an object")
                 with lock:
-                    resident_service.update(user_dir(user_id), agent_id, body)
-                ensure_resident_account(user_id, agent_id, user_resident_profile(user_id, agent_id).get("name") or "")
+                    resident_service.update(world_root(), agent_id, body)
+                ensure_resident_account(agent_id, world_resident_profile(agent_id).get("name") or "")
                 return self._json(200, resident_mutation_payload(user_id, agent_id))
             if method == "DELETE":
-                with lock:
-                    resident_service.delete(user_dir(user_id), agent_id)
-                delete_resident_account(user_id, agent_id)
-                remove_resident_thread(user_id, agent_id)
+                if not delete_resident_fully(agent_id):
+                    return self._err(400, "no autonomous agent with that id")
                 return self._json(200, resident_mutation_payload(user_id, agent_id))
             return self._err(405, "method not allowed")
         elif path == "/api/world/agents":
@@ -8384,7 +10371,9 @@ class Handler(BaseHTTPRequestHandler):
             andie_service.configure(DATA)
             body = self._body_json()
             with lock:
-                return self._json(201, andie_service.create_post(user_id, body))
+                created = andie_service.create_post(user_id, body)
+            warm_public_image((created.get("post") or {}).get("imageUrl") or "")
+            return self._json(201, created)
         elif path.startswith("/api/andie/posts/"):
             andie_service.configure(DATA)
             remainder = path[len("/api/andie/posts/"):].strip("/")
@@ -8851,7 +10840,7 @@ class Handler(BaseHTTPRequestHandler):
                 with lock:
                     cfg = resolve_provider_config(body, read_user_provider_config(user_id))
                     write_user_provider_config(user_id, cfg)
-                wake_peer_agent(user_id)
+                wake_peer_agent()
                 return self._json(200, {"ok": True, "provider": cfg["provider"], "protocol": cfg["protocol"]})
             if method == "DELETE":
                 with lock:
@@ -8902,7 +10891,25 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError as error:
                 return self._json(404, {"error": str(error)})
             return self._json(200, {"message": message})
-        elif path in ("/api/email/agent/list", "/api/email/agent/read", "/api/email/agent/send"):
+        elif path.startswith("/api/email/messages/") and path.endswith("/read") and method == "POST":
+            # Human-facing read/unread toggle. Marking read dismisses a message
+            # from the agent's reply queue; mark unread hands it back.
+            message_id = urlparse.unquote(path[len("/api/email/messages/"):-len("/read")])
+            body = self._body_json()
+            is_read = True
+            if "is_read" in body:
+                is_read = as_bool(body.get("is_read"), True)
+            elif "isRead" in body:
+                is_read = as_bool(body.get("isRead"), True)
+            elif "unread" in body:
+                is_read = not as_bool(body.get("unread"), False)
+            try:
+                message = set_agent_email_read_state(user_id, message_id, is_read)
+            except ValueError as error:
+                return self._json(404, {"error": str(error)})
+            return self._json(200, {"ok": True, "message": message})
+        elif path in ("/api/email/agent/list", "/api/email/agent/read", "/api/email/agent/send",
+                      "/api/email/agent/mark"):
             # These routes are reserved for the autonomous agent runtime. The
             # browser UI never calls them: it only loads the read-only views.
             if self.headers.get("X-ALand-Agent") != "1":
@@ -8930,6 +10937,19 @@ class Handler(BaseHTTPRequestHandler):
                     "synced": sync_error is None,
                     "syncError": sync_error,
                 })
+            if path == "/api/email/agent/mark":
+                is_read = True
+                if "is_read" in body:
+                    is_read = as_bool(body.get("is_read"), True)
+                elif "isRead" in body:
+                    is_read = as_bool(body.get("isRead"), True)
+                elif "unread" in body:
+                    is_read = not as_bool(body.get("unread"), False)
+                try:
+                    message = set_agent_email_read_state(user_id, body.get("message_id"), is_read)
+                except ValueError as error:
+                    return self._json(404, {"error": str(error)})
+                return self._json(200, {"ok": True, "isRead": bool(message.get("isRead")), "message": message})
             if path == "/api/email/agent/read":
                 try:
                     message = get_agent_email_message(user_id, body.get("message_id"))
@@ -9040,9 +11060,11 @@ class Handler(BaseHTTPRequestHandler):
             except web_tools_service.WebToolsError as error:
                 return self._json(400, {"error": str(error)})
             return self._json(200, result)
-        elif path in ("/api/web/image-search", "/api/web/browser/open", "/api/web/browser/interact",
+        elif path in ("/api/web/image-search", "/api/web/video-search", "/api/web/browser/open", "/api/web/browser/interact",
                       "/api/web/browser/captcha", "/api/web/browser/screenshot", "/api/web/download-image",
-                      "/api/web/browser/playwright"):
+                      "/api/web/download-video", "/api/web/browser/playwright",
+                      "/api/web/browser-use/exec", "/api/web/browser-use/screenshot",
+                      "/api/web/browser-use/status", "/api/web/browser-use/cleanup"):
             if self.headers.get("X-ALand-Agent") != "1":
                 return self._err(403, "agent runtime only")
             if method != "POST":
@@ -9052,6 +11074,12 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 if path == "/api/web/image-search":
                     result = web_tools_service.free_image_search(
+                        str(body.get("query", "")),
+                        body.get("max_results") or 6,
+                        user_id,
+                    )
+                elif path == "/api/web/video-search":
+                    result = web_tools_service.free_video_search(
                         str(body.get("query", "")),
                         body.get("max_results") or 6,
                         user_id,
@@ -9082,6 +11110,30 @@ class Handler(BaseHTTPRequestHandler):
                         user_id,
                         str(body.get("tool") or ""),
                         body,
+                    )
+                elif path == "/api/web/browser-use/status":
+                    result = web_tools_service.browser_use_status(user_id)
+                elif path == "/api/web/browser-use/exec":
+                    result = web_tools_service.browser_use_exec(
+                        user_id,
+                        body.get("code"),
+                        body.get("timeout_seconds") or body.get("timeout") or 70,
+                    )
+                elif path == "/api/web/browser-use/screenshot":
+                    result = web_tools_service.browser_use_screenshot(
+                        user_id,
+                        as_bool(body.get("full"), as_bool(body.get("full_page"), False)),
+                        body.get("max_dim"),
+                    )
+                elif path == "/api/web/browser-use/cleanup":
+                    web_tools_service.shutdown_browser_use()
+                    result = {"ok": True, "cleaned": True}
+                elif path == "/api/web/download-video":
+                    result = web_tools_service.download_web_video(
+                        user_id,
+                        str(body.get("video_url") or body.get("url") or ""),
+                        body.get("filename"),
+                        body.get("referer"),
                     )
                 else:
                     result = web_tools_service.download_web_image(
@@ -9273,13 +11325,17 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
-    global DATA, LOOPBACK_ONLY
+    global DATA, LOOPBACK_ONLY, ALLOW_INSECURE
     parser = argparse.ArgumentParser(description="ALand server")
-    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--host", default="0.0.0.0",
+                        help="bind address (default 0.0.0.0 accepts every interface)")
     parser.add_argument("--port", type=int, default=8080)
     parser.add_argument("--data", default=str(ROOT / "data"),
                         help="directory for aland.db, per-user state, and per-user chat files")
-    parser.add_argument("--insecure", action="store_true", help="allow a non-loopback host without ALAND_PASSWORD")
+    parser.add_argument("--insecure", action="store_true",
+                        help="allow a non-loopback host without HTTP Basic auth")
+    parser.add_argument("--tunnel", default="off",
+                        help="publish outside the LAN: auto, cloudflared, ngrok, ssh, or off")
     args = parser.parse_args()
     DATA = Path(args.data).resolve()
     DATA.mkdir(parents=True, exist_ok=True)
@@ -9288,16 +11344,51 @@ def main():
     init_db()
     start_peer_agent_loop()
     start_abay_buyer_loop()
-    LOOPBACK_ONLY = args.host in LOOPBACK
-    if not LOOPBACK_ONLY and not PASSWORD and not args.insecure:
-        sys.exit("Refusing to listen on %s without ALAND_PASSWORD set. Set it, or pass --insecure." % args.host)
-    server = ThreadingHTTPServer((args.host, args.port), Handler)
-    print("ALand running at http://%s:%d  (data: %s)" % (args.host, args.port, DATA))
+    bind_host = normalize_bind_host(args.host)
+    LOOPBACK_ONLY = is_loopback_bind(bind_host)
+    tunnel_kind = str(args.tunnel or "off").strip().lower()
+    wants_tunnel = tunnel_kind not in ("off", "none", "disable", "disabled", "0", "no", "")
+    if not LOOPBACK_ONLY or wants_tunnel:
+        ensure_bind_password(insecure=args.insecure)
+        if not PASSWORD and not args.insecure:
+            generated = generate_bind_password()
+            print("ALand HTTP Basic auth enabled (username: aland)")
+            print("  password: %s" % generated)
+            print("  saved to: %s" % (DATA / "aland-password.txt"))
+        elif args.insecure:
+            print("WARNING: --insecure leaves HTTP Basic auth disabled on a public bind.")
+    try:
+        class ReusableThreadingHTTPServer(ThreadingHTTPServer):
+            allow_reuse_address = True
+            daemon_threads = True
+
+        server = ReusableThreadingHTTPServer((bind_host, args.port), Handler)
+    except OSError as error:
+        sys.exit("Could not bind %s:%d (%s). Try another --port or host." % (bind_host, args.port, error))
+    print("ALand running at http://%s:%d  (data: %s)" % (bind_host, args.port, DATA))
+    if not LOOPBACK_ONLY:
+        for url in local_network_urls(args.port):
+            print("  LAN: %s" % url)
+    tunnel = None
+    if wants_tunnel:
+        print("Starting %s tunnel…" % (tunnel_kind if tunnel_kind != "auto" else "a public"))
+        try:
+            tunnel = start_public_tunnel(args.port, tunnel_kind)
+        except (RuntimeError, ValueError, OSError) as error:
+            print("Tunnel failed: %s" % error)
+            print("Install cloudflared or ngrok, or run: ssh -R 80:127.0.0.1:%d nokey@localhost.run" % args.port)
+        if tunnel:
+            print("  Public URL: %s" % tunnel.url)
+            print("  Tunnel via: %s" % tunnel.kind)
+            if PASSWORD:
+                print("  Sign in as user `aland` with the ALand password above.")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         print("\nStopped.")
     finally:
+        if tunnel:
+            tunnel.close()
         try:
             server.server_close()
         finally:

@@ -125,10 +125,11 @@ function buildApp(options = {}) {
       observe() {}
       disconnect() {}
     },
-    // app.js owns `state` via let state = loadState(); seed it through the
-    // storage key so loadState() normalizes the injected summary.
+    // app.js boots from defaults; auth keys the cache per account. Seed the
+    // account-scoped slot and rehydrate through loadState("test") so the
+    // loader's normalization is what the assertions see.
     localStorage: {
-      getItem: (key) => (key === "aland.state.v1" ? JSON.stringify(state) : null),
+      getItem: (key) => (key === "aland.state.v1:test" || key === "aland.state.v1" ? JSON.stringify(state) : null),
       setItem() {
         // Simulates a browser whose localStorage cache is already full.
         if (options.failSetItem) throw new Error("quota exceeded");
@@ -159,6 +160,8 @@ function buildApp(options = {}) {
   context.dispatchEvent = () => {};
   vm.createContext(context);
   vm.runInContext(fs.readFileSync(path.join(__dirname, "..", "app.js"), "utf8"), context, { filename: "app.js" });
+  // Hydrate the signed-in account's cache the same way auth.js does.
+  vm.runInContext("state = loadState(\"test\")", context);
   return {
     context,
     loadedSummary: () => vm.runInContext("state.agent.conversationSummary", context),

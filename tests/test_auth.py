@@ -10,6 +10,7 @@ from http.cookiejar import CookieJar
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import resident_service
 import server
 
 
@@ -299,6 +300,59 @@ class AuthStoreTests(unittest.TestCase):
         self.assertEqual([m["text"] for m in server.list_user_chat_messages(bob["id"])["messages"]], ["bob keeps this"])
         self.assertEqual(server.account_snapshot(bob["id"])["inventory"][0]["item_id"], "keepsake")
 
+    def test_reset_deletes_residents_this_account_created_only(self):
+        alice = self._user("alice", "alice@example.com")
+        bob = self._user("bob", "bob@example.com")
+        mine, _ = resident_service.create(server.world_root(), {"name": "Sage"}, owner_id=alice["id"])
+        theirs, _ = resident_service.create(server.world_root(), {"name": "Moss"}, owner_id=bob["id"])
+        shared, _ = resident_service.create(server.world_root(), {"name": "Wren"})
+        server.ensure_resident_account(mine, "Sage")
+        server.write_user_state(alice["id"], {
+            "phoneWorkspace": {"messagesThreads": [
+                {"id": mine, "contactName": "Sage", "messages": []},
+                {"id": theirs, "contactName": "Moss", "messages": []},
+            ]},
+        })
+        server.write_user_state(bob["id"], {
+            "phoneWorkspace": {"messagesThreads": [
+                {"id": mine, "contactName": "Sage", "messages": []},
+                {"id": theirs, "contactName": "Moss", "messages": []},
+            ]},
+        })
+
+        server.reset_user_account(alice["id"])
+
+        self.assertFalse(resident_service.exists(server.world_root(), mine))
+        self.assertTrue(resident_service.exists(server.world_root(), theirs))
+        self.assertTrue(resident_service.exists(server.world_root(), shared))
+        bob_state = server.read_user_state(bob["id"]) or {}
+        bob_threads = (bob_state.get("phoneWorkspace") or {}).get("messagesThreads") or []
+        bob_ids = [thread.get("id") for thread in bob_threads]
+        self.assertNotIn(mine, bob_ids)
+        self.assertIn(theirs, bob_ids)
+        conn = server._auth_connection()
+        try:
+            row = conn.execute(
+                "SELECT id FROM users WHERE id = ?", (server.resident_account_id(mine),)
+            ).fetchone()
+        finally:
+            conn.close()
+        self.assertIsNone(row)
+
+    def test_delete_account_deletes_residents_this_account_created_only(self):
+        alice = self._user("alice", "alice@example.com")
+        bob = self._user("bob", "bob@example.com")
+        mine, _ = resident_service.create(server.world_root(), {"name": "Sage"}, owner_id=alice["id"])
+        theirs, _ = resident_service.create(server.world_root(), {"name": "Moss"}, owner_id=bob["id"])
+        shared, _ = resident_service.create(server.world_root(), {"name": "Wren"})
+
+        result = server.delete_user_account(alice["id"])
+
+        self.assertTrue(result["deleted"])
+        self.assertFalse(resident_service.exists(server.world_root(), mine))
+        self.assertTrue(resident_service.exists(server.world_root(), theirs))
+        self.assertTrue(resident_service.exists(server.world_root(), shared))
+
     def test_paths_and_cookie_headers(self):
         for bad in ("../escape", "..", "", "a/b", "x" * 200):
             with self.assertRaises(ValueError):
@@ -335,10 +389,11 @@ class AuthHTTPTests(unittest.TestCase):
         server._login_attempts.clear()
         self.temp.cleanup()
 
-    def request(self, path, method="GET", body=None):
+    def request(self, path, method="GET", body=None, headers=None):
         data = json.dumps(body).encode() if body is not None else None
-        request = urllib.request.Request(self.base + path, data=data, method=method,
-                                         headers={"content-type": "application/json"} if data else {})
+        merged = {"content-type": "application/json"} if data else {}
+        merged.update(headers or {})
+        request = urllib.request.Request(self.base + path, data=data, method=method, headers=merged)
         try:
             with self.opener.open(request, timeout=10) as response:
                 return response.status, json.loads(response.read() or b"{}"), dict(response.headers)
@@ -353,6 +408,9 @@ class AuthHTTPTests(unittest.TestCase):
         status, payload, _ = self.request("/api/health")
         self.assertEqual(status, 200)
         self.assertTrue(payload["ok"])
+        self.assertIn("startedAt", payload)
+        self.assertIn("uptimeMs", payload)
+        self.assertGreaterEqual(payload["uptimeMs"], 0)
 
         status, payload, headers = self.request("/api/auth/signup", "POST", {
             "displayName": "Alice", "username": "alice", "email": "alice@example.com",
@@ -448,6 +506,56 @@ class AuthHTTPTests(unittest.TestCase):
         status, payload, _ = self.request("/api/account/reset", "POST", {})
         self.assertEqual(status, 200, payload)
         self.assertEqual(server.list_user_chat_messages(user["id"])["messages"], [])
+
+    def test_cross_origin_auth_requests_are_accepted(self):
+        origin = "http://127.0.0.1:3000"
+        status, payload, headers = self.request(
+            "/api/auth/signup", "POST", {
+                "displayName": "Alice", "username": "alice", "password": "correct horse battery",
+            }, headers={"Origin": origin},
+        )
+        self.assertEqual(status, 201, payload)
+        self.assertEqual(headers.get("Access-Control-Allow-Origin"), origin)
+        self.assertEqual(headers.get("Access-Control-Allow-Credentials"), "true")
+        self.assertIn("SameSite=Lax", headers.get("Set-Cookie", ""))
+
+        status, payload, headers = self.request("/api/health", headers={"Origin": origin})
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(headers.get("Access-Control-Allow-Origin"), origin)
+
+        status, payload, headers = self.request(
+            "/api/state", "PUT",
+            {"userId": "someone-else", "threadId": "default",
+             "agent": {"name": "ALander"}, "room": {"items": []}},
+            headers={"Origin": origin},
+        )
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(headers.get("Access-Control-Allow-Origin"), origin)
+
+        status, _, headers = self.request(
+            "/api/auth/login", "OPTIONS", headers={
+                "Origin": origin,
+                "Access-Control-Request-Method": "POST",
+                "Access-Control-Request-Headers": "content-type",
+            },
+        )
+        self.assertEqual(status, 204)
+        self.assertEqual(headers.get("Access-Control-Allow-Origin"), origin)
+        self.assertEqual(headers.get("Access-Control-Allow-Credentials"), "true")
+        self.assertIn("POST", headers.get("Access-Control-Allow-Methods", ""))
+        self.assertEqual(headers.get("Access-Control-Allow-Headers"), "content-type")
+
+        # A different host name is cross-site: the browser only stores the
+        # session cookie when it is issued with SameSite=None and Secure.
+        status, payload, headers = self.request(
+            "/api/auth/login", "POST",
+            {"identifier": "alice", "password": "correct horse battery"},
+            headers={"Origin": "http://localhost:3000"},
+        )
+        self.assertEqual(status, 200, payload)
+        set_cookie = headers.get("Set-Cookie", "")
+        self.assertIn("SameSite=None", set_cookie)
+        self.assertIn("Secure", set_cookie)
 
 
 if __name__ == "__main__":

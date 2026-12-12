@@ -126,7 +126,7 @@ function buildChat(options = {}) {
       constructor(type, init) { this.type = type; this.detail = init?.detail; }
     },
     localStorage: {
-      getItem: (key) => (key === "aland.state.v1" ? JSON.stringify(state) : null),
+      getItem: (key) => (key === "aland.state.v1:test" || key === "aland.state.v1" ? JSON.stringify(state) : null),
       setItem() {},
       removeItem() {},
     },

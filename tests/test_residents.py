@@ -75,6 +75,21 @@ class ResidentServiceTests(unittest.TestCase):
         updated = resident_service.update(self.root, agent_id, {"enabled": True})
         self.assertIsNotNone(peer_agent.parse_time(updated["nextBeatAt"]))
 
+    def test_created_by_is_tracked_and_survives_reload(self):
+        resident_service.ensure_legacy(self.root)
+        mine, _ = resident_service.create(self.root, {"name": "Sage"}, owner_id="user-alice")
+        theirs, _ = resident_service.create(self.root, {"name": "Moss"}, owner_id="user-bob")
+        unowned, _ = resident_service.create(self.root, {"name": "Wren"})
+        self.assertEqual(resident_service.list_owned_ids(self.root, "user-alice"), [mine])
+        self.assertEqual(resident_service.list_owned_ids(self.root, "user-bob"), [theirs])
+        self.assertEqual(resident_service.list_owned_ids(self.root, "user-carol"), [])
+        self.assertEqual(resident_service.list_owned_ids(self.root, ""), [])
+        self.assertEqual(resident_service.load(self.root, mine).get("createdBy"), "user-alice")
+        self.assertEqual(resident_service.load(self.root, unowned).get("createdBy"), "")
+        # A save/load round-trip must not drop ownership.
+        resident_service.update(self.root, mine, {"name": "Sage Two"})
+        self.assertEqual(resident_service.load(self.root, mine).get("createdBy"), "user-alice")
+
 
 class ResidentEndpointTests(unittest.TestCase):
     def setUp(self):
@@ -151,6 +166,10 @@ class ResidentEndpointTests(unittest.TestCase):
         self.assertEqual(payload["resident"]["config"]["intervalSec"], 900)
         self.assertEqual(payload["resident"]["config"]["model"], "small-model")
         self.assertEqual(len(payload["world"]["agents"]), 3)
+        self.assertEqual(
+            resident_service.load(server.world_root(), agent_id).get("createdBy"),
+            self.user_id,
+        )
 
         status, payload, _ = self.request("/api/residents/%s" % agent_id, "PUT", {
             "name": "Sage Two", "enabled": False, "intervalSec": 300,
@@ -169,7 +188,7 @@ class ResidentEndpointTests(unittest.TestCase):
     def test_resident_threads_are_merged_and_removed_with_the_agent(self):
         _status, payload, _ = self.add_resident(name="Sage")
         agent_id = payload["resident"]["id"]
-        root = server.user_dir(self.user_id)
+        root = server.world_root()
         legacy = resident_service.load(root, "peer")
         legacy["name"] = "Moss"
         legacy["messages"] = [{"id": "m0", "role": "peer", "text": "Hello from Moss.", "at": "2026-11-27T09:00:00.000Z"}]

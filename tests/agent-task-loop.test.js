@@ -1231,7 +1231,7 @@ test("email MCP tools stay visible in every turn", async () => {
   assert.match(chatPrompts[0].system, /aemail_list_messages/);
   assert.match(chatPrompts[0].system, /aemail_send_email/);
   assert.match(chatPrompts[1].system, /Email tools are available this turn/);
-  assert.match(chatPrompts[1].system, /aemail_list_messages, aemail_read_message, aemail_send_email/);
+  assert.match(chatPrompts[1].system, /aemail_list_messages, aemail_read_message, aemail_mark_read, aemail_send_email/);
 });
 
 test("later messages in the same conversation keep the identical system prefix", async () => {

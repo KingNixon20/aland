@@ -124,7 +124,7 @@ function buildChat(options = {}) {
       constructor(type, init) { this.type = type; this.detail = init?.detail; }
     },
     localStorage: {
-      getItem: (key) => (key === "aland.state.v1" ? JSON.stringify(state) : null),
+      getItem: (key) => (key === "aland.state.v1:test" || key === "aland.state.v1" ? JSON.stringify(state) : null),
       setItem() {},
       removeItem() {},
     },
@@ -232,4 +232,68 @@ test("URL-looking text without a real host is left unlinked", () => {
   }));
   assert.doesNotMatch(html, /<a /);
   assert.match(html, /Say www\. or https:\/\/ for details/);
+});
+
+test("YouTube watch links render as a locked-down nocookie embed player", () => {
+  const html = streamHTML(buildChat({
+    messages: [
+      message({ id: "a1", role: "agent", text: "Watch https://www.youtube.com/watch?v=dQw4w9WgXcQ now" }),
+    ],
+  }));
+  assert.match(html, /chat-video-embed/);
+  assert.match(html, /<iframe[^>]+src="https:\/\/www\.youtube-nocookie\.com\/embed\/dQw4w9WgXcQ"/);
+  assert.doesNotMatch(html, /iframe[^>]+src="https:\/\/www\.youtube\.com\/watch/);
+});
+
+test("youtu.be short links also become YouTube embeds", () => {
+  const html = streamHTML(buildChat({
+    messages: [
+      message({ id: "u1", role: "user", text: "See https://youtu.be/dQw4w9WgXcQ" }),
+    ],
+  }));
+  assert.match(html, /https:\/\/www\.youtube-nocookie\.com\/embed\/dQw4w9WgXcQ/);
+});
+
+test("Vimeo links render as a Vimeo player iframe", () => {
+  const html = streamHTML(buildChat({
+    messages: [
+      message({ id: "a1", role: "agent", text: "Clip: https://vimeo.com/76979871" }),
+    ],
+  }));
+  assert.match(html, /https:\/\/player\.vimeo\.com\/video\/76979871/);
+});
+
+test("direct mp4 links render as a native video player", () => {
+  const html = streamHTML(buildChat({
+    messages: [
+      message({ id: "u1", role: "user", text: "File https://cdn.example.com/clip.mp4 ready" }),
+    ],
+  }));
+  assert.match(html, /<video controls playsinline preload="metadata" src="https:\/\/cdn\.example\.com\/clip\.mp4"/);
+});
+
+test("a video attachment plays inline without needing the URL in the text", () => {
+  const html = streamHTML(buildChat({
+    messages: [
+      message({
+        id: "a1",
+        role: "agent",
+        text: "Here you go",
+        attachment: { type: "video", url: "/api/media/videos/1-demo.mp4", caption: "Demo clip" },
+      }),
+    ],
+  }));
+  assert.match(html, /<video controls playsinline preload="metadata" src="\/api\/media\/videos\/1-demo\.mp4"/);
+  assert.match(html, /Demo clip/);
+});
+
+test("non-video links stay plain anchors and do not spawn a player", () => {
+  const html = streamHTML(buildChat({
+    messages: [
+      message({ id: "u1", role: "user", text: "Read https://example.com/article" }),
+    ],
+  }));
+  assert.match(html, /<a href="https:\/\/example\.com\/article"/);
+  assert.doesNotMatch(html, /chat-video/);
+  assert.doesNotMatch(html, /<iframe/);
 });

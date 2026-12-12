@@ -168,11 +168,43 @@ class TalentTests(unittest.TestCase):
         self.assertEqual(server.list_user_talent_rows(self.user_id), [])
         self.assertEqual(server._profile_acash(self.user_id), 2)
 
-    def test_free_builtin_unlock_is_always_available(self):
+    def test_free_builtin_learn_is_recorded_and_paced(self):
         result = server.unlock_talent(self.user_id, "web-game-designer")
         self.assertTrue(result["ok"])
-        self.assertTrue(result["alreadyUnlocked"])
-        self.assertEqual(server.list_user_talent_rows(self.user_id), [])
+        self.assertFalse(result["alreadyUnlocked"])
+        rows = server.list_user_talent_rows(self.user_id)
+        self.assertEqual([row["slug"] for row in rows], ["web-game-designer"])
+        self.assertEqual(result["cooldownRemainingSec"], server.TALENT_LEARN_COOLDOWN_SEC)
+        # Re-learning the same book is a no-op and never hits the cooldown.
+        again = server.unlock_talent(self.user_id, "web-game-designer")
+        self.assertTrue(again["alreadyUnlocked"])
+        self.assertEqual(again["cooldownRemainingSec"], 0)
+
+    def test_learn_cooldown_blocks_a_second_talent_for_twenty_minutes(self):
+        server.unlock_talent(self.user_id, "web-game-designer")
+        self.assertGreater(server.talent_learn_cooldown_remaining(self.user_id), 0)
+        with self.assertRaises(server.TalentError) as ctx:
+            server.unlock_talent(self.user_id, "public-speaking")
+        self.assertIn("cooldown", str(ctx.exception).lower())
+        self.assertEqual(
+            {row["slug"] for row in server.list_user_talent_rows(self.user_id)},
+            {"web-game-designer"},
+        )
+        # After the cooldown window, the next learn is allowed.
+        conn = server._auth_connection()
+        try:
+            with conn:
+                conn.execute(
+                    "UPDATE user_talents SET unlocked_at = ? WHERE user_id = ?",
+                    ("2020-01-01T00:00:00.000Z", self.user_id),
+                )
+        finally:
+            conn.close()
+        self.assertEqual(server.talent_learn_cooldown_remaining(self.user_id), 0)
+        result = server.unlock_talent(self.user_id, "public-speaking")
+        self.assertTrue(result["ok"])
+        self.assertFalse(result["alreadyUnlocked"])
+        self.assertEqual(result["cooldownRemainingSec"], server.TALENT_LEARN_COOLDOWN_SEC)
 
     def test_uninstall_removes_user_book_but_not_builtins(self):
         self._seed_paid_user_book()

@@ -116,7 +116,7 @@ class WorldAgentsEndpointTests(unittest.TestCase):
                             at="2026-06-01T09:05:00.000Z")
         peer_agent.remember(profile, "I read about tides", kind="thought",
                             at="2026-06-01T09:10:00.000Z")
-        peer_agent.save_profile(server.user_dir(self.user_id), profile)
+        peer_agent.save_profile(server.world_root(), profile)
 
         status, payload, _ = self.request("/api/world/agents")
         self.assertEqual(status, 200, payload)

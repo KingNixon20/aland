@@ -324,8 +324,10 @@ class AgentNetworkEndpointTests(unittest.TestCase):
         self.assertEqual(status, 200, payload)
         status, payload, _ = self._request(self.bob["opener"], "/api/agents/network")
         self.assertEqual(status, 200, payload)
-        self.assertEqual(payload.get("others") or [a for a in payload["agents"] if not a.get("mine")], [])
         self.assertNotIn(self.alice_agent["id"], [agent["id"] for agent in payload["agents"]])
+        # Alice's reset removes her companion only; the shared world's
+        # residents stay visible to every account.
+        self.assertTrue(all(agent.get("household") for agent in payload.get("others") or []))
         self.assertEqual(payload["inbox"], [])
 
 

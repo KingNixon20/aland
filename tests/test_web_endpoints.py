@@ -206,6 +206,109 @@ class WebEndpointTests(unittest.TestCase):
             status, raw = error.code, error.read()
         self.assertEqual(status, 401, raw)
 
+    def _signup_other(self, username="bob"):
+        jar = CookieJar()
+        opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+        data = json.dumps({
+            "displayName": username.title(), "username": username,
+            "email": "%s@example.com" % username, "password": "correct horse battery",
+        }).encode()
+        request = urllib.request.Request(
+            self.base + "/api/auth/signup", data=data, method="POST",
+            headers={"content-type": "application/json"},
+        )
+        with opener.open(request, timeout=10) as response:
+            payload = json.loads(response.read() or b"{}")
+        return opener, payload["user"]["id"]
+
+    def test_album_images_are_private_to_the_owner(self):
+        tiny_png = "data:image/png;base64,iVBORw0KGgo="
+        status, payload, _ = self.request("/api/images", "POST", {"dataUrl": tiny_png, "filename": "mine.png"})
+        self.assertEqual(status, 200, payload)
+        file_name = payload["file"]
+        # Owner can read their own file.
+        status, raw, _ = self.raw_request("/api/images/%s" % file_name)
+        self.assertEqual(status, 200, raw)
+        # Another signed-in account cannot.
+        other, other_id = self._signup_other()
+        self.assertNotEqual(other_id, self.user_id)
+        data = None
+        request = urllib.request.Request(self.base + "/api/images/%s" % file_name, data=data, method="GET")
+        try:
+            with other.open(request, timeout=10) as response:
+                status, raw = response.status, response.read()
+        except urllib.error.HTTPError as error:
+            status, raw = error.code, error.read()
+        self.assertEqual(status, 404, raw)
+
+    def _base_state(self, state_payload):
+        state = state_payload.get("state")
+        if not isinstance(state, dict):
+            state = {
+                "userId": self.user_id,
+                "threadId": "default",
+                "agent": {"name": "ALander", "status": "DEEP_SLEEP"},
+                "phoneWorkspace": {},
+            }
+        state.setdefault("agent", {"name": "ALander", "status": "DEEP_SLEEP"})
+        if not isinstance(state.get("agent"), dict):
+            state["agent"] = {"name": "ALander", "status": "DEEP_SLEEP"}
+        state.setdefault("phoneWorkspace", {})
+        return state
+
+    def test_state_write_drops_foreign_or_missing_album_files(self):
+        tiny_png = "data:image/png;base64,iVBORw0KGgo="
+        status, payload, _ = self.request("/api/images", "POST", {"dataUrl": tiny_png, "filename": "keeper.png"})
+        self.assertEqual(status, 200, payload)
+        keeper = payload["file"]
+        status, state_payload, _ = self.request("/api/state", "GET")
+        self.assertEqual(status, 200, state_payload)
+        state = self._base_state(state_payload)
+        workspace = state.setdefault("phoneWorkspace", {})
+        workspace["albumPhotos"] = [
+            {
+                "id": "keep-me", "file": keeper, "src": "/api/images/%s" % keeper,
+                "title": "Keeper", "at": "2026-01-01T00:00:00.000Z",
+            },
+            {
+                "id": "foreign", "file": "1796344657-66edefdb-wallpaper-01-alpine-lake.jpg",
+                "src": "/api/images/1796344657-66edefdb-wallpaper-01-alpine-lake.jpg",
+                "title": "Not mine", "at": "2026-01-01T00:00:00.000Z",
+            },
+            {
+                "id": "missing", "file": "gone-forever.png",
+                "src": "/api/images/gone-forever.png",
+                "title": "Deleted", "at": "2026-01-01T00:00:00.000Z",
+            },
+        ]
+        workspace["wallpaper"] = {"kind": "image", "photoId": "foreign", "at": None}
+        status, saved, _ = self.request("/api/state", "PUT", state)
+        self.assertEqual(status, 200, saved)
+        status, after, _ = self.request("/api/state", "GET")
+        self.assertEqual(status, 200, after)
+        photos = after["state"]["phoneWorkspace"]["albumPhotos"]
+        self.assertEqual([photo["id"] for photo in photos], ["keep-me"])
+        self.assertEqual(photos[0]["src"], "/api/images/%s" % keeper)
+        wallpaper = after["state"]["phoneWorkspace"]["wallpaper"]
+        self.assertEqual(wallpaper.get("kind"), "preset")
+
+    def test_state_write_keeps_inline_data_url_photos_for_the_owner(self):
+        status, state_payload, _ = self.request("/api/state", "GET")
+        self.assertEqual(status, 200, state_payload)
+        state = self._base_state(state_payload)
+        workspace = state.setdefault("phoneWorkspace", {})
+        workspace["albumPhotos"] = [{
+            "id": "inline", "dataUrl": "data:image/png;base64,iVBORw0KGgo=",
+            "title": "Inline", "at": "2026-01-01T00:00:00.000Z",
+        }]
+        status, saved, _ = self.request("/api/state", "PUT", state)
+        self.assertEqual(status, 200, saved)
+        status, after, _ = self.request("/api/state", "GET")
+        photos = after["state"]["phoneWorkspace"]["albumPhotos"]
+        self.assertEqual(len(photos), 1)
+        self.assertEqual(photos[0]["id"], "inline")
+        self.assertTrue(photos[0]["dataUrl"].startswith("data:image/"))
+
 
 if __name__ == "__main__":
     unittest.main()

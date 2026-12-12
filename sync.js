@@ -47,7 +47,10 @@
     const next = list.filter((entry) => !entry || entry.id !== thread.id);
     next.push(thread);
     state.phoneWorkspace.messagesThreads = next;
-    try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); } catch { /* cache only */ }
+    try {
+      if (typeof writeCachedState === "function") writeCachedState(state.userId, state);
+      else localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+    } catch { /* cache only */ }
     if (typeof render === "function") render();
     window.ALandPhone?.refresh?.();
     return true;
@@ -88,12 +91,15 @@
       if (!res.ok) throw new Error(`status ${res.status}`);
       const { state: remote } = await res.json();
       const remoteAt = remote?.savedAt || 0;
+      const accountId = window.ALandAuth?.user?.()?.id || remote.userId;
       if (remote && remoteAt > (state.savedAt || 0)) {
-        localStorage.setItem(STORAGE_KEY, JSON.stringify({
+        const snapshot = {
           ...remote,
-          userId: window.ALandAuth?.user?.()?.id || remote.userId,
-        }));
-        state = loadState();
+          userId: accountId || remote.userId,
+        };
+        if (typeof writeCachedState === "function") writeCachedState(snapshot.userId, snapshot);
+        else localStorage.setItem(STORAGE_KEY, JSON.stringify(snapshot));
+        state = loadState(snapshot.userId);
         render();
       }
       ready = true;

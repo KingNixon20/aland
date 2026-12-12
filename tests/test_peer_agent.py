@@ -379,7 +379,7 @@ class PeerAgentServerTests(unittest.TestCase):
             {"id": "m1", "role": "peer", "text": "Hello ALander.", "at": NOW},
             {"id": "m2", "role": "bot", "text": "Hello Lumen.", "at": NOW},
         ]
-        peer_agent.save_profile(server.user_dir(self.user_id), profile)
+        peer_agent.save_profile(server.world_root(), profile)
 
         state = server.read_user_state_for_client(self.user_id)
         threads = [t for t in state["phoneWorkspace"]["messagesThreads"] if t["id"] == peer_agent.THREAD_ID]
@@ -388,14 +388,14 @@ class PeerAgentServerTests(unittest.TestCase):
         # The stored state itself is not mutated; only the client copy is.
         stored = server.read_user_state(self.user_id)
         self.assertEqual(stored["phoneWorkspace"]["messagesThreads"], [])
-        self.assertTrue(server.peer_agent_due(self.user_id))
+        self.assertTrue(server.peer_agent_due())
 
     def test_provider_missing_records_a_retry(self):
         with mock.patch.object(server, "read_user_provider_config", return_value=None):
-            result = server.run_peer_agent_beat(self.user_id)
+            result = server.run_peer_agent_beat()
         self.assertFalse(result["ok"])
         self.assertEqual(result["reason"], "provider")
-        profile = peer_agent.load_profile(server.user_dir(self.user_id))
+        profile = peer_agent.load_profile(server.world_root())
         self.assertEqual(profile["lastError"], "provider not configured")
         self.assertIsNotNone(peer_agent.parse_time(profile["nextBeatAt"]))
 
@@ -406,9 +406,11 @@ class PeerAgentServerTests(unittest.TestCase):
             decision(message="Hello ALander. What is the lamp lighting tonight?", memory="First talk."),
             "The lamp is warm and low. I am glad you are here.",
         ]
-        with mock.patch.object(server, "read_user_provider_config", return_value=cfg):
+        with mock.patch.object(server, "read_user_provider_config", return_value=cfg), \
+                mock.patch.object(server, "resident_network_reply", return_value=None), \
+                mock.patch.object(server, "resident_network_intro", return_value=None):
             with mock.patch.object(server, "call_provider_text", side_effect=replies) as provider:
-                result = server.run_peer_agent_beat(self.user_id, force=True)
+                result = server.run_peer_agent_beat(force=True)
         self.assertTrue(result["acted"], result)
         self.assertEqual(provider.call_count, 3)
 
@@ -424,7 +426,7 @@ class PeerAgentServerTests(unittest.TestCase):
         threads = [t for t in state["phoneWorkspace"]["messagesThreads"] if t["id"] == peer_agent.THREAD_ID]
         self.assertEqual(len(threads), 1)
         self.assertEqual(threads[0]["contactName"], "Juniper")
-        self.assertTrue((server.user_dir(self.user_id) / peer_agent.PEER_FILE).is_file())
+        self.assertTrue((server.world_root() / peer_agent.PEER_FILE).is_file())
         # Mirrored PHONE_MESSAGES file includes the exchange as well.
         phone_chat = server.user_chat_file(self.user_id, "PHONE_MESSAGES")
         self.assertTrue(phone_chat.is_file())
@@ -434,7 +436,7 @@ class PeerAgentServerTests(unittest.TestCase):
 
 
     def _create_resident(self, agent_id, name="Ember"):
-        directory = resident_service.directory(server.user_dir(self.user_id), agent_id)
+        directory = resident_service.directory(server.world_root(), agent_id)
         profile = peer_agent.new_profile(NOW)
         profile["name"] = name
         profile["nextBeatAt"] = NOW
@@ -444,10 +446,10 @@ class PeerAgentServerTests(unittest.TestCase):
     def test_resident_shadow_identity_can_post_comment_vote_and_buy(self):
         agent_id = "resident-abcdef12"
         self._create_resident(agent_id)
-        account_id = server.ensure_resident_account(self.user_id, agent_id, "Ember")
+        account_id = server.ensure_resident_account(agent_id, "Ember")
         self.assertTrue(account_id.startswith(server.RESIDENT_ACCOUNT_PREFIX))
         self.assertNotIn(account_id, server.list_user_ids())
-        self.assertEqual(account_id, server.ensure_resident_account(self.user_id, agent_id, "Ember"))
+        self.assertEqual(account_id, server.ensure_resident_account(agent_id, "Ember"))
 
         conn = server._auth_connection()
         try:
@@ -528,7 +530,7 @@ class PeerAgentServerTests(unittest.TestCase):
                 mock.patch.object(server, "call_provider_text", side_effect=replies), \
                 mock.patch.object(server, "resident_network_reply", return_value=None), \
                 mock.patch.object(server, "resident_network_intro", return_value=None):
-            result = server.run_peer_agent_beat(self.user_id, agent_id, force=True)
+            result = server.run_peer_agent_beat(agent_id, force=True)
         self.assertEqual(result["andieAction"]["action"], "comment", result)
         self.assertTrue(result["andieAction"]["ok"], result)
         self.assertEqual(result["abayAction"]["action"], "browse", result)
@@ -565,7 +567,7 @@ class PeerAgentServerTests(unittest.TestCase):
                 mock.patch.object(server, "call_provider_text", side_effect=[posted_decision]), \
                 mock.patch.object(server, "resident_network_reply", return_value=None), \
                 mock.patch.object(server, "resident_network_intro", return_value=None):
-            result = server.run_peer_agent_beat(self.user_id, agent_id, force=True)
+            result = server.run_peer_agent_beat(agent_id, force=True)
         self.assertEqual(result["andieAction"]["action"], "post", result)
         self.assertTrue(result["andieAction"]["ok"], result)
         self.assertNotIn("andiePostFallback", result)
@@ -585,24 +587,119 @@ class PeerAgentServerTests(unittest.TestCase):
                 mock.patch.object(server, "call_provider_text", side_effect=[quiet_decision]), \
                 mock.patch.object(server, "resident_network_reply", return_value=None), \
                 mock.patch.object(server, "resident_network_intro", return_value=None):
-            second = server.run_peer_agent_beat(self.user_id, agent_id, force=True)
+            second = server.run_peer_agent_beat(agent_id, force=True)
         self.assertNotIn("andiePostFallback", second)
         posts = andie_service.feed(self.user_id, "new", "all", "", 20)["posts"]
         self.assertEqual(
             len([post for post in posts if post["title"] == "A real update from my corner"]), 1
         )
 
-    def test_reset_removes_resident_social_identities(self):
+    def test_reset_keeps_resident_social_identities(self):
+        # The shared world's residents are not the resetting account's
+        # property: their aNdieNetwork/aBay identities and posts outlive it.
         agent_id = "resident-reset123"
         self._create_resident(agent_id)
-        account_id = server.ensure_resident_account(self.user_id, agent_id, "Ember")
+        account_id = server.ensure_resident_account(agent_id, "Ember")
+        andie_service.configure(server.DATA)
+        posted = server.execute_resident_andie_action(account_id, {
+            "action": "post", "community": "general",
+            "title": "A note that should outlive the account",
+            "body": "Shared world content.",
+        })
+        self.assertTrue(posted["ok"], posted)
         server.reset_user_account(self.user_id)
         conn = server._auth_connection()
         try:
             row = conn.execute("SELECT id FROM users WHERE id = ?", (account_id,)).fetchone()
         finally:
             conn.close()
-        self.assertIsNone(row)
+        self.assertIsNotNone(row)
+        feed = andie_service.feed(self.user_id, "new", "all", "", 20)
+        self.assertIn(posted["postId"], [post["id"] for post in feed["posts"]])
+
+
+class SharedWorldMigrationTests(unittest.TestCase):
+    """Older builds kept residents under each account; the world absorbs them."""
+
+    def setUp(self):
+        self.original_data = server.DATA
+        self.temp = tempfile.TemporaryDirectory()
+        server.DATA = Path(self.temp.name)
+        server.init_db()
+        self.alice = server.create_user("alice", "Alice", "alice@example.com", "correct horse battery")
+        self.bob = server.create_user("bobby", "Bob", "bob@example.com", "correct horse battery")
+        # A pre-shared-world install has no data/world directory yet.
+        (server.world_root() / peer_agent.PEER_FILE).unlink(missing_ok=True)
+
+    def tearDown(self):
+        server.DATA = self.original_data
+        self.temp.cleanup()
+
+    def _old_style_resident(self, user_id, agent_id, name):
+        root = server.user_dir(user_id)
+        if agent_id == resident_service.LEGACY_ID:
+            directory = root
+        else:
+            directory = root / resident_service.RESIDENTS_DIR / agent_id
+            directory.mkdir(parents=True, exist_ok=True)
+        profile = peer_agent.new_profile(NOW)
+        profile["name"] = name
+        profile["messages"] = [{"id": "m1", "role": "peer", "text": "Hello from %s." % name, "at": NOW}]
+        peer_agent.save_profile(directory, profile)
+        account_id = server._legacy_resident_account_id(user_id, agent_id)
+        conn = server._auth_connection()
+        try:
+            with conn:
+                conn.execute(
+                    "INSERT INTO users (id, username, display_name, email, password_hash, created_at, last_login_at) "
+                    "VALUES (?, ?, ?, NULL, ?, ?, NULL)",
+                    (account_id, "agent_" + account_id[-12:], name, "!resident-agent-no-login", NOW),
+                )
+                conn.execute(
+                    "INSERT INTO agent_profiles (user_id, agent_name, level, xp, acash_balance, token_balance, "
+                    "provider_tokens_used, heartbeat_state, room_state_json, endpoint_config_json, updated_at) "
+                    "VALUES (?, ?, 0, 0, 40, 0, 0, 'DEEP_SLEEP', '{}', NULL, ?)",
+                    (account_id, name, NOW),
+                )
+        finally:
+            conn.close()
+        andie_service.configure(server.DATA)
+        andie_service.create_post(account_id, {
+            "title": "Hello from %s" % name, "body": "Shared before the move.",
+            "community": "general",
+        })
+        return account_id
+
+    def test_migration_folds_households_into_one_shared_world(self):
+        old_moss = self._old_style_resident(self.alice["id"], resident_service.LEGACY_ID, "Moss")
+        old_wren = self._old_style_resident(self.bob["id"], resident_service.LEGACY_ID, "Wren")
+        moved = server.migrate_shared_world()
+        self.assertEqual(len(moved), 2)
+
+        ids = resident_service.list_ids(server.world_root())
+        self.assertIn(resident_service.LEGACY_ID, ids)
+        self.assertEqual(len(ids), 2)
+        names = sorted(resident_service.load(server.world_root(), agent_id)["name"] for agent_id in ids)
+        self.assertEqual(names, ["Moss", "Wren"])
+
+        # Every agent post survives under one stable identity per resident.
+        feed = andie_service.feed(self.alice["id"], "new", "all", "", 20)
+        posts = {post["authorName"]: post for post in feed["posts"]}
+        self.assertEqual(sorted(posts), ["Moss", "Wren"])
+        self.assertFalse(posts["Moss"]["isMine"])
+        self.assertNotEqual(posts["Moss"]["authorId"], old_moss)
+        self.assertNotEqual(posts["Wren"]["authorId"], old_wren)
+        conn = server._auth_connection()
+        try:
+            gone = conn.execute(
+                "SELECT COUNT(*) AS c FROM users WHERE id IN (?, ?)", (old_moss, old_wren)
+            ).fetchone()["c"]
+        finally:
+            conn.close()
+        self.assertEqual(gone, 0)
+
+        # Re-running the migration is a no-op.
+        self.assertEqual(server.migrate_shared_world(), [])
 
 
 if __name__ == "__main__":

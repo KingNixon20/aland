@@ -143,6 +143,7 @@ def new_profile(now=None):
         "lastAndiePostAt": None,
         "config": dict(DEFAULT_CONFIG),
         "systemPrompt": "",
+        "createdBy": "",
         "memories": [],
         "messages": [],
     }
@@ -171,6 +172,7 @@ def normalize_profile(raw, now=None):
     )
     profile["config"] = normalize_config(raw.get("config"))
     profile["systemPrompt"] = _clean_text(raw.get("systemPrompt") or raw.get("system_prompt"), 4000)
+    profile["createdBy"] = _clean_text(raw.get("createdBy") or raw.get("created_by"), 64)
     memories = []
     for entry in raw.get("memories") if isinstance(raw.get("memories"), list) else []:
         if not isinstance(entry, dict):

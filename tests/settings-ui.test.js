@@ -135,12 +135,22 @@ function buildPhone() {
     lastSyncedAt: "2026-11-29T10:00:00.000Z",
   };
   const providerConfig = { configured: true, label: "OpenAI", provider: "openai", model: "gpt-4o-mini", providers: [] };
+  const healthStartedAt = Date.now() - 3_661_000; // 1h 1m 1s ago
   function jsonResponse(data, ok = true) {
     return { ok, status: ok ? 200 : 500, json: async () => data };
   }
   async function fetchMock(url, options = {}) {
     const method = options.method || "GET";
     calls.push({ url, method, body: options.body ? JSON.parse(options.body) : null });
+    if (url === "/api/health") {
+      return jsonResponse({
+        ok: true,
+        service: "ALand",
+        auth: true,
+        startedAt: new Date(healthStartedAt).toISOString(),
+        uptimeMs: Date.now() - healthStartedAt,
+      });
+    }
     if (url === "/api/reddit/config") {
       if (method === "POST") {
         const payload = JSON.parse(options.body || "{}");
@@ -175,6 +185,8 @@ function buildPhone() {
     console, Date, Math, JSON, Intl, Promise, Set, Map, Number, String, Array, Object, FormData: FakeFormData,
     setTimeout: (fn) => { fn(); return 0; },
     clearTimeout() {},
+    setInterval: () => 0,
+    clearInterval() {},
     matchMedia: () => ({ matches: false }),
     CustomEvent: class CustomEvent {
       constructor(type, init) { this.type = type; this.detail = init?.detail; }
@@ -285,6 +297,22 @@ test("the Agent tab shows the name field and every personality trait", () => {
     assert.match(markup, new RegExp(`data-settings-trait="${trait.id}"`));
   }
   assert.equal((markup.match(/data-settings-trait=/g) || []).length, Traits.LIST.length);
+});
+
+test("the Agent tab shows a live uptime counter from the server start time", async () => {
+  const { phone, root, listeners, calls } = buildPhone();
+  phone.open();
+  phone.openApp("settings");
+  await settle();
+  listeners.root.click(click(targetFor("[data-settings-tab]", { settingsTab: "agent" })));
+  const markup = shell(root);
+  assert.ok(calls.some((call) => call.url === "/api/health" && call.method === "GET"), "health is loaded for the counter");
+  assert.match(markup, /settings-group-title">Uptime</);
+  assert.match(markup, /settings-status is-on/);
+  assert.match(markup, /data-settings-uptime/);
+  assert.match(markup, /1h 1m \d+s/, "the counter formats the server uptime");
+  assert.match(markup, /Since /);
+  assert.match(markup, /running since the last start/);
 });
 
 test("renaming the agent saves the name and invalidates the cached prompt", () => {
@@ -421,6 +449,7 @@ test("the stylesheet ships the iOS grouped Settings look", () => {
   assert.match(css, /\.settings-trait\.is-on \.settings-check \{ color: #007aff/);
   assert.match(css, /\.settings-swatch-grid \{[^}]*grid-template-columns/);
   assert.match(css, /\.settings-action\.is-danger \{ color: #ff3b30/);
+  assert.match(css, /\.settings-uptime \{[^}]*tabular-nums/);
 });
 
 

@@ -22,7 +22,7 @@
 
   async function api(path, options = {}) {
     const response = await fetch(path, {
-      credentials: "same-origin",
+      credentials: "include",
       ...options,
       headers: { ...(options.body ? { "content-type": "application/json" } : {}), ...(options.headers || {}) },
     });
@@ -113,10 +113,31 @@
     gate.setAttribute("inert", "");
   }
 
+  // Drops the pre-user-scoped cache key. Only adopt it when it clearly belongs
+  // to the account signing in — otherwise discard it so another person's
+  // Album/state never becomes this session's starting point.
+  function adoptLegacyCache(accountId) {
+    try {
+      const legacy = localStorage.getItem(STORAGE_KEY);
+      if (!legacy) return;
+      const scoped = typeof stateStorageKey === "function" ? stateStorageKey(accountId) : STORAGE_KEY;
+      if (!localStorage.getItem(scoped)) {
+        try {
+          const parsed = JSON.parse(legacy);
+          if (parsed && typeof parsed === "object" && String(parsed.userId || "") === String(accountId || "")) {
+            localStorage.setItem(scoped, legacy);
+          }
+        } catch { /* discard unreadable cache */ }
+      }
+      localStorage.removeItem(STORAGE_KEY);
+    } catch { /* ignore */ }
+  }
+
   function hydrateState(remote, account) {
     const defaults = cloneDefault();
     defaults.userId = account.id;
     defaults.threadId = "default";
+    adoptLegacyCache(account.id);
     if (remote && typeof remote === "object" && !Array.isArray(remote)) {
       const merged = {
         ...defaults,
@@ -129,13 +150,14 @@
         preferences: { ...defaults.preferences, ...(remote.preferences || {}) },
       };
       try {
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(merged));
-        state = loadState();
+        if (typeof writeCachedState === "function") writeCachedState(account.id, merged);
+        else localStorage.setItem(STORAGE_KEY, JSON.stringify(merged));
+        state = loadState(account.id);
       } catch {
         state = merged;
       }
     } else {
-      state = defaults;
+      state = loadState(account.id) || defaults;
     }
     state.userId = account.id;
     state.threadId = state.threadId || "default";
@@ -146,6 +168,8 @@
   async function enter(account) {
     if (!account || !account.id) return;
     user = account;
+    // Publish the account before hydrating so any loadState() call keys correctly.
+    window.__ALandAuthUser = account;
     let remote = null;
     try {
       const payload = await api("/api/state");
@@ -153,6 +177,7 @@
     } catch (error) {
       if (error.status === 401) {
         user = null;
+        window.__ALandAuthUser = null;
         showGate();
         return;
       }
@@ -164,7 +189,6 @@
     hideGate();
     setError(signinError, "");
     setError(signupError, "");
-    window.__ALandAuthUser = account;
     if (typeof saveState === "function") saveState();
     window.ALandHeartbeat?.scheduleNext?.();
     window.ALandSync?.boot?.();
@@ -198,10 +222,14 @@
   }
 
   async function signOut() {
+    const accountId = user?.id || window.__ALandAuthUser?.id || "";
     try { await api("/api/auth/logout", { method: "POST" }); } catch { /* clear locally regardless */ }
     user = null;
     window.__ALandAuthUser = null;
-    try { localStorage.removeItem(STORAGE_KEY); } catch { /* ignore */ }
+    try {
+      if (typeof clearCachedState === "function") clearCachedState(accountId);
+      else localStorage.removeItem(STORAGE_KEY);
+    } catch { /* ignore */ }
     try {
       state = cloneDefault();
       if (typeof render === "function") render();
@@ -216,10 +244,14 @@
   }
 
   async function deleteAccount() {
+    const accountId = user?.id || window.__ALandAuthUser?.id || "";
     await api("/api/account", { method: "DELETE" });
     user = null;
     window.__ALandAuthUser = null;
-    try { localStorage.removeItem(STORAGE_KEY); } catch { /* ignore */ }
+    try {
+      if (typeof clearCachedState === "function") clearCachedState(accountId);
+      else localStorage.removeItem(STORAGE_KEY);
+    } catch { /* ignore */ }
     try {
       state = cloneDefault();
       if (typeof render === "function") render();

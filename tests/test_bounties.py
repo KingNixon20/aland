@@ -119,7 +119,7 @@ class BountyEndpointTests(unittest.TestCase):
         })
         profile = peer_agent.new_profile("2026-11-20T09:00:00.000Z")
         profile["name"] = "Moss"
-        peer_agent.save_profile(server.user_dir(self.user_id), profile)
+        peer_agent.save_profile(server.world_root(), profile)
 
     def tearDown(self):
         self.httpd.shutdown()
@@ -197,7 +197,7 @@ class BountyEndpointTests(unittest.TestCase):
         self.assertEqual(len([entry for entry in payload["credits"] if entry["tokens"]]), 1)
 
     def test_peer_takes_one_open_bounty_and_stops_while_holding_one(self):
-        directory = server.user_dir(self.user_id)
+        directory = server.world_root()
         first = server.peer_agent_claim_bounty(self.user_id, peer_agent.load_profile(directory))
         self.assertIsNotNone(first)
         self.assertEqual(first["claimedBy"], "peer")

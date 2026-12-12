@@ -1,4 +1,10 @@
 const STORAGE_KEY = "aland.state.v1";
+// State cache is per-account so one browser profile can hold several users
+// without one person's Album, wallpaper, or messages appearing in another's.
+function stateStorageKey(userId) {
+  const id = String(userId || "").trim();
+  return id && id !== "default" ? `${STORAGE_KEY}:${id}` : STORAGE_KEY;
+}
 const TRACE_LIMIT = 200;
 const TOPUP_COOLDOWN_MS = 120000;
 const TRACE_KINDS = ["heartbeat", "provider", "response", "tool", "wallet", "chat", "activity", "system", "error"];
@@ -49,8 +55,11 @@ const ROOM_STATES = {
 const CHAT_THEMES = [
   { id: "nova", label: "Nova", blurb: "Purple nebula glass, star dust and glowing gradient bubbles — a spacey midnight feel." },
   { id: "win95", label: "95", blurb: "Teal desktop, navy title bar, grey chrome and hard bevels — a crisp 1995 window." },
-  { id: "apple", label: "Apple", blurb: "iOS Messages: clean white air, one strong blue, soft rounded bubbles." },
+  { id: "wxp", label: "Wxp", blurb: "Luna blue chrome, bliss-green hills and glossy XP buttons — a 2001 desktop chat." },
   { id: "vista", label: "Vista", blurb: "Aero glass over an aurora sky — glossy translucent panels and highlights." },
+  { id: "w10", label: "W10", blurb: "Flat Fluent chrome, sharp edges and one accent blue — a clean Windows 10 panel." },
+  { id: "apple", label: "Apple", blurb: "iOS Messages: clean white air, one strong blue, soft rounded bubbles." },
+  { id: "andy", label: "Andy", blurb: "Holo-era Android Messaging: grey canvas, green outgoing bubbles and Roboto chrome." },
 ];
 const VISIT_STATUSES = ["LEFT_WHILE_RESTING", "QUEUED", "READ", "REPLIED"];
 const CHAT_STATUSES = ["QUEUED", "SENT", "READ", "REPLIED"];
@@ -129,7 +138,9 @@ const DEFAULT_STATE = {
   },
 };
 
-let state = loadState();
+// Start from defaults; auth.js hydrates the signed-in account's cache next.
+// Never read the shared/unscoped cache here — it may belong to another user.
+let state = cloneDefault();
 window.ALandMCP?.setCustomTools?.(state.customTools || []);
 let toastTimer;
 let microphoneStream;
@@ -242,6 +253,17 @@ function normalizeChatAttachment(raw) {
     if (!/^data:image\/(png|jpe?g|webp|gif);base64,/i.test(url) || url.length > 1600000) return null;
     const caption = typeof raw.caption === "string" ? raw.caption.trim().slice(0, 120) : "";
     return { type: "image", url, ...(caption ? { caption } : {}) };
+  }
+  if (raw.type === "video") {
+    // Public https video links, YouTube/Vimeo watch URLs, or a local
+    // /api/media/videos/… file the agent downloaded into the workspace.
+    const url = typeof raw.url === "string" ? raw.url.trim() : "";
+    if (!url || url.length > 1000) return null;
+    const isLocal = /^\/api\/media\/videos\/[A-Za-z0-9._-]+$/.test(url);
+    const isHttps = /^https:\/\//i.test(url);
+    if (!isLocal && !isHttps) return null;
+    const caption = typeof raw.caption === "string" ? raw.caption.trim().slice(0, 120) : "";
+    return { type: "video", url, ...(caption ? { caption } : {}) };
   }
   if (raw.type === "captcha") {
     // A CAPTCHA/robot-check intervention request. The agent cannot clear this
@@ -616,10 +638,44 @@ function reconcileAkeaState(target) {
   workspace.akeaPlacements = placements;
 }
 
-function loadState() {
+function readCachedState(userId) {
+  const wanted = String(userId || "").trim();
+  if (!wanted || wanted === "default") return null;
   try {
-    const saved = JSON.parse(localStorage.getItem(STORAGE_KEY));
-    if (!saved || typeof saved !== "object") return cloneDefault();
+    const raw = localStorage.getItem(stateStorageKey(wanted));
+    if (!raw) return null;
+    const saved = JSON.parse(raw);
+    if (!saved || typeof saved !== "object" || Array.isArray(saved)) return null;
+    const cachedUser = String(saved.userId || "").trim();
+    // A cache written for someone else must never hydrate this account.
+    if (cachedUser && cachedUser !== wanted) return null;
+    return saved;
+  } catch {
+    return null;
+  }
+}
+
+function writeCachedState(userId, snapshot) {
+  const wanted = String(userId || "").trim();
+  if (!wanted || wanted === "default") return;
+  try {
+    localStorage.setItem(stateStorageKey(wanted), JSON.stringify(snapshot));
+  } catch { /* cache only */ }
+}
+
+function clearCachedState(userId) {
+  try { localStorage.removeItem(STORAGE_KEY); } catch { /* ignore */ }
+  const wanted = String(userId || "").trim();
+  if (wanted && wanted !== "default") {
+    try { localStorage.removeItem(stateStorageKey(wanted)); } catch { /* ignore */ }
+  }
+}
+
+function loadState(userIdHint) {
+  try {
+    const userId = String(userIdHint || window.__ALandAuthUser?.id || "").trim();
+    const saved = readCachedState(userId);
+    if (!saved) return cloneDefault();
     const defaults = cloneDefault();
     const lifecycle = window.ALandLifecycle;
     const next = {
@@ -822,10 +878,8 @@ function saveState() {
   state.savedAt = Date.now();
   // localStorage is only the instant cache — sync.js keeps the durable copy on
   // the server. A full cache (the Album alone may hold many MB) must never
-  // break a save or the turn that triggered it.
-  try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
-  } catch { /* cache only */ }
+  // break a save or the turn that triggered it. The cache key is per-account.
+  writeCachedState(state.userId, state);
   window.queueSync?.();
 }
 
@@ -2594,6 +2648,52 @@ function showToast(message) {
   toastTimer = setTimeout(() => toast.classList.remove("show"), 2400);
 }
 
+// ---- Achievement confetti: a short rain over the home shell ----
+const CONFETTI_COLORS = [
+  "#e8ba83", "#f0d7a8", "#a0c8b3", "#8ec9e8", "#c7a4e0",
+  "#f08f8f", "#f4e07a", "#ffffff", "#7fd4c1", "#e9a0c8",
+];
+
+function celebrateConfetti({ count = 42, durationMs = 2800 } = {}) {
+  if (typeof document === "undefined") return 0;
+  if (window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches) return 0;
+  const host = document.querySelector(".app-shell") || document.querySelector("#app") || document.body;
+  if (!host) return 0;
+  let layer = host.querySelector(":scope > .confetti-layer");
+  if (!layer) {
+    layer = document.createElement("div");
+    layer.className = "confetti-layer";
+    layer.setAttribute("aria-hidden", "true");
+    host.appendChild(layer);
+  }
+  const total = Math.max(8, Math.min(80, Math.round(count)));
+  const maxMs = Math.max(1200, Math.min(6000, durationMs));
+  for (let index = 0; index < total; index += 1) {
+    const bit = document.createElement("span");
+    bit.className = "confetti-bit";
+    const width = 5 + Math.random() * 7;
+    const height = width * (0.7 + Math.random() * 1.1);
+    const spin = (Math.random() > 0.5 ? 1 : -1) * (180 + Math.random() * 540);
+    const drift = (Math.random() * 2 - 1) * 110;
+    const duration = (maxMs * (0.55 + Math.random() * 0.55)) / 1000;
+    bit.style.left = `${Math.random() * 100}%`;
+    bit.style.setProperty("--confetti-color", CONFETTI_COLORS[index % CONFETTI_COLORS.length]);
+    bit.style.setProperty("--confetti-w", `${width.toFixed(1)}px`);
+    bit.style.setProperty("--confetti-h", `${height.toFixed(1)}px`);
+    bit.style.setProperty("--confetti-radius", Math.random() > 0.72 ? "50%" : "2px");
+    bit.style.setProperty("--confetti-spin", `${spin.toFixed(0)}deg`);
+    bit.style.setProperty("--confetti-drift", `${drift.toFixed(0)}px`);
+    bit.style.setProperty("--confetti-duration", `${duration.toFixed(2)}s`);
+    bit.style.setProperty("--confetti-delay", `${(Math.random() * 0.35).toFixed(2)}s`);
+    layer.appendChild(bit);
+  }
+  window.setTimeout(() => {
+    if (layer.childElementCount) layer.replaceChildren();
+    if (layer.parentElement) layer.remove();
+  }, maxMs + 900);
+  return total;
+}
+
 // ---- Home visit: notes left for later, read on the ALander's own time ----
 const VISIT_VIBES = ["Cozy", "Quiet", "Hopeful", "Tired", "Playful", "Curious"];
 
@@ -3056,6 +3156,7 @@ function render() {
   const latestActivity = sanitizeUserFacingText(state.aLog.at(-1)?.summary);
   document.querySelector("#activity-label").textContent = latestActivity || "No activity logs yet";
   updateTalentCardCount();
+  refreshTalentCatalog();
   document.querySelector("#collection-count").textContent = `${agent.collections.length} items`;
   updateLogCard();
   document.querySelector("#inbox-badge").hidden = state.inbox.length === 0;
@@ -3191,29 +3292,71 @@ async function emailApi(path, options = {}) {
   return data;
 }
 
+const EMAIL_PROVIDER_OPTIONS = [
+  { id: "google", label: "Google (Gmail)", kind: "imap", hint: "Use a Google app password (Google Account → Security → 2-Step Verification → App passwords). IMAP must be enabled in Gmail settings." },
+  { id: "yahoo", label: "Yahoo Mail", kind: "imap", hint: "Use a 16-character Yahoo app password (Account Info → Account Security → Generate app password). Yahoo rejects the main account password for IMAP/SMTP." },
+  { id: "outlook", label: "Outlook / Hotmail", kind: "imap", hint: "Use an app password or OAuth, and confirm IMAP/SMTP access is enabled for the account." },
+  { id: "imap", label: "Other IMAP / SMTP", kind: "imap", hint: "Enter the IMAP and SMTP hosts from your mail provider. Use an app password when the provider requires one." },
+  { id: "agentmail", label: "AgentMail (API)", kind: "api", hint: "Agent-first mailbox over an HTTP API. Paste an API key from console.agentmail.to. Leave the inbox id blank and ALand will create one for you." },
+];
+
+function emailProviderOption(id) {
+  return EMAIL_PROVIDER_OPTIONS.find((entry) => entry.id === id) || EMAIL_PROVIDER_OPTIONS[3];
+}
+
 function emailSettingsMarkup(cfg) {
   const configured = cfg?.configured === true;
   const hasPassword = cfg?.hasPassword === true;
+  const hasApiKey = cfg?.hasApiKey === true;
+  const providerId = String(cfg?.provider || "imap").toLowerCase();
+  const provider = emailProviderOption(providerId);
+  const isApi = provider.kind === "api";
   const lastSynced = cfg?.lastSyncedAt
     ? new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }).format(new Date(cfg.lastSyncedAt))
     : "Never";
+  const providerOptions = EMAIL_PROVIDER_OPTIONS.map((entry) =>
+    `<option value="${escapeHTML(entry.id)}" ${entry.id === provider.id ? "selected" : ""}>${escapeHTML(entry.label)}</option>`
+  ).join("");
   return `<div class="setting-row me-email-status">
-      <span class="setting-label"><strong>${configured ? "Agent mailbox configured" : "No agent mailbox configured"}</strong><small>${configured ? `${escapeHTML(cfg.emailAddress)} · last sync ${escapeHTML(lastSynced)}` : "aEmail stays at strict zero state until you connect an account."}</small></span>${icon(configured ? "mail-check" : "mail-plus")}
+      <span class="setting-label"><strong>${configured ? "Agent mailbox configured" : "No agent mailbox configured"}</strong><small>${configured ? `${escapeHTML(cfg.emailAddress || provider.label)} · ${escapeHTML(provider.label)} · last sync ${escapeHTML(lastSynced)}` : "aEmail stays at strict zero state until you connect an account."}</small></span>${icon(configured ? "mail-check" : "mail-plus")}
     </div>
-    <form class="form-stack" id="email-config-form">
-      <label class="field-label">Agent email address<input class="field-input" name="emailAddress" type="email" autocomplete="off" value="${escapeHTML(cfg?.emailAddress || "")}" placeholder="alander@example.com" required /></label>
-      <label class="field-label">IMAP/SMTP username<input class="field-input" name="username" autocomplete="off" value="${escapeHTML(cfg?.username || cfg?.emailAddress || "")}" placeholder="Usually the full email address" /></label>
-      <label class="field-label">Display name<input class="field-input" name="displayName" maxlength="80" autocomplete="off" value="${escapeHTML(cfg?.displayName || "")}" placeholder="ALander" /></label>
-      <div class="me-email-grid">
-        <label class="field-label">IMAP host<input class="field-input" name="imapHost" autocomplete="off" value="${escapeHTML(cfg?.imapHost || "")}" placeholder="imap.gmail.com" required /></label>
-        <label class="field-label">Port<input class="field-input" name="imapPort" type="number" min="1" max="65535" value="${escapeHTML(String(cfg?.imapPort || 993))}" required /></label>
+    <form class="form-stack" id="email-config-form" data-email-provider="${escapeHTML(provider.id)}">
+      <input type="hidden" name="provider" value="${escapeHTML(provider.id)}" data-email-provider-field />
+      <label class="field-label">Email provider
+        <select class="field-input" name="providerSelect" data-email-provider-select>
+          ${providerOptions}
+        </select>
+      </label>
+      <p class="me-hint" data-email-provider-hint>${escapeHTML(provider.hint)}</p>
+      <div data-email-fields-imap ${isApi ? "hidden" : ""}>
+        <div class="form-stack">
+          <label class="field-label">Agent email address<input class="field-input" name="emailAddress" type="email" autocomplete="off" value="${escapeHTML(cfg?.emailAddress || "")}" placeholder="alander@gmail.com" /></label>
+          <label class="field-label">IMAP/SMTP username<input class="field-input" name="username" autocomplete="off" value="${escapeHTML(cfg?.username || cfg?.emailAddress || "")}" placeholder="Usually the full email address" /></label>
+          <div class="me-email-grid">
+            <label class="field-label">IMAP host<input class="field-input" name="imapHost" autocomplete="off" value="${escapeHTML(cfg?.imapHost || "")}" placeholder="imap.gmail.com" /></label>
+            <label class="field-label">Port<input class="field-input" name="imapPort" type="number" min="1" max="65535" value="${escapeHTML(String(cfg?.imapPort || 993))}" /></label>
+          </div>
+          <div class="me-email-grid">
+            <label class="field-label">SMTP host<input class="field-input" name="smtpHost" autocomplete="off" value="${escapeHTML(cfg?.smtpHost || "")}" placeholder="smtp.gmail.com" /></label>
+            <label class="field-label">Port<input class="field-input" name="smtpPort" type="number" min="1" max="65535" value="${escapeHTML(String(cfg?.smtpPort || 587))}" /></label>
+          </div>
+          <label class="field-label">Account password / app password<input class="field-input" name="password" type="password" autocomplete="off" placeholder="${hasPassword ? "Saved on the server. Leave blank to keep it." : "App password or account password"}" /></label>
+        </div>
       </div>
-      <div class="me-email-grid">
-        <label class="field-label">SMTP host<input class="field-input" name="smtpHost" autocomplete="off" value="${escapeHTML(cfg?.smtpHost || "")}" placeholder="smtp.gmail.com" required /></label>
-        <label class="field-label">Port<input class="field-input" name="smtpPort" type="number" min="1" max="65535" value="${escapeHTML(String(cfg?.smtpPort || 587))}" required /></label>
+      <div data-email-fields-api ${isApi ? "" : "hidden"}>
+        <div class="form-stack">
+          <label class="field-label">Agent email address<input class="field-input" name="agentmailEmail" type="email" autocomplete="off" value="${escapeHTML(cfg?.emailAddress || "")}" placeholder="alander@agentmail.to" /></label>
+          <label class="field-label">AgentMail API key
+            <span class="secret-field">
+              <input class="field-input" name="apiKey" type="password" autocomplete="off" value="" placeholder="${hasApiKey ? "Saved on the server. Leave blank to keep it." : "am_…"}" />
+              <button type="button" class="secret-toggle" data-secret-toggle aria-label="Show API key" title="Show API key">${icon("eye")}</button>
+            </span>
+          </label>
+        </div>
       </div>
-      <label class="field-label">Account password / app password<input class="field-input" name="password" type="password" autocomplete="off" placeholder="${hasPassword ? "Saved on the server. Leave blank to keep it." : "Yahoo: app password, or the account password"}" ${hasPassword ? "" : "required"} /></label>
-      <p class="me-hint">Yahoo Mail uses the full email address as the username and normally requires an app password when two-step verification is on; a normal account password may be rejected. Gmail and Outlook also require app passwords.</p>
+      <p class="me-hint" data-email-provider-detail>${isApi
+        ? "No IMAP or SMTP. Paste the API key from console.agentmail.to — ALand talks to AgentMail over HTTPS."
+        : "Hosts and ports are optional when a provider preset is selected."}</p>
       <button class="primary-action" type="submit">${icon("save")}Save agent mailbox</button>
       <div class="action-row me-email-actions">
         <button class="secondary-action" type="button" data-email-test ${configured ? "" : "disabled"}>${icon("plug-zap")}Test connection</button>
@@ -3223,12 +3366,77 @@ function emailSettingsMarkup(cfg) {
     <p class="me-hint">Only ${escapeHTML(state.agent.name)} can send, reply, forward, or delete mail through its MCP tools. The aEmail app on the phone is strictly read-only for you.</p>`;
 }
 
+function applyEmailProviderForm(form, providerId) {
+  const provider = emailProviderOption(providerId);
+  const isApi = provider.kind === "api";
+  form.dataset.emailProvider = provider.id;
+  const hidden = form.querySelector("[data-email-provider-field]");
+  if (hidden) {
+    hidden.value = provider.id;
+    hidden.disabled = false;
+  }
+  const select = form.querySelector("[data-email-provider-select]");
+  if (select && select.value !== provider.id) select.value = provider.id;
+  const hint = form.querySelector("[data-email-provider-hint]");
+  if (hint) hint.textContent = provider.hint;
+  const detail = form.querySelector("[data-email-provider-detail]");
+  if (detail) {
+    detail.textContent = isApi
+      ? "No IMAP or SMTP. Paste the API key from console.agentmail.to — ALand talks to AgentMail over HTTPS."
+      : "Hosts and ports are optional when a provider preset is selected.";
+  }
+  const imapFields = form.querySelector("[data-email-fields-imap]");
+  const apiFields = form.querySelector("[data-email-fields-api]");
+  if (imapFields) imapFields.hidden = isApi;
+  if (apiFields) apiFields.hidden = !isApi;
+
+  // Prefill well-known IMAP/SMTP hosts when the picker changes.
+  const presets = {
+    google: { imapHost: "imap.gmail.com", imapPort: 993, smtpHost: "smtp.gmail.com", smtpPort: 587 },
+    yahoo: { imapHost: "imap.mail.yahoo.com", imapPort: 993, smtpHost: "smtp.mail.yahoo.com", smtpPort: 587 },
+    outlook: { imapHost: "outlook.office365.com", imapPort: 993, smtpHost: "smtp.office365.com", smtpPort: 587 },
+  }[provider.id];
+  if (presets && imapFields) {
+    for (const [name, value] of Object.entries(presets)) {
+      const input = imapFields.querySelector(`[name="${name}"]`);
+      if (input && !String(input.value || "").trim()) input.value = String(value);
+    }
+  }
+
+  // Disable the hidden block so FormData never carries IMAP fields for
+  // AgentMail (or the API key field for IMAP providers).
+  for (const input of form.querySelectorAll("input, select, textarea")) {
+    if (!input.name || input.name === "provider") continue;
+    const inApiBlock = Boolean(apiFields && apiFields.contains(input));
+    const inImapBlock = Boolean(imapFields && imapFields.contains(input));
+    if (isApi && inImapBlock) input.disabled = true;
+    else if (!isApi && inApiBlock) input.disabled = true;
+    else input.disabled = false;
+    input.required = false;
+  }
+  if (isApi) {
+    const apiKey = form.querySelector('[data-email-fields-api] [name="apiKey"]');
+    if (apiKey && !apiKey.placeholder.includes("Saved")) apiKey.required = true;
+    const email = form.querySelector('[data-email-fields-api] [name="agentmailEmail"]');
+    if (email) email.required = true;
+  } else {
+    for (const name of ["emailAddress", "imapHost", "smtpHost"]) {
+      const input = form.querySelector(`[data-email-fields-imap] [name="${name}"]`);
+      if (input) input.required = true;
+    }
+    const password = form.querySelector('[data-email-fields-imap] [name="password"]');
+    if (password && !password.placeholder.includes("Saved")) password.required = true;
+  }
+}
+
 async function refreshEmailSettingsPanel() {
   const panel = document.querySelector("#me-email-panel");
   if (!panel) return;
   try {
     const cfg = await emailApi("/api/email/config");
     panel.innerHTML = emailSettingsMarkup(cfg);
+    const form = panel.querySelector("#email-config-form");
+    if (form) applyEmailProviderForm(form, cfg?.provider || "imap");
   } catch (error) {
     panel.innerHTML = `<p class="me-hint">Could not load the agent mailbox: ${escapeHTML(error.message || "server unavailable")}</p>`;
   }
@@ -3237,31 +3445,56 @@ async function refreshEmailSettingsPanel() {
 
 async function saveEmailConfig(form) {
   const button = form.querySelector('button[type="submit"]');
-  const values = Object.fromEntries(new FormData(form));
+  const provider = String(
+    form.querySelector('[data-email-provider-field]')?.value
+    || form.querySelector('[data-email-provider-select]')?.value
+    || form.dataset.emailProvider
+    || "imap"
+  ).toLowerCase();
+  const isAgentMail = provider === "agentmail" || provider === "api";
+  const pick = (name) => String(form.querySelector(`[name="${name}"]`)?.value ?? "").trim();
   if (button) button.disabled = true;
   try {
-    await emailApi("/api/email/config", {
+    const payload = {
+      provider: isAgentMail ? "agentmail" : provider,
+      displayName: pick("displayName"),
+      enabled: true,
+    };
+    if (isAgentMail) {
+      payload.emailAddress = pick("agentmailEmail");
+      payload.apiKey = pick("apiKey");
+    } else {
+      payload.emailAddress = pick("emailAddress");
+      payload.username = pick("username");
+      payload.imapHost = pick("imapHost");
+      payload.imapPort = pick("imapPort");
+      payload.smtpHost = pick("smtpHost");
+      payload.smtpPort = pick("smtpPort");
+      payload.password = pick("password");
+    }
+    const saved = await emailApi("/api/email/config", {
       method: "POST",
-      body: JSON.stringify({
-        emailAddress: values.emailAddress,
-        username: values.username,
-        displayName: values.displayName,
-        imapHost: values.imapHost,
-        imapPort: values.imapPort,
-        smtpHost: values.smtpHost,
-        smtpPort: values.smtpPort,
-        password: values.password,
-        enabled: true,
-      }),
+      body: JSON.stringify(payload),
     });
     await refreshEmailSettingsPanel();
     window.dispatchEvent(new CustomEvent("aland:email-config"));
+    const warning = saved?.config?.warning || saved?.warning || "";
+    if (warning) {
+      showToast(warning);
+      return;
+    }
     let message = "Agent mailbox saved";
     try {
       const result = await emailApi("/api/email/test", { method: "POST" });
-      message = result.ok
-        ? "Mailbox saved · IMAP and SMTP are reachable"
-        : `Mailbox saved · IMAP ${result.imap ? "ok" : "failed"} · SMTP ${result.smtp ? "ok" : "failed"}`;
+      if (result.provider === "agentmail" || isAgentMail) {
+        message = result.ok
+          ? `AgentMail ready${result.emailAddress ? ` · ${result.emailAddress}` : ""}`
+          : "AgentMail saved, but the connection test failed";
+      } else {
+        message = result.ok
+          ? "Mailbox saved · IMAP and SMTP are reachable"
+          : `Mailbox saved · IMAP ${result.imap ? "ok" : "failed"} · SMTP ${result.smtp ? "ok" : "failed"}`;
+      }
     } catch (error) {
       message = `Mailbox saved, but login failed: ${error.message || "unknown error"}`;
     }
@@ -3275,10 +3508,14 @@ async function saveEmailConfig(form) {
 
 async function testEmailConnection(button) {
   if (button) button.disabled = true;
-  showToast("Testing IMAP and SMTP…");
+  showToast("Testing the mailbox connection…");
   try {
     const result = await emailApi("/api/email/test", { method: "POST" });
-    showToast(result.ok ? "IMAP and SMTP are reachable" : `IMAP ${result.imap ? "ok" : "failed"} · SMTP ${result.smtp ? "ok" : "failed"}`);
+    if (result.provider === "agentmail") {
+      showToast(result.ok ? "AgentMail is reachable" : "AgentMail connection failed");
+    } else {
+      showToast(result.ok ? "IMAP and SMTP are reachable" : `IMAP ${result.imap ? "ok" : "failed"} · SMTP ${result.smtp ? "ok" : "failed"}`);
+    }
   } catch (error) {
     showToast(error.message || "Connection test failed");
   } finally {
@@ -3495,12 +3732,12 @@ function renderMeScreen() {
     </section>
     <section class="me-section" aria-labelledby="me-data-title">
       <h2 class="me-section-title" id="me-data-title">Data</h2>
-      <div class="setting-row"><span class="setting-label"><strong>Reset to zero state</strong><small>Clears this account's chat files, inventory, memories, balances, level and XP, then restores only the starter chair and lamp.</small></span>${icon("rotate-ccw")}</div>
+      <div class="setting-row"><span class="setting-label"><strong>Reset to zero state</strong><small>Clears this account's chat files, inventory, memories, balances, level and XP, deletes the resident agents you created, then restores only the starter chair and lamp.</small></span>${icon("rotate-ccw")}</div>
       <button class="secondary-action me-wide danger-action" type="button" data-reset-zero>${icon("rotate-ccw")}Reset to zero state</button>
     </section>
     <section class="me-section" aria-labelledby="me-delete-title">
       <h2 class="me-section-title" id="me-delete-title">Delete Account</h2>
-      <div class="setting-row"><span class="setting-label"><strong>Erase this account completely</strong><small>Deletes the account, profile, sessions, balances, memories, inventory and every user-scoped file on the server. This cannot be undone.</small></span>${icon("trash-2")}</div>
+      <div class="setting-row"><span class="setting-label"><strong>Erase this account completely</strong><small>Deletes the account, profile, sessions, balances, memories, inventory, the resident agents you created, and every user-scoped file on the server. This cannot be undone.</small></span>${icon("trash-2")}</div>
       <button class="secondary-action me-wide danger-action" type="button" data-delete-account>${icon("trash-2")}Delete Account</button>
     </section>`;
   refreshIcons();
@@ -4359,8 +4596,11 @@ function talentGridEntries(catalog) {
   const entries = (Array.isArray(catalog) ? catalog : []).filter(Boolean).map((book) => {
     const slug = String(book.slug || "").toLowerCase();
     const cost = Number(book.costAl) || 0;
+    // A talent is learned only once it is owned (user origin / unlocked flag).
+    // Free built-ins stay in the catalog but are not "learned" until acquired
+    // (paced by the 20-minute learn cooldown).
     const unlocked = book.origin === "user"
-      || (book.origin === "builtin" && cost <= 0)
+      || book.unlocked === true
       || legacyNames.has(String(book.name || "").toLowerCase())
       || legacyNames.has(slug);
     return {
@@ -4409,8 +4649,13 @@ function talentGridMarkup(entries) {
 }
 
 async function showTalent() {
-  const entries = talentGridEntries(window.ALandHost?.talentCatalog || []);
-  showSheet("SKILLS & CURIOSITY", "Talents", "A grid of every talent book — unlocked ones shine, locked ones stay greyed out.", talentGridMarkup(entries));
+  // Prefer a live catalog so learned books appear even on first open.
+  const catalog = window.ALandHost?.talentCatalog || [];
+  let entries = talentGridEntries(catalog);
+  if (!entries.length) {
+    entries = await refreshTalentCatalog();
+  }
+  showSheet("SKILLS & CURIOSITY", "Talents", "Learned talents shine — locked ones stay greyed out until learned.", talentGridMarkup(entries));
   try {
     const result = await window.ALandHost?.listTalents?.();
     if (!result || !result.ok || !Array.isArray(result.talents)) return;
@@ -4468,6 +4713,10 @@ function syncAchievements() {
   showToast(fresh.length === 1
     ? `Achievement unlocked: ${fresh[0].title}${bonus}`
     : `${fresh.length} achievements unlocked!${bonus}`);
+  try {
+    const celebrate = window.celebrateConfetti || celebrateConfetti;
+    celebrate({ count: fresh.length === 1 ? 42 : 56 });
+  } catch { /* decoration only */ }
   return fresh;
 }
 
@@ -4521,9 +4770,49 @@ function showAchievements() {
 
 function updateTalentCardCount(entries) {
   const node = document.querySelector("#talent-count");
-  if (!node) return;
   const list = Array.isArray(entries) ? entries : talentGridEntries(window.ALandHost?.talentCatalog || []);
-  node.textContent = `${list.filter((entry) => entry.unlocked).length} unlocked`;
+  const unlocked = list.filter((entry) => entry.unlocked);
+  if (node) node.textContent = `${unlocked.length} unlocked`;
+  updateTalentCardSlots(unlocked);
+}
+
+function updateTalentCardSlots(unlocked) {
+  const slots = document.querySelector("#talent-slots");
+  const names = document.querySelector("#talent-names");
+  const learned = (Array.isArray(unlocked) ? unlocked : []).slice(0, 3);
+  if (slots) {
+    const parts = learned.map((entry) => `<span class="talent-slot is-learned" title="${escapeHTML(entry.name)}"><span class="talent-medallion">${icon("sparkles")}</span></span>`);
+    const totalSlots = 3;
+    for (let index = learned.length; index < totalSlots; index += 1) {
+      const isNext = index === learned.length && learned.length > 0;
+      parts.push(isNext
+        ? `<span class="talent-slot is-next"><span class="talent-medallion">${icon("plus")}</span></span>`
+        : `<span class="talent-slot is-locked"><span class="talent-medallion">${icon("lock-keyhole")}</span></span>`);
+    }
+    slots.innerHTML = parts.join("");
+  }
+  if (names) {
+    const labels = learned.map((entry) => entry.name);
+    const extra = Math.max(0, (Array.isArray(unlocked) ? unlocked.length : 0) - learned.length);
+    names.textContent = labels.length
+      ? `${labels.join(" · ")}${extra ? ` +${extra}` : ""}`
+      : "No talents learned yet";
+  }
+  if (typeof refreshIcons === "function") refreshIcons();
+}
+
+async function refreshTalentCatalog() {
+  if (!window.ALandHost || typeof window.ALandHost.listTalents !== "function") return [];
+  try {
+    const result = await window.ALandHost.listTalents();
+    if (!result || !result.ok || !Array.isArray(result.talents)) return talentGridEntries(window.ALandHost.talentCatalog || []);
+    window.ALandHost.talentCatalog = result.talents;
+    const entries = talentGridEntries(result.talents);
+    updateTalentCardCount(entries);
+    return entries;
+  } catch {
+    return talentGridEntries(window.ALandHost?.talentCatalog || []);
+  }
 }
 
 function showCollections() {
@@ -4860,20 +5149,33 @@ document.addEventListener("click", (event) => {
   }
   if (target.matches("[data-email-test]")) { testEmailConnection(target); return; }
   if (target.matches("[data-email-disconnect]")) { disconnectEmailAccount(); return; }
+  if (target.closest?.("[data-secret-toggle]")) {
+    const button = target.closest("[data-secret-toggle]");
+    const wrap = button.closest(".secret-field");
+    const input = wrap?.querySelector("input");
+    if (!input) return;
+    const showing = input.type === "text";
+    input.type = showing ? "password" : "text";
+    button.setAttribute("aria-label", showing ? "Show API key" : "Hide API key");
+    button.setAttribute("title", showing ? "Show API key" : "Hide API key");
+    button.innerHTML = showing ? icon("eye") : icon("eye-off");
+    try { refreshIcons(); } catch { /* icons optional */ }
+    return;
+  }
   if (target.matches("[data-signout]")) {
     setView("home");
     window.ALandAuth?.signOut?.();
     return;
   }
   if (target.matches("[data-reset-zero]")) {
-    if (!window.confirm("Reset this account to zero state? This clears chats, inventory, memories, balances and the room.")) return;
+    if (!window.confirm("Reset this account to zero state? This clears chats, inventory, memories, balances and the room, and deletes the resident agents you created.")) return;
     setView("home");
     window.ALandHost.resetZeroState();
     showToast("Back to zero state");
     return;
   }
   if (target.matches("[data-delete-account]")) {
-    if (!window.confirm("Delete this account permanently? This erases the profile, sessions, balances, memories, inventory, chats and all user files. This cannot be undone.")) return;
+    if (!window.confirm("Delete this account permanently? This erases the profile, sessions, balances, memories, inventory, chats, the resident agents you created, and all user files. This cannot be undone.")) return;
     setView("home");
     window.ALandAuth?.deleteAccount?.().catch((error) => showToast(error.message || "Could not delete the account"));
     return;
@@ -4890,7 +5192,13 @@ document.addEventListener("click", (event) => {
 });
 
 document.addEventListener("change", (event) => {
-  const select = event.target && typeof event.target.closest === "function" ? event.target.closest("#chat-theme-select") : null;
+  const target = event.target;
+  const providerSelect = target && typeof target.closest === "function" ? target.closest("[data-email-provider-select]") : null;
+  if (providerSelect && providerSelect.form) {
+    applyEmailProviderForm(providerSelect.form, providerSelect.value);
+    return;
+  }
+  const select = target && typeof target.closest === "function" ? target.closest("#chat-theme-select") : null;
   if (!select) return;
   const id = normalizeChatTheme(select.value);
   state.preferences.chatTheme = id;

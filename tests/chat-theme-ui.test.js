@@ -129,9 +129,9 @@ function buildApp(options = {}) {
       disconnect() {}
     },
     localStorage: {
-      getItem: (key) => (key === "aland.state.v1" ? JSON.stringify(state) : null),
+      getItem: (key) => (key === "aland.state.v1:test" || key === "aland.state.v1" ? JSON.stringify(state) : null),
       setItem(key, value) {
-        if (key !== "aland.state.v1") return;
+        if (key !== "aland.state.v1:test" && key !== "aland.state.v1") return;
         try { savedBlob = JSON.parse(value); } catch { /* keep the last good blob */ }
       },
       removeItem() {},
@@ -157,6 +157,7 @@ function buildApp(options = {}) {
   context.dispatchEvent = () => {};
   vm.createContext(context);
   vm.runInContext(fs.readFileSync(path.join(__dirname, "..", "app.js"), "utf8"), context, { filename: "app.js" });
+  vm.runInContext('state = loadState("test"); render();', context);
   return {
     context,
     body,
@@ -178,13 +179,13 @@ function fireChange(harness, value) {
   for (const handler of handlers) handler({ target });
 }
 
-test("the Me tab ships a Chat theme panel with a four-theme dropdown and live preview", () => {
+test("the Me tab ships a Chat theme panel with a seven-theme dropdown and live preview", () => {
   const harness = buildApp();
   harness.context.renderMeScreen();
   const html = harness.meBody();
   assert.match(html, /id="me-chat-theme-title"[^>]*>Chat theme</, "the panel has a Chat theme heading");
   assert.match(html, /id="chat-theme-select"/, "the theme dropdown exists");
-  for (const value of ["nova", "win95", "apple", "vista"]) {
+  for (const value of ["nova", "win95", "wxp", "vista", "w10", "apple", "andy"]) {
     assert.match(html, new RegExp(`<option value="${value}"`), `the ${value} theme is selectable`);
   }
   assert.match(html, /class="chat-theme-preview" data-chat-theme="apple"/, "the preview shows the active theme");
@@ -211,9 +212,9 @@ test("an unknown saved chatTheme falls back to Apple", () => {
   assert.doesNotMatch(html, /value="banana"/);
 });
 
-test("styles.css ships all four chat theme materials and the preview skin", () => {
+test("styles.css ships all seven chat theme materials and the preview skin", () => {
   const css = fs.readFileSync(path.join(__dirname, "..", "styles.css"), "utf8");
-  for (const theme of ["apple", "nova", "win95", "vista"]) {
+  for (const theme of ["apple", "nova", "win95", "wxp", "vista", "w10", "andy"]) {
     assert.match(css, new RegExp(`\\[data-chat-theme="${theme}"\\] \\{`), `the ${theme} material block exists`);
   }
   assert.match(css, /\.chat-screen \{[^}]*background: var\(--chat-bg\)/, "the chat screen paints from theme tokens");

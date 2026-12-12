@@ -1,6 +1,7 @@
 """Wallpaper image download tests. Run: python3 tests/test_web_image.py"""
 import json
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -67,6 +68,15 @@ class FakeJsonResponse:
 
 
 class WebImageTests(unittest.TestCase):
+    def setUp(self):
+        self.original_data = server.DATA
+        self.temp = tempfile.TemporaryDirectory()
+        server.DATA = Path(self.temp.name)
+
+    def tearDown(self):
+        server.DATA = self.original_data
+        self.temp.cleanup()
+
     def test_rejects_non_public_image_urls(self):
         with self.assertRaises(ValueError):
             server.download_public_image("http://127.0.0.1/photo.jpg")
@@ -90,6 +100,33 @@ class WebImageTests(unittest.TestCase):
             raw, mime = server.proxy_public_image("https://cdn.example.com/poster.jpg")
         self.assertEqual(raw, body)
         self.assertEqual(mime, "image/jpeg")
+
+    def test_accepts_photos_larger_than_the_old_1_5_mb_cap(self):
+        body = b"\xff\xd8\xff\xe0" + b"p" * (2 * 1024 * 1024)
+        response = FakeImageResponse(body, "image/jpeg")
+        with mock.patch.object(server, "safe_public_url", side_effect=urlsplit), \
+             mock.patch.object(server.urlrequest, "build_opener", return_value=FakeOpener(response)):
+            result = server.download_public_image("https://cdn.example.com/big-photo.jpg")
+        self.assertEqual(result["bytes"], len(body))
+
+    def test_proxy_cache_keeps_serving_after_the_remote_dies(self):
+        body = b"\xff\xd8\xff\xe0cached-jpeg"
+        response = FakeImageResponse(body, "image/jpeg")
+        with mock.patch.object(server, "safe_public_url", side_effect=urlsplit), \
+             mock.patch.object(server.urlrequest, "build_opener", return_value=FakeOpener(response)):
+            self.assertTrue(server.warm_public_image("https://cdn.example.com/soon-gone.jpg"))
+        with mock.patch.object(server, "safe_public_url", side_effect=urlsplit), \
+             mock.patch.object(server.urlrequest, "build_opener",
+                               side_effect=OSError("remote is gone")):
+            raw, mime = server.proxy_public_image("https://cdn.example.com/soon-gone.jpg")
+        self.assertEqual(raw, body)
+        self.assertEqual(mime, "image/jpeg")
+
+    def test_warm_public_image_reports_unreachable_urls(self):
+        self.assertFalse(server.warm_public_image(""))
+        with mock.patch.object(server, "download_public_image",
+                               side_effect=ValueError("could not reach that image")):
+            self.assertFalse(server.warm_public_image("https://cdn.example.com/nope.jpg"))
 
     def test_rejects_non_image_content(self):
         response = FakeImageResponse(b"<html>", "text/html")

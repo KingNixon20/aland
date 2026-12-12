@@ -3,6 +3,7 @@
 Run: python3 tests/test_web_tools.py
 """
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -218,6 +219,28 @@ class WebToolsTests(unittest.TestCase):
         self.assertIn("captchaSolver", found)
         self.assertIn("captchaKinds", found)
         self.assertIn("recaptcha_v2", found["captchaKinds"])
+        self.assertIn("nodejs", found)
+        self.assertIn("nodejsPath", found)
+
+    def test_ensure_nodejs_path_publishes_playwright_env(self):
+        previous = os.environ.get("PLAYWRIGHT_NODEJS_PATH")
+        previous_path = os.environ.get("PATH")
+        try:
+            os.environ.pop("PLAYWRIGHT_NODEJS_PATH", None)
+            resolved = web.ensure_nodejs_path()
+            self.assertTrue(resolved, "a Node.js executable must be resolvable")
+            self.assertTrue(os.path.isfile(resolved), resolved)
+            self.assertEqual(os.environ.get("PLAYWRIGHT_NODEJS_PATH"), resolved)
+            self.assertIn(os.path.dirname(resolved), os.environ.get("PATH", "").split(os.pathsep))
+            # Idempotent: a second call keeps the same published path.
+            self.assertEqual(web.ensure_nodejs_path(), resolved)
+        finally:
+            if previous is None:
+                os.environ.pop("PLAYWRIGHT_NODEJS_PATH", None)
+            else:
+                os.environ["PLAYWRIGHT_NODEJS_PATH"] = previous
+            if previous_path is not None:
+                os.environ["PATH"] = previous_path
 
 
 class ChallengeDetectionTests(unittest.TestCase):
@@ -310,6 +333,10 @@ class StaticFormTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         web.configure(self.temp.name)
         self.user_id = "form-user"
+        # These tests exercise the static HTML reader even when Playwright is installed.
+        patcher = mock.patch.object(web, "async_playwright", None)
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def tearDown(self):
         self.temp.cleanup()
@@ -399,6 +426,10 @@ class StaticChallengeTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         web.configure(self.temp.name)
         self.user_id = "challenge-user"
+        # Keep these assertions on the static reader even when Playwright is installed.
+        patcher = mock.patch.object(web, "async_playwright", None)
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def tearDown(self):
         self.temp.cleanup()

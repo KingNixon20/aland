@@ -153,9 +153,9 @@ function buildCombined(options = {}) {
       return jsonResponse({});
     },
     localStorage: {
-      getItem: (key) => (key === "aland.state.v1" ? JSON.stringify(stateSeed) : null),
+      getItem: (key) => (key === "aland.state.v1:test" || key === "aland.state.v1" ? JSON.stringify(stateSeed) : null),
       setItem(key, value) {
-        if (key !== "aland.state.v1") return;
+        if (key !== "aland.state.v1:test" && key !== "aland.state.v1") return;
         if (failSaves) throw new Error("quota exceeded");
         try { savedBlob = JSON.parse(value); } catch { /* keep last */ }
       },
@@ -208,6 +208,7 @@ function buildCombined(options = {}) {
   for (const file of ["achievements.js", "app.js", "agent.js"]) {
     vm.runInContext(fs.readFileSync(path.join(__dirname, "..", file), "utf8"), context, { filename: file });
   }
+  vm.runInContext('state = loadState("test"); render();', context);
   // app.js replaces window.ALandTrace with its own store; re-wrap `push` so the
   // harness's `traces` array captures every entry the assertions inspect.
   const realPush = context.ALandTrace.push.bind(context.ALandTrace);

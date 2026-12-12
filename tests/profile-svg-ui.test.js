@@ -128,7 +128,7 @@ function buildApp(options = {}) {
       disconnect() {}
     },
     localStorage: {
-      getItem: (key) => (key === "aland.state.v1" ? JSON.stringify(state) : null),
+      getItem: (key) => (key === "aland.state.v1:test" || key === "aland.state.v1" ? JSON.stringify(state) : null),
       setItem() {},
       removeItem() {},
     },
@@ -154,6 +154,7 @@ function buildApp(options = {}) {
   context.dispatchEvent = () => {};
   vm.createContext(context);
   vm.runInContext(fs.readFileSync(path.join(__dirname, "..", "app.js"), "utf8"), context, { filename: "app.js" });
+  vm.runInContext('state = loadState("test"); render();', context);
   return { context, avatars, state, listeners };
 }
 

@@ -5,3 +5,10 @@
 #   pip install -r requirements-web.txt && playwright install chromium
 duckduckgo-search>=6.0.0
 playwright>=1.40.0
+
+# Pinned browser-use MCP server (`browser-use --cli-mcp`).
+# Invoked via `uvx --from browser-use==1.0.12 browser-use --cli-mcp` — the pin
+# lives in browser_use_mcp.py (BROWSER_USE_PINNED_SPEC). Keep uv/uvx installed
+# (https://docs.astral.sh/uv/) so the server can boot; Chromium for the library
+# is installed with: uvx --from browser-use==1.0.12 browser-use install
+# browser-use==1.0.12

@@ -134,7 +134,7 @@ function buildApp(options = {}) {
     // app.js owns `state` via let state = loadState(); seed it through the
     // storage key so loadState() picks up the injected talents.
     localStorage: {
-      getItem: (key) => (key === "aland.state.v1" ? JSON.stringify(state) : null),
+      getItem: (key) => (key === "aland.state.v1:test" || key === "aland.state.v1" ? JSON.stringify(state) : null),
       setItem() {},
       removeItem() {},
     },
@@ -162,6 +162,7 @@ function buildApp(options = {}) {
   context.dispatchEvent = () => {};
   vm.createContext(context);
   vm.runInContext(fs.readFileSync(path.join(__dirname, "..", "app.js"), "utf8"), context, { filename: "app.js" });
+  vm.runInContext('state = loadState("test"); render();', context);
   // app.js assigns its own window.ALandHost; layer the talent surface on top
   // so showTalent() reads the injected catalog in this sandbox.
   context.ALandHost.talentCatalog = options.talentCatalog || [];
@@ -170,9 +171,9 @@ function buildApp(options = {}) {
 }
 
 const CATALOG = [
-  { slug: "web-game-designer", name: "Web Game Designer", category: "Engineering", costAl: 0, origin: "builtin", description: "Games." },
-  { slug: "paid-talks", name: "Paid Talks", category: "Communication", costAl: 5, origin: "builtin", description: "Paid." },
-  { slug: "custom-notes", name: "Custom Notes", category: "General", costAl: 0, origin: "user", description: "Custom." },
+  { slug: "web-game-designer", name: "Web Game Designer", category: "Engineering", costAl: 0, origin: "builtin", unlocked: true, description: "Games." },
+  { slug: "paid-talks", name: "Paid Talks", category: "Communication", costAl: 5, origin: "builtin", unlocked: false, description: "Paid." },
+  { slug: "custom-notes", name: "Custom Notes", category: "General", costAl: 0, origin: "user", unlocked: true, description: "Custom." },
 ];
 
 function gridOf(overlayRoot) {
@@ -198,7 +199,7 @@ test("showTalent opens a sheet with a grid of locked and unlocked talents", asyn
   assert.match(html, /class="overlay"/);
   assert.match(html, /Talents/);
   assert.match(html, /class="talent-grid"/);
-  // Unlocked: free built-in + custom user book.
+  // Unlocked: learned books only (user origin or unlocked flag).
   assert.match(html, /talent-grid-item is-unlocked[^>]*data-talent-slug="web-game-designer"/);
   assert.match(html, /talent-grid-item is-unlocked[^>]*data-talent-slug="custom-notes"/);
   // Locked: paid book, greyed out with its AL price.
@@ -206,6 +207,20 @@ test("showTalent opens a sheet with a grid of locked and unlocked talents", asyn
   assert.match(html, /5 AL/);
   // Summary counts unlocked of total.
   assert.match(html, /2 of 3 unlocked/);
+});
+
+test("free built-ins stay locked until learned", async () => {
+  const { context, overlayRoot } = buildApp({
+    talentCatalog: [
+      { slug: "web-game-designer", name: "Web Game Designer", category: "Engineering", costAl: 0, origin: "builtin", description: "Games." },
+      { slug: "custom-notes", name: "Custom Notes", category: "General", costAl: 0, origin: "user", description: "Custom." },
+    ],
+  });
+  await context.showTalent();
+  const html = gridOf(overlayRoot);
+  assert.equal(itemClass(html, "web-game-designer"), "talent-grid-item is-locked");
+  assert.equal(itemClass(html, "custom-notes"), "talent-grid-item is-unlocked");
+  assert.match(html, /1 of 2 unlocked/);
 });
 
 test("locked grid items carry the greyed-out lock medallion", async () => {
@@ -243,8 +258,8 @@ test("grid refreshes from the server catalog and updates the card count", async 
     listTalents: async () => ({
       ok: true,
       talents: [
-        { slug: "paid-talks", name: "Paid Talks", category: "Communication", costAl: 5, origin: "builtin", description: "Paid." },
-        { slug: "web-game-designer", name: "Web Game Designer", category: "Engineering", costAl: 0, origin: "builtin", description: "Games." },
+        { slug: "paid-talks", name: "Paid Talks", category: "Communication", costAl: 5, origin: "builtin", unlocked: false, description: "Paid." },
+        { slug: "web-game-designer", name: "Web Game Designer", category: "Engineering", costAl: 0, origin: "user", unlocked: true, description: "Games." },
       ],
       count: 2,
       balance: 10,

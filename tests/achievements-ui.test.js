@@ -120,9 +120,9 @@ function buildApp(options = {}) {
       disconnect() {}
     },
     localStorage: {
-      getItem: (key) => (key === "aland.state.v1" ? JSON.stringify(state) : null),
+      getItem: (key) => (key === "aland.state.v1:test" || key === "aland.state.v1" ? JSON.stringify(state) : null),
       setItem(key, value) {
-        if (key !== "aland.state.v1") return;
+        if (key !== "aland.state.v1:test" && key !== "aland.state.v1") return;
         try { savedBlob = JSON.parse(value); } catch { /* keep the last good blob */ }
       },
       removeItem() {},
@@ -153,6 +153,7 @@ function buildApp(options = {}) {
   // app.js boots with render() → syncAchievements(), so unlock side effects
   // (toast + journal + persisted state) land while the script is evaluated.
   vm.runInContext(fs.readFileSync(path.join(__dirname, "..", "app.js"), "utf8"), context, { filename: "app.js" });
+  vm.runInContext('state = loadState("test"); render();', context);
   return {
     context,
     overlayRoot,
@@ -248,4 +249,122 @@ test("every catalog entry renders as a badge in the grid", () => {
     assert.ok(html.includes(`data-ach="${entry.id}"`), `missing badge for ${entry.id}`);
     assert.ok(html.includes(entry.title), `missing title for ${entry.id}`);
   }
+});
+
+function confettiElement(tag = "div") {
+  const children = [];
+  const attrs = new Map();
+  const styles = new Map();
+  const el = {
+    tagName: tag.toUpperCase(),
+    className: "",
+    children,
+    parentElement: null,
+    get childElementCount() { return children.length; },
+    style: {
+      left: "",
+      setProperty(name, value) { styles.set(name, String(value)); },
+      getPropertyValue(name) { return styles.get(name) || ""; },
+      removeProperty(name) { styles.delete(name); },
+    },
+    setAttribute(name, value) { attrs.set(name, String(value)); },
+    getAttribute(name) { return attrs.has(name) ? attrs.get(name) : null; },
+    removeAttribute(name) { attrs.delete(name); },
+    classList: {
+      add(...names) { el.className = [...new Set([...el.className.split(/\s+/).filter(Boolean), ...names])].join(" "); },
+      remove(...names) {
+        const drop = new Set(names);
+        el.className = el.className.split(/\s+/).filter((name) => name && !drop.has(name)).join(" ");
+      },
+      contains(name) { return el.className.split(/\s+/).includes(name); },
+    },
+    appendChild(child) {
+      child.parentElement = el;
+      children.push(child);
+      return child;
+    },
+    replaceChildren(...next) {
+      children.length = 0;
+      for (const child of next) {
+        child.parentElement = el;
+        children.push(child);
+      }
+    },
+    remove() {
+      if (!el.parentElement) return;
+      const list = el.parentElement.children;
+      const index = list.indexOf(el);
+      if (index >= 0) list.splice(index, 1);
+      el.parentElement = null;
+    },
+    querySelector(selector) {
+      for (const child of children) {
+        if (selector.includes("confetti-layer") && String(child.className || "").includes("confetti-layer")) return child;
+        if (selector.includes("confetti-bit") && String(child.className || "").includes("confetti-bit")) return child;
+      }
+      return null;
+    },
+    querySelectorAll() { return []; },
+  };
+  return el;
+}
+
+function loadConfettiHelper() {
+  const source = fs.readFileSync(path.join(__dirname, "..", "app.js"), "utf8");
+  const start = source.indexOf("// ---- Achievement confetti");
+  assert.ok(start >= 0, "app.js must define the achievement confetti helper");
+  const end = source.indexOf("// ---- Home visit", start);
+  assert.ok(end > start, "confetti helper must be a self-contained block");
+  const shell = confettiElement();
+  const timers = [];
+  const context = {
+    console, Date, Math, Number, String, Array, Object,
+    document: {
+      querySelector(selector) {
+        if (selector === ".app-shell" || selector === "#app" || selector === "body") return shell;
+        return null;
+      },
+      createElement(tag) { return confettiElement(tag); },
+      body: shell,
+    },
+    window: null,
+    matchMedia: () => ({ matches: false }),
+    // Keep cleanup timers pending so the bits are still on the shell for asserts.
+    setTimeout: (fn, ms) => { timers.push({ fn, ms }); return timers.length; },
+    clearTimeout() {},
+  };
+  context.window = context;
+  vm.createContext(context);
+  vm.runInContext(source.slice(start, end), context, { filename: "confetti-snippet.js" });
+  return { context, shell, timers };
+}
+
+test("celebrateConfetti rains bits over the homescreen shell", () => {
+  const { context, shell } = loadConfettiHelper();
+  const spawned = vm.runInContext('celebrateConfetti({ count: 20, durationMs: 1000 })', context);
+  assert.equal(spawned, 20);
+  const layer = shell.querySelector(".confetti-layer");
+  assert.ok(layer, "a confetti layer is mounted on the home shell");
+  assert.equal(layer.getAttribute("aria-hidden"), "true");
+  assert.equal(layer.childElementCount, 20, "every confetti bit lands in the layer");
+  assert.ok(layer.children.every((bit) => bit.className === "confetti-bit"));
+  assert.ok(layer.children.every((bit) => bit.style.getPropertyValue("--confetti-color")));
+  assert.ok(layer.children.every((bit) => bit.style.getPropertyValue("--confetti-duration")));
+
+  context.matchMedia = () => ({ matches: true });
+  assert.equal(vm.runInContext('celebrateConfetti({ count: 12 })', context), 0, "reduced motion skips the rain");
+});
+
+test("unlocking a badge also drops confetti", () => {
+  const harness = buildApp({
+    messages: [{ id: "u1", role: "user", text: "first!", createdAt: noonIso() }],
+    tickCount: 0,
+  });
+  const spy = [];
+  harness.context.celebrateConfetti = (options) => { spy.push(options); return 42; };
+  // Drop the already-earned badge so syncAchievements takes the fresh-unlock path.
+  vm.runInContext("delete state.achievements.unlocked.first_words", harness.context);
+  harness.context.syncAchievements();
+  assert.equal(spy.length, 1, "the confetti celebration fires on unlock");
+  assert.ok(spy[0] && spy[0].count >= 42);
 });

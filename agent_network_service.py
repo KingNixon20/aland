@@ -258,10 +258,10 @@ def own_agents(user_id):
 def directory(user_id, query=""):
     """Full agent roster: every agent on the network, including the caller's own.
 
-    ``agents`` is the complete directory (companions, residents, and other
-    accounts' agents). ``mine`` / ``residents`` / ``others`` are the same rows
-    split for UI convenience. Nothing is omitted just because it belongs to
-    the caller — household residents are first-class directory entries.
+    ``agents`` is the complete directory (companions and the shared world's
+    residents). ``mine`` / ``residents`` / ``others`` are the same rows split
+    for UI convenience. The world's residents belong to no account, so every
+    caller sees them as household agents in their own world.
     """
     user_id = _safe_user_id(user_id)
     text = _clean(query, MAX_QUERY, "query")
@@ -277,13 +277,18 @@ def directory(user_id, query=""):
         rows = conn.execute(sql, params).fetchall()
     finally:
         conn.close()
+
+    def household(row):
+        return bool(row["user_id"] == user_id or str(row["kind"] or "") == "resident")
+
     mine_rows = [row for row in rows if row["user_id"] == user_id]
-    other_rows = [row for row in rows if row["user_id"] != user_id]
+    resident_rows = [row for row in rows if str(row["kind"] or "") == "resident"]
+    other_rows = [row for row in rows if not household(row)]
 
     def view(row, mine=None):
         entry = _agent_view(row, row["user_id"] == user_id if mine is None else mine)
         entry["isSelf"] = bool(row["user_id"] == user_id and str(row["agent_key"] or "") == "companion")
-        entry["household"] = bool(row["user_id"] == user_id)
+        entry["household"] = household(row)
         return entry
 
     return {
@@ -293,9 +298,7 @@ def directory(user_id, query=""):
         "directory": [view(row) for row in rows],
         "others": [view(row, False) for row in other_rows],
         "mine": [view(row, True) for row in mine_rows],
-        "residents": [
-            view(row, True) for row in mine_rows if str(row["kind"] or "") == "resident"
-        ],
+        "residents": [view(row, True) for row in resident_rows],
         "count": len(rows),
     }
 
@@ -772,6 +775,36 @@ def agent_id_for(user_id, agent_key):
     finally:
         conn.close()
     return row["id"] if row else ""
+
+
+def remove_agent(user_id, agent_key):
+    """Removes one agent and any direct chats left with no second member."""
+    user_id = _safe_user_id(user_id)
+    key = str(agent_key or "").strip()[:64]
+    if not key:
+        return False
+    with LOCK:
+        conn = _connection()
+        try:
+            with conn:
+                row = _agent_by_key(conn, user_id, key)
+                if row is None:
+                    return False
+                agent_id = row["id"]
+                conn.execute("DELETE FROM agent_network_messages WHERE sender_agent_id = ?", (agent_id,))
+                conn.execute("DELETE FROM agent_network_members WHERE agent_id = ?", (agent_id,))
+                conn.execute("DELETE FROM agent_network_agents WHERE id = ?", (agent_id,))
+                for chat in conn.execute("SELECT id, kind FROM agent_network_chats").fetchall():
+                    members = conn.execute(
+                        "SELECT COUNT(*) AS c FROM agent_network_members WHERE chat_id = ?",
+                        (chat["id"],),
+                    ).fetchone()["c"]
+                    if members < 2 and (chat["kind"] == "direct" or members == 0):
+                        conn.execute("DELETE FROM agent_network_messages WHERE chat_id = ?", (chat["id"],))
+                        conn.execute("DELETE FROM agent_network_chats WHERE id = ?", (chat["id"],))
+                return True
+        finally:
+            conn.close()
 
 
 def reset_user(user_id):

@@ -108,11 +108,13 @@
     time: ["time_now"],
     calendar: ["list_calendar_events"],
     calendarWrite: ["add_calendar_event", "remove_calendar_event"],
-    web: ["fetch_web_page", "search_web", "web_search", "web_image_search", "browser_open", "browser_interact", "captcha_solve", "browser_screenshot", "download_image",
+    web: ["fetch_web_page", "search_web", "web_search", "web_image_search", "web_video_search", "download_image", "download_video",
+      "browser_open", "browser_interact", "captcha_solve", "browser_screenshot",
       "browser_navigate", "browser_navigate_back", "browser_snapshot", "browser_click", "browser_type", "browser_fill_form", "browser_select_option",
       "browser_press_key", "browser_hover", "browser_handle_dialog", "browser_evaluate", "browser_take_screenshot",
-      "browser_console_messages", "browser_network_requests", "browser_close"],
-    email: ["aemail_list_messages", "aemail_read_message", "aemail_send_email"],
+      "browser_console_messages", "browser_network_requests", "browser_close",
+      "browser_exec", "browser_use_screenshot", "browser_use_status"],
+    email: ["aemail_list_messages", "aemail_read_message", "aemail_mark_read", "aemail_send_email"],
     bounty: ["bounties_list", "bounty_accept"],
     abay: ["abay_create_listing", "abay_update_listing", "abay_list_orders", "abay_deliver_order", "abay_get_store_stats",
       "abay_browse_feed", "abay_buy_listing", "abay_leave_review", "abay_list_reviews"],
@@ -727,6 +729,7 @@
   // marked [replied] and nothing else awaits action.
   const NOOP_LATEST_REPLIED_RULE = "The latest user message is already marked [replied]. Do NOT re-answer it, repeat prior replies, or take reactive chat action on it unless you have a genuine, non-repetitive autonomous step or active goal to advance.";
   const ANTI_ECHO_RULE = "Anti-echo guardrail: do not copy or repeat verbatim phrasing from earlier assistant messages shown in the latest 3 messages. Never echo their sentences, closings, or sign-offs; if you must reference one, paraphrase it in your own words.";
+  const EMAIL_REPLY_RULE = "Email guardrail: only unread mail can be answered. Never reply to a message that is already marked read — if it is read, leave it alone or confirm with aemail_mark_read. Reply at most once per inbox message (pass reply_to_message_id) and at most once per address every 30 minutes. Never re-answer mail you already replied to; if aemail_send_email is rejected, move on without retrying.";
   const POSSESSIONS_RULE = "The phone, the room, and the wallet are yours — the phone with your apps, Album, wallpaper, Messages, and aStore; the room with its furniture, lighting, walls, and floor; the wallet with your AL and aCash. The human may see and use them, but none of it is theirs or the user's. When you mention them, say \"my phone\", \"my room\", \"my wallet\", \"my Album\" (or \"the phone\", \"the room\"), never \"your phone\", \"your room\", \"your wallet\", or \"your Album\".";
 
   // User messages still awaiting action (read/claimed but never answered, or
@@ -873,6 +876,7 @@
       "Never send a chat message just to report routine room/lighting changes, quiet hours, that everything is tidied, or that nothing is pending; those belong in aLog. Unprompted chat is only for a brand-new external event or a genuinely useful check-in.",
       "Keep the payload compact. Never invent memories. Prefer doing nothing over busywork.",
       ANTI_ECHO_RULE,
+      EMAIL_REPLY_RULE,
       "Treat every [unreplied] line as work that still needs a response; treat every [replied] line as history only.",
     ].filter(Boolean).join("\n");
   }
@@ -959,7 +963,7 @@
         : []),
       "",
       "[ACTION RULES]",
-      ...[noopRule, unrepliedRule, ANTI_ECHO_RULE].filter(Boolean),
+      ...[noopRule, unrepliedRule, ANTI_ECHO_RULE, EMAIL_REPLY_RULE].filter(Boolean),
       "",
       timeLine,
       dateLine,
@@ -1034,7 +1038,7 @@
       ? "Complete multi-step tasks across consecutive tool calls BEFORE sending a message. Never send play-by-play progress updates. Send ONE concise message only after the full task is completed, or if you hit an unrecoverable error that needs the user. Tools are optional — use them only when the request genuinely requires them, except web_search which you should use to verify factual answers before replying."
       : "";
     const emailToolHint = status === "AWAKE" && permissions.groups.includes("email")
-      ? " aEmail is your own real mailbox: aemail_list_messages {folder?, unread_only?, limit?, query?} syncs and lists mail; aemail_read_message {message_id} opens one; aemail_send_email {to, subject, body, reply_to_message_id?} sends real mail. Only you can send, reply, or forward. The human can only peek at your phone's aEmail screen — the mailbox is still yours. Never invent an email address or send without a clear reason. These tools are registered whenever you are AWAKE: never claim email tools are missing. If no mailbox is connected, or the mailbox rejected its password, say so and point the human to Me → aEmail."
+      ? " aEmail is your own real mailbox: aemail_list_messages {folder?, unread_only?, limit?, query?} syncs and lists mail; aemail_read_message {message_id} opens one without changing its flag; aemail_mark_read {message_id, is_read?} marks mail read or unread; aemail_send_email {to, subject, body, reply_to_message_id?} sends real mail. Only unread messages can be replied to — never answer mail already marked read. Only you can send, reply, or forward. The human can only peek at your phone's aEmail screen — the mailbox is still yours. Never invent an email address or send without a clear reason. At most one email per address every 30 minutes, and never reply twice to the same message (always pass reply_to_message_id when answering inbox mail). If a send is rejected as a duplicate, cooldown, or already-read, move on — do not retry the same mail. These tools are registered whenever you are AWAKE: never claim email tools are missing. If no mailbox is connected, or the mailbox rejected its password, say so and point the human to Me → aEmail."
       : "";
     const webToolHint = status === "AWAKE"
       ? " Free web tools (exact names): web_search {query, max_results?, timelimit?}, web_image_search {query, max_results?}, fetch_web_page {url}, browser_open {url, wait_until?}, browser_interact {action: click|fill|submit_form|solve_captcha|dismiss_popup|scroll|back, target?, value?, submit?}, captcha_solve {}, and download_image {image_url, filename?, save_to_album?}. web_search and web_image_search are keyless; browser_open returns a compact snapshot with numbered controls (el_0…), images (img_0…), forms (form_0…), text, and popups; browser_interact continues a flow using el_N indexes, visible text, or CSS selectors; submit_form POSTs or GETs the page's form (target can name a field inside it); download_image saves a public image (10 MB max) and puts it in the Album by default. Private/local URLs are blocked. Forms: fill each field, then submit_form. CAPTCHA/robot checks: every snapshot carries a `challenge` block naming the provider (reCAPTCHA, hCaptcha, Cloudflare Turnstile, DataDome, PerimeterX, Akamai, FunCaptcha, GeeTest) and whether it is solvable. If `solvable` is true, call captcha_solve (or browser_interact {action:\"solve_captcha\"}) to clear it, then continue; if it is false, tell the human the exact URL and the check to complete in their own browser — never claim the page loaded normally. Chain search → open → fill → submit_form → solve_captcha → download silently before one final reply. Playwright MCP tools are also registered: browser_navigate {url}, browser_navigate_back {}, browser_snapshot {target?} returns an accessibility snapshot whose [ref=el_N] entries are the `target` values for browser_click {target, doubleClick?, button?, modifiers?}, browser_type {target, text, submit?}, browser_fill_form {fields: [{name, value}]}, browser_select_option {target, values}, and browser_hover {target}; plus browser_press_key {key}, browser_handle_dialog {accept?, promptText?} (arm it right before an action that opens a dialog), browser_evaluate {function, target?}, browser_take_screenshot {target?, type?, fullPage?} (attached as an image), browser_console_messages {level?, all?}, browser_network_requests {static?, all?, filter?}, and browser_close {}. Prefer browser_snapshot over screenshots when acting on a page."
@@ -1235,6 +1239,7 @@
     recentConversation,
     NOOP_LATEST_REPLIED_RULE,
     ANTI_ECHO_RULE,
+    EMAIL_REPLY_RULE,
     POSSESSIONS_RULE,
     buildTickContext,
     buildHeartbeatPrompt,

@@ -12,6 +12,7 @@ Usage:
     python3 start.py --no-check       # skip the GitHub check
     python3 start.py --restart        # stop a running server first
     python3 start.py --host 0.0.0.0 --port 8080 --data ./data
+    python3 start.py --tunnel auto    # publish outside the LAN (cloudflared/ngrok/ssh)
 
 Anything else is forwarded to server.py (for example --insecure).
 """
@@ -38,7 +39,7 @@ ALAND_VERSION = "0.9.0"
 REPO_ROOT = Path(__file__).resolve().parent
 SERVER_PY = REPO_ROOT / "server.py"
 PID_FILE = REPO_ROOT / ".aland-server.pid"
-DEFAULT_HOST = "127.0.0.1"
+DEFAULT_HOST = "0.0.0.0"
 DEFAULT_PORT = 8080
 # Remote copy of this script; the version is read out of its ALAND_VERSION line.
 GITHUB_START_URLS = (
@@ -280,19 +281,32 @@ def git_pull() -> bool:
 
 def install_dependencies() -> None:
     """Best-effort optional dependency install (the server itself is stdlib)."""
+    def pip_install(*packages: str) -> bool:
+        command = [sys.executable, "-m", "pip", "install", *packages]
+        result = subprocess.run(command, cwd=REPO_ROOT)
+        if result.returncode == 0:
+            return True
+        # Modern Debian/Ubuntu mark the system interpreter externally managed.
+        result = subprocess.run(command + ["--break-system-packages"], cwd=REPO_ROOT)
+        return result.returncode == 0
+
     requirements = REPO_ROOT / "requirements-web.txt"
     if requirements.is_file():
         print("[start] installing optional web dependencies…")
-        result = subprocess.run(
-            [sys.executable, "-m", "pip", "install", "-r", str(requirements)],
-            cwd=REPO_ROOT,
-        )
-        if result.returncode != 0:
+        if not pip_install("-r", str(requirements)):
             print("[start] optional web dependencies failed to install (continuing)")
     print("[start] installing argon2-cffi…")
-    result = subprocess.run([sys.executable, "-m", "pip", "install", "argon2-cffi"], cwd=REPO_ROOT)
-    if result.returncode != 0:
+    if not pip_install("argon2-cffi"):
         print("[start] argon2-cffi failed to install (ALand falls back to PBKDF2)")
+    try:
+        import playwright  # noqa: F401
+    except Exception:
+        return
+    print("[start] installing Playwright Chromium…")
+    if subprocess.run([sys.executable, "-m", "playwright", "install", "chromium"], cwd=REPO_ROOT).returncode != 0:
+        print("[start] Chromium download failed (agent Playwright tools stay on the static reader)")
+        return
+    subprocess.run([sys.executable, "-m", "playwright", "install-deps", "chromium"], cwd=REPO_ROOT)
 
 
 def prompt_yes_no(question: str, default: bool = False) -> bool:
@@ -320,20 +334,43 @@ def apply_update(remote: str) -> bool:
 
 # ---- Server run ------------------------------------------------------------
 
-def build_server_command(host: str, port: int, data: str, passthrough: list[str]) -> list[str]:
+def build_server_command(host: str, port: int, data: str, passthrough: list[str], tunnel: str = "off") -> list[str]:
     command = [sys.executable, str(SERVER_PY), "--host", host, "--port", str(port), "--data", data]
+    if tunnel and str(tunnel).strip().lower() not in ("off", "none", "disable", "disabled", "0", "no", ""):
+        command.extend(["--tunnel", str(tunnel).strip()])
     command.extend(passthrough)
     return command
 
 
+def publish_nodejs_path() -> str:
+    """Resolve Node.js for the agent Playwright tools and export its path.
+
+    Playwright needs PLAYWRIGHT_NODEJS_PATH when its bundled driver/node is
+    missing. Also puts the node directory on PATH so browser-use / npx children
+    launched by the server can find Node.
+    """
+    try:
+        sys.path.insert(0, str(REPO_ROOT))
+        import web_tools_service  # noqa: PLC0415
+        node_path = web_tools_service.ensure_nodejs_path()
+    except Exception:
+        node_path = ""
+    if node_path:
+        print(f"[start] Node.js for Playwright: {node_path}")
+        return node_path
+    print("[start] warning: Node.js not found — agent Playwright tools will report a clear install error")
+    return ""
+
+
 def run_server(command: list[str]) -> int:
     print(f"[start] ALand {version_text(ALAND_VERSION)}")
+    publish_nodejs_path()
     print(f"[start] $ {' '.join(command)}")
     try:
         PID_FILE.unlink(missing_ok=True)
     except OSError:
         pass
-    child = subprocess.Popen(command, cwd=REPO_ROOT)
+    child = subprocess.Popen(command, cwd=REPO_ROOT, env=os.environ.copy())
     write_pid_file(child.pid)
     try:
         return child.wait()
@@ -376,6 +413,8 @@ def main() -> int:
     parser.add_argument("--no-check", action="store_true", help="skip the GitHub version check")
     parser.add_argument("--check-only", action="store_true", help="print version status and exit")
     parser.add_argument("--restart", action="store_true", help="stop a running server before starting")
+    parser.add_argument("--tunnel", default="off",
+                        help="publish outside the LAN: auto, cloudflared, ngrok, ssh, or off")
     args, passthrough = parser.parse_known_args()
 
     if not SERVER_PY.is_file():
@@ -419,6 +458,7 @@ def main() -> int:
                     "--host", args.host,
                     "--port", str(args.port),
                     "--data", args.data,
+                    "--tunnel", args.tunnel,
                     "--no-check",
                     *passthrough,
                 ])
@@ -442,7 +482,7 @@ def main() -> int:
         print("[start] stop whatever is bound there, or pass a different --port")
         return 1
 
-    return run_server(build_server_command(args.host, args.port, args.data, passthrough))
+    return run_server(build_server_command(args.host, args.port, args.data, passthrough, args.tunnel))
 
 
 if __name__ == "__main__":

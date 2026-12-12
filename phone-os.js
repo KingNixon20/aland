@@ -8,6 +8,16 @@
   const root = document.querySelector("#phone-os");
   if (!root) return;
 
+  // Remote post art can 404 or fail to download; collapse those figures
+  // instead of leaving a broken-image glyph in the feed. Image error events
+  // do not bubble, so this listens in the capture phase.
+  root.addEventListener("error", (event) => {
+    const image = event.target;
+    if (image instanceof HTMLImageElement && image.classList.contains("andie-post-image")) {
+      image.closest(".andie-post-image-link")?.remove();
+    }
+  }, true);
+
   const reduceMotion = Boolean(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
   const HOME_SECTIONS = [".topbar", "#room-area", "#dashboard", ".interaction-dock"];
   const STATE_LABELS = { AWAKE: "Awake", ASLEEP: "Asleep", DEEP_SLEEP: "Deep Sleep" };
@@ -196,6 +206,7 @@
   let talentBooks = [];
   let talentLoadState = "idle";
   let talentLoadSignature = "";
+  let talentCooldownRemainingSec = 0;
   const ASTORE_INSTALL_DURATION_MS = 2200;
   // aChess match state lives on the server; this is only render/view state.
   let achessGame = null;
@@ -287,6 +298,10 @@
   let redditRenderSignature = "";
   let redditLoadToken = 0;
   let albumRenderSignature = "";
+  let albumViewerId = null;
+  let albumViewerChrome = true;
+  let albumViewerFromRect = null;
+  let albumViewerAnim = "";
   let appMenuState = null;
   let appLongPressTimer = 0;
   let appPressStart = null;
@@ -634,7 +649,10 @@
 
   // Photos are file references (src) or legacy inline data URLs.
   function photoSrc(photo) {
-    return (photo && (photo.src || photo.dataUrl)) || "";
+    if (!photo) return "";
+    const file = String(photo.file || "").trim();
+    if (file && /^[A-Za-z0-9._-]+$/.test(file)) return `/api/images/${file}`;
+    return photo.src || photo.dataUrl || "";
   }
 
   // Attachments need the raw bytes: legacy entries have them inline, file
@@ -644,7 +662,8 @@
     const src = photoSrc(photo);
     if (!src) return "";
     try {
-      const response = await fetch(src);
+      const response = await fetch(src, { credentials: "include" });
+      if (!response.ok) return "";
       const blob = await response.blob();
       return await new Promise((resolve) => {
         const reader = new FileReader();
@@ -702,14 +721,74 @@
     return new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" }).format(date);
   }
 
+  function albumFullDate(entry) {
+    const date = entry?.at ? new Date(entry.at) : null;
+    if (!date || Number.isNaN(date.getTime())) return "";
+    return new Intl.DateTimeFormat(undefined, { month: "long", day: "numeric", year: "numeric" }).format(date);
+  }
+
+  function albumViewerPhotos() {
+    return albumPhotos();
+  }
+
+  function albumViewerInfo() {
+    if (!albumViewerId) return null;
+    const photos = albumViewerPhotos();
+    const index = photos.findIndex((entry) => entry.id === albumViewerId);
+    if (index < 0) return null;
+    return { photo: photos[index], index, total: photos.length };
+  }
+
+  // iOS-style lightbox: the tapped thumbnail grows into a full-bleed photo.
+  function albumViewerMarkup() {
+    const info = albumViewerInfo();
+    if (!info) return "";
+    const { photo, index, total } = info;
+    const prev = photosAt(index, -1);
+    const next = photosAt(index, 1);
+    return `<div class="album-viewer${albumViewerChrome ? "" : " is-chrome-hidden"}" data-album-viewer role="dialog" aria-modal="true" aria-label="${escape(photo.title || "Photo")}">
+      <div class="album-viewer-backdrop" data-album-viewer-close aria-hidden="true"></div>
+      <div class="album-viewer-stage">
+        <button class="album-viewer-shot${albumViewerAnim ? ` ${albumViewerAnim}` : ""}" type="button" data-album-viewer-toggle aria-label="Show or hide photo details">
+          <img src="${escape(photoSrc(photo))}" alt="${escape(photo.title || "Saved photo")}" draggable="false" decoding="async" />
+        </button>
+      </div>
+      <header class="album-viewer-chrome album-viewer-top">
+        <button class="album-viewer-close" type="button" data-album-viewer-close aria-label="Close photo">${lucide("x")}</button>
+        <span class="album-viewer-count">${index + 1} of ${total}</span>
+        <span class="album-viewer-spacer" aria-hidden="true"></span>
+      </header>
+      <footer class="album-viewer-chrome album-viewer-bottom">
+        <strong>${escape(photo.title || "Saved photo")}</strong>
+        ${albumFullDate(photo) ? `<span>${escape(albumFullDate(photo))}</span>` : ""}
+        ${wallpaperLabel(photo)}
+      </footer>
+      ${total > 1 ? `
+        <button class="album-viewer-nav is-prev" type="button" data-album-viewer-step="-1" aria-label="Previous photo" ${prev ? "" : "disabled"}>${lucide("chevron-left")}</button>
+        <button class="album-viewer-nav is-next" type="button" data-album-viewer-step="1" aria-label="Next photo" ${next ? "" : "disabled"}>${lucide("chevron-right")}</button>` : ""}
+    </div>`;
+  }
+
+  function photosAt(index, delta) {
+    const photos = albumViewerPhotos();
+    return photos[index + delta] || null;
+  }
+
+  function wallpaperLabel(photo) {
+    const wallpaper = activeWallpaper();
+    return wallpaper.kind === "image" && wallpaper.photo.id === photo.id
+      ? `<em>Wallpaper</em>`
+      : "";
+  }
+
   function albumAppMarkup() {
     const photos = albumPhotos();
     const wallpaper = activeWallpaper();
-    const cards = photos.map((photo) => `<figure class="album-card">
-      <img src="${escape(photoSrc(photo))}" alt="${escape(photo.title || "Saved photo")}" loading="lazy" decoding="async" />
-      <figcaption><strong>${escape(photo.title || "Saved photo")}</strong></figcaption>
+    const cards = photos.map((photo) => `<button class="album-card" type="button" data-album-open="${escape(photo.id)}" aria-label="Open photo ${escape(photo.title || "Saved photo")}">
+      <img src="${escape(photoSrc(photo))}" alt="${escape(photo.title || "Saved photo")}" decoding="async" draggable="false" />
+      <span class="album-card-caption"><strong>${escape(photo.title || "Saved photo")}</strong></span>
       ${wallpaper.kind === "image" && wallpaper.photo.id === photo.id ? `<em>Wallpaper</em>` : ""}
-    </figure>`).join("");
+    </button>`).join("");
     return `${appNavMarkup("Album")}
       <div class="phone-app-viewport phone-album-app" data-app="album" style="--phone-app-accent:#b36d9b">
         <section class="album-head">
@@ -723,7 +802,8 @@
         ${photos.length
           ? `<div class="album-grid">${cards}</div>`
           : `<div class="album-empty">${lucide("images")}<strong>The album is empty</strong><p>Ask me to find a wallpaper from the web.</p></div>`}
-      </div>`;
+      </div>
+      ${albumViewerMarkup()}`;
   }
 
   function renderAlbumApp() {
@@ -732,11 +812,118 @@
     if (!appShell) return;
     const viewport = appShell.querySelector(".phone-app-viewport");
     const scroll = viewport ? viewport.scrollTop : 0;
+    if (albumViewerId && !albumViewerInfo()) albumViewerId = null;
     appShell.innerHTML = albumAppMarkup();
     albumRenderSignature = albumSignature();
     if (typeof refreshIcons === "function") refreshIcons();
     const nextViewport = appShell.querySelector(".phone-app-viewport");
     if (nextViewport) nextViewport.scrollTop = scroll;
+    albumPlayOpenAnimation();
+    bindAlbumViewerGestures();
+  }
+
+  function albumOpen(photoId, source) {
+    const photo = albumPhotos().find((entry) => entry.id === photoId);
+    if (!photo) return;
+    albumViewerId = photo.id;
+    albumViewerChrome = true;
+    albumViewerAnim = "";
+    // Remember the thumbnail rect so the viewer can grow out of the tapped card.
+    albumViewerFromRect = albumRectOf(source);
+    renderAlbumApp();
+  }
+
+  function albumCloseViewer() {
+    if (!albumViewerId) return;
+    albumViewerId = null;
+    albumViewerFromRect = null;
+    albumViewerAnim = "";
+    renderAlbumApp();
+  }
+
+  function albumStepViewer(delta) {
+    const info = albumViewerInfo();
+    if (!info) return;
+    const target = photosAt(info.index, delta);
+    if (!target) return;
+    albumViewerId = target.id;
+    albumViewerAnim = delta > 0 ? "is-from-right" : "is-from-left";
+    albumViewerFromRect = null;
+    renderAlbumApp();
+  }
+
+  function albumToggleChrome() {
+    const viewer = root.querySelector("[data-album-viewer]");
+    if (!viewer) return;
+    albumViewerChrome = !albumViewerChrome;
+    viewer.classList.toggle("is-chrome-hidden", !albumViewerChrome);
+  }
+
+  function albumRectOf(node) {
+    if (!node || typeof node.getBoundingClientRect !== "function") return null;
+    const img = typeof node.querySelector === "function" ? node.querySelector("img") : null;
+    const target = img && typeof img.getBoundingClientRect === "function" ? img : node;
+    const rect = target.getBoundingClientRect();
+    if (!rect || !(rect.width > 0) || !(rect.height > 0)) return null;
+    return { left: rect.left, top: rect.top, width: rect.width, height: rect.height };
+  }
+
+  // FLIP: start the viewer photo on top of the tapped thumbnail, then settle.
+  function albumPlayOpenAnimation() {
+    const from = albumViewerFromRect;
+    albumViewerFromRect = null;
+    albumViewerAnim = "";
+    const photo = root.querySelector(".album-viewer-shot img");
+    if (!photo || reduceMotion || !from) return;
+    const to = typeof photo.getBoundingClientRect === "function" ? photo.getBoundingClientRect() : null;
+    if (!to || !(to.width > 0) || !(to.height > 0)) return;
+    const scale = Math.max(from.width / to.width, from.height / to.height);
+    const dx = (from.left + from.width / 2) - (to.left + to.width / 2);
+    const dy = (from.top + from.height / 2) - (to.top + to.height / 2);
+    photo.style.transformOrigin = "center center";
+    photo.style.transform = `translate(${dx}px, ${dy}px) scale(${scale})`;
+    photo.style.transition = "none";
+    const settle = () => {
+      photo.style.transition = "transform .34s cubic-bezier(.2, .8, .25, 1)";
+      photo.style.transform = "none";
+    };
+    if (typeof window.requestAnimationFrame === "function") {
+      window.requestAnimationFrame(() => window.requestAnimationFrame(settle));
+    } else {
+      settle();
+    }
+  }
+
+  // Horizontal swipe walks the roll, downward swipe dismisses — like iOS Photos.
+  function bindAlbumViewerGestures() {
+    const viewer = root.querySelector("[data-album-viewer]");
+    if (!viewer || viewer.dataset.albumGestures === "1") return;
+    viewer.dataset.albumGestures = "1";
+    let startX = 0;
+    let startY = 0;
+    let tracking = false;
+    viewer.addEventListener("pointerdown", (event) => {
+      if (typeof event.button === "number" && event.button !== 0) return;
+      tracking = true;
+      startX = event.clientX;
+      startY = event.clientY;
+    });
+    viewer.addEventListener("pointerup", (event) => {
+      if (!tracking) return;
+      tracking = false;
+      const dx = event.clientX - startX;
+      const dy = event.clientY - startY;
+      if (Math.abs(dy) > 64 && Math.abs(dy) > Math.abs(dx)) {
+        if (dy > 0) albumCloseViewer();
+        return;
+      }
+      if (Math.abs(dx) > 48 && Math.abs(dx) > Math.abs(dy)) {
+        albumStepViewer(dx < 0 ? 1 : -1);
+      }
+    });
+    viewer.addEventListener("pointercancel", () => {
+      tracking = false;
+    });
   }
 
   function activityTime(entry) {
@@ -7336,6 +7523,31 @@
     renderAEmailApp({ focusRow: true });
   }
 
+  async function setAEmailReadState(id, isRead) {
+    if (!id) return;
+    try {
+      const data = await aemailRequest(`/api/email/messages/${encodeURIComponent(id)}/read`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ is_read: !!isRead }),
+      });
+      const message = data && data.message ? data.message : null;
+      if (message) {
+        const index = aemailMessages.findIndex((entry) => entry && entry.id === message.id);
+        if (index >= 0) aemailMessages[index] = { ...aemailMessages[index], ...message };
+        if (aemailSelectedId === message.id) {
+          aemailSelectedMessage = { ...(aemailSelectedMessage || {}), ...message };
+        }
+      }
+      showToast?.(isRead ? "Marked as read." : "Marked as unread.");
+    } catch (error) {
+      aemailError = String((error && error.message) || error);
+      showToast?.(aemailError || "Could not update read state.");
+    }
+    if (aemailView === "reader") renderAEmailApp();
+    else renderAEmailListOnly();
+  }
+
 
   function aemailEmptyMarkup() {
     if (!aemailConfigured()) {
@@ -7451,7 +7663,13 @@
           </header>
           <div class="aemail-card-body">${escape(message.bodyText || message.snippet || "This email has no text body.")}</div>
         </article>
-        <div class="aemail-readonly-note">${lucide("eye-off")}<span>View only. Reply, forward, and delete belong to ${escape(aemailDisplayName())}.</span></div>`;
+        <div class="aemail-read-actions">
+          ${message.isRead
+            ? `<button type="button" class="aemail-read-toggle" data-aemail-mark-unread="${escape(message.id)}">${lucide("mail")}Mark unread</button>`
+            : `<button type="button" class="aemail-read-toggle" data-aemail-mark-read="${escape(message.id)}">${lucide("mail-open")}Mark read</button>`}
+          <span class="aemail-read-pill ${message.isRead ? "is-read" : "is-unread"}">${message.isRead ? "Read" : "Unread"}</span>
+        </div>
+        <div class="aemail-readonly-note">${lucide("eye-off")}<span>View only for reply, forward, and delete — those belong to ${escape(aemailDisplayName())}. Marking read/unread is allowed; already-read mail cannot be replied to.</span></div>`;
     }
     return `<div class="aemail-reader" data-aemail-reader>
       <header class="aemail-reader-nav">
@@ -8665,8 +8883,8 @@
   // index use, so the phone, the model, and the server never disagree.
   function talentIsUnlocked(book) {
     if (!book) return false;
-    if (book.origin === "builtin" && !(Number(book.costAl) > 0)) return true;
-    return book.unlocked === true;
+    if (book.unlocked === true || book.origin === "user") return true;
+    return false;
   }
 
   function talentStatus(book) {
@@ -8700,16 +8918,10 @@
       const payload = await response.json().catch(() => ({}));
       if (!response.ok || !payload.ok) throw new Error(payload.error || `status ${response.status}`);
       const entries = payload.index?.talents || [];
-      const unlockedSlugs = new Set(
-        entries
-          .filter((entry) => entry && entry.origin === "user")
-          .map((entry) => entry.slug),
-      );
+      talentCooldownRemainingSec = Number(payload.index?.cooldownRemainingSec) || 0;
       talentBooks = entries.map((entry) => ({
         ...entry,
-        // Free built-ins are always learned; anything else needs a row.
-        unlocked: entry.origin === "builtin" && !(Number(entry.costAl) > 0)
-          ? true : unlockedSlugs.has(entry.slug),
+        unlocked: entry.unlocked === true || entry.origin === "user",
       }));
       talentLoadState = "ready";
     } catch {
@@ -8751,7 +8963,7 @@
     const action = status === "unlocked"
       ? `<div class="astore-sheet-note">${lucide("check-circle")}<span><strong>Learned</strong><small>This playbook is part of my skill set. The agent reads it with read_talent when a task matches.</small></span></div>`
       : `<button class="astore-talent-learn" type="button" data-talent-unlock="${slug}">${lucide("book-open")} ${Number(book.costAl) > 0 ? `Learn for ${Number(book.costAl)} AL` : "Learn this talent"}</button>
-         <div class="astore-sheet-note">${lucide("sparkles")}<span><strong>${Number(book.costAl) > 0 ? "Talent Book" : "Free talent"}</strong><small>${Number(book.costAl) > 0 ? `Costs ${Number(book.costAl)} AL from my aCash balance.` : "Built-in starter talent — always available."}</small></span></div>`;
+         <div class="astore-sheet-note">${lucide("sparkles")}<span><strong>${Number(book.costAl) > 0 ? "Talent Book" : "Free talent"}</strong><small>${Number(book.costAl) > 0 ? `Costs ${Number(book.costAl)} AL from my aCash balance. ` : "Free to learn. "}One new talent every 20 minutes.</small></span></div>`;
     return `<div class="astore-detail" data-astore-detail>
       <button class="astore-detail-scrim" type="button" data-astore-detail-close aria-label="Close talent details"></button>
       <article class="astore-sheet" role="dialog" aria-modal="true" aria-label="${escape(book.name || "Talent")}">
@@ -8804,7 +9016,13 @@
     }
     const learned = items.filter(talentIsUnlocked);
     const available = items.filter((book) => !talentIsUnlocked(book));
-    return `${learned.length ? `<section class="astore-section">${astoreSectionHeadMarkup("Learned", `${learned.length} active`)}<div class="astore-list">${learned.map(talentRowMarkup).join("")}</div></section>` : ""}
+    const cooldownMinutes = talentCooldownRemainingSec > 0
+      ? Math.max(1, Math.ceil(talentCooldownRemainingSec / 60))
+      : 0;
+    const cooldownNote = cooldownMinutes
+      ? `<div class="astore-sheet-note">${lucide("clock")}<span><strong>Learn cooldown</strong><small>One new talent every 20 minutes — try again in ~${cooldownMinutes} min.</small></span></div>`
+      : "";
+    return `${cooldownNote}${learned.length ? `<section class="astore-section">${astoreSectionHeadMarkup("Learned", `${learned.length} active`)}<div class="astore-list">${learned.map(talentRowMarkup).join("")}</div></section>` : ""}
       <section class="astore-section">${astoreSectionHeadMarkup("Talent books", `${available.length} to learn`)}<div class="astore-list">${available.length ? available.map(talentRowMarkup).join("") : `<div class="astore-zero">${lucide("check-circle")}<strong>Every book is learned</strong><small>The whole catalog is part of my skill set.</small></div>`}</div></section>`;
   }
 
@@ -9180,9 +9398,15 @@
     if (!host || typeof host.unlockTalent !== "function") return;
     const result = await host.unlockTalent(slug);
     if (!result || !result.ok) {
-      if (typeof showToast === "function") showToast(result?.error || "Could not learn that talent");
+      const error = String(result?.error || "Could not learn that talent");
+      if (typeof showToast === "function") showToast(error);
+      if (/cooldown/i.test(error)) {
+        const minutes = error.match(/(\d+)\s*minute/i);
+        talentCooldownRemainingSec = minutes ? Number(minutes[1]) * 60 : 20 * 60;
+      }
       return;
     }
+    talentCooldownRemainingSec = Number(result.cooldownRemainingSec) || 0;
     await loadTalents(true);
     if (typeof pushTrace === "function") {
       pushTrace({
@@ -9606,6 +9830,9 @@
   let settingsEmail = null;
   let settingsProvider = null;
   let settingsRenderSignature = "";
+  // Server process start (ms epoch) used for the live "how long alive" counter.
+  let settingsUptimeStartedAt = null;
+  let settingsUptimeTimer = 0;
 
   // Inactivity timer: keep deep sleep strictly longer than the light-sleep
   // threshold so the ladder is always AWAKE → ASLEEP → DEEP_SLEEP.
@@ -9652,7 +9879,69 @@
       albumPhotos().map((photo) => photo.id),
       agentName(), settingsTraitSelection(),
       settingsReddit, settingsEmail, settingsProvider,
+      settingsUptimeStartedAt,
     ]);
+  }
+
+  function formatUptime(ms) {
+    const total = Math.max(0, Math.floor(Number(ms) / 1000));
+    const seconds = total % 60;
+    const minutes = Math.floor(total / 60) % 60;
+    const hours = Math.floor(total / 3600) % 24;
+    const days = Math.floor(total / 86400);
+    if (days > 0) return `${days}d ${hours}h ${minutes}m`;
+    if (hours > 0) return `${hours}h ${minutes}m ${seconds}s`;
+    if (minutes > 0) return `${minutes}m ${seconds}s`;
+    return `${seconds}s`;
+  }
+
+  function settingsUptimeLabel() {
+    if (!Number.isFinite(settingsUptimeStartedAt)) return "…";
+    return formatUptime(Date.now() - settingsUptimeStartedAt);
+  }
+
+  function updateSettingsUptimeLabel() {
+    const node = root.querySelector("[data-settings-uptime]");
+    if (node) node.textContent = settingsUptimeLabel();
+  }
+
+  function stopSettingsUptimeTicker() {
+    if (settingsUptimeTimer) window.clearInterval(settingsUptimeTimer);
+    settingsUptimeTimer = 0;
+  }
+
+  function startSettingsUptimeTicker() {
+    stopSettingsUptimeTicker();
+    if (typeof window.setInterval !== "function") return;
+    settingsUptimeTimer = window.setInterval(() => {
+      if (phoneApp !== "settings") {
+        stopSettingsUptimeTicker();
+        return;
+      }
+      updateSettingsUptimeLabel();
+    }, 1000);
+  }
+
+  function settingsUptimeMarkup() {
+    if (!Number.isFinite(settingsUptimeStartedAt)) {
+      return settingsGroupMarkup("Uptime", `
+        <div class="settings-row">
+          <span class="settings-row-copy"><strong>Uptime</strong><small>Checking how long ${escape(agentName())} has been alive…</small></span>
+        </div>`);
+    }
+    const startedLabel = new Intl.DateTimeFormat(undefined, {
+      month: "short", day: "numeric", hour: "numeric", minute: "2-digit",
+    }).format(new Date(settingsUptimeStartedAt));
+    return `${settingsGroupMarkup("Uptime", `
+      <div class="settings-row settings-status-row">
+        <span class="settings-status is-on" aria-hidden="true"></span>
+        <span class="settings-row-copy">
+          <strong>Alive</strong>
+          <small>Since ${escape(startedLabel)}</small>
+        </span>
+        <span class="settings-uptime" data-settings-uptime>${escape(settingsUptimeLabel())}</span>
+      </div>`)}
+      <p class="settings-foot">How long ${escape(agentName())}'s ALand server has been running since the last start.</p>`;
   }
 
   function settingsGroupMarkup(title, body) {
@@ -9719,6 +10008,7 @@
     const wakeOptions = Array.from({ length: 24 }, (_, h) =>
       `<option value="${h}"${h === wakeHour ? " selected" : ""}>${String(h).padStart(2, "0")}:00</option>`).join("");
     return `<div class="settings-pane" id="settings-pane-agent" role="tabpanel" aria-labelledby="settings-tab-agent">
+        ${settingsUptimeMarkup()}
         ${settingsGroupMarkup("Name", `<form class="settings-name-form" data-settings-name-form>
             <label class="settings-field"><span>My ALander's name</span><input name="name" maxlength="28" value="${escape(agentName())}" autocomplete="off" data-settings-name required /></label>
             <button class="settings-action" type="submit">${lucide("check")}Save name</button>
@@ -9904,15 +10194,17 @@
     settingsNotice = "";
     renderSettingsApp();
     try {
-      const [reddit, email, provider] = await Promise.all([
+      const [reddit, email, provider, health] = await Promise.all([
         settingsRequest("/api/reddit/config"),
         settingsRequest("/api/email/config"),
         settingsRequest("/api/provider"),
+        settingsRequest("/api/health").catch(() => null),
       ]);
       if (token !== settingsLoadToken) return;
       settingsReddit = reddit.config || null;
       settingsEmail = email || null;
       settingsProvider = provider || null;
+      settingsUptimeStartedAt = settingsParseUptimeStart(health);
       settingsBusy = "";
       settingsNotice = "";
     } catch (error) {
@@ -9921,6 +10213,18 @@
       settingsNotice = `Could not load saved keys: ${error.message || "server unavailable"}`;
     }
     renderSettingsApp();
+    startSettingsUptimeTicker();
+  }
+
+  // Prefer the server's startedAt stamp; fall back to uptimeMs so an older
+  // /api/health payload still produces a live counter.
+  function settingsParseUptimeStart(health) {
+    if (!health || typeof health !== "object") return null;
+    const parsed = Date.parse(health.startedAt || "");
+    if (Number.isFinite(parsed)) return parsed;
+    const uptimeMs = Number(health.uptimeMs);
+    if (Number.isFinite(uptimeMs) && uptimeMs >= 0) return Date.now() - uptimeMs;
+    return null;
   }
 
   function settingsSaveName(form) {
@@ -10137,6 +10441,7 @@
     akeaRenderSignature = "";
     akeaDetailId = null;
     albumRenderSignature = "";
+    albumViewerId = null;
     resetCalendarView();
     window.ALandHost?.syncPhoneApps?.();
     applyOrigin();
@@ -10179,6 +10484,7 @@
     akeaRenderSignature = "";
     akeaDetailId = null;
     albumRenderSignature = "";
+    albumViewerId = null;
     calendarRenderSignature = "";
     worldLoadToken += 1;
     worldResetView();
@@ -10197,6 +10503,7 @@
     settingsLoadToken += 1;
     settingsBusy = "";
     settingsNotice = "";
+    stopSettingsUptimeTicker();
     if (document.activeElement && root.contains(document.activeElement) && typeof document.activeElement.blur === "function") {
       document.activeElement.blur();
     }
@@ -10303,12 +10610,15 @@
       busy: abackupsBusy,
       messages: state.messages.length,
       memories: state.memories.length,
+      notes: Array.isArray(state.phoneWorkspace?.notes) ? state.phoneWorkspace.notes.length : 0,
+      goals: Array.isArray(state.agent?.goals) ? state.agent.goals.length : 0,
     });
   }
 
   function abackupsExportPayload() {
     return {
-      version: 1,
+      version: 2,
+      kind: "aland-backup",
       exportedAt: new Date().toISOString(),
       agent: {
         name: state.agent?.name || "",
@@ -10318,6 +10628,7 @@
         traits: Array.isArray(state.agent?.traits) ? state.agent.traits : [],
         walletBalance: state.agent?.walletBalance || 0,
         cashBalance: state.agent?.cashBalance || 0,
+        systemPrompt: String(state.agent?.systemPrompt || ""),
       },
       settings: {
         theme: state.preferences?.theme || "dark",
@@ -10353,6 +10664,65 @@
     URL.revokeObjectURL(url);
   }
 
+  async function abackupsBuildFullPayload() {
+    // Local snapshot first so notes, goals, memories, and the system prompt
+    // always ride along even if the server extras are unavailable.
+    const payload = abackupsExportPayload();
+    payload.memoryFiles = payload.memoryFiles || null;
+    payload.code = payload.code || [];
+    payload.webapps = payload.webapps || [];
+    payload.residents = payload.residents || [];
+    try {
+      const response = await fetch("/api/backup", { credentials: "same-origin" });
+      if (response.ok) {
+        const remote = await response.json();
+        if (remote && typeof remote === "object") {
+          if (remote.memoryFiles) payload.memoryFiles = remote.memoryFiles;
+          if (Array.isArray(remote.code)) payload.code = remote.code;
+          if (Array.isArray(remote.webapps)) payload.webapps = remote.webapps;
+          if (Array.isArray(remote.residents)) payload.residents = remote.residents;
+          // Prefer the server's live state for fields the phone may not hold
+          // yet (already-synced memories, generated apps, resident threads).
+          if (remote.state && typeof remote.state === "object") {
+            const remoteState = remote.state;
+            if (Array.isArray(remoteState.memories) && remoteState.memories.length > payload.memories.length) {
+              payload.memories = remoteState.memories;
+            }
+            if (Array.isArray(remoteState.agentNotes) && remoteState.agentNotes.length > payload.agentNotes.length) {
+              payload.agentNotes = remoteState.agentNotes;
+            }
+            const remoteAgent = remoteState.agent && typeof remoteState.agent === "object" ? remoteState.agent : {};
+            if (Array.isArray(remoteAgent.goals) && remoteAgent.goals.length > payload.goals.length) {
+              payload.goals = remoteAgent.goals;
+            }
+            if (!payload.agent.systemPrompt && typeof remoteAgent.systemPrompt === "string") {
+              payload.agent.systemPrompt = remoteAgent.systemPrompt;
+            }
+            const remoteWorkspace = remoteState.phoneWorkspace && typeof remoteState.phoneWorkspace === "object"
+              ? remoteState.phoneWorkspace : {};
+            if (Array.isArray(remoteWorkspace.notes) && remoteWorkspace.notes.length > payload.notes.length) {
+              payload.notes = remoteWorkspace.notes;
+            }
+          }
+        }
+      }
+    } catch {
+      // Offline export still includes notes, goals, memories, and the prompt.
+    }
+    payload.counts = {
+      messages: payload.messages.length,
+      memories: payload.memories.length,
+      notes: payload.notes.length,
+      goals: payload.goals.length,
+      agentNotes: payload.agentNotes.length,
+      aLog: payload.aLog.length,
+      codeFiles: payload.code.length,
+      webapps: payload.webapps.length,
+      residents: payload.residents.length,
+    };
+    return payload;
+  }
+
   function abackupsApplySettings(data) {
     if (!data || typeof data !== "object") return false;
     let applied = 0;
@@ -10367,6 +10737,73 @@
           ? window.ALandTraits.normalize(agent.traits)
           : agent.traits.filter((t) => typeof t === "string").slice(0, 4);
         if (valid.length) { state.agent.traits = valid; applied += 1; }
+      }
+      if (typeof agent.systemPrompt === "string") {
+        state.agent.systemPrompt = agent.systemPrompt.slice(0, 4000);
+        state.agent.systemPromptSentAt = null;
+        state.agent.systemPromptSignature = "";
+        applied += 1;
+      }
+    }
+    // Notes, goals, and memories are part of a full backup, not just cosmetics.
+    if (Array.isArray(data.notes)) {
+      const notes = data.notes
+        .filter((note) => note && typeof note === "object")
+        .map((note) => ({
+          title: String(note.title || "").slice(0, 90),
+          body: String(note.body || "").slice(0, 1000),
+          at: typeof note.at === "string" && !Number.isNaN(Date.parse(note.at)) ? note.at : new Date().toISOString(),
+        }))
+        .filter((note) => note.title || note.body);
+      if (notes.length) {
+        if (!state.phoneWorkspace) state.phoneWorkspace = {};
+        state.phoneWorkspace.notes = notes;
+        applied += 1;
+      }
+    }
+    if (Array.isArray(data.goals)) {
+      const lifecycle = window.ALandLifecycle;
+      const goals = lifecycle?.normalizeGoalList
+        ? lifecycle.normalizeGoalList(data.goals)
+        : data.goals.filter((goal) => goal && typeof goal === "object");
+      if (goals.length) {
+        state.agent.goals = goals;
+        const active = goals.filter((goal) => goal.status === "active");
+        state.agent.currentGoal = active.length ? active[active.length - 1] : null;
+        applied += 1;
+      }
+    }
+    if (Array.isArray(data.memories)) {
+      const memories = data.memories
+        .filter((entry) => entry && typeof entry === "object" && (entry.content || entry.text))
+        .map((entry, index) => ({
+          id: String(entry.id || `memory-${index}`),
+          topic: String(entry.topic || "memory").slice(0, 200),
+          content: String(entry.content || entry.text).slice(0, 8000),
+          importance: Number(entry.importance) || 0,
+          tags: Array.isArray(entry.tags) ? entry.tags.slice(0, 12) : [],
+          createdAt: typeof entry.createdAt === "string" && !Number.isNaN(Date.parse(entry.createdAt))
+            ? entry.createdAt
+            : new Date().toISOString(),
+        }));
+      if (memories.length) {
+        state.memories = memories;
+        applied += 1;
+      }
+    }
+    if (Array.isArray(data.agentNotes)) {
+      const agentNotes = data.agentNotes
+        .filter((note) => note && typeof note === "object" && (note.text || note.kind))
+        .map((note) => ({
+          id: String(note.id || `note-${Date.now()}`),
+          kind: String(note.kind || "note").slice(0, 24),
+          text: String(note.text || "").slice(0, 2000),
+          at: typeof note.at === "string" && !Number.isNaN(Date.parse(note.at)) ? note.at : new Date().toISOString(),
+          autonomous: Boolean(note.autonomous),
+        }));
+      if (agentNotes.length) {
+        state.agentNotes = agentNotes;
+        applied += 1;
       }
     }
     const settings = data.settings;
@@ -10396,21 +10833,69 @@
     return applied > 0;
   }
 
-  function abackupsImportFile(file) {
+  async function abackupsRestoreServerPieces(data) {
+    // Memory files, generated apps/code, and residents live on the server.
+    if (!data || typeof data !== "object") return { ok: false, restored: null };
+    const hasServerPieces = Boolean(
+      data.memoryFiles
+      || (Array.isArray(data.code) && data.code.length)
+      || (Array.isArray(data.webapps) && data.webapps.length)
+      || (Array.isArray(data.residents) && data.residents.length)
+    );
+    if (!hasServerPieces) return { ok: true, restored: null };
+    try {
+      const response = await fetch("/api/backup", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(data),
+      });
+      let payload = {};
+      try { payload = await response.json(); } catch { /* empty body */ }
+      if (!response.ok) {
+        return { ok: false, error: payload.error || "Server restore failed." };
+      }
+      return { ok: true, restored: payload.restored || null };
+    } catch {
+      return { ok: false, error: "Could not reach the server to restore apps, code, residents, or memory files." };
+    }
+  }
+
+  function abackupsSummarizeRestore(restored) {
+    if (!restored || typeof restored !== "object") return "";
+    const parts = [];
+    if (restored.memories) parts.push(`${restored.memories} memories`);
+    if (restored.notes) parts.push(`${restored.notes} notes`);
+    if (restored.goals) parts.push(`${restored.goals} goals`);
+    if (restored.memoryFiles) parts.push(`${restored.memoryFiles} memory files`);
+    if (restored.code) parts.push(`${restored.code} code files`);
+    if (restored.webapps) parts.push(`${restored.webapps} apps`);
+    if (restored.residents) parts.push(`${restored.residents} residents`);
+    return parts.length ? ` Restored ${parts.join(", ")}.` : "";
+  }
+
+  async function abackupsImportFile(file) {
     if (!file) return;
     abackupsBusy = true;
     abackupsNotice = "";
     renderAbackupsApp();
     const reader = new FileReader();
-    reader.onload = () => {
+    reader.onload = async () => {
       try {
         const data = JSON.parse(String(reader.result || ""));
         if (!data || typeof data !== "object" || !data.version) {
           abackupsNotice = "That file doesn't look like an aBackups export.";
-        } else if (abackupsApplySettings(data)) {
-          abackupsNotice = "Settings imported successfully.";
         } else {
-          abackupsNotice = "The file was valid but contained no importable settings.";
+          const applied = abackupsApplySettings(data);
+          const serverRestore = await abackupsRestoreServerPieces(data);
+          if (!serverRestore.ok) {
+            abackupsNotice = (applied ? "Settings, notes, goals, and memories imported. " : "")
+              + (serverRestore.error || "Server-side restore failed.");
+          } else if (applied || serverRestore.restored) {
+            abackupsNotice = "Backup imported successfully." + abackupsSummarizeRestore(serverRestore.restored);
+          } else {
+            abackupsNotice = "The file was valid but contained no importable data.";
+          }
         }
       } catch {
         abackupsNotice = "Could not read that file — it may be corrupted.";
@@ -10430,6 +10915,7 @@
     const msgCount = Array.isArray(state.messages) ? state.messages.length : 0;
     const memCount = Array.isArray(state.memories) ? state.memories.length : 0;
     const noteCount = Array.isArray(state.phoneWorkspace?.notes) ? state.phoneWorkspace.notes.length : 0;
+    const goalCount = Array.isArray(state.agent?.goals) ? state.agent.goals.length : 0;
     const logCount = Array.isArray(state.aLog) ? state.aLog.length : 0;
     return `${appNavMarkup("aBackups")}
       <div class="phone-app-viewport" data-app="abackups" style="--phone-app-accent:#5b7c99">
@@ -10439,32 +10925,33 @@
             <div class="abackups-hero-text">
               <span class="phone-app-eyebrow">Data portability</span>
               <h2 class="phone-app-title">aBackups</h2>
-              <p class="phone-app-copy">Download your data or restore settings from a previous export.</p>
+              <p class="phone-app-copy">Download your data or restore a previous export.</p>
             </div>
           </div>
           <section class="abackups-section">
             <h3 class="abackups-section-title">Export</h3>
-            <p class="abackups-section-copy">Download a JSON file containing all your chat logs, memories, activity, and settings.</p>
+            <p class="abackups-section-copy">Download a JSON file with chat logs, notes, goals, memories, memory files, generated apps and code, residents (with their system prompts), and settings.</p>
             <div class="abackups-stats">
               <span class="abackups-stat"><strong>${msgCount}</strong> messages</span>
               <span class="abackups-stat"><strong>${memCount}</strong> memories</span>
               <span class="abackups-stat"><strong>${noteCount}</strong> notes</span>
+              <span class="abackups-stat"><strong>${goalCount}</strong> goals</span>
               <span class="abackups-stat"><strong>${logCount}</strong> log entries</span>
             </div>
             <button class="abackups-btn abackups-btn-primary" type="button" data-abackups-export>
-              ${lucide("download")} <span>Download backup file</span>
+              ${lucide("download")} <span>${abackupsBusy ? "Preparing…" : "Download backup file"}</span>
             </button>
           </section>
           <section class="abackups-section">
-            <h3 class="abackups-section-title">Import settings</h3>
-            <p class="abackups-section-copy">Restore agent name, traits, wallpaper, and preferences from a previously exported aBackups file.</p>
+            <h3 class="abackups-section-title">Import backup</h3>
+            <p class="abackups-section-copy">Restore settings, notes, goals, memories, memory files, generated apps and code, and residents from a previously exported aBackups file.</p>
             <label class="abackups-btn abackups-btn-secondary" data-abackups-import-label>
               ${lucide("upload")} <span>${abackupsBusy ? "Reading file…" : "Choose backup file"}</span>
               <input type="file" accept=".json,application/json" data-abackups-import hidden ${abackupsBusy ? "disabled" : ""} />
             </label>
             ${abackupsNotice ? `<div class="abackups-notice" role="status">${escape(abackupsNotice)}</div>` : ""}
           </section>
-          <p class="abackups-foot">Backups are generated locally in your browser. Nothing is uploaded.</p>
+          <p class="abackups-foot">Backups are generated on this device. Apps, code, residents, and memory files are included from your ALand server when you are signed in.</p>
         </div>
       </div>`;
   }
@@ -10503,6 +10990,7 @@
     akeaRenderSignature = "";
     akeaDetailId = null;
     albumRenderSignature = "";
+    albumViewerId = null;
     calendarRenderSignature = "";
     if (id === "messages") {
       appShell.innerHTML = messagesShellMarkup("list");
@@ -10619,6 +11107,7 @@
       appShell.innerHTML = settingsAppMarkup();
       settingsRenderSignature = settingsSignature();
       loadSettingsConfigs();
+      startSettingsUptimeTicker();
     } else if (id === "abackups") {
       abackupsNotice = "";
       abackupsBusy = false;
@@ -10679,6 +11168,7 @@
     akeaRenderSignature = "";
     akeaDetailId = null;
     albumRenderSignature = "";
+    albumViewerId = null;
     calendarRenderSignature = "";
     walletLoadToken += 1;
     walletSheet = null;
@@ -10701,6 +11191,7 @@
       settingsLoadToken += 1;
       settingsBusy = "";
       settingsNotice = "";
+      stopSettingsUptimeTicker();
     }
     aemailLoadToken += 1;
     aemailView = "list";
@@ -10767,13 +11258,46 @@
   });
 
   root.addEventListener("click", (event) => {
+    if (phoneApp === "album") {
+      const albumOpenTarget = event.target.closest("[data-album-open]");
+      if (albumOpenTarget) {
+        albumOpen(albumOpenTarget.dataset.albumOpen, albumOpenTarget);
+        return;
+      }
+      const albumViewerClose = event.target.closest("[data-album-viewer-close]");
+      if (albumViewerClose) {
+        albumCloseViewer();
+        return;
+      }
+      const albumViewerStep = event.target.closest("[data-album-viewer-step]");
+      if (albumViewerStep) {
+        albumStepViewer(Number(albumViewerStep.dataset.albumViewerStep) || 0);
+        return;
+      }
+      const albumViewerToggle = event.target.closest("[data-album-viewer-toggle]");
+      if (albumViewerToggle) {
+        albumToggleChrome();
+        return;
+      }
+    }
     if (phoneApp === "abackups") {
       const exportTarget = event.target.closest("[data-abackups-export]");
       if (exportTarget) {
         const filename = `aland-backup-${new Date().toISOString().slice(0, 10)}.json`;
-        abackupsDownload(filename, abackupsExportPayload());
-        abackupsNotice = `Downloaded ${filename}`;
+        abackupsBusy = true;
         renderAbackupsApp();
+        abackupsBuildFullPayload()
+          .then((payload) => {
+            abackupsDownload(filename, payload);
+            abackupsNotice = `Downloaded ${filename}`;
+          })
+          .catch(() => {
+            abackupsNotice = "Could not build the backup file.";
+          })
+          .finally(() => {
+            abackupsBusy = false;
+            renderAbackupsApp();
+          });
         return;
       }
     }
@@ -10862,6 +11386,16 @@
     const aemailReaderBack = event.target.closest("[data-aemail-reader-back]");
     if (aemailReaderBack) {
       closeAEmailReader();
+      return;
+    }
+    const aemailMarkRead = event.target.closest("[data-aemail-mark-read]");
+    if (aemailMarkRead) {
+      setAEmailReadState(aemailMarkRead.dataset.aemailMarkRead, true);
+      return;
+    }
+    const aemailMarkUnread = event.target.closest("[data-aemail-mark-unread]");
+    if (aemailMarkUnread) {
+      setAEmailReadState(aemailMarkUnread.dataset.aemailMarkUnread, false);
       return;
     }
     const aemailMessageTarget = event.target.closest("[data-aemail-message]");
@@ -11883,10 +12417,23 @@
   });
 
   document.addEventListener("keydown", (event) => {
-    if (event.key !== "Escape" || !phoneOpen) return;
+    if (!phoneOpen) return;
+    if (phoneApp === "album" && albumViewerInfo()) {
+      if (event.key === "ArrowRight" || event.key === "ArrowLeft") {
+        event.preventDefault();
+        event.stopPropagation();
+        albumStepViewer(event.key === "ArrowRight" ? 1 : -1);
+        return;
+      }
+    }
+    if (event.key !== "Escape") return;
     if (document.querySelector("[data-topup-card]")) return;
     event.preventDefault();
     event.stopPropagation();
+    if (phoneApp === "album" && albumViewerInfo()) {
+      albumCloseViewer();
+      return;
+    }
     if (appMenuState) {
       closeAppMenu();
       return;

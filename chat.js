@@ -197,6 +197,134 @@
     return typeof url === "string" && /^data:image\/(png|jpe?g|webp|gif);base64,/i.test(url) ? url : "";
   }
 
+  // Video links in chat become real players. Direct files use <video>; known
+  // hosts (YouTube, Vimeo) use locked-down embed URLs built from the id only,
+  // never a free-form iframe src. Parsing avoids `new URL` so it still works in
+  // constrained test/browser contexts.
+  const VIDEO_FILE_RE = /\.(mp4|webm|ogg|ogv|mov|m4v)(?:$|[?#])/i;
+
+  function parseHttpsUrl(href) {
+    const match = String(href || "").trim().match(/^https:\/\/([^/?#]+)([^?#]*)(?:\?([^#]*))?(?:#.*)?$/i);
+    if (!match) return null;
+    const host = match[1].toLowerCase().split(":")[0].replace(/^www\./, "");
+    return {
+      host,
+      path: match[2] || "/",
+      search: match[3] || "",
+    };
+  }
+
+  function queryParam(search, key) {
+    const clean = String(search || "").replace(/^\?/, "");
+    for (const pair of clean.split("&")) {
+      const [name, value] = pair.split("=");
+      if (decodeURIComponent(name || "") === key) {
+        try { return decodeURIComponent((value || "").replace(/\+/g, " ")); }
+        catch { return value || ""; }
+      }
+    }
+    return "";
+  }
+
+  function safeVideoSrc(url) {
+    const raw = String(url || "").trim();
+    if (!raw) return "";
+    if (/^\/api\/media\/videos\/[A-Za-z0-9._-]+$/.test(raw)) return raw;
+    const href = safeHttpUrl(raw);
+    if (!href || !/^https:/i.test(href)) return "";
+    const parsed = parseHttpsUrl(href);
+    if (parsed && VIDEO_FILE_RE.test(parsed.path)) return href;
+    return "";
+  }
+
+  function videoEmbedFromUrl(rawUrl) {
+    const href = safeHttpUrl(rawUrl);
+    if (!href || !/^https:/i.test(href)) return null;
+    const parsed = parseHttpsUrl(href);
+    if (!parsed) return null;
+    const host = parsed.host;
+    const pathParts = parsed.path.split("/").filter(Boolean);
+    if (host === "youtu.be") {
+      const id = (pathParts[0] || "").trim();
+      if (/^[\w-]{6,20}$/.test(id)) {
+        return { kind: "youtube", label: "YouTube video", embedUrl: `https://www.youtube-nocookie.com/embed/${id}` };
+      }
+      return null;
+    }
+    if (host === "youtube.com" || host === "m.youtube.com" || host === "youtube-nocookie.com" || host === "music.youtube.com") {
+      let id = queryParam(parsed.search, "v");
+      if (!id && (pathParts[0] === "embed" || pathParts[0] === "shorts" || pathParts[0] === "live" || pathParts[0] === "v")) {
+        id = pathParts[1] || "";
+      }
+      id = String(id).trim();
+      if (/^[\w-]{6,20}$/.test(id)) {
+        return { kind: "youtube", label: "YouTube video", embedUrl: `https://www.youtube-nocookie.com/embed/${id}` };
+      }
+      return null;
+    }
+    if (host === "vimeo.com" || host === "player.vimeo.com" || host.endsWith(".vimeo.com")) {
+      let id = "";
+      if (pathParts[0] === "video" && pathParts[1]) id = pathParts[1];
+      else if (/^\d+$/.test(pathParts[0] || "")) id = pathParts[0];
+      else if (pathParts[0] === "channels" && /^\d+$/.test(pathParts[1] || "") && /^\d+$/.test(pathParts[2] || "")) id = pathParts[2];
+      if (/^\d{6,12}$/.test(id)) {
+        return { kind: "vimeo", label: "Vimeo video", embedUrl: `https://player.vimeo.com/video/${id}` };
+      }
+      return null;
+    }
+    const src = safeVideoSrc(href);
+    if (src) return { kind: "direct", label: "Video", src };
+    return null;
+  }
+
+  function videoPlayerMarkup(embed, caption) {
+    if (!embed) return "";
+    const title = String(caption || embed.label || "Video").slice(0, 120);
+    if (embed.kind === "direct") {
+      return `<div class="chat-video">
+        <video controls playsinline preload="metadata" src="${escapeHTML(embed.src)}"${title ? ` aria-label="${escapeHTML(title)}"` : ""}></video>
+        <span class="chat-video-caption">${escapeHTML(title)}</span>
+      </div>`;
+    }
+    return `<div class="chat-video chat-video-embed">
+      <iframe
+        src="${escapeHTML(embed.embedUrl)}"
+        title="${escapeHTML(title)}"
+        loading="lazy"
+        allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
+        allowfullscreen
+        referrerpolicy="strict-origin-when-cross-origin"></iframe>
+      <span class="chat-video-caption">${escapeHTML(title)}</span>
+    </div>`;
+  }
+
+  // Pull playable video links out of plain message text (same URL shape as
+  // linkifyText so a shared YouTube/Vimeo/mp4 link becomes a player).
+  function videoEmbedsFromText(text) {
+    const source = typeof text === "string" ? text : "";
+    if (!source) return [];
+    const pattern = /\b(?:https?:\/\/|www\.)[^\s<>"'`]+/gi;
+    const seen = new Set();
+    const embeds = [];
+    for (const match of source.matchAll(pattern)) {
+      let url = match[0];
+      while (/[.,;:!?)\]}]$/.test(url)) {
+        const char = url.slice(-1);
+        if (char === ")" && url.split("(").length >= url.split(")").length) break;
+        url = url.slice(0, -1);
+      }
+      const href = /^www\./i.test(url) ? `https://${url}` : url;
+      const embed = videoEmbedFromUrl(href);
+      if (!embed) continue;
+      const key = embed.embedUrl || embed.src || href;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      embeds.push(embed);
+      if (embeds.length >= 3) break;
+    }
+    return embeds;
+  }
+
   function fileChipMarkup(attachment) {
     const paths = (Array.isArray(attachment.paths) ? attachment.paths : [])
       .map((path) => safeWorkspacePath(path))
@@ -216,6 +344,13 @@
       if (!url) return "";
       const caption = attachment.caption || "Image";
       return `<span class="chat-attachment"><img src="${escapeHTML(url)}" alt="${escapeHTML(caption)}" loading="lazy" /><span><strong>${escapeHTML(caption)}</strong><small>Photo</small></span></span>`;
+    }
+    if (attachment.type === "video") {
+      const embed = videoEmbedFromUrl(attachment.url) || (safeVideoSrc(attachment.url)
+        ? { kind: "direct", label: "Video", src: safeVideoSrc(attachment.url) }
+        : null);
+      if (!embed) return "";
+      return videoPlayerMarkup(embed, attachment.caption || attachment.label);
     }
     if (attachment.type === "file") {
       return fileChipMarkup(attachment);
@@ -375,8 +510,14 @@
     }
     const body = isAgent ? agentText : (typeof message.text === "string" ? message.text : "");
     const text = body ? `<span class="chat-text">${linkifyText(body)}</span>` : "";
+    // Shared video links play inline; keep at most a couple so a wall of URLs
+    // does not turn the thread into a media grid.
+    const attachment = message.attachment;
+    const attachmentIsVideo = attachment?.type === "video";
+    const embeds = attachmentIsVideo ? [] : videoEmbedsFromText(body);
+    const videoPlayers = embeds.map((embed) => videoPlayerMarkup(embed)).join("");
     return `<article class="chat-msg ${isAgent ? "agent" : "user"}"${safeFresh}${idAttr}>
-      <div class="chat-bubble">${quoteMarkup(message.quote)}${text}${attachmentMarkup(message.attachment)}</div>
+      <div class="chat-bubble">${quoteMarkup(message.quote)}${text}${attachmentMarkup(attachment)}${videoPlayers}</div>
       ${meta}
     </article>`;
   }
@@ -1031,6 +1172,7 @@
       lines.push(body || "(no text)");
       const attachment = message.attachment;
       if (attachment?.type === "image") lines.push("[Photo attached]");
+      else if (attachment?.type === "video") lines.push(`[Video: ${attachment.url || "attached"}]`);
       else if (attachment?.type === "file") {
         for (const path of (Array.isArray(attachment.paths) ? attachment.paths : [])) {
           lines.push(`[File: ${path}]`);
