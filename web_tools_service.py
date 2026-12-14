@@ -473,6 +473,22 @@ class DependencyMissing(WebToolsError):
     """An optional dependency is not installed."""
 
 
+def _driver_lost(error):
+    """True when Playwright's Node driver / Chromium went away mid-call."""
+    if isinstance(error, (ConnectionError, BrokenPipeError, EOFError)):
+        return True
+    text = str(error or "").lower()
+    return any(needle in text for needle in (
+        "connection closed",
+        "target closed",
+        "browser has been closed",
+        "browser closed",
+        "targetpage, context or browser has been closed",
+        "reading from the driver",
+        "write to closed",
+    ))
+
+
 def configure(data_root):
     """Points the service at the ALand data directory."""
     global _DATA_ROOT
@@ -1842,6 +1858,23 @@ class BrowserManager:
             except Exception:
                 pass
 
+    def recover(self):
+        """Drops a dead Playwright driver/browser so the next call relaunches.
+
+        After "Connection closed while reading from the driver" the cached
+        browser handle is useless; a fresh async_playwright().start() is the
+        only way back. Safe to call from request threads.
+        """
+        try:
+            self.shutdown()
+        except Exception:
+            pass
+        self._playwright = None
+        self._browser = None
+        self._sessions.clear()
+        self._loop = None
+        self._thread = None
+
     def shutdown(self):
         loop = self._loop
         if not loop or not loop.is_running():
@@ -1861,6 +1894,17 @@ class BrowserManager:
 
 _BROWSER = BrowserManager()
 atexit.register(_BROWSER.shutdown)
+
+
+def _run_browser(make_coro, timeout=90):
+    """Runs a Playwright coroutine; one automatic retry after a dead driver."""
+    try:
+        return _BROWSER._run(make_coro(), timeout=timeout)
+    except Exception as error:
+        if not _driver_lost(error):
+            raise
+        _BROWSER.recover()
+        return _BROWSER._run(make_coro(), timeout=timeout)
 
 
 def shutdown_browser():
@@ -2092,7 +2136,7 @@ def browser_open(user_id, url, wait_until="domcontentloaded"):
     failure = None
     if async_playwright is not None:
         try:
-            return _BROWSER._run(_open_async(user_id, parts.geturl(), wait), timeout=75)
+            return _run_browser(lambda: _open_async(user_id, parts.geturl(), wait), timeout=75)
         except Exception as error:
             failure = error
     # No Playwright/Chromium (common on Android/Termux): read the page with the
@@ -2316,14 +2360,19 @@ def browser_interact(user_id, action, target=None, value=None, submit=False):
     if async_playwright is None:
         return _static_interact(user_id, action, target, value, bool(submit))
     try:
-        return _BROWSER._run(
-            _interact_async(user_id, action, target, value, bool(submit)), timeout=90
+        return _run_browser(
+            lambda: _interact_async(user_id, action, target, value, bool(submit)), timeout=90
         )
     except Exception as error:
         # A static session (from browser_open's fallback) can still follow
         # links when the JavaScript browser could not start.
         if user_id in _STATIC_SESSIONS and not _BROWSER.has_session(user_id):
-            return _static_interact(user_id, action, target, value, bool(submit))
+            try:
+                return _static_interact(user_id, action, target, value, bool(submit))
+            except WebToolsError:
+                raise
+            except Exception as static_error:
+                raise WebToolsError(f"browser interaction failed: {static_error}")
         if isinstance(error, WebToolsError):
             raise
         raise WebToolsError(f"browser interaction failed: {error}")
@@ -2442,8 +2491,16 @@ def _snapshot_text(snapshot):
             label = (placeholder.group(1) if placeholder else "") or (name.group(1) if name else match.group("tag"))
         lines.append('  - %s %s [ref=%s]' % (role, json.dumps(label[:120]), match.group("ref")))
     for form in snapshot.get("forms") or []:
+        if not isinstance(form, dict):
+            continue
         fields = form.get("fields") or []
-        names = [str(field.get("name") or "") for field in fields if field.get("name")]
+        names = []
+        for field in fields:
+            # Static snapshots store field names as plain strings; Playwright
+            # snapshots store {name, value, ...} dicts. Both must render.
+            name = field.get("name") if isinstance(field, dict) else field
+            if name:
+                names.append(str(name))
         if names:
             lines.append('  - form fields: %s' % json.dumps(", ".join(names[:20])))
     for dialog in snapshot.get("dialogs") or []:
@@ -2936,22 +2993,32 @@ def playwright_tool(user_id, tool, args=None):
         if not _BROWSER.has_session(user_id):
             return {"ok": True, "tool": "browser_close", "closed": False,
                     "note": "no browser session was open"}
-        return _BROWSER._run(_pw_close_async(user_id), timeout=30)
+        return _run_browser(lambda: _pw_close_async(user_id), timeout=30)
     if async_playwright is None:
         if tool in _PLAYWRIGHT_STATIC_TOOLS:
-            return _pw_static_dispatch(user_id, tool, args)
+            return _pw_static_run(user_id, tool, args)
         raise DependencyMissing(
             f"{tool} needs the Playwright browser. Run: pip install playwright && "
             "playwright install chromium")
     try:
-        return _BROWSER._run(_pw_dispatch_async(user_id, tool, args), timeout=90)
+        return _run_browser(lambda: _pw_dispatch_async(user_id, tool, args), timeout=90)
     except Exception as error:
         if (tool in _PLAYWRIGHT_STATIC_TOOLS and user_id in _STATIC_SESSIONS
                 and not _BROWSER.has_session(user_id)):
-            return _pw_static_dispatch(user_id, tool, args)
+            return _pw_static_run(user_id, tool, args)
         if isinstance(error, WebToolsError):
             raise
         raise WebToolsError(f"{tool} failed: {error}")
+
+
+def _pw_static_run(user_id, tool, args):
+    """Static fallback that never leaks a raw Python exception to the agent."""
+    try:
+        return _pw_static_dispatch(user_id, tool, args)
+    except WebToolsError:
+        raise
+    except Exception as error:
+        raise WebToolsError(f"{tool} failed in static mode: {error}")
 
 
 def reset_user_web_data(user_id):
@@ -3202,7 +3269,7 @@ def browser_screenshot(user_id, full_page=False):
     if not _BROWSER.has_session(user_id):
         raise WebToolsError("no page is open yet — call browser_open first")
     try:
-        return _BROWSER._run(_screenshot_async(user_id, bool(full_page)), timeout=60)
+        return _run_browser(lambda: _screenshot_async(user_id, bool(full_page)), timeout=60)
     except WebToolsError:
         raise
     except Exception as error:
@@ -3217,7 +3284,7 @@ def download_web_image(user_id, image_url, filename=None, referer=None, save_to_
     used_browser = False
     if async_playwright is not None and _BROWSER.has_session(user_id):
         try:
-            raw, mime = _BROWSER._run(_download_bytes_browser(user_id, url, referer), timeout=60)
+            raw, mime = _run_browser(lambda: _download_bytes_browser(user_id, url, referer), timeout=60)
             used_browser = raw is not None
         except Exception:
             raw = None
@@ -3287,8 +3354,8 @@ def download_web_video(user_id, video_url, filename=None, referer=None):
     used_browser = False
     if async_playwright is not None and _BROWSER.has_session(user_id):
         try:
-            raw, mime = _BROWSER._run(
-                _download_bytes_browser(user_id, url, referer, max_bytes=MAX_VIDEO_BYTES, kind="video"),
+            raw, mime = _run_browser(
+                lambda: _download_bytes_browser(user_id, url, referer, max_bytes=MAX_VIDEO_BYTES, kind="video"),
                 timeout=90,
             )
             used_browser = raw is not None

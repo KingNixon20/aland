@@ -184,6 +184,35 @@ test("set_profile_svg saves the SVG, builds a utf8 data URI, and confirms", asyn
   assert.equal(decodeURIComponent(agent.profileSvgDataUri.slice(DATA_URI_PREFIX.length)), SVG);
 });
 
+test("set_profile_svg also files the portrait into the phone Album", async () => {
+  const { context } = buildApp();
+  const result = await context.ALandHost.setProfileSvg({ svgCode: SVG });
+  assert.equal(result.ok, true);
+  assert.equal(result.album && result.album.ok, true, JSON.stringify(result.album));
+  assert.match(result.message, /Album/);
+  const photos = context.ALandHost.getState().phoneWorkspace.albumPhotos;
+  assert.equal(photos.length, 1);
+  assert.match(photos[0].title, /profile picture/i);
+  const src = photos[0].dataUrl || photos[0].src || "";
+  assert.ok(src.startsWith("data:image/svg+xml") || src.startsWith("/api/images/"), src.slice(0, 40));
+  assert.ok(context.ALandHost.getState().agent.profileSvgCreatedAt, "first-wake marker is stamped");
+});
+
+test("set_profile_svg refuses to replace an existing portrait", async () => {
+  const { context } = buildApp();
+  const first = await context.ALandHost.setProfileSvg({ svgCode: SVG });
+  assert.equal(first.ok, true);
+  const again = await context.ALandHost.setProfileSvg({
+    svgCode: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256"><rect width="256" height="256"/></svg>',
+  });
+  assert.equal(again.ok, false);
+  assert.equal(again.alreadySet, true);
+  assert.match(again.error, /already set/i);
+  const agent = context.ALandHost.getState().agent;
+  assert.equal(agent.profileSvg, SVG, "the original SVG stays in place");
+  assert.equal(context.ALandHost.getState().phoneWorkspace.albumPhotos.length, 1, "no second Album entry");
+});
+
 test("the saved avatar renders as a safe img in the home and chat headers", async () => {
   const { context, avatars } = buildApp();
   await context.ALandHost.setProfileSvg({ svgCode: SVG });

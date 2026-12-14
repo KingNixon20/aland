@@ -212,6 +212,32 @@
       },
     },
     {
+      name: "create_zip",
+      group: "files",
+      description: "Pack selected files into a downloadable .zip and share it in chat. files are workspace paths (coding files like src/app.py, media like images/foo.jpg or videos/clip.mp4, or sites/slug/file). entries lets you add inline text files. With share_in_chat true (default) the zip appears in the conversation as a download chip; the returned shareUrl can also be posted with send_message file_url.",
+      parameters: {
+        type: "object", additionalProperties: false,
+        properties: {
+          name: { type: "string", maxLength: 80 },
+          files: {
+            type: "array", maxItems: 80,
+            items: { type: "string", maxLength: 200 },
+          },
+          entries: {
+            type: "array", maxItems: 40,
+            items: {
+              type: "object", additionalProperties: false, required: ["name", "content"],
+              properties: {
+                name: { type: "string", maxLength: 200 },
+                content: { type: "string", maxLength: 500000 },
+              },
+            },
+          },
+          share_in_chat: { type: "boolean" },
+        },
+      },
+    },
+    {
       name: "list_talents",
       group: "talents",
       description: "List every talent book available right now (built-in starter talents plus purchased and custom books) as a compact catalog: slug, name, category, cost in AL, origin, and one-line description. Use it to discover which specialized playbook fits the current task, then load it with read_talent.",
@@ -229,7 +255,7 @@
     {
       name: "send_message",
       group: "messaging",
-      description: "Send a short chat message to the person from the agent. Optionally attach a playable video with video_url (a YouTube/Vimeo watch link, a direct .mp4/.webm URL, or a shareUrl from download_video).",
+      description: "Send a short chat message to the person from the agent. Optionally attach a playable video with video_url (a YouTube/Vimeo watch link, a direct .mp4/.webm URL, or a shareUrl from download_video), or a downloadable file with file_url (a shareUrl from create_zip).",
       parameters: {
         type: "object",
         additionalProperties: false,
@@ -237,6 +263,7 @@
         properties: {
           text: { type: "string", maxLength: 2000 },
           video_url: { type: "string", maxLength: 1000 },
+          file_url: { type: "string", maxLength: 1000 },
         },
       },
     },
@@ -284,7 +311,7 @@
     {
       name: "set_profile_svg",
       group: "profile",
-      description: "Set your own profile picture from raw SVG code (no external images or APIs). Pass one complete, valid SVG document as svg_code: a single <svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 256 256\">…</svg> block that draws a stylized 256x256 vector avatar matching your personality.",
+      description: "Set your own profile picture from raw SVG code (no external images or APIs). Pass one complete, valid SVG document as svg_code: a single <svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 256 256\">…</svg> block that draws a stylized 256x256 vector avatar matching your personality. The portrait is also saved into the phone Album so the human can find it in the gallery. Only works once — if a profile picture already exists this tool refuses and will not replace it.",
       parameters: {
         type: "object",
         additionalProperties: false,
@@ -951,6 +978,203 @@
       },
     },
     {
+      name: "github_status",
+      group: "github",
+      description: "Check the connected GitHub account and API rate limit. Use before write tools if you are unsure GitHub is connected.",
+      parameters: { type: "object", additionalProperties: false, properties: {} },
+    },
+    {
+      name: "github_search_repos",
+      group: "github",
+      description: "Search GitHub repositories. Query is the GitHub search syntax (for example language:python stars:>50).",
+      parameters: {
+        type: "object", additionalProperties: false, required: ["query"],
+        properties: {
+          query: { type: "string", maxLength: 200 },
+          sort: { type: "string", enum: ["stars", "forks", "help-wanted-issues", "updated"] },
+          order: { type: "string", enum: ["asc", "desc"] },
+          limit: { type: "integer", minimum: 1, maximum: 50 },
+        },
+      },
+    },
+    {
+      name: "github_get_repo",
+      group: "github",
+      description: "Get one GitHub repository's metadata (owner/name, description, stars, default branch, topics).",
+      parameters: {
+        type: "object", additionalProperties: false, required: ["repo"],
+        properties: {
+          repo: { type: "string", maxLength: 120 },
+        },
+      },
+    },
+    {
+      name: "github_list_issues",
+      group: "github",
+      description: "List issues on a repository. repo is owner/name. Includes pull requests (flagged with isPullRequest).",
+      parameters: {
+        type: "object", additionalProperties: false, required: ["repo"],
+        properties: {
+          repo: { type: "string", maxLength: 120 },
+          state: { type: "string", enum: ["open", "closed", "all"] },
+          labels: { type: "string", maxLength: 120 },
+          sort: { type: "string", enum: ["created", "updated", "comments"] },
+          direction: { type: "string", enum: ["asc", "desc"] },
+          limit: { type: "integer", minimum: 1, maximum: 50 },
+        },
+      },
+    },
+    {
+      name: "github_get_issue",
+      group: "github",
+      description: "Read one GitHub issue (or pull request) with its body and comments. Pass the issue number from github_list_issues or github_search_issues.",
+      parameters: {
+        type: "object", additionalProperties: false, required: ["repo", "number"],
+        properties: {
+          repo: { type: "string", maxLength: 120 },
+          number: { type: "integer", minimum: 1 },
+          comment_limit: { type: "integer", minimum: 0, maximum: 50 },
+        },
+      },
+    },
+    {
+      name: "github_list_pull_requests",
+      group: "github",
+      description: "List pull requests on a repository. repo is owner/name.",
+      parameters: {
+        type: "object", additionalProperties: false, required: ["repo"],
+        properties: {
+          repo: { type: "string", maxLength: 120 },
+          state: { type: "string", enum: ["open", "closed", "all"] },
+          limit: { type: "integer", minimum: 1, maximum: 50 },
+        },
+      },
+    },
+    {
+      name: "github_get_pull_request",
+      group: "github",
+      description: "Read one pull request with head/base branches, merge stats, and the changed-file list.",
+      parameters: {
+        type: "object", additionalProperties: false, required: ["repo", "number"],
+        properties: {
+          repo: { type: "string", maxLength: 120 },
+          number: { type: "integer", minimum: 1 },
+          skip_files: { type: "boolean" },
+        },
+      },
+    },
+    {
+      name: "github_get_file",
+      group: "github",
+      description: "Read one text file from a repository. path is relative to the repo root (for example src/app.py). Pass ref for a branch, tag, or commit; omit it for the default branch.",
+      parameters: {
+        type: "object", additionalProperties: false, required: ["repo", "path"],
+        properties: {
+          repo: { type: "string", maxLength: 120 },
+          path: { type: "string", maxLength: 300 },
+          ref: { type: "string", maxLength: 255 },
+        },
+      },
+    },
+    {
+      name: "github_list_commits",
+      group: "github",
+      description: "List recent commits on a repository, optionally limited to one path or ref.",
+      parameters: {
+        type: "object", additionalProperties: false, required: ["repo"],
+        properties: {
+          repo: { type: "string", maxLength: 120 },
+          path: { type: "string", maxLength: 300 },
+          sha: { type: "string", maxLength: 255 },
+          limit: { type: "integer", minimum: 1, maximum: 50 },
+        },
+      },
+    },
+    {
+      name: "github_search_code",
+      group: "github",
+      description: "Search public GitHub code. Query uses GitHub search syntax (for example filename:package.json axios).",
+      parameters: {
+        type: "object", additionalProperties: false, required: ["query"],
+        properties: {
+          query: { type: "string", maxLength: 200 },
+          limit: { type: "integer", minimum: 1, maximum: 50 },
+        },
+      },
+    },
+    {
+      name: "github_search_issues",
+      group: "github",
+      description: "Search GitHub issues and pull requests across repos. Query uses GitHub search syntax (for example is:issue is:open label:bug).",
+      parameters: {
+        type: "object", additionalProperties: false, required: ["query"],
+        properties: {
+          query: { type: "string", maxLength: 200 },
+          limit: { type: "integer", minimum: 1, maximum: 50 },
+        },
+      },
+    },
+    {
+      name: "github_create_issue",
+      group: "github",
+      description: "Create an issue on a repository with the connected GitHub token. Only do this when the human clearly asks for a new issue.",
+      parameters: {
+        type: "object", additionalProperties: false, required: ["repo", "title"],
+        properties: {
+          repo: { type: "string", maxLength: 120 },
+          title: { type: "string", maxLength: 300 },
+          body: { type: "string", maxLength: 60000 },
+          labels: { type: "array", items: { type: "string", maxLength: 80 }, maxItems: 10 },
+          assignees: { type: "array", items: { type: "string", maxLength: 80 }, maxItems: 10 },
+        },
+      },
+    },
+    {
+      name: "github_create_issue_comment",
+      group: "github",
+      description: "Comment on a GitHub issue or pull request. number is the issue/PR number from github_list_issues or github_list_pull_requests.",
+      parameters: {
+        type: "object", additionalProperties: false, required: ["repo", "number", "body"],
+        properties: {
+          repo: { type: "string", maxLength: 120 },
+          number: { type: "integer", minimum: 1 },
+          body: { type: "string", maxLength: 60000 },
+        },
+      },
+    },
+    {
+      name: "github_create_pull_request",
+      group: "github",
+      description: "Open a pull request from head into base on a repository. Use the real branch names (for example feature-x into main). Only do this when the human clearly asks.",
+      parameters: {
+        type: "object", additionalProperties: false, required: ["repo", "title", "head", "base"],
+        properties: {
+          repo: { type: "string", maxLength: 120 },
+          title: { type: "string", maxLength: 300 },
+          head: { type: "string", maxLength: 255 },
+          base: { type: "string", maxLength: 255 },
+          body: { type: "string", maxLength: 60000 },
+          draft: { type: "boolean" },
+        },
+      },
+    },
+    {
+      name: "github_update_issue",
+      group: "github",
+      description: "Update a GitHub issue or pull request: close/reopen (state), title, body, or labels. Provide at least one field to change.",
+      parameters: {
+        type: "object", additionalProperties: false, required: ["repo", "number"],
+        properties: {
+          repo: { type: "string", maxLength: 120 },
+          number: { type: "integer", minimum: 1 },
+          state: { type: "string", enum: ["open", "closed"] },
+          title: { type: "string", maxLength: 300 },
+          body: { type: "string", maxLength: 60000 },
+          labels: { type: "array", items: { type: "string", maxLength: 80 }, maxItems: 10 },
+        },
+      },
+    },
+    {
       name: "aemail_list_messages",
       group: "email",
       description: "Sync the agent's real mailbox over IMAP and list recent emails from Inbox, Starred, Sent, Drafts, All Mail, or Trash. Returns headers and snippets only.",
@@ -1314,7 +1538,7 @@
     {
       name: "astore_create_product",
       group: "astore",
-      description: "Create and publish a small digital product page in your aStore catalog. Provide a title, a short description, and an optional category (games, home, everyday, social, work, utilities). The product is built, verified, published, and listed in aStore.",
+      description: "Create and publish a small digital product page in your aStore catalog. Provide a title, a short description, and an optional category (games, home, everyday, social, work, utilities). Pass icon_svg to draw a custom vector app icon: one complete, valid SVG document (<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 256 256\">…</svg>, no external images or APIs). The product is built, verified, published, and listed in aStore uninstalled — it is never auto-installed on the phone.",
       parameters: {
         type: "object",
         additionalProperties: false,
@@ -1323,6 +1547,7 @@
           title: { type: "string", maxLength: 80 },
           description: { type: "string", maxLength: 240 },
           category: { type: "string", enum: ["games", "home", "everyday", "social", "work", "utilities"] },
+          icon_svg: { type: "string", maxLength: 40000 },
         },
       },
     },
@@ -1621,6 +1846,21 @@
     send_phone_message: "messages_send",
     text_contact: "messages_send",
     mark_messages_read: "messages_mark_read",
+    github_search: "github_search_repos",
+    github_repo: "github_get_repo",
+    github_list_issues: "github_list_issues",
+    github_read_issue: "github_get_issue",
+    github_list_prs: "github_list_pull_requests",
+    github_get_pr: "github_get_pull_request",
+    github_read_file: "github_get_file",
+    github_commits: "github_list_commits",
+    github_issue_comment: "github_create_issue_comment",
+    github_open_issue: "github_create_issue",
+    github_open_pr: "github_create_pull_request",
+    zip_files: "create_zip",
+    make_zip: "create_zip",
+    package_files: "create_zip",
+    share_zip: "create_zip",
   });
 
   function canonicalToolName(name) {
@@ -1732,6 +1972,22 @@
           path: textOf(args, "path", 200),
           content: args.content === undefined ? "" : String(args.content).slice(0, 200000),
         });
+      case "create_zip":
+        return host.createZip({
+          name: textOf(args, "name", 80),
+          files: Array.isArray(args.files)
+            ? args.files.slice(0, 80).map((item) => textOf({ item }, "item", 200)).filter(Boolean)
+            : [],
+          entries: Array.isArray(args.entries)
+            ? args.entries.slice(0, 40).map((entry) => ({
+              name: entry && typeof entry === "object" ? textOf(entry, "name", 200) : "",
+              content: entry && typeof entry === "object" && entry.content !== undefined
+                ? String(entry.content).slice(0, 500000)
+                : "",
+            }))
+            : [],
+          share_in_chat: args.share_in_chat !== false,
+        });
       case "list_talents":
         return host.listTalents();
       case "read_talent":
@@ -1779,6 +2035,7 @@
         return host.sendMessage({
           text: textOf(args, "text", 2000),
           video_url: textOf(args, "video_url", 1000),
+          file_url: textOf(args, "file_url", 1000),
         });
       case "schedule_followup_turn":
         return host.scheduleFollowupTurn({ reason: textOf(args, "reason", 240), delaySeconds: args.delaySeconds });
@@ -2008,6 +2265,99 @@
         return host.redditMarkRead({
           message_id: textOf(args, "message_id", 30) || textOf(args, "messageId", 30),
         });
+      case "github_status":
+        return host.githubStatus();
+      case "github_search_repos":
+        return host.githubSearchRepos({
+          query: textOf(args, "query", 200) || textOf(args, "q", 200),
+          sort: textOf(args, "sort", 30),
+          order: textOf(args, "order", 10),
+          limit: args.limit,
+        });
+      case "github_get_repo":
+        return host.githubGetRepo({ repo: textOf(args, "repo", 120) });
+      case "github_list_issues":
+        return host.githubListIssues({
+          repo: textOf(args, "repo", 120),
+          state: textOf(args, "state", 10) || "open",
+          labels: textOf(args, "labels", 120),
+          sort: textOf(args, "sort", 20),
+          direction: textOf(args, "direction", 10),
+          limit: args.limit,
+        });
+      case "github_get_issue":
+        return host.githubGetIssue({
+          repo: textOf(args, "repo", 120),
+          number: args.number ?? args.id,
+          comment_limit: args.comment_limit,
+        });
+      case "github_list_pull_requests":
+        return host.githubListPullRequests({
+          repo: textOf(args, "repo", 120),
+          state: textOf(args, "state", 10) || "open",
+          limit: args.limit,
+        });
+      case "github_get_pull_request":
+        return host.githubGetPullRequest({
+          repo: textOf(args, "repo", 120),
+          number: args.number ?? args.id,
+          skip_files: args.skip_files === true,
+        });
+      case "github_get_file":
+        return host.githubGetFile({
+          repo: textOf(args, "repo", 120),
+          path: textOf(args, "path", 300),
+          ref: textOf(args, "ref", 255),
+        });
+      case "github_list_commits":
+        return host.githubListCommits({
+          repo: textOf(args, "repo", 120),
+          path: textOf(args, "path", 300),
+          sha: textOf(args, "sha", 255),
+          limit: args.limit,
+        });
+      case "github_search_code":
+        return host.githubSearchCode({
+          query: textOf(args, "query", 200) || textOf(args, "q", 200),
+          limit: args.limit,
+        });
+      case "github_search_issues":
+        return host.githubSearchIssues({
+          query: textOf(args, "query", 200) || textOf(args, "q", 200),
+          limit: args.limit,
+        });
+      case "github_create_issue":
+        return host.githubCreateIssue({
+          repo: textOf(args, "repo", 120),
+          title: textOf(args, "title", 300),
+          body: args.body === undefined ? "" : String(args.body).slice(0, 60000),
+          labels: Array.isArray(args.labels) ? args.labels.slice(0, 10).map((label) => textOf({ label }, "label", 80)) : [],
+          assignees: Array.isArray(args.assignees) ? args.assignees.slice(0, 10).map((login) => textOf({ login }, "login", 80)) : [],
+        });
+      case "github_create_issue_comment":
+        return host.githubCreateIssueComment({
+          repo: textOf(args, "repo", 120),
+          number: args.number ?? args.id,
+          body: args.body === undefined ? "" : String(args.body).slice(0, 60000),
+        });
+      case "github_create_pull_request":
+        return host.githubCreatePullRequest({
+          repo: textOf(args, "repo", 120),
+          title: textOf(args, "title", 300),
+          head: textOf(args, "head", 255),
+          base: textOf(args, "base", 255),
+          body: args.body === undefined ? "" : String(args.body).slice(0, 60000),
+          draft: args.draft === true,
+        });
+      case "github_update_issue":
+        return host.githubUpdateIssue({
+          repo: textOf(args, "repo", 120),
+          number: args.number ?? args.id,
+          state: textOf(args, "state", 10),
+          title: textOf(args, "title", 300),
+          body: args.body === undefined ? "" : String(args.body).slice(0, 60000),
+          labels: Array.isArray(args.labels) ? args.labels.slice(0, 10).map((label) => textOf({ label }, "label", 80)) : null,
+        });
       case "bounties_list":
         return host.bountiesList();
       case "bounty_accept":
@@ -2063,6 +2413,7 @@
           title: textOf(args, "title", 80),
           description: args.description === undefined ? "" : String(args.description).slice(0, 240),
           category: textOf(args, "category", 20) || "everyday",
+          icon_svg: args.icon_svg === undefined ? "" : String(args.icon_svg),
         });
       case "agent_directory":
         return host.agentDirectory({ query: textOf(args, "query", 120) });

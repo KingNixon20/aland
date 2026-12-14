@@ -26,6 +26,11 @@ async function runScenario(actions, options = {}) {
       lastConsolidationSignature: options.lastConsolidationSignature ?? "",
       goals: Array.isArray(options.goals) ? options.goals : [],
       systemPromptSentAt: null, systemPromptSignature: "",
+      // Most scenarios are not first-wake setup; the dedicated first-wake
+      // tests set this false so the one-shot profile bootstrap can run.
+      firstWakeProfileDone: options.firstWakeProfileDone !== false,
+      profileSvg: options.profileSvg || "",
+      profileSvgDataUri: options.profileSvgDataUri || "",
       // Park auto-wake two hours from now so a resting tick can never be
       // woken by the wall clock while the test runs.
       autoWakeHour: options.autoWakeHour ?? ((new Date().getHours() + 2) % 24),
@@ -244,6 +249,38 @@ async function runScenario(actions, options = {}) {
       downloadImage: async (args) => {
         hostCalls.push(["download_image", args]);
         return { ok: true, title: "A photo", album: { ok: true } };
+      },
+      setProfileSvg: async ({ svgCode } = {}) => {
+        const code = String(svgCode || "").trim();
+        hostCalls.push(["set_profile_svg", code.length]);
+        if (state.agent.profileSvg) {
+          return {
+            ok: false,
+            error: "a profile picture is already set — set_profile_svg will not replace it",
+            alreadySet: true,
+          };
+        }
+        if (!code.startsWith("<svg") || !code.endsWith("</svg>")) {
+          return { ok: false, error: "svg_code must start with <svg and end with </svg>" };
+        }
+        state.agent.profileSvg = code;
+        state.agent.profileSvgDataUri = `data:image/svg+xml;utf8,${encodeURIComponent(code)}`;
+        state.agent.profileSvgCreatedAt = new Date().toISOString();
+        const photo = {
+          id: `photo-${state.phoneWorkspace.albumPhotos.length + 1}`,
+          dataUrl: state.agent.profileSvgDataUri,
+          title: `${state.agent.name || "ALander"} · profile picture`,
+          sourceUrl: "",
+          at: new Date().toISOString(),
+        };
+        state.phoneWorkspace.albumPhotos.push(photo);
+        hostCalls.push(["addAlbumPhoto", photo.title, photo.sourceUrl, "inline"]);
+        return {
+          ok: true,
+          message: "Profile picture set — your SVG avatar is saved as your profile picture and in the Album.",
+          bytes: code.length,
+          album: { ok: true, id: photo.id, title: photo.title },
+        };
       },
       addAlbumPhoto: async (settings = {}) => {
         const file = String(settings.file || settings.localPath || "").split("/").pop().trim();
@@ -1601,6 +1638,120 @@ test("webapp_write_file writes one file and reuses the scaffolded slug", async (
   });
   const files = apiCalls.find((call) => call.path.endsWith("/files"));
   assert.ok(files, "webapp_write_file should reach the server");
+  assert.equal(files.body.slug, "quiet-timer");
+  assert.deepEqual(files.body.files, [{ path: "styles.css", content: "body { color: #111; }" }]);
+  assert.match(chatPrompts[1].user, /TOOL webapp_write_file SUCCEEDED/);
+});
+
+test("first wake ever draws a profile picture into the Album and never repeats", async () => {
+  const first = await runScenario([], {
+    messages: [],
+    firstWakeProfileDone: false,
+    firstResponse: JSON.stringify({ reply: "HEARTBEAT_OK" }),
+    responses: [JSON.stringify({ reply: "HEARTBEAT_OK" })],
+    waitMs: 350,
+  });
+  assert.equal(first.state.agent.firstWakeProfileDone, true, "first wake marks the one-shot flag");
+  assert.ok(first.state.agent.profileSvg, "a profile SVG is set");
+  assert.match(first.state.agent.profileSvg, /^<svg/);
+  assert.ok(first.state.agent.profileSvgDataUri.startsWith("data:image/svg+xml"));
+  assert.equal(first.state.phoneWorkspace.albumPhotos.length, 1, "the portrait lands in the Album");
+  assert.match(first.state.phoneWorkspace.albumPhotos[0].title, /profile picture/i);
+  assert.ok(
+    first.hostCalls.some((call) => call[0] === "set_profile_svg"),
+    "set_profile_svg ran on first wake",
+  );
+
+  // Second wake (flag already set) must not redraw or re-file the portrait.
+  first.state.agent.status = "ASLEEP";
+  first.state.agent.lastActiveAt = null;
+  const before = first.state.phoneWorkspace.albumPhotos.length;
+  first.context.ALandHeartbeat.tick();
+  await wait(280);
+  assert.equal(first.state.phoneWorkspace.albumPhotos.length, before, "no second album entry");
+  assert.equal(
+    first.hostCalls.filter((call) => call[0] === "set_profile_svg").length,
+    1,
+    "set_profile_svg runs once ever",
+  );
+});
+
+test("first wake with a model-designed SVG uses the tool and still files the Album copy", async () => {
+  const svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256"><circle cx="128" cy="128" r="100"/></svg>';
+  const first = await runScenario([], {
+    messages: [],
+    firstWakeProfileDone: false,
+    firstResponse: JSON.stringify({
+      reply: "HEARTBEAT_OK",
+      toolCalls: [{
+        id: "call_profile",
+        type: "function",
+        function: { name: "set_profile_svg", arguments: JSON.stringify({ svg_code: svg }) },
+      }],
+    }),
+    responses: [JSON.stringify({ reply: "HEARTBEAT_OK" })],
+    waitMs: 420,
+  });
+  assert.equal(first.state.agent.firstWakeProfileDone, true);
+  assert.equal(first.state.agent.profileSvg, svg, "the designed SVG is kept, not the fallback");
+  assert.equal(first.state.phoneWorkspace.albumPhotos.length, 1);
+  assert.ok(first.hostCalls.some((call) => call[0] === "set_profile_svg"));
+});
+
+test("first wake skips setup when a profile SVG already exists", async () => {
+  const svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256"><rect width="256" height="256"/></svg>';
+  const first = await runScenario([], {
+    messages: [],
+    firstWakeProfileDone: false,
+    profileSvg: svg,
+    profileSvgDataUri: `data:image/svg+xml;utf8,${encodeURIComponent(svg)}`,
+    firstResponse: JSON.stringify({ reply: "HEARTBEAT_OK" }),
+    responses: [JSON.stringify({ reply: "HEARTBEAT_OK" })],
+    waitMs: 320,
+  });
+  assert.equal(first.state.agent.profileSvg, svg, "the existing SVG is untouched");
+  assert.equal(first.state.phoneWorkspace.albumPhotos.length, 0, "no new Album entry");
+  assert.equal(first.state.agent.firstWakeProfileDone, true, "setup is marked done without redrawing");
+  assert.equal(
+    first.hostCalls.filter((call) => call[0] === "set_profile_svg").length,
+    0,
+    "set_profile_svg is never called when a portrait already exists",
+  );
+});
+
+test("while no profile SVG exists the system prompt carries a set_profile_svg reminder", async () => {
+  const missing = await runScenario([], {
+    messages: [{
+      id: "user-1", role: "user", text: "hello",
+      createdAt: new Date().toISOString(), status: "QUEUED", attempts: 0, retryAt: 0,
+    }],
+    firstWakeProfileDone: true,
+    firstResponse: JSON.stringify({ reply: "Hi!" }),
+    responses: [JSON.stringify({ reply: "Hi!" })],
+    waitMs: 280,
+  });
+  assert.ok(missing.chatPrompts.length >= 1);
+  assert.match(String(missing.chatPrompts[0].system || ""), /PROFILE PICTURE REMINDER/);
+  assert.match(String(missing.chatPrompts[0].system || ""), /set_profile_svg/);
+
+  const withPortrait = await runScenario([], {
+    messages: [{
+      id: "user-1", role: "user", text: "hello",
+      createdAt: new Date().toISOString(), status: "QUEUED", attempts: 0, retryAt: 0,
+    }],
+    firstWakeProfileDone: true,
+    profileSvg: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256"><rect width="256" height="256"/></svg>',
+    firstResponse: JSON.stringify({ reply: "Hi!" }),
+    responses: [JSON.stringify({ reply: "Hi!" })],
+    waitMs: 280,
+  });
+  assert.ok(withPortrait.chatPrompts.length >= 1);
+  const system = String(withPortrait.chatPrompts[0].system || "");
+  assert.ok(!system.includes("PROFILE PICTURE REMINDER"), "no reminder once the portrait exists");
+  assert.match(system, /already set/i);
+  assert.match(system, /Do NOT call set_profile_svg again/);
+});
+
 test("a response truncated before a complete tool call triggers one corrective retry", async () => {
   const { chatPrompts, chatCalls } = await runScenario([], {
     firstResponse: {
@@ -1613,11 +1764,6 @@ test("a response truncated before a complete tool call triggers one corrective r
   assert.ok(chatCalls >= 2);
   assert.match(chatPrompts[1].user, /output token limit/);
   assert.match(chatPrompts[1].user, /webapp_write_file once per file/);
-});
-
-  assert.equal(files.body.slug, "quiet-timer");
-  assert.deepEqual(files.body.files, [{ path: "styles.css", content: "body { color: #111; }" }]);
-  assert.match(chatPrompts[1].user, /TOOL webapp_write_file SUCCEEDED/);
 });
 
 test("cached prompt tokens reach the activity trace and billing call", async () => {

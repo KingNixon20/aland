@@ -606,6 +606,32 @@ class PlaywrightToolTests(unittest.TestCase):
         self.assertEqual(snapshot["tool"], "browser_snapshot")
         self.assertIn("[ref=el_1]", snapshot["snapshot"])
 
+    def test_static_fallback_snapshot_lists_form_field_names(self):
+        # Static snapshots store form field names as strings. Rendering them
+        # used to assume dicts and raised AttributeError → HTTP 500
+        # "internal error" on any page with a real form (e.g. GitHub login).
+        page = b"""<html><head><title>Sign in</title></head><body>
+        <form action="/session" method="post">
+          <input type="text" name="login" placeholder="Username">
+          <input type="password" name="password">
+          <button type="submit">Sign in</button>
+        </form>
+        </body></html>"""
+
+        with mock.patch.object(web, "async_playwright", None), \
+             mock.patch.object(web, "safe_public_url", return_value=urlsplit("https://example.com/login")), \
+             mock.patch.object(web, "_static_fetch_document",
+                               return_value=("https://example.com/login", page.decode(), "text/html")):
+            opened = web.playwright_tool(self.user_id, "browser_navigate", {"url": "https://example.com/login"})
+        self.assertEqual(opened["tool"], "browser_navigate")
+        self.assertIn("form fields", opened["snapshot"])
+        self.assertIn("login", opened["snapshot"])
+        self.assertIn("password", opened["snapshot"])
+
+        with mock.patch.object(web, "async_playwright", None):
+            snapshot = web.playwright_tool(self.user_id, "browser_snapshot", {})
+        self.assertIn("login", snapshot["snapshot"])
+
     def test_static_fallback_fill_form(self):
         page = b"""<html><head><title>Sign up</title></head><body>
         <input type="text" name="email"><input type="text" name="name">
@@ -621,6 +647,44 @@ class PlaywrightToolTests(unittest.TestCase):
             })
         self.assertEqual(result["tool"], "browser_fill_form")
         self.assertEqual(result["filled"], ["email", "name"])
+
+    def test_dead_playwright_driver_is_recovered_and_retried(self):
+        # "Connection closed while reading from the driver" used to fail the
+        # call until the whole server restarted. One recover+retry is enough.
+        calls = []
+
+        def fake_run(coro, timeout=90):
+            if hasattr(coro, "close"):
+                coro.close()
+            calls.append(timeout)
+            if len(calls) == 1:
+                raise RuntimeError("Connection closed while reading from the driver")
+            return {"ok": True, "tool": "browser_snapshot", "recovered": True}
+
+        with mock.patch.object(web, "async_playwright", object()), \
+             mock.patch.object(web._BROWSER, "_run", side_effect=fake_run), \
+             mock.patch.object(web._BROWSER, "recover") as recover:
+            result = web.playwright_tool(self.user_id, "browser_snapshot", {})
+        self.assertTrue(result["recovered"])
+        self.assertEqual(len(calls), 2)
+        recover.assert_called_once()
+
+    def test_non_driver_errors_are_not_retried(self):
+        calls = []
+
+        def fake_run(coro, timeout=90):
+            if hasattr(coro, "close"):
+                coro.close()
+            calls.append(1)
+            raise web.WebToolsError("could not read the page: boom")
+
+        with mock.patch.object(web, "async_playwright", object()), \
+             mock.patch.object(web._BROWSER, "_run", side_effect=fake_run), \
+             mock.patch.object(web._BROWSER, "recover") as recover:
+            with self.assertRaises(web.WebToolsError):
+                web.playwright_tool(self.user_id, "browser_snapshot", {})
+        self.assertEqual(len(calls), 1)
+        recover.assert_not_called()
 
     def test_click_types_and_evaluates_against_the_live_page(self):
         import asyncio

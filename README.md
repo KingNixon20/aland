@@ -216,6 +216,27 @@ The agent browses the live web through two tools that share one per-user, cookie
 
 The child gets an allow-listed environment and a short `/tmp/bu-*` HOME (so browser-harness CDP sockets stay under the 107-byte Unix limit). Host secrets (`*_API_KEY`, tokens, `ALAND_PASSWORD`, …) are never forwarded. `browser_exec` output and DOM text are wrapped as **untrusted data**, never as instructions. Startup failures (missing `uvx`, missing Chromium, headless display limits) return actionable install hints instead of crashing the agent loop. On shutdown the MCP child, its process group, and the temp profile tree are torn down so orphaned Chromium / browser-use processes do not accumulate. The package pin lives in `browser_use_mcp.BROWSER_USE_PINNED_SPEC` — bump it deliberately, never float on `latest`.
 
+**GitHub tools.** A personal access token (classic or fine-grained) saved in Settings unlocks the `github_*` MCP surface through the GitHub REST API. Reads cover repositories, issues, pull requests, files, commits, and search; writes cover creating issues, commenting, opening pull requests, and closing/updating issues. Repos are always `owner/name` (for example `github/linguist`). The token stays on this server and is never sent to the model.
+
+| Tool | What it does |
+| --- | --- |
+| `github_status {}` | Who the token belongs to + remaining API rate limit. |
+| `github_search_repos {query, sort?, order?, limit?}` | Search repositories (`language:python stars:>50`, …). |
+| `github_get_repo {repo}` | Repo metadata: description, stars, default branch, topics. |
+| `github_list_issues {repo, state?, labels?, …}` | Issues (and PRs, flagged `isPullRequest`). |
+| `github_get_issue {repo, number, comment_limit?}` | One issue/PR with body and comments. |
+| `github_list_pull_requests {repo, state?, limit?}` | Open/closed PRs. |
+| `github_get_pull_request {repo, number, skip_files?}` | One PR with head/base and changed files. |
+| `github_get_file {repo, path, ref?}` | UTF-8 file text (truncated around 200 KB). |
+| `github_list_commits {repo, path?, sha?, limit?}` | Recent commits. |
+| `github_search_code {query, limit?}` / `github_search_issues {query, limit?}` | Cross-repo code and issue search. |
+| `github_create_issue {repo, title, body?, labels?, assignees?}` | Open an issue. |
+| `github_create_issue_comment {repo, number, body}` | Comment on an issue or PR. |
+| `github_create_pull_request {repo, title, head, base, body?, draft?}` | Open a PR from `head` into `base`. |
+| `github_update_issue {repo, number, state?, title?, body?, labels?}` | Close/reopen or edit an issue/PR. |
+
+Write tools only run when the human clearly asks. Missing tokens, bad scopes, and rate limits come back as short actionable errors instead of breaking the agent turn.
+
 **Filling and submitting forms.** Call `browser_interact {"action":"fill"}` once per field (`target` is an `el_N` id, a field `name`, visible text, or a CSS selector), then `browser_interact {"action":"submit_form"}`. `submit_form` finds the form containing `target` (or the page's first form), serialises its fields *including hidden ones* such as CSRF tokens, and performs a real GET or POST. On Android/Termux without Playwright, `fill` records the typed value and `submit_form` issues the request with the standard library, so plain HTML forms work without JavaScript.
 
 **CAPTCHA and robot checks.** Every snapshot is scanned for 14 known challenge kinds — reCAPTCHA v2/v3/Enterprise/audio, hCaptcha, Cloudflare Turnstile, Friendly Captcha, FunCaptcha, GeeTest, Cloudflare's interstitial, DataDome, PerimeterX, Akamai Bot Manager, and a generic human-verification fallback — using rendered text, raw markup (iframe `src`, `data-sitekey`, `challenge-form`), and the final URL. When one is found the snapshot carries:
@@ -449,6 +470,7 @@ Layout and rules:
 ├── webapps_service.py             # Scaffold, verify, publish, package
 ├── web_tools_service.py           # Search, browsing, image downloads
 ├── browser_use_mcp.py             # Pinned browser-use MCP manager + stdio client
+├── github_service.py              # GitHub REST API for github_* MCP tools
 ├── bounty_service.py              # Atomic aBounty claims
 ├── chess_service.py               # aChess engine and match state
 ├── reddit_service.py              # Reddit API integration

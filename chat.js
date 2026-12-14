@@ -337,6 +337,23 @@
       </button>`).join("")}</div>`;
   }
 
+  function downloadChipMarkup(attachment) {
+    const url = String(attachment.url || "").trim();
+    const name = String(attachment.name || attachment.label || "download.zip").slice(0, 120);
+    const isLocalZip = /^\/api\/media\/zips\/[A-Za-z0-9._-]+$/.test(url);
+    const isHttps = /^https:\/\//i.test(url);
+    if (!isLocalZip && !isHttps) return "";
+    const size = Number(attachment.size);
+    const sizeLabel = Number.isFinite(size) && size > 0
+      ? (size >= 1024 * 1024 ? `${(size / (1024 * 1024)).toFixed(1)} MB` : `${Math.max(1, Math.round(size / 1024))} KB`)
+      : "";
+    const href = isLocalZip ? url : escapeHTML(url);
+    return `<a class="chat-chip chat-chip-download" href="${href}" download="${escapeHTML(name)}" title="Download ${escapeHTML(name)}">
+      ${icon("download")}
+      <span>${escapeHTML(name)}${sizeLabel ? `<small>${escapeHTML(sizeLabel)}</small>` : ""}</span>
+    </a>`;
+  }
+
   function attachmentMarkup(attachment) {
     if (!attachment) return "";
     if (attachment.type === "image") {
@@ -354,6 +371,9 @@
     }
     if (attachment.type === "file") {
       return fileChipMarkup(attachment);
+    }
+    if (attachment.type === "download") {
+      return downloadChipMarkup(attachment);
     }
     if (attachment.type === "card" && attachment.label) {
       return `<span class="chat-chip">${icon("tag")}<span>${escapeHTML(attachment.label)}</span></span>`;
@@ -1177,6 +1197,10 @@
         for (const path of (Array.isArray(attachment.paths) ? attachment.paths : [])) {
           lines.push(`[File: ${path}]`);
         }
+      }
+      else if (attachment?.type === "download") {
+        lines.push(`[Download: ${attachment.name || attachment.url || "file"}]`);
+        if (attachment.url) lines.push(attachment.url);
       }
       else if (attachment?.type === "card" && attachment.label) lines.push(`[Tag: ${attachment.label}]`);
       else if (attachment?.type === "tool" && attachment.label) lines.push(`[Tool: ${attachment.label}]`);

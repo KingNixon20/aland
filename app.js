@@ -90,6 +90,7 @@ const DEFAULT_STATE = {
     traits: [],
     profileSvg: "",
     profileSvgDataUri: "",
+    firstWakeProfileDone: false,
     decor: { theme: "default_charcoal", items: [] },
     lastActiveAt: null,
     lastConsolidationAt: null,
@@ -264,6 +265,28 @@ function normalizeChatAttachment(raw) {
     if (!isLocal && !isHttps) return null;
     const caption = typeof raw.caption === "string" ? raw.caption.trim().slice(0, 120) : "";
     return { type: "video", url, ...(caption ? { caption } : {}) };
+  }
+  if (raw.type === "download") {
+    // Downloadable package shared in chat (create_zip shareUrl).
+    const url = typeof raw.url === "string" ? raw.url.trim() : "";
+    if (!url || url.length > 1000) return null;
+    const isLocal = /^\/api\/media\/zips\/[A-Za-z0-9._-]+$/.test(url);
+    const isHttps = /^https:\/\//i.test(url);
+    if (!isLocal && !isHttps) return null;
+    const name = typeof raw.name === "string" && raw.name.trim()
+      ? raw.name.trim().slice(0, 120)
+      : (url.split("/").pop() || "download.zip").slice(0, 120);
+    const label = typeof raw.label === "string" && raw.label.trim()
+      ? raw.label.trim().slice(0, 120)
+      : name;
+    const size = Number(raw.size);
+    return {
+      type: "download",
+      url,
+      name,
+      label,
+      ...(Number.isFinite(size) && size > 0 ? { size: Math.round(size) } : {}),
+    };
   }
   if (raw.type === "captcha") {
     // A CAPTCHA/robot-check intervention request. The agent cannot clear this
@@ -484,6 +507,10 @@ function albumPhotoId() {
   return window.crypto?.randomUUID ? `photo-${window.crypto.randomUUID()}` : `photo-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
+function isAlbumImageDataUrl(raw) {
+  return /^data:image\/(png|jpe?g|webp|gif|svg\+xml)[;,]/i.test(String(raw || "").trim());
+}
+
 function normalizeAlbumPhotos(list) {
   if (!Array.isArray(list)) return [];
   return list.map((entry) => {
@@ -494,7 +521,7 @@ function normalizeAlbumPhotos(list) {
     const rawFile = String(entry.file || "").trim();
     const file = rawFile && /^[A-Za-z0-9._-]+$/.test(rawFile) ? rawFile.slice(0, 120) : "";
     const dataUrl = typeof entry.dataUrl === "string" ? entry.dataUrl.trim() : "";
-    if (!file && (!/^data:image\/(png|jpe?g|webp|gif);base64,/i.test(dataUrl) || dataUrl.length > ALBUM_DATA_LIMIT)) return null;
+    if (!file && (!isAlbumImageDataUrl(dataUrl) || dataUrl.length > ALBUM_DATA_LIMIT)) return null;
     return {
       id: typeof entry.id === "string" && entry.id.trim() ? entry.id.trim().slice(0, 80) : albumPhotoId(),
       ...(file
@@ -734,7 +761,10 @@ function loadState(userIdHint) {
     next.phoneWorkspace.installedApps = Array.isArray(next.phoneWorkspace.installedApps)
       ? [...new Set(next.phoneWorkspace.installedApps
         .filter((id) => typeof id === "string" && id.trim())
-        .map((id) => id.trim().slice(0, 40)))].slice(0, 12)
+        .map((id) => id.trim().slice(0, 40))
+        // Agent-created aStore apps are uninstalled by default. Product ids and
+        // slugs must never linger in the home-screen install list.
+        .filter((id) => !id.startsWith("product-") && id !== "product"))].slice(0, 12)
       : [];
     next.phoneWorkspace.akeaPurchases = Array.isArray(next.phoneWorkspace.akeaPurchases)
       ? next.phoneWorkspace.akeaPurchases
@@ -760,10 +790,35 @@ function loadState(userIdHint) {
           categoryKey: typeof entry.categoryKey === "string" ? entry.categoryKey.slice(0, 20) : "everyday",
           url: typeof entry.url === "string" ? entry.url.slice(0, 500) : "",
           priceAl: Math.max(0, roundAL(entry.priceAl)),
+          iconSvg: typeof entry.iconSvg === "string" ? entry.iconSvg.slice(0, 40000) : "",
+          iconSvgDataUri: (() => {
+            if (typeof entry.iconSvgDataUri === "string" && entry.iconSvgDataUri.startsWith("data:image/svg+xml;utf8,")) {
+              return entry.iconSvgDataUri.slice(0, 80000);
+            }
+            const svg = typeof entry.iconSvg === "string" ? entry.iconSvg.trim() : "";
+            return svg.startsWith("<svg") && svg.endsWith("</svg>")
+              ? `data:image/svg+xml;utf8,${encodeURIComponent(svg)}`
+              : "";
+          })(),
+          palette: entry.palette && typeof entry.palette === "object" && !Array.isArray(entry.palette)
+            ? {
+              primary: typeof entry.palette.primary === "string" ? entry.palette.primary.slice(0, 24) : "#243447",
+              accent: typeof entry.palette.accent === "string" ? entry.palette.accent.slice(0, 24) : "#9cc8ff",
+            }
+            : { primary: "#243447", accent: "#9cc8ff" },
           createdAt: typeof entry.createdAt === "string" && !Number.isNaN(Date.parse(entry.createdAt)) ? entry.createdAt : new Date().toISOString(),
         }))
         .slice(-24)
       : [];
+    // Agent-created apps stay uninstalled: drop any product id/slug that
+    // somehow landed in the home-screen install list.
+    {
+      const productIds = new Set(next.phoneWorkspace.astoreProducts.flatMap((entry) => [entry.id, entry.slug].filter(Boolean)));
+      if (productIds.size) {
+        next.phoneWorkspace.installedApps = next.phoneWorkspace.installedApps
+          .filter((id) => !productIds.has(id) && !id.startsWith("product-"));
+      }
+    }
     next.phoneWorkspace.messagesThreads = Array.isArray(next.phoneWorkspace.messagesThreads)
       ? next.phoneWorkspace.messagesThreads.map(normalizePhoneThread).filter(Boolean)
       : [];
@@ -796,6 +851,7 @@ function loadState(userIdHint) {
       : (Array.isArray(next.agent.traits) ? next.agent.traits.slice(0, 4) : []);
     if (!next.agent.lastActiveAt) next.agent.lastActiveAt = null;
     if (!next.agent.lastConsolidationAt) next.agent.lastConsolidationAt = null;
+    if (next.agent.firstWakeProfileDone !== true) next.agent.firstWakeProfileDone = false;
     if (typeof next.agent.lastConsolidationSignature !== "string") next.agent.lastConsolidationSignature = "";
     if (typeof next.agent.systemPromptSentAt !== "string" || Number.isNaN(Date.parse(next.agent.systemPromptSentAt))) {
       next.agent.systemPromptSentAt = null;
@@ -1278,6 +1334,23 @@ async function redditHostRequest(path, options = {}) {
   }
 }
 
+async function githubHostRequest(path, options = {}) {
+  if (typeof fetch !== "function") return { ok: false, error: "GitHub needs the ALand server" };
+  try {
+    const response = await fetch(path, {
+      credentials: "same-origin",
+      ...options,
+      headers: { ...(options.body ? { "content-type": "application/json" } : {}), ...(options.headers || {}) },
+    });
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) return { ok: false, error: payload.error || `Request failed (${response.status})` };
+    if (payload.ok === false) return { ok: false, error: payload.error || "GitHub request failed" };
+    return { ok: true, ...payload };
+  } catch (error) {
+    return { ok: false, error: error.message };
+  }
+}
+
 function logRedditAction(summary, title) {
   state.aLog.push({ summary, icon: "message-circle", at: new Date().toISOString() });
   if (state.aLog.length > 200) state.aLog.splice(0, state.aLog.length - 200);
@@ -1387,6 +1460,10 @@ function astoreProductFiles(product) {
   const description = esc(product.description || "A small digital product made by your ALander.");
   const maker = esc(product.maker || "ALander");
   const category = esc(product.category);
+  const iconSvg = typeof product.iconSvg === "string" ? product.iconSvg.trim() : "";
+  const iconBlock = iconSvg
+    ? `<img class="icon" src="icon.svg" alt="" width="64" height="64" />`
+    : `<div class="orb" aria-hidden="true"></div>`;
   const index = `<!doctype html>
 <html lang="en">
 <head>
@@ -1403,7 +1480,7 @@ function astoreProductFiles(product) {
       <span class="maker">by ${maker}</span>
     </header>
     <section class="hero">
-      <div class="orb" aria-hidden="true"></div>
+      ${iconBlock}
       <h1>${title}</h1>
       <p>${description}</p>
       <div class="actions">
@@ -1436,6 +1513,8 @@ body { margin: 0; min-height: 100vh; display: grid; place-items: center; padding
 .hero { position: relative; padding: 26px 0 8px; }
 .orb { position: absolute; right: -30px; top: -20px; width: 150px; height: 150px; border-radius: 50%;
   background: radial-gradient(circle at 35% 30%, var(--accent), transparent 68%); opacity: .5; filter: blur(2px); }
+.icon { position: absolute; right: -8px; top: -12px; width: 88px; height: 88px; border-radius: 22px;
+  background: #ffffff12; padding: 10px; box-shadow: 0 12px 40px #0006; }
 .hero h1 { position: relative; margin: 0 0 10px; font-size: clamp(30px, 7vw, 46px); line-height: 1.02; letter-spacing: -1.6px; }
 .hero p { position: relative; margin: 0; max-width: 44ch; color: #c8d1d8; line-height: 1.6; }
 .actions { display: flex; gap: 8px; margin-top: 20px; }
@@ -1468,11 +1547,13 @@ if (demo) {
   });
 }
 `;
-  return {
+  const files = {
     "index.html": index,
     "styles.css": styles,
     "app.js": script,
   };
+  if (iconSvg) files["icon.svg"] = iconSvg;
+  return files;
 }
 
 async function astoreProductRequest(path, body) {
@@ -1718,7 +1799,15 @@ window.ALandHost = {
       photo: saved.photo,
     };
   },
-  setProfileSvg({ svgCode } = {}) {
+  async setProfileSvg({ svgCode } = {}) {
+    // Once a portrait exists it stays: never overwrite an existing profile SVG.
+    if (state.agent.profileSvg) {
+      return {
+        ok: false,
+        error: "a profile picture is already set — set_profile_svg will not replace it",
+        alreadySet: true,
+      };
+    }
     const code = typeof svgCode === "string" ? svgCode.trim() : "";
     if (!code.startsWith("<svg") || !code.endsWith("</svg>")) {
       return { ok: false, error: "svg_code must start with <svg and end with </svg>" };
@@ -1726,18 +1815,37 @@ window.ALandHost = {
     const dataUri = `data:image/svg+xml;utf8,${encodeURIComponent(code)}`;
     state.agent.profileSvg = code;
     state.agent.profileSvgDataUri = dataUri;
+    // Keep a durable marker so first-wake bootstrap never redraws the avatar.
+    state.agent.profileSvgCreatedAt = new Date().toISOString();
     saveState();
     render();
+    // Also drop the new portrait into the phone Album so the human finds it in
+    // the gallery, not only on the chat header.
+    let album = { ok: false, error: "album skipped" };
+    try {
+      album = await window.ALandHost.addAlbumPhoto({
+        title: `${state.agent.name || "ALander"} · profile picture`,
+        caption: "First portrait — drawn as an SVG avatar.",
+        dataUrl: dataUri,
+      });
+    } catch (error) {
+      album = { ok: false, error: String(error && error.message || error) };
+    }
     pushTrace({
       kind: "system",
       title: "Profile picture updated",
-      detail: `Set a ${code.length}-character SVG avatar as the profile picture.`,
+      detail: `Set a ${code.length}-character SVG avatar as the profile picture${album && album.ok ? " and saved it to the Album" : ""}.`,
       meta: { tool: "set_profile_svg" },
     });
     return {
       ok: true,
-      message: "Profile picture set — your SVG avatar is saved as your profile picture.",
+      message: album && album.ok
+        ? "Profile picture set — your SVG avatar is saved as your profile picture and in the Album."
+        : "Profile picture set — your SVG avatar is saved as your profile picture.",
       bytes: code.length,
+      album: album && album.ok
+        ? { ok: true, id: album.photo && album.photo.id, title: album.photo && album.photo.title }
+        : { ok: false, error: album && album.error },
     };
   },
   async addAlbumPhoto(settings = {}) {
@@ -1758,12 +1866,14 @@ window.ALandHost = {
       };
     } else {
       const raw = typeof settings.dataUrl === "string" ? settings.dataUrl.trim() : "";
-      if (!/^data:image\/(png|jpe?g|webp|gif);base64,/i.test(raw)) {
+      if (!isAlbumImageDataUrl(raw)) {
         return { ok: false, error: "the downloaded file was not a supported image" };
       }
-      // Client-only bytes: compress, then upload as a file so state stays
-      // small. Offline, fall back to inline storage of the compressed form.
-      const dataUrl = await compressWallpaperImage(raw);
+      const isSvg = /^data:image\/svg\+xml[;,]/i.test(raw);
+      // Client-only bytes: compress rasters, then upload as a file so state stays
+      // small. Offline, fall back to inline storage. SVG avatars stay inline or
+      // upload as-is (vector markup, tiny next to photos).
+      const dataUrl = isSvg ? raw : await compressWallpaperImage(raw);
       const uploaded = await uploadAlbumImage(dataUrl);
       if (uploaded) {
         photo = {
@@ -2007,6 +2117,11 @@ window.ALandHost = {
     if (!title) return { ok: false, error: "a product title is required" };
     const description = String(args.description || "").trim().slice(0, 240)
       || `A small digital product made by ${state.agent.name || "ALander"}.`;
+    const rawIcon = args.icon_svg ?? args.iconSvg ?? "";
+    const iconSvg = typeof rawIcon === "string" ? rawIcon.trim() : "";
+    if (iconSvg && (!iconSvg.startsWith("<svg") || !iconSvg.endsWith("</svg>"))) {
+      return { ok: false, error: "icon_svg must start with <svg and end with </svg>" };
+    }
     const categories = {
       games: { label: "Games", palette: { primary: "#3b2450", accent: "#f0c14b" } },
       home: { label: "Home & Living", palette: { primary: "#23443a", accent: "#9fe0b4" } },
@@ -2019,7 +2134,7 @@ window.ALandHost = {
     const meta = categories[key];
     const slug = astoreProductSlug(title);
     const files = astoreProductFiles({
-      title, description, category: meta.label, maker: state.agent.name || "ALander", palette: meta.palette,
+      title, description, category: meta.label, maker: state.agent.name || "ALander", palette: meta.palette, iconSvg,
     });
     try {
       await astoreProductRequest("/api/webapps/scaffold", {
@@ -2048,12 +2163,22 @@ window.ALandHost = {
         categoryKey: key,
         url,
         priceAl: 0,
+        iconSvg,
+        iconSvgDataUri: iconSvg ? `data:image/svg+xml;utf8,${encodeURIComponent(iconSvg)}` : "",
         palette: meta.palette,
         createdAt: new Date().toISOString(),
       };
       const products = Array.isArray(state.phoneWorkspace.astoreProducts)
         ? state.phoneWorkspace.astoreProducts.filter((entry) => entry && entry.slug !== slug)
         : [];
+      // Agent-created apps are listed in aStore uninstalled. Never auto-place
+      // them on the home screen — install is an explicit later act.
+      const productId = product.id;
+      const slugId = slug;
+      const installed = Array.isArray(state.phoneWorkspace.installedApps)
+        ? state.phoneWorkspace.installedApps.filter((appId) => appId !== productId && appId !== slugId)
+        : [];
+      state.phoneWorkspace.installedApps = installed;
       state.phoneWorkspace.astoreProducts = [...products, product].slice(-24);
       saveState();
       render();
@@ -2064,9 +2189,15 @@ window.ALandHost = {
       pushTrace({
         kind: "phone",
         title: `aStore · Published “${title}”`,
-        detail: `Built and published a product page at ${url}. It is now listed in aStore.`,
+        detail: `Built and published a product page at ${url}. It is listed in aStore and stays uninstalled until you install it.`,
       });
-      return { ok: true, product, site: published.site || null, verification: verification.verification || null };
+      return {
+        ok: true,
+        product,
+        installed: false,
+        site: published.site || null,
+        verification: verification.verification || null,
+      };
     } catch (error) {
       return { ok: false, error: error?.message || "could not publish the aStore product" };
     }
@@ -2618,6 +2749,107 @@ window.ALandHost = {
       method: "POST",
       body: JSON.stringify({ messageId: message_id }),
     });
+  },
+  githubStatus() {
+    return githubHostRequest("/api/github/status");
+  },
+  githubSearchRepos({ query = "", sort = "", order = "", limit = 10 } = {}) {
+    const params = new URLSearchParams({ query });
+    if (sort) params.set("sort", sort);
+    if (order) params.set("order", order);
+    if (limit) params.set("limit", String(limit));
+    return githubHostRequest(`/api/github/search-repos?${params.toString()}`);
+  },
+  githubGetRepo({ repo } = {}) {
+    const params = new URLSearchParams({ repo: repo || "" });
+    return githubHostRequest(`/api/github/repo?${params.toString()}`);
+  },
+  githubListIssues({ repo, state = "open", labels = "", sort = "", direction = "", limit = 25 } = {}) {
+    const params = new URLSearchParams({ repo: repo || "", state });
+    if (labels) params.set("labels", labels);
+    if (sort) params.set("sort", sort);
+    if (direction) params.set("direction", direction);
+    if (limit) params.set("limit", String(limit));
+    return githubHostRequest(`/api/github/issues?${params.toString()}`);
+  },
+  githubGetIssue({ repo, number, comment_limit = 20 } = {}) {
+    const params = new URLSearchParams({ repo: repo || "", number: String(number || "") });
+    if (comment_limit !== undefined && comment_limit !== null && comment_limit !== "") {
+      params.set("comment_limit", String(comment_limit));
+    }
+    return githubHostRequest(`/api/github/issue?${params.toString()}`);
+  },
+  githubListPullRequests({ repo, state = "open", limit = 25 } = {}) {
+    const params = new URLSearchParams({ repo: repo || "", state });
+    if (limit) params.set("limit", String(limit));
+    return githubHostRequest(`/api/github/pulls?${params.toString()}`);
+  },
+  githubGetPullRequest({ repo, number, skip_files = false } = {}) {
+    const params = new URLSearchParams({ repo: repo || "", number: String(number || "") });
+    if (skip_files) params.set("skip_files", "1");
+    return githubHostRequest(`/api/github/pull?${params.toString()}`);
+  },
+  githubGetFile({ repo, path, ref = "" } = {}) {
+    const params = new URLSearchParams({ repo: repo || "", path: path || "" });
+    if (ref) params.set("ref", ref);
+    return githubHostRequest(`/api/github/file?${params.toString()}`);
+  },
+  githubListCommits({ repo, path = "", sha = "", limit = 20 } = {}) {
+    const params = new URLSearchParams({ repo: repo || "" });
+    if (path) params.set("path", path);
+    if (sha) params.set("sha", sha);
+    if (limit) params.set("limit", String(limit));
+    return githubHostRequest(`/api/github/commits?${params.toString()}`);
+  },
+  githubSearchCode({ query = "", limit = 10 } = {}) {
+    const params = new URLSearchParams({ query });
+    if (limit) params.set("limit", String(limit));
+    return githubHostRequest(`/api/github/search-code?${params.toString()}`);
+  },
+  githubSearchIssues({ query = "", limit = 10 } = {}) {
+    const params = new URLSearchParams({ query });
+    if (limit) params.set("limit", String(limit));
+    return githubHostRequest(`/api/github/search-issues?${params.toString()}`);
+  },
+  async githubCreateIssue({ repo, title, body = "", labels = [], assignees = [] } = {}) {
+    const result = await githubHostRequest("/api/github/create-issue", {
+      method: "POST",
+      body: JSON.stringify({ repo, title, body, labels, assignees }),
+    });
+    if (result.ok) {
+      logRedditAction(`Opened GitHub issue on ${repo}: ${title}`, `GitHub · Issue on ${repo}`);
+    }
+    return result;
+  },
+  async githubCreateIssueComment({ repo, number, body = "" } = {}) {
+    const result = await githubHostRequest("/api/github/create-comment", {
+      method: "POST",
+      body: JSON.stringify({ repo, number, body }),
+    });
+    if (result.ok) {
+      logRedditAction(`Commented on GitHub ${repo}#${number}`, `GitHub · Comment on ${repo}#${number}`);
+    }
+    return result;
+  },
+  async githubCreatePullRequest({ repo, title, head, base, body = "", draft = false } = {}) {
+    const result = await githubHostRequest("/api/github/create-pull", {
+      method: "POST",
+      body: JSON.stringify({ repo, title, head, base, body, draft }),
+    });
+    if (result.ok) {
+      logRedditAction(`Opened GitHub PR ${repo}: ${title}`, `GitHub · Pull request on ${repo}`);
+    }
+    return result;
+  },
+  async githubUpdateIssue({ repo, number, state = "", title = "", body = "", labels = null } = {}) {
+    const result = await githubHostRequest("/api/github/update-issue", {
+      method: "POST",
+      body: JSON.stringify({ repo, number, state, title, body, labels }),
+    });
+    if (result.ok) {
+      logRedditAction(`Updated GitHub ${repo}#${number}`, `GitHub · Updated ${repo}#${number}`);
+    }
+    return result;
   },
   normalizeChatMessage,
   normalizeChatAttachment,
@@ -3311,8 +3543,9 @@ function emailSettingsMarkup(cfg) {
   const providerId = String(cfg?.provider || "imap").toLowerCase();
   const provider = emailProviderOption(providerId);
   const isApi = provider.kind === "api";
-  const lastSynced = cfg?.lastSyncedAt
-    ? new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }).format(new Date(cfg.lastSyncedAt))
+  const lastSyncedDate = cfg?.lastSyncedAt ? new Date(cfg.lastSyncedAt) : null;
+  const lastSynced = lastSyncedDate && !Number.isNaN(lastSyncedDate.getTime())
+    ? new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }).format(lastSyncedDate)
     : "Never";
   const providerOptions = EMAIL_PROVIDER_OPTIONS.map((entry) =>
     `<option value="${escapeHTML(entry.id)}" ${entry.id === provider.id ? "selected" : ""}>${escapeHTML(entry.label)}</option>`
@@ -3432,13 +3665,28 @@ function applyEmailProviderForm(form, providerId) {
 async function refreshEmailSettingsPanel() {
   const panel = document.querySelector("#me-email-panel");
   if (!panel) return;
+  let cfg = null;
+  let loadError = "";
   try {
-    const cfg = await emailApi("/api/email/config");
-    panel.innerHTML = emailSettingsMarkup(cfg);
-    const form = panel.querySelector("#email-config-form");
-    if (form) applyEmailProviderForm(form, cfg?.provider || "imap");
+    cfg = await emailApi("/api/email/config");
   } catch (error) {
-    panel.innerHTML = `<p class="me-hint">Could not load the agent mailbox: ${escapeHTML(error.message || "server unavailable")}</p>`;
+    loadError = error.message || "server unavailable";
+  }
+  try {
+    const notice = loadError
+      ? `<p class="me-hint">Could not load the saved mailbox (${escapeHTML(loadError)}). The form below still works — save again to reconnect.</p>`
+      : "";
+    panel.innerHTML = notice + emailSettingsMarkup(cfg || {});
+    const form = panel.querySelector("#email-config-form");
+    if (form) {
+      try {
+        applyEmailProviderForm(form, cfg?.provider || "imap");
+      } catch {
+        // Field-toggle errors must not hide the form or its provider dropdown.
+      }
+    }
+  } catch (error) {
+    panel.innerHTML = `<p class="me-hint">Could not render the agent mailbox form: ${escapeHTML(error.message || "unknown error")}</p>`;
   }
   refreshIcons();
 }

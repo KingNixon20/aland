@@ -29,6 +29,19 @@ function fakeHost(overrides = {}) {
     webappVerify(args) { this.calls.push(["webapp_verify", args]); return { ok: true, slug: args.slug, checks: [], errors: [], warnings: [] }; },
     webappPublish(args) { this.calls.push(["webapp_publish", args]); return { ok: true, slug: args.slug, published: args.publish, status: args.publish ? "published" : "unpublished", public_url: args.publish ? "https://example.test/apps/u1/" + args.slug + "/" : null, site: { title: "A site" } }; },
     webappPackageZip(args) { this.calls.push(["webapp_package_zip", args]); return { ok: true, slug: args.slug, path: "/tmp/a.zip", files: 2, size: 100 }; },
+    createZip(args) {
+      this.calls.push(["create_zip", args]);
+      return {
+        ok: true,
+        name: args.name ? `${args.name}.zip` : "archive.zip",
+        size: 2048,
+        files: (args.files || []).length + (args.entries || []).length,
+        entries: [...(args.files || []), ...(args.entries || []).map((entry) => entry.name)],
+        shareUrl: "/api/media/zips/archive.zip",
+        downloadUrl: "/api/media/zips/archive.zip",
+        chat: args.share_in_chat === false ? { ok: false, skipped: true } : { ok: true, message: { id: "m-zip" } },
+      };
+    },
     sendMessage(args) { this.calls.push(["send_message", args]); return { ok: true, message: { text: args.text } }; },
     scheduleFollowupTurn(args) { this.calls.push(["schedule_followup_turn", args]); return { ok: true, reason: args.reason, delaySeconds: args.delaySeconds ?? 5 }; },
     setPhoneWallpaper(args) { this.calls.push(["set_phone_wallpaper", args]); return { ok: true, preset: args.preset || "", photo: args.imageUrl || args.searchQuery ? { id: "photo-1", title: "A photo" } : null }; },
@@ -49,6 +62,21 @@ function fakeHost(overrides = {}) {
     redditChats(args) { this.calls.push(["reddit_chats", args]); return { ok: true, messages: [{ id: "m1" }] }; },
     redditSendMessage(args) { this.calls.push(["reddit_send_message", args]); return { ok: true, to: args.to }; },
     redditMarkRead(args) { this.calls.push(["reddit_mark_read", args]); return { ok: true, id: args.message_id }; },
+    githubStatus() { this.calls.push(["github_status", {}]); return { ok: true, user: { login: "alander" }, rate: { remaining: 4999 } }; },
+    githubSearchRepos(args) { this.calls.push(["github_search_repos", args]); return { ok: true, query: args.query, repos: [{ fullName: "github/linguist", stars: 12 }] }; },
+    githubGetRepo(args) { this.calls.push(["github_get_repo", args]); return { ok: true, repo: { fullName: args.repo, stars: 12 } }; },
+    githubListIssues(args) { this.calls.push(["github_list_issues", args]); return { ok: true, repo: args.repo, issues: [{ number: 7, title: "Bug", isPullRequest: false }] }; },
+    githubGetIssue(args) { this.calls.push(["github_get_issue", args]); return { ok: true, repo: args.repo, issue: { number: args.number, title: "Bug" }, comments: [] }; },
+    githubListPullRequests(args) { this.calls.push(["github_list_pull_requests", args]); return { ok: true, repo: args.repo, pullRequests: [{ number: 3, title: "Fix" }] }; },
+    githubGetPullRequest(args) { this.calls.push(["github_get_pull_request", args]); return { ok: true, repo: args.repo, pullRequest: { number: args.number, title: "Fix" }, files: [{ filename: "a.py" }] }; },
+    githubGetFile(args) { this.calls.push(["github_get_file", args]); return { ok: true, repo: args.repo, path: args.path, content: "print(1)" }; },
+    githubListCommits(args) { this.calls.push(["github_list_commits", args]); return { ok: true, repo: args.repo, commits: [{ sha: "abc", message: "init" }] }; },
+    githubSearchCode(args) { this.calls.push(["github_search_code", args]); return { ok: true, query: args.query, matches: [{ path: "README.md", repo: "github/linguist" }] }; },
+    githubSearchIssues(args) { this.calls.push(["github_search_issues", args]); return { ok: true, query: args.query, issues: [{ number: 9, title: "Found" }] }; },
+    githubCreateIssue(args) { this.calls.push(["github_create_issue", args]); return { ok: true, created: true, issue: { number: 11, title: args.title } }; },
+    githubCreateIssueComment(args) { this.calls.push(["github_create_issue_comment", args]); return { ok: true, created: true, comment: { body: args.body } }; },
+    githubCreatePullRequest(args) { this.calls.push(["github_create_pull_request", args]); return { ok: true, created: true, pullRequest: { number: 4, title: args.title } }; },
+    githubUpdateIssue(args) { this.calls.push(["github_update_issue", args]); return { ok: true, updated: true, issue: { number: args.number, state: args.state || "open" } }; },
     timeNow() { return { ok: true, iso: "2026-11-26T12:00:00.000Z" }; },
     listCalendarEvents(args) { this.calls.push(["list_calendar_events", args]); return { ok: true, events: [], count: 0 }; },
     addCalendarEvent(args) { this.calls.push(["add_calendar_event", args]); return { ok: true, event: { id: "cal-1", title: args.title } }; },
@@ -124,6 +152,7 @@ test("the MCP registry exposes all lifecycle tool groups", () => {
     "list_code_files", "read_code_file", "write_code_file",
     "webapp_scaffold", "webapp_write_files", "webapp_write_file", "webapp_read_file", "webapp_list_files",
     "webapp_verify", "webapp_publish", "webapp_package_zip",
+    "create_zip",
     "schedule_followup_turn",
     "set_phone_wallpaper",
     "open_phone_app",
@@ -132,6 +161,10 @@ test("the MCP registry exposes all lifecycle tool groups", () => {
     "fetch_web_page", "search_web", "browse_akea", "buy_akea_item", "decorate_room",
     "terrarium_inspect", "terrarium_act",
     "mech_inspect", "mech_lock_moves",
+    "github_status", "github_search_repos", "github_get_repo", "github_list_issues", "github_get_issue",
+    "github_list_pull_requests", "github_get_pull_request", "github_get_file", "github_list_commits",
+    "github_search_code", "github_search_issues", "github_create_issue", "github_create_issue_comment",
+    "github_create_pull_request", "github_update_issue",
     "aemail_list_messages", "aemail_read_message", "aemail_mark_read", "aemail_send_email",
     "web_search", "web_image_search", "web_video_search", "browser_open", "browser_interact", "captcha_solve", "browser_screenshot", "download_image", "download_video",
     "bounties_list", "bounty_accept",
@@ -293,6 +326,82 @@ test("Reddit tools are awake-only and dispatch to the host", async () => {
   const asleep = await mcp.invoke(host, "reddit_browse", {}, { state: "ASLEEP" });
   assert.equal(asleep.ok, false);
   assert.match(asleep.error, /not available while ASLEEP/);
+});
+
+test("GitHub tools are awake-only and dispatch to the host", async () => {
+  const host = fakeHost();
+  const names = [
+    "github_status", "github_search_repos", "github_get_repo", "github_list_issues", "github_get_issue",
+    "github_list_pull_requests", "github_get_pull_request", "github_get_file", "github_list_commits",
+    "github_search_code", "github_search_issues", "github_create_issue", "github_create_issue_comment",
+    "github_create_pull_request", "github_update_issue",
+  ];
+  for (const name of names) {
+    assert.ok(mcp.toolsForState("AWAKE").some((tool) => tool.name === name), name);
+    assert.equal(mcp.toolsForState("ASLEEP").some((tool) => tool.name === name), false, name);
+  }
+
+  const status = await mcp.invoke(host, "github_status", {}, { state: "AWAKE" });
+  assert.equal(status.ok, true);
+  assert.equal(status.result.user.login, "alander");
+
+  const search = await mcp.invoke(host, "github_search_repos", { query: "linguist", limit: 5 }, { state: "AWAKE" });
+  assert.equal(search.ok, true);
+  assert.equal(search.result.repos[0].fullName, "github/linguist");
+
+  const repo = await mcp.invoke(host, "github_get_repo", { repo: "github/linguist" }, { state: "AWAKE" });
+  assert.equal(repo.ok, true);
+
+  const issues = await mcp.invoke(host, "github_list_issues", { repo: "github/linguist", state: "open" }, { state: "AWAKE" });
+  assert.equal(issues.ok, true);
+  assert.equal(issues.result.issues[0].number, 7);
+
+  const issue = await mcp.invoke(host, "github_get_issue", { repo: "github/linguist", number: 7 }, { state: "AWAKE" });
+  assert.equal(issue.ok, true);
+
+  const pulls = await mcp.invoke(host, "github_list_pull_requests", { repo: "github/linguist" }, { state: "AWAKE" });
+  assert.equal(pulls.ok, true);
+
+  const pull = await mcp.invoke(host, "github_get_pull_request", { repo: "github/linguist", number: 3 }, { state: "AWAKE" });
+  assert.equal(pull.ok, true);
+
+  const file = await mcp.invoke(host, "github_get_file", { repo: "github/linguist", path: "src/app.py" }, { state: "AWAKE" });
+  assert.equal(file.ok, true);
+  assert.equal(file.result.content, "print(1)");
+
+  const commits = await mcp.invoke(host, "github_list_commits", { repo: "github/linguist", limit: 5 }, { state: "AWAKE" });
+  assert.equal(commits.ok, true);
+
+  const code = await mcp.invoke(host, "github_search_code", { query: "filename:app.py" }, { state: "AWAKE" });
+  assert.equal(code.ok, true);
+
+  const found = await mcp.invoke(host, "github_search_issues", { query: "is:issue bug" }, { state: "AWAKE" });
+  assert.equal(found.ok, true);
+
+  const created = await mcp.invoke(host, "github_create_issue", { repo: "github/linguist", title: "Bug", body: "Help" }, { state: "AWAKE" });
+  assert.equal(created.ok, true);
+  assert.equal(created.result.issue.number, 11);
+
+  const comment = await mcp.invoke(host, "github_create_issue_comment", { repo: "github/linguist", number: 7, body: "Hi" }, { state: "AWAKE" });
+  assert.equal(comment.ok, true);
+
+  const pr = await mcp.invoke(host, "github_create_pull_request", {
+    repo: "github/linguist", title: "Fix", head: "fix", base: "main",
+  }, { state: "AWAKE" });
+  assert.equal(pr.ok, true);
+
+  const updated = await mcp.invoke(host, "github_update_issue", {
+    repo: "github/linguist", number: 7, state: "closed",
+  }, { state: "AWAKE" });
+  assert.equal(updated.ok, true);
+
+  const asleep = await mcp.invoke(host, "github_status", {}, { state: "ASLEEP" });
+  assert.equal(asleep.ok, false);
+  assert.match(asleep.error, /not available while ASLEEP/);
+
+  const missingRepo = await mcp.invoke(host, "github_get_repo", {}, { state: "AWAKE" });
+  assert.equal(missingRepo.ok, false);
+  assert.match(missingRepo.error, /repo is required/);
 });
 
 test("aEmail tools are awake-only and dispatch to the host", async () => {
@@ -694,6 +803,43 @@ test("coding workspace tools are awake-only and dispatch to the host", async () 
   assert.equal(traversal.ok, true, "path safety belongs to the server workspace");
 });
 
+test("create_zip packs files and can share a download chip in chat", async () => {
+  const host = fakeHost();
+  assert.ok(mcp.toolsForState("AWAKE").some((tool) => tool.name === "create_zip"));
+  assert.equal(mcp.toolsForState("ASLEEP").some((tool) => tool.name === "create_zip"), false);
+
+  const packed = await mcp.invoke(host, "create_zip", {
+    name: "project",
+    files: ["src/app.py", "images/shot.png"],
+    entries: [{ name: "notes.md", content: "# hello" }],
+  }, { state: "AWAKE" });
+  assert.equal(packed.ok, true);
+  assert.equal(packed.result.name, "project.zip");
+  assert.equal(packed.result.files, 3);
+  assert.equal(packed.result.shareUrl, "/api/media/zips/archive.zip");
+  assert.equal(packed.result.chat.ok, true);
+  assert.deepEqual(host.calls.at(-1), ["create_zip", {
+    name: "project",
+    files: ["src/app.py", "images/shot.png"],
+    entries: [{ name: "notes.md", content: "# hello" }],
+    share_in_chat: true,
+  }]);
+
+  const silent = await mcp.invoke(host, "create_zip", {
+    files: ["a.txt"],
+    share_in_chat: false,
+  }, { state: "AWAKE" });
+  assert.equal(silent.ok, true);
+  assert.equal(silent.result.chat.skipped, true);
+
+  const alias = await mcp.invoke(host, "zip_files", { files: ["b.txt"] }, { state: "AWAKE" });
+  assert.equal(alias.ok, true);
+  assert.equal(alias.requestedTool, "zip_files");
+
+  const asleep = await mcp.invoke(host, "create_zip", { files: ["a.txt"] }, { state: "ASLEEP" });
+  assert.equal(asleep.ok, false);
+});
+
 
 test("bounty tools are awake-only and dispatch to the host", async () => {
   const host = fakeHost();
@@ -917,16 +1063,21 @@ test("aStore product creation is awake-only and dispatches to the host", async (
   const host = fakeHost();
   host.astoreCreateProduct = (args) => {
     host.calls.push(["astore_create_product", args]);
-    return { ok: true, product: { id: "product-1", title: args.title, category: args.category } };
+    return { ok: true, product: { id: "product-1", title: args.title, category: args.category }, installed: false };
   };
+  const iconSvg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256"><rect width="256" height="256"/></svg>';
   const created = await mcp.invoke(host, "astore_create_product", {
-    title: "Quiet Timer", description: "A tiny focus timer.", category: "utilities",
+    title: "Quiet Timer", description: "A tiny focus timer.", category: "utilities", icon_svg: iconSvg,
   }, { state: "AWAKE" });
   assert.equal(created.ok, true);
   assert.equal(created.result.product.title, "Quiet Timer");
+  assert.equal(created.result.installed, false);
   assert.deepEqual(host.calls.at(-1), [
     "astore_create_product",
-    { title: "Quiet Timer", description: "A tiny focus timer.", category: "utilities" },
+    {
+      title: "Quiet Timer", description: "A tiny focus timer.", category: "utilities",
+      icon_svg: iconSvg,
+    },
   ]);
   const asleep = await mcp.invoke(host, "astore_create_product", { title: "Nope" }, { state: "ASLEEP" });
   assert.equal(asleep.ok, false);

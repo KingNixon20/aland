@@ -647,6 +647,24 @@ button.chat-chip-file:hover { border-color: var(--chat-chip-fg); }
 button.chat-chip-file:active { transform: scale(.97); }
 button.chat-chip-file:focus-visible { outline: 2px solid var(--chat-chip-fg); outline-offset: 2px; }
 
+/* Downloadable packages shared in chat (create_zip). */
+a.chat-chip-download {
+  cursor: pointer;
+  text-decoration: none;
+  font-family: "Space Grotesk", monospace;
+  transition: background .16s ease, border-color .16s ease, transform .16s ease;
+}
+a.chat-chip-download span { display: inline-flex; flex-direction: column; align-items: flex-start; gap: 1px; }
+a.chat-chip-download small {
+  opacity: .75;
+  font-size: 8px;
+  letter-spacing: .3px;
+  text-transform: uppercase;
+}
+a.chat-chip-download:hover { border-color: var(--chat-chip-fg); }
+a.chat-chip-download:active { transform: scale(.97); }
+a.chat-chip-download:focus-visible { outline: 2px solid var(--chat-chip-fg); outline-offset: 2px; }
+
 /* File paths in message text become inline links into the Code tab. */
 .chat-file-link {
   display: inline;
@@ -3544,6 +3562,7 @@ html[data-theme="light"] .me-trait.active { border-color: #c79a6355; background:
 .astore-pick .astore-pill { min-height: 21px; padding: 0 7px; font-size: 7px; }
 .astore-icon { display: grid; flex: 0 0 auto; width: 46px; height: 46px; place-items: center; overflow: hidden; border-radius: 13px; background: linear-gradient(145deg, var(--astore-accent, #f2b65a), var(--astore-primary, #e06a4c)); box-shadow: inset 0 1px #ffffff52, 0 5px 12px #00000017; color: #fffaf2; }
 .astore-icon svg { width: 23px; height: 23px; filter: drop-shadow(0 2px 3px #0000002e); }
+.astore-icon-img { width: 100%; height: 100%; object-fit: contain; display: block; background: #ffffff14; border-radius: inherit; }
 .astore-icon-sm { width: 32px; height: 32px; border-radius: 9px; }
 .astore-icon-sm svg { width: 16px; height: 16px; }
 .astore-icon-lg { width: 100%; height: 58px; border-radius: 12px; }

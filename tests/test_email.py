@@ -460,6 +460,49 @@ class AgentEmailStoreTests(unittest.TestCase):
         self.assertEqual(len(sent_messages), 1)
         self.assertTrue(server.get_agent_email_message(self.user_id, incoming)["isRead"])
 
+    def test_free_form_send_cannot_answer_a_thread_that_is_already_read(self):
+        """Even without reply_to_message_id, a send to someone whose only
+        inbound mail is read is a reply — and replies are unread-only."""
+        self._connect()
+        incoming = server._store_email_row(self.user_id, self._parsed())
+        server.set_agent_email_read_state(self.user_id, incoming, True)
+        sent_messages = []
+
+        class FakeSMTP:
+            def send_message(self, message):
+                sent_messages.append(message)
+
+            def quit(self):
+                pass
+
+        with mock.patch.object(server, "_smtp_connect", return_value=FakeSMTP()):
+            with self.assertRaises(ValueError) as ctx:
+                server.send_agent_email(
+                    self.user_id, "friend@example.com", "Re: A quiet hello",
+                    "Sneaking a reply past the flag.",
+                )
+        self.assertIn("already marked read", str(ctx.exception))
+        self.assertEqual(sent_messages, [])
+
+        # First-contact mail (no inbound at all) is not a reply and stays allowed.
+        with mock.patch.object(server, "_smtp_connect", return_value=FakeSMTP()):
+            result = server.send_agent_email(
+                self.user_id, "stranger@example.com", "Hello", "Nice to meet you",
+            )
+        self.assertTrue(result["ok"])
+        self.assertEqual(len(sent_messages), 1)
+
+        # Marking the thread unread re-opens exactly one free-form answer.
+        server.set_agent_email_read_state(self.user_id, incoming, False)
+        with mock.patch.object(server, "_smtp_connect", return_value=FakeSMTP()):
+            result = server.send_agent_email(
+                self.user_id, "friend@example.com", "Re: A quiet hello",
+                "Tea sounds good.",
+            )
+        self.assertTrue(result["ok"])
+        self.assertEqual(len(sent_messages), 2)
+        self.assertTrue(server.get_agent_email_message(self.user_id, incoming)["isRead"])
+
     def test_parser_decodes_headers_and_html_bodies(self):
         message = EmailMessage()
         message["From"] = "A Friend <friend@example.com>"

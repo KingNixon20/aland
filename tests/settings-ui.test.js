@@ -80,7 +80,7 @@ class FakeFormData {
   [Symbol.iterator]() { return this.entries[Symbol.iterator](); }
 }
 
-function buildPhone() {
+function buildPhone(options = {}) {
   const root = makeElement();
   const listeners = { root: {}, window: {}, document: {} };
   root.addEventListener = (type, handler) => { listeners.root[type] = handler; };
@@ -128,7 +128,7 @@ function buildPhone() {
     configured: true, clientId: "client-123", hasSecret: true, username: "alander",
     hasPassword: false, hasRefreshToken: true, userConnected: true, authMode: "refresh_token", lastError: "",
   };
-  let emailConfig = {
+  let emailConfig = options.emailConfig || {
     configured: true, enabled: true, emailAddress: "alander@example.com", username: "alander@example.com",
     displayName: "ALander", imapHost: "imap.example.com", imapPort: 993,
     smtpHost: "smtp.example.com", smtpPort: 587, hasPassword: true,
@@ -164,9 +164,14 @@ function buildPhone() {
       if (method === "POST") {
         const payload = JSON.parse(options.body || "{}");
         emailConfig = {
-          ...emailConfig, ...payload, configured: true, hasPassword: true,
-          emailAddress: payload.emailAddress, username: payload.username,
-          imapHost: payload.imapHost, smtpHost: payload.smtpHost,
+          ...emailConfig, ...payload, configured: true,
+          hasPassword: Boolean(payload.password) || emailConfig.hasPassword && payload.password !== "",
+          hasApiKey: Boolean(payload.apiKey) || Boolean(emailConfig.hasApiKey && !payload.apiKey),
+          emailAddress: payload.emailAddress || emailConfig.emailAddress,
+          username: payload.username || payload.emailAddress || emailConfig.username,
+          provider: payload.provider || emailConfig.provider || "imap",
+          imapHost: payload.imapHost ?? emailConfig.imapHost,
+          smtpHost: payload.smtpHost ?? emailConfig.smtpHost,
         };
         return jsonResponse({ ok: true, config: emailConfig });
       }
@@ -369,6 +374,58 @@ test("the Keys tab fills in the saved Reddit, aEmail and provider configs", asyn
   assert.ok(calls.some((call) => call.url === "/api/reddit/config" && call.method === "GET"));
   assert.ok(calls.some((call) => call.url === "/api/email/config" && call.method === "GET"));
   assert.ok(calls.some((call) => call.url === "/api/provider" && call.method === "GET"));
+});
+
+test("the Keys tab aEmail form offers AgentMail and hides IMAP fields for it", async () => {
+  const { phone, root, listeners } = buildPhone({
+    emailConfig: {
+      configured: true, enabled: true, emailAddress: "theo@agentmail.to",
+      username: "theo@agentmail.to", displayName: "Theo",
+      provider: "agentmail", hasApiKey: true, hasPassword: false,
+      imapHost: "", imapPort: 993, smtpHost: "", smtpPort: 587,
+      lastSyncedAt: "2026-12-12T10:00:00.000Z",
+    },
+  });
+  phone.open();
+  phone.openApp("settings");
+  await settle();
+  listeners.root.click(click(targetFor("[data-settings-tab]", { settingsTab: "keys" })));
+  const markup = shell(root);
+  assert.match(markup, /data-settings-email-provider/);
+  assert.match(markup, /value="agentmail"[^>]*selected/);
+  assert.match(markup, /name="apiKey"/);
+  assert.match(markup, /name="agentmailEmail"/);
+  assert.match(markup, /data-settings-email-fields-imap hidden/);
+  assert.match(markup, /data-settings-email-fields-api/);
+  assert.match(markup, /AgentMail is API-only/);
+});
+
+test("saving AgentMail posts only the email and API key", async () => {
+  const { phone, root, listeners, calls } = buildPhone();
+  phone.open();
+  phone.openApp("settings");
+  await settle();
+  listeners.root.click(click(targetFor("[data-settings-tab]", { settingsTab: "keys" })));
+  const form = {
+    dataset: { settingsEmailProvider: "agentmail" },
+    values: {
+      provider: "agentmail",
+      agentmailEmail: "theo@agentmail.to",
+      apiKey: "am_test_key",
+      displayName: "",
+    },
+    matches(selector) { return selector === "[data-settings-email-form]"; },
+  };
+  listeners.root.submit({ preventDefault() {}, target: form });
+  await settle();
+  const post = calls.find((call) => call.url === "/api/email/config" && call.method === "POST");
+  assert.ok(post, "the mailbox save hits /api/email/config");
+  assert.equal(post.body.provider, "agentmail");
+  assert.equal(post.body.emailAddress, "theo@agentmail.to");
+  assert.equal(post.body.apiKey, "am_test_key");
+  assert.equal(post.body.imapHost, undefined);
+  assert.equal(post.body.smtpHost, undefined);
+  assert.equal(post.body.password, undefined);
 });
 
 test("saving Reddit keys posts them and reports the connection", async () => {

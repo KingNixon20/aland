@@ -391,20 +391,53 @@ test("published aStore products appear in Today, Apps, Owned, and the product sh
   phone.open();
   phone.openApp("astore");
   let markup = root.querySelector("#phone-app-shell").innerHTML;
-  assert.match(markup, /Made by me/);
+  assert.match(markup, /Made by me · not installed/);
   assert.match(markup, /Quiet Timer/);
   assert.match(markup, /href="\/apps\/test\/quiet-timer\/"/);
-  assert.match(markup, /Published product/);
+  assert.match(markup, /Not installed/);
+  assert.doesNotMatch(markup, /Published product/);
 
   listeners.root.click(click(targetFor("[data-astore-tab]", { astoreTab: "owned" })));
   markup = root.querySelector("#phone-app-shell").innerHTML;
-  assert.match(markup, /Published products/);
+  assert.match(markup, /My listings · not installed/);
   assert.match(markup, /Quiet Timer/);
+  assert.doesNotMatch(markup, /INSTALLED/);
 
   listeners.root.click(click(targetFor("[data-astore-item]", { astoreItem: "product-quiet-timer" })));
   markup = root.querySelector("#phone-app-shell").innerHTML;
-  assert.match(markup, /Published product/);
+  assert.match(markup, /Not installed/);
+  assert.match(markup, /not installed on the phone/);
   assert.match(markup, /Open product page/);
   assert.match(markup, /href="\/apps\/test\/quiet-timer\/"/);
+});
+
+test("agent-created aStore apps stay uninstalled and render a vector icon", () => {
+  const { phone, root, state, listeners } = buildPhone();
+  const iconSvg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256"><circle cx="128" cy="128" r="120"/></svg>';
+  state.phoneWorkspace.installedApps = ["product-quiet-timer", "quiet-timer", "akea"];
+  state.phoneWorkspace.astoreProducts = [{
+    id: "product-quiet-timer", slug: "quiet-timer", title: "Quiet Timer",
+    description: "A tiny focus timer.", category: "Utilities", categoryKey: "utilities",
+    url: "/apps/test/quiet-timer/", priceAl: 0, iconSvg,
+    createdAt: "2026-11-28T10:00:00.000Z",
+  }];
+  phone.open();
+  phone.openApp("astore");
+  const markup = root.querySelector("#phone-app-shell").innerHTML;
+  assert.match(markup, /data:image\/svg\+xml;utf8,/);
+  assert.match(markup, /astore-icon-img/);
+  assert.match(markup, /Not installed/);
+  assert.ok(!state.phoneWorkspace.installedApps.includes("product-quiet-timer"),
+    "product ids must not stay in installedApps");
+  assert.ok(!state.phoneWorkspace.installedApps.includes("quiet-timer"),
+    "product slugs must not stay in installedApps");
+  assert.ok(state.phoneWorkspace.installedApps.includes("akea"),
+    "real store installs must be preserved");
+  listeners.root.click(click(targetFor("[data-astore-tab]", { astoreTab: "owned" })));
+  const owned = root.querySelector("#phone-app-shell").innerHTML;
+  assert.match(owned, /My listings · not installed/);
+  assert.match(owned, /Quiet Timer/);
+  assert.match(owned, /Not installed/);
+  assert.doesNotMatch(owned, /Quiet Timer[\s\S]*INSTALLED/);
 });
 

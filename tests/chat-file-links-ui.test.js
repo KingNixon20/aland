@@ -212,6 +212,29 @@ test("a file attachment renders one tappable chip per path", () => {
   assert.match(html, /chat-chip-file/);
 });
 
+test("a download attachment renders a zip download chip in chat", () => {
+  const html = streamHTML(buildChat({
+    messages: [
+      message({
+        id: "d1",
+        role: "agent",
+        text: "Here's project.zip — tap to download.",
+        attachment: {
+          type: "download",
+          url: "/api/media/zips/project.zip",
+          name: "project.zip",
+          label: "project.zip",
+          size: 2048,
+        },
+      }),
+    ],
+  }));
+  assert.match(html, /chat-chip-download/);
+  assert.match(html, /href="\/api\/media\/zips\/project\.zip"/);
+  assert.match(html, /download="project\.zip"/);
+  assert.match(html, /project\.zip/);
+});
+
 test("a file-only agent message shows the chips without a full bubble", () => {
   const html = streamHTML(buildChat({
     messages: [

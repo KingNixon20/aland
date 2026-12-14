@@ -108,8 +108,8 @@ function buildApp(options = {}) {
     room: { items: [] },
     phoneWorkspace: {
       notes: [], drafts: [], contacts: [], messagesThreads: [], calendarEvents: [],
-      liveState: "", liveStateUpdatedAt: null, installedApps: [],
-      akeaPurchases: [], akeaOwned: [], akeaPlacements: [], astoreProducts: [],
+      liveState: "", liveStateUpdatedAt: null, installedApps: options.installedApps || [],
+      akeaPurchases: [], akeaOwned: [], akeaPlacements: [], astoreProducts: options.astoreProducts || [],
       wallpaper: { kind: "preset", preset: "sand", at: null }, albumPhotos: options.albumPhotos || [],
     },
     preferences: { widgetVisible: true, ambientSound: false, theme: "dark" },
@@ -166,6 +166,8 @@ function buildApp(options = {}) {
     context,
     loadedSummary: () => vm.runInContext("state.agent.conversationSummary", context),
     loadedAlbum: () => vm.runInContext("state.phoneWorkspace.albumPhotos", context),
+    loadedInstalledApps: () => vm.runInContext("state.phoneWorkspace.installedApps", context),
+    loadedProducts: () => vm.runInContext("state.phoneWorkspace.astoreProducts", context),
   };
 }
 
@@ -230,4 +232,63 @@ test("a full localStorage cache never breaks saveState", () => {
   const { context } = buildApp({ failSetItem: true });
   assert.doesNotThrow(() => vm.runInContext("saveState()", context),
     "the server copy is the durable one; a full cache must not break a save");
+});
+
+test("agent-created aStore apps load uninstalled and keep a vector icon", () => {
+  const iconSvg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256"><rect width="256" height="256"/></svg>';
+  const { loadedInstalledApps, loadedProducts } = buildApp({
+    installedApps: ["akea", "product-quiet-timer", "quiet-timer"],
+    astoreProducts: [{
+      id: "product-quiet-timer", slug: "quiet-timer", title: "Quiet Timer",
+      description: "A tiny focus timer.", category: "Utilities", categoryKey: "utilities",
+      url: "/apps/test/quiet-timer/", priceAl: 0, iconSvg,
+      createdAt: "2026-11-28T10:00:00.000Z",
+    }],
+  });
+  const installed = loadedInstalledApps();
+  assert.deepEqual([...installed], ["akea"], "product ids and slugs must not load as installed");
+  const products = loadedProducts();
+  assert.equal(products.length, 1);
+  assert.equal(products[0].iconSvg, iconSvg);
+  assert.ok(products[0].iconSvgDataUri.startsWith("data:image/svg+xml;utf8,"));
+});
+
+test("astoreCreateProduct rejects a non-SVG icon before it builds the app", async () => {
+  const { context } = buildApp();
+  const result = await vm.runInContext(
+    `window.ALandHost.astoreCreateProduct({ title: "Quiet Timer", icon_svg: "not svg" })`,
+    context,
+  );
+  assert.equal(result.ok, false);
+  assert.match(result.error, /icon_svg must start with <svg/);
+});
+
+test("astoreCreateProduct keeps the listing uninstalled and stores the vector icon", async () => {
+  const iconSvg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256"><circle cx="128" cy="128" r="120"/></svg>';
+  const { context } = buildApp();
+  vm.runInContext(`
+    window.__fetchCalls = [];
+    window.fetch = async (url, options = {}) => {
+      window.__fetchCalls.push(String(url));
+      return {
+        ok: true,
+        json: async () => ({ ok: true, site: { public_url: "/apps/test/quiet-timer/" }, verification: { ok: true } }),
+      };
+    };
+  `, context);
+  const result = await vm.runInContext(
+    `window.ALandHost.astoreCreateProduct({
+      title: "Quiet Timer",
+      description: "A tiny focus timer.",
+      category: "utilities",
+      icon_svg: ${JSON.stringify(iconSvg)},
+    })`,
+    context,
+  );
+  assert.equal(result.ok, true);
+  assert.equal(result.installed, false, "agent-created apps must not be auto-installed");
+  assert.equal(result.product.iconSvg, iconSvg);
+  assert.ok(result.product.iconSvgDataUri.startsWith("data:image/svg+xml;utf8,"));
+  const installed = vm.runInContext("state.phoneWorkspace.installedApps", context);
+  assert.deepEqual([...installed], [], "create must leave the home screen install list empty");
 });

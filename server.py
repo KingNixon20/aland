@@ -39,6 +39,7 @@ import threading
 import time
 import traceback
 import uuid
+import zipfile
 from datetime import datetime, timedelta, timezone
 from email.header import decode_header
 from email.message import EmailMessage
@@ -57,6 +58,7 @@ import chess_service
 import mech_tactics_service
 import terrarium_service
 import peer_agent
+import github_service
 import reddit_service
 import resident_service
 import wallet_service
@@ -782,6 +784,14 @@ CREATE TABLE IF NOT EXISTS agent_reddit_configs (
     username TEXT NOT NULL DEFAULT '',
     password TEXT NOT NULL DEFAULT '',
     refresh_token TEXT NOT NULL DEFAULT '',
+    last_error TEXT NOT NULL DEFAULT '',
+    last_checked_at TEXT,
+    updated_at TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS agent_github_configs (
+    user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    token TEXT NOT NULL DEFAULT '',
+    username TEXT NOT NULL DEFAULT '',
     last_error TEXT NOT NULL DEFAULT '',
     last_checked_at TEXT,
     updated_at TEXT NOT NULL DEFAULT ''
@@ -2400,6 +2410,231 @@ def code_workspace_map(user_id):
     return text
 
 
+# ---- Chat zip packages ---------------------------------------------------
+# The agent can gather workspace/code files (plus optional inline entries)
+# into a downloadable zip that chat renders as a download chip.
+ZIP_MAX_FILES = 80
+ZIP_MAX_FILE_BYTES = 8 * 1024 * 1024
+ZIP_MAX_TOTAL_BYTES = 40 * 1024 * 1024
+
+
+def _zips_dir(user_id):
+    path = user_dir(user_id) / "workspace" / "zips"
+    path.mkdir(parents=True, exist_ok=True)
+    return path.resolve()
+
+
+def _safe_zip_stem(value):
+    raw = str(value or "").strip()
+    if raw.lower().endswith(".zip"):
+        raw = raw[:-4]
+    raw = re.sub(r"[^A-Za-z0-9._-]+", "-", raw).strip("-._")[:80]
+    return raw or "archive"
+
+
+def _safe_zip_entry_name(value):
+    raw = str(value if value is not None else "").strip().replace("\\", "/")
+    if not raw or raw.startswith("/") or "\x00" in raw or len(raw) > 200:
+        raise ValueError("invalid zip entry name")
+    if raw.endswith("/") or "//" in raw:
+        raise ValueError("invalid zip entry name")
+    parts = [part for part in raw.split("/") if part]
+    if not parts or len(parts) > 8:
+        raise ValueError("invalid zip entry name")
+    for part in parts:
+        if part in (".", "..") or len(part) > 80:
+            raise ValueError("invalid zip entry name")
+        if part.startswith("."):
+            raise ValueError("hidden files and folders are not allowed in a zip")
+    return "/".join(parts)
+
+
+def _zip_source_members(user_id, relative):
+    """Resolves one workspace/code/media/site path to a list of (arcname, bytes)."""
+    rel = str(relative or "").strip().replace("\\", "/").lstrip("/")
+    if not rel:
+        raise ValueError("invalid file path")
+    # Workspace media: images/foo.jpg, videos/clip.mp4
+    if rel.startswith("images/") or rel.startswith("videos/"):
+        folder = "images" if rel.startswith("images/") else "videos"
+        name = rel.split("/", 1)[1]
+        if not name or name != os.path.basename(name) or name.startswith("."):
+            raise ValueError("invalid media file path")
+        directory = (user_dir(user_id) / "workspace" / folder).resolve()
+        candidate = (directory / name).resolve()
+        try:
+            candidate.relative_to(directory)
+        except ValueError:
+            raise ValueError("path escapes the workspace")
+        if not candidate.is_file():
+            raise FileNotFoundError(rel)
+        size = candidate.stat().st_size
+        if size > ZIP_MAX_FILE_BYTES:
+            raise ValueError(f"{rel} is larger than the zip per-file limit")
+        return [(f"{folder}/{name}", candidate.read_bytes())]
+    # Published web-app files: sites/<slug>/index.html or a whole site folder.
+    if rel == "sites" or rel.startswith("sites/"):
+        webapps_service.configure(DATA)
+        rest = rel[len("sites/"):] if rel.startswith("sites/") else ""
+        rest = rest.strip("/")
+        # Whole site directory: sites/<slug>
+        if rest and "/" not in rest:
+            try:
+                listing = webapps_service.list_files(user_id, rest)["files"]
+            except webapps_service.WebAppError as error:
+                raise FileNotFoundError(rel) from error
+            members = []
+            for entry in listing:
+                path = str((entry or {}).get("path") or "")
+                if not path:
+                    continue
+                try:
+                    members.extend(_zip_source_members(user_id, f"sites/{rest}/{path}"))
+                except FileNotFoundError:
+                    continue
+            if not members:
+                raise FileNotFoundError(rel)
+            return members
+        try:
+            payload = webapps_service.read_code_site_file(user_id, f"sites/{rest}")
+        except webapps_service.WebAppError as error:
+            message = str(error).lower()
+            if "not found" in message or "no web app" in message or "invalid" in message:
+                raise FileNotFoundError(rel) from error
+            raise ValueError(str(error)) from error
+        content = (payload.get("file") or {}).get("content")
+        if not isinstance(content, str):
+            raise FileNotFoundError(rel)
+        data = content.encode("utf-8")
+        if len(data) > ZIP_MAX_FILE_BYTES:
+            raise ValueError(f"{rel} is larger than the zip per-file limit")
+        return [(f"sites/{rest}", data)]
+    # Private coding workspace (default).
+    safe = _safe_code_relative(rel)
+    _, path = _code_candidate(user_id, safe)
+    if path.is_symlink() or not path.is_file():
+        raise FileNotFoundError(rel)
+    size = path.stat().st_size
+    if size > ZIP_MAX_FILE_BYTES:
+        raise ValueError(f"{rel} is larger than the zip per-file limit")
+    return [(safe, path.read_bytes())]
+
+
+def create_user_zip(user_id, name="archive", files=None, entries=None):
+    """Packs selected files into workspace/zips/<name>.zip for chat download."""
+    stem = _safe_zip_stem(name)
+    file_list = [str(item).strip() for item in (files or []) if str(item or "").strip()][:ZIP_MAX_FILES]
+    entry_list = list(entries or [])[:ZIP_MAX_FILES]
+    if not file_list and not entry_list:
+        raise ValueError("provide at least one file path or inline entry")
+    if len(file_list) + len(entry_list) > ZIP_MAX_FILES:
+        raise ValueError(f"too many files — the zip limit is {ZIP_MAX_FILES}")
+
+    members = []  # (arcname, bytes)
+    seen = set()
+    total = 0
+    missing = []
+    for rel in file_list:
+        try:
+            packed = _zip_source_members(user_id, rel)
+        except FileNotFoundError:
+            missing.append(rel)
+            continue
+        except webapps_service.WebAppError as error:
+            message = str(error).lower()
+            if "not found" in message or "no web app" in message:
+                missing.append(rel)
+                continue
+            raise ValueError(str(error)) from error
+        for arcname, data in packed:
+            if arcname in seen:
+                continue
+            seen.add(arcname)
+            total += len(data)
+            if total > ZIP_MAX_TOTAL_BYTES:
+                raise ValueError("the zip would exceed the 40 MB size limit")
+            members.append((arcname, data))
+
+    for raw in entry_list:
+        if not isinstance(raw, dict):
+            raise ValueError("each entry needs a name and content")
+        arcname = _safe_zip_entry_name(raw.get("name") or raw.get("path"))
+        content = raw.get("content")
+        if not isinstance(content, str):
+            raise ValueError(f"entry {arcname} content must be text")
+        data = content.encode("utf-8")
+        if len(data) > ZIP_MAX_FILE_BYTES:
+            raise ValueError(f"{arcname} is larger than the zip per-file limit")
+        if arcname in seen:
+            continue
+        seen.add(arcname)
+        total += len(data)
+        if total > ZIP_MAX_TOTAL_BYTES:
+            raise ValueError("the zip would exceed the 40 MB size limit")
+        members.append((arcname, data))
+
+    if not members:
+        raise ValueError("none of the requested files could be packed" + (f" (missing: {', '.join(missing[:5])})" if missing else ""))
+
+    directory = _zips_dir(user_id)
+    target = (directory / f"{stem}.zip").resolve()
+    try:
+        target.relative_to(directory)
+    except ValueError:
+        raise ValueError("invalid zip path")
+    if target.is_symlink():
+        target.unlink()
+    fd, temporary = tempfile.mkstemp(dir=str(directory), prefix=".aland-zip-", suffix=".tmp")
+    os.close(fd)
+    try:
+        with zipfile.ZipFile(temporary, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
+            for arcname, data in members:
+                info = zipfile.ZipInfo(arcname)
+                info.compress_type = zipfile.ZIP_DEFLATED
+                archive.writestr(info, data)
+        os.replace(temporary, target)
+        try:
+            os.chmod(target, 0o600)
+        except OSError:
+            pass
+    except BaseException:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+        raise
+
+    share = f"/api/media/zips/{target.name}"
+    return {
+        "ok": True,
+        "name": target.name,
+        "size": target.stat().st_size,
+        "files": len(members),
+        "entries": [arcname for arcname, _data in members],
+        "missing": missing,
+        "shareUrl": share,
+        "downloadUrl": share,
+        "path": str(target),
+    }
+
+
+def read_user_zip(user_id, name):
+    """Resolves a packaged zip for /api/media/zips/… download."""
+    if not name or name != os.path.basename(name) or ".." in name or "/" in name or "\\" in name:
+        raise ValueError("invalid zip name")
+    if not name.lower().endswith(".zip"):
+        raise ValueError("invalid zip name")
+    directory = _zips_dir(user_id)
+    candidate = (directory / name).resolve()
+    try:
+        candidate.relative_to(directory)
+    except ValueError:
+        raise ValueError("invalid zip name")
+    if candidate.is_symlink() or not candidate.is_file():
+        raise FileNotFoundError(name)
+    return candidate.read_bytes(), "application/zip", name
+
+
 # ---- Talents: progressive-disclosure skill books -------------------------
 # Layer 1 is a compact slug/name/category index appended to the stable prompt
 # context (byte-stable until the talent set changes, so prefix caches hold).
@@ -3333,9 +3568,9 @@ def get_agent_email_config(user_id):
         "username": _email_username(row),
         "displayName": row["display_name"] or "",
         "imapHost": row["imap_host"] or "",
-        "imapPort": int(row["imap_port"] or 993),
+        "imapPort": _safe_email_port(row["imap_port"], 993),
         "smtpHost": row["smtp_host"] or "",
-        "smtpPort": int(row["smtp_port"] or 587),
+        "smtpPort": _safe_email_port(row["smtp_port"], 587),
         "inboxId": str(_row_field(row, "inbox_id", "")) or "",
         "hasPassword": bool(row["password_or_app_password"]),
         "hasApiKey": bool(_row_field(row, "api_key", "")),
@@ -3360,6 +3595,17 @@ def _clean_email_port(value, fallback):
         raise ValueError("ports must be numbers")
     if port < 1 or port > 65535:
         raise ValueError("ports must be between 1 and 65535")
+    return port
+
+
+def _safe_email_port(value, fallback):
+    """GET /api/email/config must never 500 on a dirty stored port."""
+    try:
+        port = int(value if value not in (None, "") else fallback)
+    except (TypeError, ValueError):
+        return fallback
+    if port < 1 or port > 65535:
+        return fallback
     return port
 
 
@@ -4023,6 +4269,53 @@ def _newest_unread_inbox_id(user_id, recipient):
         conn.close()
 
 
+def _recipient_has_inbound(user_id, recipient):
+    """True when this address has any cached inbox mail (read or unread)."""
+    target = _normalize_email_address(recipient)
+    if not target:
+        return False
+    conn = _auth_connection()
+    try:
+        row = conn.execute(
+            """SELECT 1 FROM agent_emails
+               WHERE user_id = ? AND folder = 'inbox' AND lower(from_addr) = ?
+               LIMIT 1""",
+            (user_id, target),
+        ).fetchone()
+        return row is not None
+    finally:
+        conn.close()
+
+
+def _assert_only_reply_to_unread(user_id, recipient, reply_row, reply_key):
+    """Hard rule: the agent may only answer unread inbox mail.
+
+    - Explicit replies (reply_to_message_id) must point at an unread inbox row.
+    - Free-form sends to someone with inbound mail are treated as replies to
+      that thread, so they require at least one unread message from them.
+    - First-contact mail (no inbound at all) is not a reply and is allowed.
+    """
+    if reply_key:
+        if reply_row is None:
+            raise ValueError("the email being replied to was not found")
+        if str(_row_field(reply_row, "folder", "inbox")).lower() != "inbox":
+            raise ValueError(
+                "only unread inbox messages can be answered — this message is not an inbox reply target"
+            )
+        if reply_row["is_read"]:
+            raise ValueError(
+                "that email is already marked read — do not reply to mail that has been read or handled; "
+                "only unread inbox messages can be answered"
+            )
+        return
+    # No explicit reply id: if they have written us, this send is a thread reply.
+    if _recipient_has_inbound(user_id, recipient) and not _newest_unread_inbox_id(user_id, recipient):
+        raise ValueError(
+            "that email is already marked read — do not reply to mail that has been read or handled; "
+            "only unread inbox messages can be answered"
+        )
+
+
 # ---- AgentMail HTTP API ----------------------------------------------------
 # Official surface (https://docs.agentmail.to):
 #   auth:    Authorization: Bearer am_...
@@ -4651,13 +4944,8 @@ def send_agent_email(user_id, to, subject, body, reply_to_message_id=None):
             ).fetchone()
         finally:
             conn.close()
-        if reply_row is None:
-            raise ValueError("the email being replied to was not found")
-        if reply_row["is_read"]:
-            raise ValueError(
-                "that email is already marked read — do not reply to mail that has been read or handled; "
-                "only unread inbox messages can be answered"
-            )
+    # Hard gate: only unread inbox mail can be answered (explicit or free-form).
+    _assert_only_reply_to_unread(user_id, recipient, reply_row, reply_key)
     agent_email_send_guard(user_id, recipient, reply_to_message_id=reply_key)
     provider = str(_row_field(row, "provider", "imap")).strip().lower() or "imap"
     if provider == "agentmail":
@@ -5015,6 +5303,7 @@ def reset_user_account(user_id):
             conn.execute("DELETE FROM agent_terrarium_state WHERE user_id = ?", (user_id,))
             conn.execute("DELETE FROM agent_mech_tactics_state WHERE user_id = ?", (user_id,))
             conn.execute("DELETE FROM agent_reddit_configs WHERE user_id = ?", (user_id,))
+            conn.execute("DELETE FROM agent_github_configs WHERE user_id = ?", (user_id,))
             conn.execute(
                 "UPDATE chat_records SET message_count = 0, last_message_at = NULL, updated_at = ? WHERE user_id = ?",
                 (now, user_id),
@@ -5330,6 +5619,118 @@ def _reddit_config_or_error(user_id, user_token=False):
         raise ValueError("Connect Reddit in the Reddit app's settings first.")
     if user_token and not reddit_service.has_user_auth(config):
         raise ValueError("Add a Reddit username/password or refresh token in Reddit settings.")
+    return config
+
+
+def _github_row(user_id):
+    conn = _auth_connection()
+    try:
+        row = conn.execute(
+            "SELECT * FROM agent_github_configs WHERE user_id = ?", (user_id,)
+        ).fetchone()
+    finally:
+        conn.close()
+    return row
+
+
+def github_service_config(user_id):
+    row = _github_row(user_id)
+    if row is None:
+        return {"token": "", "username": ""}
+    return {
+        "token": row["token"] or "",
+        "username": row["username"] or "",
+    }
+
+
+def public_github_config(user_id):
+    row = _github_row(user_id)
+    if row is None:
+        return {
+            "configured": False,
+            "hasToken": False,
+            "username": "",
+            "lastError": "",
+            "lastCheckedAt": None,
+        }
+    return {
+        "configured": bool(str(row["token"] or "").strip()),
+        "hasToken": bool(str(row["token"] or "").strip()),
+        "username": row["username"] or "",
+        "lastError": row["last_error"] or "",
+        "lastCheckedAt": row["last_checked_at"],
+    }
+
+
+def save_github_config(user_id, body):
+    existing = github_service_config(user_id)
+    token = str(body.get("token") or body.get("personalAccessToken") or "").strip()[:200]
+    if not token:
+        token = existing["token"]
+    if not token:
+        raise ValueError("token is required")
+    username = str(body.get("username") or "").strip().lstrip("@")[:80]
+    if not username:
+        username = existing["username"]
+    now = _utc_now()
+    conn = _auth_connection()
+    try:
+        with conn:
+            conn.execute(
+                """INSERT INTO agent_github_configs
+                   (user_id, token, username, updated_at)
+                   VALUES (?, ?, ?, ?)
+                   ON CONFLICT(user_id) DO UPDATE SET
+                       token = excluded.token,
+                       username = excluded.username,
+                       updated_at = excluded.updated_at""",
+                (user_id, token, username, now),
+            )
+    finally:
+        conn.close()
+    config = github_service_config(user_id)
+    error = ""
+    try:
+        report = github_service.test_connection(config)
+        login = ((report.get("user") or {}).get("login")) or ""
+        if login and not username:
+            conn = _auth_connection()
+            try:
+                with conn:
+                    conn.execute(
+                        "UPDATE agent_github_configs SET username = ? WHERE user_id = ?",
+                        (login, user_id),
+                    )
+            finally:
+                conn.close()
+    except github_service.GitHubError as exc:
+        error = str(exc)
+    conn = _auth_connection()
+    try:
+        with conn:
+            conn.execute(
+                "UPDATE agent_github_configs SET last_error = ?, last_checked_at = ? WHERE user_id = ?",
+                (error, now, user_id),
+            )
+    finally:
+        conn.close()
+    return {"ok": not error, "error": error, "config": public_github_config(user_id)}
+
+
+def clear_github_config(user_id):
+    conn = _auth_connection()
+    try:
+        with conn:
+            conn.execute("DELETE FROM agent_github_configs WHERE user_id = ?", (user_id,))
+    finally:
+        conn.close()
+    return {"ok": True, "config": public_github_config(user_id)}
+
+
+def _github_config_or_error(user_id):
+    config = github_service_config(user_id)
+    if not github_service.has_token(config):
+        raise ValueError("Connect GitHub in Settings first (add a personal access token).")
     return config
 
 
@@ -9928,6 +10329,37 @@ class Handler(BaseHTTPRequestHandler):
                 return self._err(400, str(error))
             return self._send(200, raw, ctype, cache="private, max-age=3600", extra={"Accept-Ranges": "bytes"})
 
+        # ---- Downloadable zip packages for chat ----
+        if path == "/api/media/zips" and method == "POST":
+            body = self._body_json()
+            try:
+                result = create_user_zip(
+                    user_id,
+                    body.get("name") or "archive",
+                    body.get("files") or body.get("paths"),
+                    body.get("entries"),
+                )
+            except FileNotFoundError as error:
+                return self._json(404, {"ok": False, "error": f"file not found: {error}"})
+            except ValueError as error:
+                return self._json(400, {"ok": False, "error": str(error)})
+            return self._json(200, result)
+        if path.startswith("/api/media/zips/") and method in ("GET", "HEAD"):
+            try:
+                raw, ctype, filename = read_user_zip(user_id, path[len("/api/media/zips/"):])
+            except FileNotFoundError:
+                return self._err(404, "zip not found")
+            except ValueError as error:
+                return self._err(400, str(error))
+            return self._send(
+                200, raw, ctype,
+                cache="private, max-age=3600",
+                extra={
+                    "Content-Disposition": f'attachment; filename="{filename}"',
+                    "X-Content-Type-Options": "nosniff",
+                },
+            )
+
         # ---- Per-user state ----
         if path == "/api/state":
             if method == "GET":
@@ -10720,6 +11152,117 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json(400, {"error": str(error)})
                 return self._send(200, raw, mime, cache="public, max-age=86400")
             return self._err(404, "not found")
+        elif path == "/api/github" or path.startswith("/api/github/"):
+            suffix = path[len("/api/github"):].strip("/")
+            try:
+                if suffix == "config":
+                    if method == "GET":
+                        return self._json(200, {"ok": True, "config": public_github_config(user_id)})
+                    if method == "POST":
+                        body = self._body_json()
+                        with lock:
+                            result = save_github_config(user_id, body)
+                        return self._json(200 if result.get("ok") else 200, result)
+                    if method == "DELETE":
+                        with lock:
+                            result = clear_github_config(user_id)
+                        return self._json(200, result)
+                    return self._err(405, "method not allowed")
+                if suffix == "status" and method == "GET":
+                    config = _github_config_or_error(user_id)
+                    report = github_service.test_connection(config)
+                    return self._json(200, {"ok": True, **report, "config": public_github_config(user_id)})
+                if suffix == "search-repos" and method == "GET":
+                    config = _github_config_or_error(user_id)
+                    result = github_service.search_repos(
+                        config, q("query") or q("q"),
+                        q("sort"), q("order"), q("limit"),
+                    )
+                    return self._json(200, {"ok": True, **result})
+                if suffix == "repo" and method == "GET":
+                    config = _github_config_or_error(user_id)
+                    result = github_service.get_repo(config, q("repo"))
+                    return self._json(200, {"ok": True, **result})
+                if suffix == "issues" and method == "GET":
+                    config = _github_config_or_error(user_id)
+                    result = github_service.list_issues(
+                        config, q("repo"), q("state") or "open", q("labels"),
+                        q("sort"), q("direction"), q("limit"),
+                    )
+                    return self._json(200, {"ok": True, **result})
+                if suffix == "issue" and method == "GET":
+                    config = _github_config_or_error(user_id)
+                    result = github_service.get_issue(
+                        config, q("repo"), q("number") or q("id"), q("comment_limit"),
+                    )
+                    return self._json(200, {"ok": True, **result})
+                if suffix == "pulls" and method == "GET":
+                    config = _github_config_or_error(user_id)
+                    result = github_service.list_pull_requests(
+                        config, q("repo"), q("state") or "open", q("limit"),
+                    )
+                    return self._json(200, {"ok": True, **result})
+                if suffix == "pull" and method == "GET":
+                    config = _github_config_or_error(user_id)
+                    result = github_service.get_pull_request(
+                        config, q("repo"), q("number") or q("id"),
+                        not as_bool(q("skip_files"), False),
+                    )
+                    return self._json(200, {"ok": True, **result})
+                if suffix == "file" and method == "GET":
+                    config = _github_config_or_error(user_id)
+                    result = github_service.get_file(config, q("repo"), q("path"), q("ref"))
+                    return self._json(200, {"ok": True, **result})
+                if suffix == "commits" and method == "GET":
+                    config = _github_config_or_error(user_id)
+                    result = github_service.list_commits(
+                        config, q("repo"), q("path"), q("limit"), q("sha"),
+                    )
+                    return self._json(200, {"ok": True, **result})
+                if suffix == "search-code" and method == "GET":
+                    config = _github_config_or_error(user_id)
+                    result = github_service.search_code(config, q("query") or q("q"), q("limit"))
+                    return self._json(200, {"ok": True, **result})
+                if suffix == "search-issues" and method == "GET":
+                    config = _github_config_or_error(user_id)
+                    result = github_service.search_issues(config, q("query") or q("q"), q("limit"))
+                    return self._json(200, {"ok": True, **result})
+                if suffix == "create-issue" and method == "POST":
+                    config = _github_config_or_error(user_id)
+                    body = self._body_json()
+                    result = github_service.create_issue(
+                        config, body.get("repo"), body.get("title"),
+                        body.get("body") or "", body.get("labels"), body.get("assignees"),
+                    )
+                    return self._json(200, {"ok": True, **result})
+                if suffix == "create-comment" and method == "POST":
+                    config = _github_config_or_error(user_id)
+                    body = self._body_json()
+                    result = github_service.create_issue_comment(
+                        config, body.get("repo"), body.get("number"), body.get("body") or "",
+                    )
+                    return self._json(200, {"ok": True, **result})
+                if suffix == "create-pull" and method == "POST":
+                    config = _github_config_or_error(user_id)
+                    body = self._body_json()
+                    result = github_service.create_pull_request(
+                        config, body.get("repo"), body.get("title"),
+                        body.get("head"), body.get("base"),
+                        body.get("body") or "", as_bool(body.get("draft"), False),
+                    )
+                    return self._json(200, {"ok": True, **result})
+                if suffix == "update-issue" and method == "POST":
+                    config = _github_config_or_error(user_id)
+                    body = self._body_json()
+                    result = github_service.update_issue(
+                        config, body.get("repo"), body.get("number"),
+                        body.get("state") or "", body.get("title") or "",
+                        body.get("body") or "", body.get("labels"),
+                    )
+                    return self._json(200, {"ok": True, **result})
+            except ValueError as error:
+                return self._json(400, {"ok": False, "error": str(error)})
+            return self._err(404, "not found")
         elif path == "/api/games/chess" or path.startswith("/api/games/chess/"):
             base = "/api/games/chess"
             suffix = path[len(base):].strip("/")
@@ -11147,6 +11690,12 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(503, {"error": str(error), "dependencies": web_tools_service.dependencies()})
             except web_tools_service.WebToolsError as error:
                 return self._json(400, {"error": str(error)})
+            except Exception as error:
+                # Keep the real failure visible to the agent; "internal error"
+                # hid every Playwright/static-snapshot bug behind the same string.
+                traceback.print_exc()
+                detail = str(error).strip() or type(error).__name__
+                return self._json(500, {"error": detail[:300]})
             return self._json(200, result)
         elif path == "/api/web/image" and method == "POST":
             body = self._body_json()

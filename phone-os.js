@@ -482,6 +482,21 @@
     return Array.isArray(list) ? list : [];
   }
 
+  // Agent-created aStore apps are uninstalled by default. Product ids/slugs
+  // must never count as home-screen installs.
+  function stripAgentAppInstalls() {
+    const products = state.phoneWorkspace?.astoreProducts;
+    if (!Array.isArray(products) || !products.length) return;
+    const productIds = new Set(products.flatMap((entry) => [entry?.id, entry?.slug].filter(Boolean)));
+    const current = state.phoneWorkspace.installedApps;
+    if (!Array.isArray(current)) return;
+    const next = current.filter((id) => id && !productIds.has(id) && !String(id).startsWith("product-"));
+    if (next.length !== current.length) {
+      state.phoneWorkspace.installedApps = next;
+      if (typeof saveState === "function") saveState();
+    }
+  }
+
   function isInstalled(id) {
     return installedApps().includes(id);
   }
@@ -8828,6 +8843,12 @@
       url: product.url || "",
       slug: product.slug || "",
       priceAl: Number(product.priceAl) || 0,
+      iconSvg: typeof product.iconSvg === "string" ? product.iconSvg : "",
+      iconSvgDataUri: typeof product.iconSvgDataUri === "string" && product.iconSvgDataUri.startsWith("data:image/svg+xml;utf8,")
+        ? product.iconSvgDataUri
+        : (typeof product.iconSvg === "string" && product.iconSvg.trim()
+          ? `data:image/svg+xml;utf8,${encodeURIComponent(product.iconSvg.trim())}`
+          : ""),
       createdAt: product.createdAt,
       palette: product.palette || { primary: "#243447", accent: "#9cc8ff" },
     }));
@@ -8859,6 +8880,8 @@
           categoryKey: existing?.categoryKey || "everyday",
           url: site.public_url || existing?.url || "",
           priceAl: Number(existing?.priceAl) || 0,
+          iconSvg: existing?.iconSvg || "",
+          iconSvgDataUri: existing?.iconSvgDataUri || "",
           palette: existing?.palette || { primary: "#243447", accent: "#9cc8ff" },
           createdAt: existing?.createdAt || site.created_at || new Date().toISOString(),
         };
@@ -9104,6 +9127,13 @@
 
   function astoreIconMarkup(item, extra) {
     if (item?.kind === "product") {
+      const uri = item.iconSvgDataUri
+        || (item.iconSvg ? `data:image/svg+xml;utf8,${encodeURIComponent(item.iconSvg)}` : "");
+      // Render agent-authored vector art only through <img> so SVG markup
+      // never executes as live DOM (same rule as the profile avatar).
+      if (uri.startsWith("data:image/svg+xml;utf8,")) {
+        return `<span class="${classes("astore-icon", extra)}" aria-hidden="true"><img class="astore-icon-img" src="${uri}" alt="" /></span>`;
+      }
       return `<span class="${classes("astore-icon", extra)}" aria-hidden="true">${lucide("package")}</span>`;
     }
     if (item?.app && APPS[item.app]) {
@@ -9163,7 +9193,9 @@
     if (!item) return "";
     const palette = item.palette || { primary: "#1f5fbf", accent: "#78a9ff" };
     return `<article class="astore-hero" data-astore-item="${escape(item.id)}" role="button" tabindex="0" aria-label="Featured app: ${escape(item.name)}" style="--astore-primary:${escape(palette.primary)};--astore-accent:${escape(palette.accent || palette.primary)}">
-      <div class="astore-hero-art" aria-hidden="true"><span></span>${lucide(item.kind === "product" ? "package" : (APPS[item.app]?.icon || "app-window"))}</div>
+      <div class="astore-hero-art" aria-hidden="true"><span></span>${item.iconSvgDataUri || item.iconSvg
+        ? `<img class="astore-icon-img" src="${escape(item.iconSvgDataUri || `data:image/svg+xml;utf8,${encodeURIComponent(item.iconSvg)}`)}" alt="" />`
+        : lucide(item.kind === "product" ? "package" : (APPS[item.app]?.icon || "app-window"))}</div>
       <span class="astore-hero-tag">${lucide("sparkles")}APP OF THE DAY · ${escape(item.category.toUpperCase())}</span>
       <div class="astore-hero-copy">
         <h2>${escape(item.name)}</h2>
@@ -9195,7 +9227,7 @@
   function astoreRowMarkup(item) {
     const palette = item.palette || { primary: "#1f5fbf", accent: "#78a9ff" };
     const status = astoreAppStatus(item);
-    const statusText = status === "product" ? "Published product" : status === "builtin" ? "Built in" : status === "installed" ? "Installed" : status === "installing" ? "Installing" : "Free";
+    const statusText = status === "product" ? "Not installed" : status === "builtin" ? "Built in" : status === "installed" ? "Installed" : status === "installing" ? "Installing" : "Free";
     return `<article class="astore-row" data-astore-item="${escape(item.id)}" role="button" tabindex="0" style="--astore-primary:${escape(palette.primary)};--astore-accent:${escape(palette.accent || palette.primary)}">
       ${astoreIconMarkup(item)}
       <span class="astore-row-copy">
@@ -9239,7 +9271,7 @@
     const picks = apps.filter((item) => item.id !== hero?.id).slice(0, 6);
     const products = astoreProducts();
     return `${hero ? astoreHeroMarkup(hero) : astoreEmptyMarkup("store", "No apps yet", "The catalog is empty right now.")}
-      ${products.length ? `<section class="astore-section">${astoreSectionHeadMarkup("Made by me", `${products.length} ${products.length === 1 ? "product" : "products"} in aStore`)}<div class="astore-list">${products.map(astoreRowMarkup).join("")}</div></section>` : ""}
+      ${products.length ? `<section class="astore-section">${astoreSectionHeadMarkup("Made by me · not installed", `${products.length} ${products.length === 1 ? "app" : "apps"} in aStore`)}<div class="astore-list">${products.map(astoreRowMarkup).join("")}</div></section>` : ""}
       ${picks.length ? `<section class="astore-section">${astoreSectionHeadMarkup(`Essentials for ${agentName()}`, "TOP PICKS")}<div class="astore-carousel">${picks.map(astorePickMarkup).join("")}</div></section>` : ""}
       <section class="astore-section">${astoreSectionHeadMarkup("All apps", `${apps.length} apps`)}<div class="astore-list">${apps.map(astoreRowMarkup).join("")}</div></section>`;
   }
@@ -9272,8 +9304,10 @@
   function astoreOwnedMarkup() {
     const installed = astoreInstalledApps();
     const products = astoreProducts();
+    // Agent-created listings are never owned/installed by default. They stay
+    // in aStore as uninstalled submissions until a later explicit install.
     const publishedSection = products.length
-      ? `<section class="astore-section">${astoreSectionHeadMarkup("Published products", `${products.length} in aStore`)}<div class="astore-list">${products.map(astoreRowMarkup).join("")}</div></section>`
+      ? `<section class="astore-section">${astoreSectionHeadMarkup("My listings · not installed", `${products.length} in aStore`)}<div class="astore-list">${products.map(astoreRowMarkup).join("")}</div></section>`
       : "";
     if (!installed.length) {
       return `<div class="astore-owned-summary"><strong>0</strong><span>apps owned</span><small>My app store starts empty. Apps I install will be listed here.</small></div>
@@ -9301,7 +9335,7 @@
     if (!item) return "";
     const palette = item.palette || { primary: "#1f5fbf", accent: "#78a9ff" };
     const status = astoreAppStatus(item);
-    const statusText = status === "product" ? "Published" : status === "builtin" ? "Built in" : status === "installed" ? "Installed" : status === "installing" ? "Installing" : "Available";
+    const statusText = status === "product" ? "Not installed" : status === "builtin" ? "Built in" : status === "installed" ? "Installed" : status === "installing" ? "Installing" : "Available";
     const isProduct = item.kind === "product";
     const productHref = escape(item.url || "#");
     return `<div class="astore-detail" data-astore-detail>
@@ -9314,7 +9348,9 @@
         </header>
         <div class="astore-sheet-scroll">
           <div class="astore-sheet-hero" style="--astore-primary:${escape(palette.primary)};--astore-accent:${escape(palette.accent || palette.primary)}">
-            <span class="astore-sheet-art" aria-hidden="true">${lucide(isProduct ? "package" : (APPS[item.app]?.icon || "app-window"))}</span>
+            <span class="astore-sheet-art" aria-hidden="true">${(item.iconSvgDataUri || item.iconSvg)
+              ? `<img class="astore-icon-img" src="${escape(item.iconSvgDataUri || `data:image/svg+xml;utf8,${encodeURIComponent(item.iconSvg)}`)}" alt="" />`
+              : lucide(isProduct ? "package" : (APPS[item.app]?.icon || "app-window"))}</span>
             <span class="astore-sheet-tag">${escape(item.category.toUpperCase())}</span>
           </div>
           <div class="astore-sheet-body">
@@ -9328,11 +9364,11 @@
             </div>
             <p class="astore-sheet-description">${escape(item.desc)}</p>
             <div class="astore-sheet-facts">
-              <div><small>Type</small><strong>${isProduct ? "Published product" : item.kind === "builtin" ? "Built-in app" : "Store app"}</strong></div>
+              <div><small>Type</small><strong>${isProduct ? "Agent-created app" : item.kind === "builtin" ? "Built-in app" : "Store app"}</strong></div>
               <div><small>Category</small><strong>${escape(item.category)}</strong></div>
               <div><small>Status</small><strong>${escape(statusText)}</strong></div>
             </div>
-            <div class="astore-sheet-note">${lucide(isProduct ? "package" : "smartphone")}<span><strong>${isProduct ? "Live product page" : `On ${escape(agentName())}'s phone`}</strong><small>${isProduct ? "This product was built and published by your ALander. Open the live page to try it." : item.kind === "builtin" ? "This app is part of the phone and cannot be removed." : status === "installed" ? "Installed on my phone and ready to open." : status === "installing" ? `Installing now, ${Math.round(astoreInstallProgress(item.app) * 100)} percent. It will appear on my home screen when ready.` : "Free to install. It will appear on my home screen."}</small></span></div>
+            <div class="astore-sheet-note">${lucide(isProduct ? "package" : "smartphone")}<span><strong>${isProduct ? "Listed in aStore" : `On ${escape(agentName())}'s phone`}</strong><small>${isProduct ? "Built and published by your ALander, and not installed on the phone. Open the live page to try it." : item.kind === "builtin" ? "This app is part of the phone and cannot be removed." : status === "installed" ? "Installed on my phone and ready to open." : status === "installing" ? `Installing now, ${Math.round(astoreInstallProgress(item.app) * 100)} percent. It will appear on my home screen when ready.` : "Free to install. It will appear on my home screen."}</small></span></div>
             ${isProduct ? `<a class="astore-product-open" href="${productHref}" target="_blank" rel="noopener">${lucide("external-link")} Open product page</a>` : ""}
           </div>
         </div>
@@ -9352,6 +9388,7 @@
 
   function renderAstoreApp(options = {}) {
     if (phoneApp !== "astore") return;
+    stripAgentAppInstalls();
     const appShell = root.querySelector("#phone-app-shell");
     if (!appShell) return;
     const viewport = appShell.querySelector(".phone-app-viewport");
@@ -9827,6 +9864,7 @@
   let settingsBusy = "";
   let settingsNotice = "";
   let settingsReddit = null;
+  let settingsGitHub = null;
   let settingsEmail = null;
   let settingsProvider = null;
   let settingsRenderSignature = "";
@@ -9878,7 +9916,7 @@
       wallpaper.kind === "image" ? wallpaper.photo.id : wallpaper.preset,
       albumPhotos().map((photo) => photo.id),
       agentName(), settingsTraitSelection(),
-      settingsReddit, settingsEmail, settingsProvider,
+      settingsReddit, settingsGitHub, settingsEmail, settingsProvider,
       settingsUptimeStartedAt,
     ]);
   }
@@ -10049,15 +10087,36 @@
     return { ok: true, title: "App-only connection", detail: "Browsing works. Add account credentials to post or read messages." };
   }
 
+  function settingsGitHubStatus() {
+    const config = settingsGitHub || {};
+    if (!config.configured) {
+      return { ok: false, title: "Not connected", detail: "Add a GitHub personal access token so github_* tools can reach repos." };
+    }
+    if (config.lastError) return { ok: false, title: "Needs attention", detail: config.lastError };
+    return {
+      ok: true,
+      title: config.username ? `Connected as @${config.username}` : "Token saved",
+      detail: "Reads, issues, comments, and pull requests are enabled.",
+    };
+  }
+
   function settingsEmailStatus() {
     const config = settingsEmail || {};
     if (!config.configured) {
       return { ok: false, title: "No agent mailbox", detail: "aEmail stays at zero state until an account is connected." };
     }
-    const synced = config.lastSyncedAt
-      ? new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }).format(new Date(config.lastSyncedAt))
+    const syncedDate = config.lastSyncedAt ? new Date(config.lastSyncedAt) : null;
+    const synced = syncedDate && !Number.isNaN(syncedDate.getTime())
+      ? new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }).format(syncedDate)
       : "never";
-    return { ok: true, title: config.emailAddress || "Mailbox connected", detail: `IMAP and SMTP saved · last sync ${synced}` };
+    const providerId = String(config.provider || "imap").toLowerCase();
+    const providerLabel = providerId === "agentmail"
+      ? "AgentMail"
+      : providerId === "google" ? "Google"
+        : providerId === "yahoo" ? "Yahoo"
+          : providerId === "outlook" ? "Outlook"
+            : "IMAP and SMTP";
+    return { ok: true, title: config.emailAddress || "Mailbox connected", detail: `${providerLabel} saved · last sync ${synced}` };
   }
 
   function settingsProviderStatus() {
@@ -10066,6 +10125,52 @@
       return { ok: true, title: `Connected · ${config.label || config.provider || "provider"}`, detail: config.model ? `Model ${config.model}` : "The model connection is saved on your ALand server." };
     }
     return { ok: false, title: "No model connected", detail: "Connect a provider so chats and heartbeats can reach a model." };
+  }
+
+  const SETTINGS_EMAIL_PROVIDERS = [
+    { id: "google", label: "Google (Gmail)", kind: "imap" },
+    { id: "yahoo", label: "Yahoo Mail", kind: "imap" },
+    { id: "outlook", label: "Outlook / Hotmail", kind: "imap" },
+    { id: "imap", label: "Other IMAP / SMTP", kind: "imap" },
+    { id: "agentmail", label: "AgentMail (API)", kind: "api" },
+  ];
+
+  function settingsEmailProviderOption(id) {
+    return SETTINGS_EMAIL_PROVIDERS.find((entry) => entry.id === id) || SETTINGS_EMAIL_PROVIDERS[3];
+  }
+
+  function settingsApplyEmailProvider(form, providerId) {
+    if (!form) return;
+    const provider = settingsEmailProviderOption(providerId);
+    const isApi = provider.kind === "api";
+    form.dataset.settingsEmailProvider = provider.id;
+    const hidden = form.querySelector("[data-settings-email-provider-field]");
+    if (hidden) hidden.value = provider.id;
+    const select = form.querySelector("[data-settings-email-provider]");
+    if (select && select.value !== provider.id) select.value = provider.id;
+    const imapFields = form.querySelector("[data-settings-email-fields-imap]");
+    const apiFields = form.querySelector("[data-settings-email-fields-api]");
+    if (imapFields) imapFields.hidden = isApi;
+    if (apiFields) apiFields.hidden = !isApi;
+    const presets = {
+      google: { imapHost: "imap.gmail.com", imapPort: "993", smtpHost: "smtp.gmail.com", smtpPort: "587" },
+      yahoo: { imapHost: "imap.mail.yahoo.com", imapPort: "993", smtpHost: "smtp.mail.yahoo.com", smtpPort: "587" },
+      outlook: { imapHost: "outlook.office365.com", imapPort: "993", smtpHost: "smtp.office365.com", smtpPort: "587" },
+    }[provider.id];
+    if (presets && imapFields) {
+      for (const [name, value] of Object.entries(presets)) {
+        const input = imapFields.querySelector(`[name="${name}"]`);
+        if (input && !String(input.value || "").trim()) input.value = value;
+      }
+    }
+    for (const input of form.querySelectorAll("input, select, textarea")) {
+      if (!input.name || input.name === "provider") continue;
+      const inApiBlock = Boolean(apiFields && apiFields.contains && apiFields.contains(input));
+      const inImapBlock = Boolean(imapFields && imapFields.contains && imapFields.contains(input));
+      if (isApi && inImapBlock) input.disabled = true;
+      else if (!isApi && inApiBlock) input.disabled = true;
+      else input.disabled = false;
+    }
   }
 
   function settingsKeysPane() {
@@ -10084,19 +10189,47 @@
         <button class="settings-action" type="submit" ${busy === "reddit" ? "disabled" : ""}>${lucide("plug")}${busy === "reddit" ? "Saving…" : "Save &amp; test"}</button>
         ${reddit.configured ? `<button class="settings-action is-danger" type="button" data-settings-reddit-disconnect>${lucide("trash-2")}Disconnect Reddit</button>` : ""}
       </form>`;
-    const emailForm = `<form class="settings-form" data-settings-email-form>
-        <label class="settings-field"><span>Agent email address</span><input name="emailAddress" type="email" autocomplete="off" value="${escape(email.emailAddress || "")}" placeholder="alander@example.com" /></label>
-        <label class="settings-field"><span>IMAP / SMTP username</span><input name="username" autocomplete="off" value="${escape(email.username || email.emailAddress || "")}" placeholder="Usually the full email address" /></label>
-        <label class="settings-field"><span>Display name</span><input name="displayName" maxlength="80" autocomplete="off" value="${escape(email.displayName || "")}" placeholder="ALander" /></label>
-        <div class="settings-field-pair">
-          <label class="settings-field"><span>IMAP host</span><input name="imapHost" autocomplete="off" value="${escape(email.imapHost || "")}" placeholder="imap.gmail.com" /></label>
-          <label class="settings-field is-port"><span>Port</span><input name="imapPort" type="number" min="1" max="65535" inputmode="numeric" value="${escape(String(email.imapPort || 993))}" /></label>
+    const github = settingsGitHub || {};
+    const githubStatus = settingsGitHubStatus();
+    const githubForm = `<form class="settings-form" data-settings-github-form>
+        <label class="settings-field"><span>Personal access token</span><input name="token" type="password" autocomplete="off" placeholder="${github.hasToken ? "Saved · leave blank to keep" : "ghp_… or github_pat_…"}" /></label>
+        <label class="settings-field"><span>Username · optional</span><input name="username" value="${escape(github.username || "")}" autocomplete="off" placeholder="your GitHub login" /></label>
+        <p class="settings-foot">Use a fine-grained PAT with contents, issues, and pull requests for the repos ALander should touch. The token stays on this server.</p>
+        <button class="settings-action" type="submit" ${busy === "github" ? "disabled" : ""}>${lucide("plug")}${busy === "github" ? "Saving…" : "Save & test"}</button>
+        ${github.configured ? `<button class="settings-action is-danger" type="button" data-settings-github-disconnect>${lucide("trash-2")}Disconnect GitHub</button>` : ""}
+      </form>`;
+    const emailProviderId = String(email.provider || "imap").toLowerCase();
+    const emailProvider = settingsEmailProviderOption(emailProviderId);
+    const emailIsApi = emailProvider.kind === "api";
+    const emailProviderOptions = SETTINGS_EMAIL_PROVIDERS.map((entry) =>
+      `<option value="${escape(entry.id)}" ${entry.id === emailProvider.id ? "selected" : ""}>${escape(entry.label)}</option>`
+    ).join("");
+    const emailForm = `<form class="settings-form" data-settings-email-form data-settings-email-provider="${escape(emailProvider.id)}">
+        <input type="hidden" name="provider" value="${escape(emailProvider.id)}" data-settings-email-provider-field />
+        <label class="settings-field"><span>Email provider</span>
+          <select name="providerSelect" data-settings-email-provider>${emailProviderOptions}</select>
+        </label>
+        <div data-settings-email-fields-imap ${emailIsApi ? "hidden" : ""}>
+          <label class="settings-field"><span>Agent email address</span><input name="emailAddress" type="email" autocomplete="off" value="${escape(email.emailAddress || "")}" placeholder="alander@gmail.com" /></label>
+          <label class="settings-field"><span>IMAP / SMTP username</span><input name="username" autocomplete="off" value="${escape(email.username || email.emailAddress || "")}" placeholder="Usually the full email address" /></label>
+          <label class="settings-field"><span>Display name</span><input name="displayName" maxlength="80" autocomplete="off" value="${escape(email.displayName || "")}" placeholder="ALander" /></label>
+          <div class="settings-field-pair">
+            <label class="settings-field"><span>IMAP host</span><input name="imapHost" autocomplete="off" value="${escape(email.imapHost || "")}" placeholder="imap.gmail.com" /></label>
+            <label class="settings-field is-port"><span>Port</span><input name="imapPort" type="number" min="1" max="65535" inputmode="numeric" value="${escape(String(email.imapPort || 993))}" /></label>
+          </div>
+          <div class="settings-field-pair">
+            <label class="settings-field"><span>SMTP host</span><input name="smtpHost" autocomplete="off" value="${escape(email.smtpHost || "")}" placeholder="smtp.gmail.com" /></label>
+            <label class="settings-field is-port"><span>Port</span><input name="smtpPort" type="number" min="1" max="65535" inputmode="numeric" value="${escape(String(email.smtpPort || 587))}" /></label>
+          </div>
+          <label class="settings-field"><span>Password / app password</span><input name="password" type="password" autocomplete="off" placeholder="${email.hasPassword ? "Saved · leave blank to keep" : "App password"}" /></label>
         </div>
-        <div class="settings-field-pair">
-          <label class="settings-field"><span>SMTP host</span><input name="smtpHost" autocomplete="off" value="${escape(email.smtpHost || "")}" placeholder="smtp.gmail.com" /></label>
-          <label class="settings-field is-port"><span>Port</span><input name="smtpPort" type="number" min="1" max="65535" inputmode="numeric" value="${escape(String(email.smtpPort || 587))}" /></label>
+        <div data-settings-email-fields-api ${emailIsApi ? "" : "hidden"}>
+          <label class="settings-field"><span>Agent email address</span><input name="agentmailEmail" type="email" autocomplete="off" value="${escape(email.emailAddress || "")}" placeholder="alander@agentmail.to" /></label>
+          <label class="settings-field"><span>AgentMail API key</span><input name="apiKey" type="password" autocomplete="off" value="" placeholder="${email.hasApiKey ? "Saved · leave blank to keep" : "am_…"}" /></label>
         </div>
-        <label class="settings-field"><span>Password / app password</span><input name="password" type="password" autocomplete="off" placeholder="${email.hasPassword ? "Saved · leave blank to keep" : "App password"}" /></label>
+        <p class="settings-foot">${emailIsApi
+          ? "AgentMail is API-only — email address and API key from console.agentmail.to. No IMAP or SMTP."
+          : "Hosts are filled for Gmail, Yahoo, and Outlook. Use an app password when the provider requires one."}</p>
         <button class="settings-action" type="submit" ${busy === "email" ? "disabled" : ""}>${lucide("save")}${busy === "email" ? "Saving…" : "Save mailbox"}</button>
         <div class="settings-action-row">
           <button class="settings-action is-quiet" type="button" data-settings-email-test ${email.configured ? "" : "disabled"}>${lucide("plug-zap")}Test</button>
@@ -10108,6 +10241,7 @@
           ? `<div class="settings-group"><div class="settings-card"><div class="settings-row"><span class="settings-row-copy"><strong>Loading saved keys…</strong><small>Reading the public config from your ALand server.</small></span></div></div></div>`
           : ""}
         ${settingsGroupMarkup("Reddit", settingsStatusRow(redditStatus.ok, redditStatus.title, redditStatus.detail) + redditForm)}
+        ${settingsGroupMarkup("GitHub", settingsStatusRow(githubStatus.ok, githubStatus.title, githubStatus.detail) + githubForm)}
         ${settingsGroupMarkup("aEmail", settingsStatusRow(emailStatus.ok, emailStatus.title, emailStatus.detail) + emailForm)}
         ${settingsGroupMarkup("Model provider", settingsStatusRow(provider.ok, provider.title, provider.detail) + `<button class="settings-action" type="button" data-settings-provider>${lucide("settings-2")}Manage model connection</button>`)}
         <p class="settings-foot">Keys are stored on your ALand server and are never sent back to the browser. Leave a saved secret blank to keep it.</p>
@@ -10187,31 +10321,30 @@
   }
 
   // Keys live on the server, so the panel opens instantly and fills in when the
-  // three public config shapes arrive.
+  // three public config shapes arrive. Each request is independent: one failed
+  // fetch (e.g. email) must not hide the other saved-key forms or their fields.
   async function loadSettingsConfigs() {
     const token = ++settingsLoadToken;
     settingsBusy = "loading";
     settingsNotice = "";
     renderSettingsApp();
-    try {
-      const [reddit, email, provider, health] = await Promise.all([
-        settingsRequest("/api/reddit/config"),
-        settingsRequest("/api/email/config"),
-        settingsRequest("/api/provider"),
-        settingsRequest("/api/health").catch(() => null),
-      ]);
-      if (token !== settingsLoadToken) return;
-      settingsReddit = reddit.config || null;
-      settingsEmail = email || null;
-      settingsProvider = provider || null;
-      settingsUptimeStartedAt = settingsParseUptimeStart(health);
-      settingsBusy = "";
-      settingsNotice = "";
-    } catch (error) {
-      if (token !== settingsLoadToken) return;
-      settingsBusy = "";
-      settingsNotice = `Could not load saved keys: ${error.message || "server unavailable"}`;
-    }
+    const [reddit, github, email, provider, health] = await Promise.all([
+      settingsRequest("/api/reddit/config").catch(() => null),
+      settingsRequest("/api/github/config").catch(() => null),
+      settingsRequest("/api/email/config").catch(() => null),
+      settingsRequest("/api/provider").catch(() => null),
+      settingsRequest("/api/health").catch(() => null),
+    ]);
+    if (token !== settingsLoadToken) return;
+    settingsReddit = (reddit && reddit.config) || null;
+    settingsGitHub = (github && github.config) || null;
+    settingsEmail = email || null;
+    settingsProvider = provider || null;
+    settingsUptimeStartedAt = settingsParseUptimeStart(health);
+    settingsBusy = "";
+    settingsNotice = (!reddit && !github && !email && !provider)
+      ? "Could not load saved keys: server unavailable."
+      : (!email ? "Could not load the saved mailbox — you can still enter one below." : "");
     renderSettingsApp();
     startSettingsUptimeTicker();
   }
@@ -10309,15 +10442,64 @@
     renderSettingsApp();
   }
 
+  async function settingsSaveGitHub(form) {
+    const values = new FormData(form);
+    const payload = {
+      token: String(values.get("token") || "").trim(),
+      username: String(values.get("username") || "").trim(),
+    };
+    settingsBusy = "github";
+    settingsNotice = "Saving and testing GitHub…";
+    renderSettingsApp();
+    try {
+      const data = await settingsRequest("/api/github/config", { method: "POST", body: JSON.stringify(payload) });
+      settingsGitHub = data.config || settingsGitHub;
+      settingsNotice = data.ok ? "GitHub connected." : (data.error || "GitHub could not connect with that token.");
+    } catch (error) {
+      settingsNotice = error.message || "GitHub could not be saved.";
+    }
+    settingsBusy = "";
+    renderSettingsApp();
+  }
+
+  async function settingsDisconnectGitHub() {
+    settingsBusy = "github";
+    settingsNotice = "Disconnecting GitHub…";
+    renderSettingsApp();
+    try {
+      const data = await settingsRequest("/api/github/config", { method: "DELETE" });
+      settingsGitHub = data.config || null;
+      settingsNotice = "GitHub disconnected.";
+    } catch (error) {
+      settingsNotice = error.message || "GitHub could not be disconnected.";
+    }
+    settingsBusy = "";
+    renderSettingsApp();
+  }
+
   async function settingsSaveEmail(form) {
     const values = Object.fromEntries(new FormData(form));
+    const provider = String(
+      values.provider
+      || form.querySelector?.("[data-settings-email-provider-field]")?.value
+      || form.dataset?.settingsEmailProvider
+      || "imap"
+    ).toLowerCase();
+    const isAgentMail = provider === "agentmail" || provider === "api";
     settingsBusy = "email";
     settingsNotice = "Saving the agent mailbox…";
     renderSettingsApp();
     try {
-      await settingsRequest("/api/email/config", {
-        method: "POST",
-        body: JSON.stringify({
+      const payload = isAgentMail
+        ? {
+          provider: "agentmail",
+          emailAddress: values.agentmailEmail,
+          apiKey: values.apiKey,
+          displayName: values.displayName || "",
+          enabled: true,
+        }
+        : {
+          provider,
           emailAddress: values.emailAddress,
           username: values.username,
           displayName: values.displayName,
@@ -10327,11 +10509,14 @@
           smtpPort: values.smtpPort,
           password: values.password,
           enabled: true,
-        }),
+        };
+      await settingsRequest("/api/email/config", {
+        method: "POST",
+        body: JSON.stringify(payload),
       });
       settingsEmail = await settingsRequest("/api/email/config");
       window.dispatchEvent(new CustomEvent("aland:email-config"));
-      settingsNotice = "Mailbox saved. Testing IMAP and SMTP…";
+      settingsNotice = isAgentMail ? "AgentMail saved. Testing the API…" : "Mailbox saved. Testing IMAP and SMTP…";
       settingsBusy = "";
       renderSettingsApp();
       await settingsTestEmail();
@@ -10348,9 +10533,16 @@
     renderSettingsApp();
     try {
       const result = await settingsRequest("/api/email/test", { method: "POST" });
-      settingsNotice = result.ok
-        ? "Mailbox reachable · IMAP and SMTP are up"
-        : `IMAP ${result.imap ? "ok" : "failed"} · SMTP ${result.smtp ? "ok" : "failed"}`;
+      const isAgentMail = String(result.provider || settingsEmail?.provider || "").toLowerCase() === "agentmail";
+      if (isAgentMail) {
+        settingsNotice = result.ok
+          ? `AgentMail is reachable${result.emailAddress ? ` · ${result.emailAddress}` : ""}`
+          : "AgentMail connection failed — check the API key";
+      } else {
+        settingsNotice = result.ok
+          ? "Mailbox reachable · IMAP and SMTP are up"
+          : `IMAP ${result.imap ? "ok" : "failed"} · SMTP ${result.smtp ? "ok" : "failed"}`;
+      }
       settingsEmail = await settingsRequest("/api/email/config");
     } catch (error) {
       settingsNotice = `Mailbox test failed: ${error.message || "unknown error"}`;
@@ -10430,6 +10622,7 @@
     if (phoneOpen) return;
     window.ALandRoom3D?.unmountItemPreview?.();
     previousFocus = document.activeElement;
+    stripAgentAppInstalls();
     mountHome();
     phoneOpen = true;
     phoneApp = null;
@@ -11314,6 +11507,8 @@
       if (settingsProviderTarget) { settingsOpenProvider(); return; }
       const settingsRedditDisconnect = event.target.closest("[data-settings-reddit-disconnect]");
       if (settingsRedditDisconnect) { settingsDisconnectReddit(); return; }
+      const settingsGitHubDisconnect = event.target.closest("[data-settings-github-disconnect]");
+      if (settingsGitHubDisconnect) { settingsDisconnectGitHub(); return; }
       const settingsEmailTest = event.target.closest("[data-settings-email-test]");
       if (settingsEmailTest) { settingsTestEmail(); return; }
       const settingsEmailDisconnect = event.target.closest("[data-settings-email-disconnect]");
@@ -12154,6 +12349,11 @@
         void settingsSaveReddit(form);
         return;
       }
+      if (form.matches("[data-settings-github-form]")) {
+        event.preventDefault();
+        void settingsSaveGitHub(form);
+        return;
+      }
       if (form.matches("[data-settings-email-form]")) {
         event.preventDefault();
         void settingsSaveEmail(form);
@@ -12266,6 +12466,11 @@
 
   root.addEventListener("change", (event) => {
     if (phoneApp === "settings") {
+      const emailProviderSelect = event.target.closest("[data-settings-email-provider]");
+      if (emailProviderSelect && emailProviderSelect.form) {
+        settingsApplyEmailProvider(emailProviderSelect.form, emailProviderSelect.value);
+        return;
+      }
       const inactivitySleep = event.target.closest("[data-settings-inactivity-sleep]");
       if (inactivitySleep) {
         const applied = applyInactivityTimerChange("sleep", inactivitySleep.value);
