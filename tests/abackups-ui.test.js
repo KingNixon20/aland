@@ -159,7 +159,7 @@ function buildPhone(options = {}) {
       });
     }
     if (url === "/api/backup" && method === "POST") {
-      return jsonResponse({ ok: true, restored: options.restored || { code: 1, webapps: 1, residents: 1, memoryFiles: 2 } });
+      return jsonResponse({ ok: true, restored: options.restored || { code: 1, webapps: 1, residents: 1, memoryFiles: 2, agentNotes: 1, goals: 1, notes: 1 } });
     }
     return jsonResponse({ ok: true });
   }
@@ -178,7 +178,10 @@ function buildPhone(options = {}) {
     Array,
     Object,
     Blob: class Blob {
-      constructor(parts) { this.parts = parts; }
+      constructor(parts) {
+        this.parts = parts;
+        downloads.push(parts.map((part) => String(part)).join(""));
+      }
     },
     URL: {
       createObjectURL() {
@@ -241,12 +244,13 @@ function shell(root) {
   return root.querySelector("#phone-app-shell").innerHTML;
 }
 
-test("aBackups copy lists notes, goals, memories, apps, code, and residents", () => {
+test("aBackups copy lists notes, agent notes, goals, memories, apps, code, and residents", () => {
   const { phone, root } = buildPhone();
   phone.open();
   phone.openApp("abackups");
   const markup = shell(root);
   assert.match(markup, /notes/i);
+  assert.match(markup, /agent notes/i);
   assert.match(markup, /goals/i);
   assert.match(markup, /memories/i);
   assert.match(markup, /generated apps and code/i);
@@ -255,9 +259,11 @@ test("aBackups copy lists notes, goals, memories, apps, code, and residents", ()
   assert.match(markup, /system prompts/i);
   assert.match(markup, /data-abackups-export/);
   assert.match(markup, /data-abackups-import/);
+  assert.match(markup, /<strong>1<\/strong> agent notes/);
+  assert.match(markup, /<strong>1<\/strong> goals/);
 });
 
-test("export payload includes notes, goals, memories, and the system prompt", async () => {
+test("export payload includes agent notes, goals, phone notes, and the system prompt", async () => {
   const harness = buildPhone();
   harness.phone.open();
   harness.phone.openApp("abackups");
@@ -268,9 +274,19 @@ test("export payload includes notes, goals, memories, and the system prompt", as
   assert.ok(exportCall, "export asks the server for apps, code, residents, and memory files");
   assert.ok(harness.created.some((node) => node.tagName === "A" && /aland-backup-\d{4}-\d{2}-\d{2}\.json/.test(node.download)),
     "a backup JSON is downloaded");
+
+  const raw = harness.downloads.find((text) => text.includes('"kind": "aland-backup"'));
+  assert.ok(raw, "the download payload is captured");
+  const payload = JSON.parse(raw);
+  assert.equal(payload.agentNotes[0].text, "Wrote a haiku");
+  assert.equal(payload.goals[0].title, "Keep the room tidy");
+  assert.equal(payload.notes[0].title, "Buy tea");
+  assert.equal(payload.agent.systemPrompt, "You are Theo.");
+  assert.equal(payload.counts.agentNotes, 1);
+  assert.equal(payload.counts.goals, 1);
 });
 
-test("export still includes local notes/goals/memories when the server is offline", async () => {
+test("export still includes local agent notes/goals/memories when the server is offline", async () => {
   const contextCalls = [];
   const harness = buildPhone();
   harness.context.fetch = async (url, opts = {}) => {
@@ -283,6 +299,12 @@ test("export still includes local notes/goals/memories when the server is offlin
   await settle();
   assert.ok(contextCalls.some((call) => call.url === "/api/backup"));
   assert.ok(harness.created.some((node) => node.tagName === "A"), "local export still downloads");
+  const raw = harness.downloads.find((text) => text.includes('"kind": "aland-backup"'));
+  assert.ok(raw, "offline export still writes a backup file");
+  const payload = JSON.parse(raw);
+  assert.equal(payload.agentNotes[0].text, "Wrote a haiku");
+  assert.equal(payload.goals[0].title, "Keep the room tidy");
+  assert.equal(payload.notes[0].title, "Buy tea");
 });
 
 test("import restores notes, goals, memories, system prompt, and server pieces", async () => {
@@ -360,7 +382,10 @@ test("import restores notes, goals, memories, system prompt, and server pieces",
   assert.equal(restoreCall.body.code[0].path, "projects/notes.md");
   assert.equal(restoreCall.body.webapps[0].slug, "habit-tracker");
   assert.equal(restoreCall.body.residents[0].systemPrompt, "Quiet gardener");
+  assert.match(restoreCall.body.agentNotes[0].text, /Restored agent note/);
+  assert.equal(restoreCall.body.goals[0].title, "Restored goal");
   assert.match(shell(harness.root), /Backup imported successfully/);
+  assert.match(shell(harness.root), /agent notes/);
 });
 
 test("import of a settings-only file still applies local settings", async () => {

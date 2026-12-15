@@ -1,4 +1,4 @@
-"""Full aBackups export/import: apps, code, residents, memory files, notes, goals.
+"""Full aBackups export/import: apps, code, residents, memory files, notes, agent notes, goals.
 
 Run: python3 tests/test_backup.py
 """
@@ -161,9 +161,10 @@ class BackupApiTests(unittest.TestCase):
         self.assertEqual(payload["kind"], "aland-backup")
         self.assertGreaterEqual(payload["version"], 2)
 
-        # Notes, goals, memories, and the companion system prompt.
+        # Notes, goals, agent notes, memories, and the companion system prompt.
         self.assertEqual(payload["notes"][0]["title"], "Buy tea")
         self.assertEqual(payload["goals"][0]["title"], "Keep the room tidy")
+        self.assertEqual(payload["agentNotes"][0]["text"], "Wrote a haiku")
         self.assertEqual(payload["memories"][0]["content"], "Prefers warm light")
         self.assertEqual(payload["agent"]["systemPrompt"], "You are Theo, a tidy companion.")
 
@@ -189,6 +190,7 @@ class BackupApiTests(unittest.TestCase):
 
         counts = payload["counts"]
         self.assertGreaterEqual(counts["notes"], 1)
+        self.assertGreaterEqual(counts["agentNotes"], 1)
         self.assertGreaterEqual(counts["goals"], 1)
         self.assertGreaterEqual(counts["memories"], 1)
         self.assertGreaterEqual(counts["codeFiles"], 1)
@@ -216,6 +218,7 @@ class BackupApiTests(unittest.TestCase):
         restored = payload["restored"]
         self.assertTrue(restored["state"])
         self.assertGreaterEqual(restored["notes"], 1)
+        self.assertGreaterEqual(restored["agentNotes"], 1)
         self.assertGreaterEqual(restored["goals"], 1)
         self.assertGreaterEqual(restored["memories"], 1)
         self.assertTrue(restored["systemPrompt"])

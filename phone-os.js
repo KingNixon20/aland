@@ -10804,6 +10804,7 @@
       messages: state.messages.length,
       memories: state.memories.length,
       notes: Array.isArray(state.phoneWorkspace?.notes) ? state.phoneWorkspace.notes.length : 0,
+      agentNotes: Array.isArray(state.agentNotes) ? state.agentNotes.length : 0,
       goals: Array.isArray(state.agent?.goals) ? state.agent.goals.length : 0,
     });
   }
@@ -11059,6 +11060,7 @@
     const parts = [];
     if (restored.memories) parts.push(`${restored.memories} memories`);
     if (restored.notes) parts.push(`${restored.notes} notes`);
+    if (restored.agentNotes) parts.push(`${restored.agentNotes} agent notes`);
     if (restored.goals) parts.push(`${restored.goals} goals`);
     if (restored.memoryFiles) parts.push(`${restored.memoryFiles} memory files`);
     if (restored.code) parts.push(`${restored.code} code files`);
@@ -11082,7 +11084,7 @@
           const applied = abackupsApplySettings(data);
           const serverRestore = await abackupsRestoreServerPieces(data);
           if (!serverRestore.ok) {
-            abackupsNotice = (applied ? "Settings, notes, goals, and memories imported. " : "")
+            abackupsNotice = (applied ? "Settings, notes, agent notes, goals, and memories imported. " : "")
               + (serverRestore.error || "Server-side restore failed.");
           } else if (applied || serverRestore.restored) {
             abackupsNotice = "Backup imported successfully." + abackupsSummarizeRestore(serverRestore.restored);
@@ -11108,6 +11110,7 @@
     const msgCount = Array.isArray(state.messages) ? state.messages.length : 0;
     const memCount = Array.isArray(state.memories) ? state.memories.length : 0;
     const noteCount = Array.isArray(state.phoneWorkspace?.notes) ? state.phoneWorkspace.notes.length : 0;
+    const agentNoteCount = Array.isArray(state.agentNotes) ? state.agentNotes.length : 0;
     const goalCount = Array.isArray(state.agent?.goals) ? state.agent.goals.length : 0;
     const logCount = Array.isArray(state.aLog) ? state.aLog.length : 0;
     return `${appNavMarkup("aBackups")}
@@ -11123,11 +11126,12 @@
           </div>
           <section class="abackups-section">
             <h3 class="abackups-section-title">Export</h3>
-            <p class="abackups-section-copy">Download a JSON file with chat logs, notes, goals, memories, memory files, generated apps and code, residents (with their system prompts), and settings.</p>
+            <p class="abackups-section-copy">Download a JSON file with chat logs, phone notes, agent notes (the ledger), goals, memories, memory files, generated apps and code, residents (with their system prompts), and settings.</p>
             <div class="abackups-stats">
               <span class="abackups-stat"><strong>${msgCount}</strong> messages</span>
               <span class="abackups-stat"><strong>${memCount}</strong> memories</span>
               <span class="abackups-stat"><strong>${noteCount}</strong> notes</span>
+              <span class="abackups-stat"><strong>${agentNoteCount}</strong> agent notes</span>
               <span class="abackups-stat"><strong>${goalCount}</strong> goals</span>
               <span class="abackups-stat"><strong>${logCount}</strong> log entries</span>
             </div>
@@ -11137,7 +11141,7 @@
           </section>
           <section class="abackups-section">
             <h3 class="abackups-section-title">Import backup</h3>
-            <p class="abackups-section-copy">Restore settings, notes, goals, memories, memory files, generated apps and code, and residents from a previously exported aBackups file.</p>
+            <p class="abackups-section-copy">Restore settings, phone notes, agent notes (the ledger), goals, memories, memory files, generated apps and code, and residents from a previously exported aBackups file.</p>
             <label class="abackups-btn abackups-btn-secondary" data-abackups-import-label>
               ${lucide("upload")} <span>${abackupsBusy ? "Reading file…" : "Choose backup file"}</span>
               <input type="file" accept=".json,application/json" data-abackups-import hidden ${abackupsBusy ? "disabled" : ""} />
