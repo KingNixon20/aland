@@ -35,8 +35,12 @@ jobs:
           distribution: temurin
           java-version: "17"
 
+      # v3 defaults to installing the retired `tools` package; Google removed it
+      # and sdkmanager now fails with exit code 1. v4 defaults to platform-tools.
       - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@v4
+        with:
+          packages: 'platform-tools platforms;android-36'
 
       - name: Compute alpha version
         id: version
