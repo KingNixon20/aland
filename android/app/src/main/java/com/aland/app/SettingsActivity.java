@@ -7,6 +7,8 @@ import android.os.Bundle;
 import android.widget.Toast;
 
 import androidx.activity.OnBackPressedCallback;
+import androidx.activity.result.ActivityResultLauncher;
+import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.appcompat.app.AppCompatActivity;
 import androidx.core.view.ViewCompat;
 import androidx.core.view.WindowCompat;
@@ -30,6 +32,31 @@ public class SettingsActivity extends AppCompatActivity {
     private TextInputEditText rootInput;
     private TextInputEditText dataInput;
     private TextInputLayout portLayout;
+
+    private final ActivityResultLauncher<Intent> pickerLauncher =
+            registerForActivityResult(new ActivityResultContracts.StartActivityForResult(), result -> {
+                if (result.getResultCode() != RESULT_OK || result.getData() == null) {
+                    return;
+                }
+                String path = result.getData().getStringExtra(PathPickerActivity.EXTRA_SELECTED_PATH);
+                String target = result.getData().getStringExtra("target");
+                if (path == null || target == null) {
+                    return;
+                }
+                switch (target) {
+                    case "python":
+                        pythonInput.setText(path);
+                        break;
+                    case "root":
+                        rootInput.setText(path);
+                        break;
+                    case "data":
+                        dataInput.setText(path);
+                        break;
+                    default:
+                        break;
+                }
+            });
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -57,10 +84,28 @@ public class SettingsActivity extends AppCompatActivity {
 
         loadValues();
 
+        ((com.google.android.material.textfield.TextInputLayout) findViewById(R.id.pythonLayout))
+                .setEndIconOnClickListener(view ->
+                        openPicker(PathPickerActivity.MODE_FILE, "python", textOf(pythonInput)));
+        ((com.google.android.material.textfield.TextInputLayout) findViewById(R.id.rootLayout))
+                .setEndIconOnClickListener(view ->
+                        openPicker(PathPickerActivity.MODE_DIR, "root", textOf(rootInput)));
+        ((com.google.android.material.textfield.TextInputLayout) findViewById(R.id.dataLayout))
+                .setEndIconOnClickListener(view ->
+                        openPicker(PathPickerActivity.MODE_DIR, "data", textOf(dataInput)));
+
         MaterialButton saveButton = findViewById(R.id.saveButton);
         saveButton.setOnClickListener(view -> saveAndFinish());
         MaterialButton openWebButton = findViewById(R.id.openWebButton);
         openWebButton.setOnClickListener(view -> openWebApp());
+    }
+
+    private void openPicker(String mode, String target, String startPath) {
+        Intent intent = new Intent(this, PathPickerActivity.class);
+        intent.putExtra(PathPickerActivity.EXTRA_MODE, mode);
+        intent.putExtra(PathPickerActivity.EXTRA_START_PATH, startPath);
+        intent.putExtra("target", target);
+        pickerLauncher.launch(intent);
     }
 
     private void loadValues() {

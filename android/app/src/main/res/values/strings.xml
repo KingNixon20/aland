@@ -40,4 +40,13 @@
     <string name="settings_section_connection">Connection</string>
     <string name="settings_section_paths">Paths</string>
     <string name="settings_open_web">Open web app</string>
+    <string name="picker_title">Choose path</string>
+    <string name="picker_subtitle">Select a folder</string>
+    <string name="picker_subtitle_file">Select a file</string>
+    <string name="picker_up">Go up</string>
+    <string name="picker_select_dir">Use this folder</string>
+    <string name="picker_folder">Folder</string>
+    <string name="picker_empty">No readable entries</string>
+    <string name="picker_empty_meta">This folder cannot be listed</string>
+    <string name="browse">Browse</string>
 </resources>
