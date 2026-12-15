@@ -7,6 +7,8 @@ import android.os.Bundle;
 import android.widget.Toast;
 
 import androidx.activity.OnBackPressedCallback;
+import androidx.activity.result.ActivityResultLauncher;
+import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.appcompat.app.AppCompatActivity;
 import androidx.core.view.ViewCompat;
 import androidx.core.view.WindowCompat;
@@ -29,6 +31,17 @@ public class SettingsActivity extends AppCompatActivity {
     private TextInputEditText codePathInput;
     private TextInputLayout portLayout;
     private TextInputLayout codePathLayout;
+
+    private final ActivityResultLauncher<Intent> folderPicker =
+            registerForActivityResult(new ActivityResultContracts.StartActivityForResult(), result -> {
+                if (result.getResultCode() != RESULT_OK || result.getData() == null) {
+                    return;
+                }
+                String path = result.getData().getStringExtra(PathPickerActivity.EXTRA_SELECTED_PATH);
+                if (path != null) {
+                    codePathInput.setText(path);
+                }
+            });
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -55,10 +68,19 @@ public class SettingsActivity extends AppCompatActivity {
 
         loadValues();
 
+        codePathLayout.setEndIconOnClickListener(view -> openFolderPicker());
+
         MaterialButton saveButton = findViewById(R.id.saveButton);
         saveButton.setOnClickListener(view -> saveAndFinish());
         MaterialButton openWebButton = findViewById(R.id.openWebButton);
         openWebButton.setOnClickListener(view -> openWebApp());
+    }
+
+    private void openFolderPicker() {
+        Intent intent = new Intent(this, PathPickerActivity.class);
+        intent.putExtra(PathPickerActivity.EXTRA_MODE, PathPickerActivity.MODE_DIR);
+        intent.putExtra(PathPickerActivity.EXTRA_START_PATH, textOf(codePathInput));
+        folderPicker.launch(intent);
     }
 
     private void loadValues() {
