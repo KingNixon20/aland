@@ -29,11 +29,16 @@ running when the screen is off or the app is backgrounded.
 android/
   app/src/main/java/com/aland/app/
     MainActivity.java           # Start/Stop, logs, agent list
+    SettingsActivity.java       # Host/port only — no path fields
     ServerService.java          # Foreground service + locks + notification
-    ServerProcessManager.java   # Child process lifecycle + restart back-off
+    ServerProcessManager.java   # Launch bundled runtime, restart back-off
+    BundledPython.java          # Chaquopy (CPython 3.12) façade
+    BundledRuntime.java         # Extract ALand tree from APK assets
     LocalStatusClient.java      # HTTP client for /api/local/status
     LogBuffer.java              # Capped in-memory log ring
     AgentSnapshot.java          # Agent list row model
+  app/src/main/python/
+    android_entry.py            # In-process server bootstrap
 ```
 
 ## Build
@@ -57,15 +62,23 @@ export ANDROID_HOME=/path/to/android-sdk
 6. Screen-off for several minutes — server should stay alive.
 7. Tap **Stop** — process dies, locks release, notification clears.
 
-## Interpreter / root discovery
+## Bundled runtime (no path setup)
 
-The service resolves, in order:
+The APK ships everything the server needs — the user never picks a directory:
 
-1. Intent/SharedPreferences overrides (`python`, `root`, `data`)
-2. `ALAND_PYTHON`, `ALAND_ROOT` environment variables
-3. Common Termux paths:
-   - `/data/data/com.termux/files/usr/bin/python3`
-   - `/data/data/com.termux/files/home/ALands-code`
+- **CPython 3.12** via [Chaquopy](https://chaquo.com/chaquopy/) (in-process, no
+  Termux and no system `python3`).
+- **The ALand tree** (`server.py` + web UI, `talents/`, `guidance/`, `icons/`,
+  `docs/`) staged into assets by the Gradle `stageAlandBundle` task.
+
+On first launch `BundledRuntime` extracts the tree to
+`filesDir/aland-app` and stamps `bundle.version`; later launches reuse the
+extracted copy until the APK version changes. Live data goes to
+`filesDir/aland-data`. Settings only store **host** and **port**.
+
+If the bundled interpreter is somehow unavailable, the service falls back to an
+external `python3` (`ALAND_PYTHON` / `ALAND_ROOT` env vars, then common Termux
+paths). That path is a rescue hatch, not the supported setup.
 
 Bind is **127.0.0.1** by default so only local clients (webview, tunnels, adb
 forward) can reach the server.

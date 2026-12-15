@@ -90,96 +90,14 @@
                             android:inputType="number"
                             android:textColor="@color/md_on_surface" />
                     </com.google.android.material.textfield.TextInputLayout>
-                </LinearLayout>
-            </com.google.android.material.card.MaterialCardView>
-
-            <com.google.android.material.card.MaterialCardView
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="12dp"
-                app:cardBackgroundColor="@color/md_surface_container"
-                app:cardCornerRadius="24dp"
-                app:cardElevation="0dp"
-                app:strokeColor="@color/md_outline_variant"
-                app:strokeWidth="1dp">
-
-                <LinearLayout
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:orientation="vertical"
-                    android:padding="20dp">
 
                     <TextView
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:letterSpacing="0.08"
-                        android:text="@string/settings_section_paths"
-                        android:textAllCaps="true"
-                        android:textAppearance="?attr/textAppearanceLabelLarge"
-                        android:textColor="@color/md_on_surface_variant" />
-
-                    <com.google.android.material.textfield.TextInputLayout
-                        android:id="@+id/pythonLayout"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
                         android:layout_marginTop="16dp"
-                        android:hint="@string/settings_python"
-                        app:boxBackgroundMode="outline"
-                        app:cornerRadius="14dp"
-                        app:endIconContentDescription="@string/browse"
-                        app:endIconDrawable="@drawable/ic_browse"
-                        app:endIconMode="custom"
-                        app:helperText="@string/settings_python_hint">
-
-                        <com.google.android.material.textfield.TextInputEditText
-                            android:id="@+id/pythonInput"
-                            android:layout_width="match_parent"
-                            android:layout_height="wrap_content"
-                            android:inputType="text"
-                            android:textColor="@color/md_on_surface" />
-                    </com.google.android.material.textfield.TextInputLayout>
-
-                    <com.google.android.material.textfield.TextInputLayout
-                        android:id="@+id/rootLayout"
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:layout_marginTop="12dp"
-                        android:hint="@string/settings_root"
-                        app:boxBackgroundMode="outline"
-                        app:cornerRadius="14dp"
-                        app:endIconContentDescription="@string/browse"
-                        app:endIconDrawable="@drawable/ic_browse"
-                        app:endIconMode="custom"
-                        app:helperText="@string/settings_root_hint">
-
-                        <com.google.android.material.textfield.TextInputEditText
-                            android:id="@+id/rootInput"
-                            android:layout_width="match_parent"
-                            android:layout_height="wrap_content"
-                            android:inputType="text"
-                            android:textColor="@color/md_on_surface" />
-                    </com.google.android.material.textfield.TextInputLayout>
-
-                    <com.google.android.material.textfield.TextInputLayout
-                        android:id="@+id/dataLayout"
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:layout_marginTop="12dp"
-                        android:hint="@string/settings_data"
-                        app:boxBackgroundMode="outline"
-                        app:cornerRadius="14dp"
-                        app:endIconContentDescription="@string/browse"
-                        app:endIconDrawable="@drawable/ic_browse"
-                        app:endIconMode="custom"
-                        app:helperText="@string/settings_data_hint">
-
-                        <com.google.android.material.textfield.TextInputEditText
-                            android:id="@+id/dataInput"
-                            android:layout_width="match_parent"
-                            android:layout_height="wrap_content"
-                            android:inputType="text"
-                            android:textColor="@color/md_on_surface" />
-                    </com.google.android.material.textfield.TextInputLayout>
+                        android:text="@string/settings_bundled_hint"
+                        android:textAppearance="?attr/textAppearanceBodySmall"
+                        android:textColor="@color/md_on_surface_variant" />
                 </LinearLayout>
             </com.google.android.material.card.MaterialCardView>
 

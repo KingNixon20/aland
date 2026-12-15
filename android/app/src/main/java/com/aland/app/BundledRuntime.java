@@ -23,6 +23,9 @@ public final class BundledRuntime {
     private static final String TAG = "ALandBundle";
     private static final String DIR_NAME = "aland-app";
     private static final String VERSION_FILE = "bundle.version";
+    /** APK asset roots that belong to the runtime, not the ALand tree. */
+    private static final java.util.Set<String> SKIP_ASSET_ROOTS =
+            java.util.Collections.singleton("chaquopy");
 
     private BundledRuntime() {
     }
@@ -37,7 +40,10 @@ public final class BundledRuntime {
         if (root.isDirectory() && marker.isFile() && want.equals(readTrim(marker))) {
             return root;
         }
-        if (!root.exists() && !root.mkdirs()) {
+        // Version changed (or first install): start from a clean tree so files
+        // removed in the new APK cannot linger from a previous extract.
+        deleteRecursively(root);
+        if (!root.mkdirs()) {
             Log.w(TAG, "unable to create " + root);
             return root;
         }
@@ -49,6 +55,20 @@ public final class BundledRuntime {
             Log.e(TAG, "extract failed", error);
         }
         return root;
+    }
+
+    private static void deleteRecursively(File file) {
+        if (file == null || !file.exists()) {
+            return;
+        }
+        File[] children = file.listFiles();
+        if (children != null) {
+            for (File child : children) {
+                deleteRecursively(child);
+            }
+        }
+        //noinspection ResultOfMethodCallIgnored
+        file.delete();
     }
 
     public static File dataDir(Context context) {
@@ -71,6 +91,9 @@ public final class BundledRuntime {
             return;
         }
         for (String child : children) {
+            if (assetPath.isEmpty() && SKIP_ASSET_ROOTS.contains(child)) {
+                continue;
+            }
             String childAsset = assetPath.isEmpty() ? child : assetPath + "/" + child;
             String[] grand = assets.list(childAsset);
             File next = new File(outDir, child);

@@ -77,6 +77,7 @@ val stageAlandBundle = tasks.register<Copy>("stageAlandBundle") {
         include("docs/**")
         include("talents/**")
         include("guidance/**")
+        include("vendor/**")
         exclude("__pycache__/**")
         exclude("**/*.pyc")
         exclude("**/.DS_Store")

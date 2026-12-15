@@ -275,7 +275,7 @@ public final class ServerProcessManager {
         String root = resolveRootLocked();
         File serverPy = new File(root, "server.py");
         if (python.isEmpty()) {
-            lastDetail = "python3 not found (set ALAND_PYTHON in the app settings)";
+            lastDetail = "bundled Python unavailable and no system python3 found";
             appendLog("[service] " + lastDetail);
             return false;
         }
