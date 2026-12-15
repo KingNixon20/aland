@@ -91,6 +91,24 @@
                             android:textColor="@color/md_on_surface" />
                     </com.google.android.material.textfield.TextInputLayout>
 
+                    <com.google.android.material.textfield.TextInputLayout
+                        android:id="@+id/codePathLayout"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="12dp"
+                        android:hint="@string/settings_code_path"
+                        app:boxBackgroundMode="outline"
+                        app:cornerRadius="14dp"
+                        app:helperText="@string/settings_code_path_helper">
+
+                        <com.google.android.material.textfield.TextInputEditText
+                            android:id="@+id/codePathInput"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:inputType="textUri"
+                            android:textColor="@color/md_on_surface" />
+                    </com.google.android.material.textfield.TextInputLayout>
+
                     <TextView
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"

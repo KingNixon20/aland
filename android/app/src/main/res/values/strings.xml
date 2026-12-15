@@ -28,10 +28,14 @@
     <string name="settings_host_hint">127.0.0.1</string>
     <string name="settings_port">Port</string>
     <string name="settings_port_hint">8080</string>
+    <string name="settings_code_path">Server code path</string>
+    <string name="settings_code_path_hint">Empty = bundled ALand code</string>
+    <string name="settings_code_path_helper">Optional. Absolute path to a folder that contains server.py. Leave empty to use the code packed inside this app.</string>
+    <string name="settings_code_path_invalid">Path must be a folder containing server.py</string>
     <string name="settings_save">Save settings</string>
     <string name="settings_saved">Settings saved</string>
     <string name="settings_port_invalid">Port must be 1–65535</string>
     <string name="settings_section_connection">Connection</string>
     <string name="settings_open_web">Open web app</string>
-    <string name="settings_bundled_hint">Python 3 and the ALand server files are bundled in this app. No paths to configure.</string>
+    <string name="settings_bundled_hint">Python 3 is bundled in this app. ALand code is bundled too unless you set a server code path above.</string>
 </resources>

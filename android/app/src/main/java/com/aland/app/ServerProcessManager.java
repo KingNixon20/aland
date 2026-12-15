@@ -235,16 +235,16 @@ public final class ServerProcessManager {
         if (appContext == null || !BundledPython.isAvailable()) {
             return false;
         }
-        File root = BundledRuntime.ensure(appContext);
+        File root = resolveCodeRootLocked(appContext);
         File serverPy = new File(root, "server.py");
         if (!serverPy.isFile()) {
-            appendLog("[service] bundled tree missing server.py at " + root);
+            appendLog("[service] server code missing server.py at " + root);
             return false;
         }
         File data = dataPath.isEmpty()
                 ? BundledRuntime.dataDir(appContext)
                 : new File(dataPath);
-        appendLog("[service] starting bundled Python runtime");
+        appendLog("[service] starting bundled Python runtime (code: " + root + ")");
         boolean ok = BundledPython.start(appContext, root, host, port, data, new BundledPython.LogSink() {
             @Override
             public void log(String level, String line) {
@@ -265,6 +265,21 @@ public final class ServerProcessManager {
         setState(STATE_RUNNING, lastDetail);
         restartAttempts = 0;
         return true;
+    }
+
+    /**
+     * User-supplied server code path wins; otherwise the tree extracted from
+     * the APK. Returns a directory that must contain {@code server.py}.
+     */
+    private File resolveCodeRootLocked(Context context) {
+        if (rootPath != null && !rootPath.isEmpty()) {
+            File custom = new File(rootPath);
+            if (custom.isDirectory() && new File(custom, "server.py").isFile()) {
+                return custom;
+            }
+            appendLog("[service] ignoring invalid code path " + rootPath + " — using bundled code");
+        }
+        return BundledRuntime.ensure(context);
     }
 
     private boolean launchLocked() {

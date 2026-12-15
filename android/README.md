@@ -76,9 +76,15 @@ On first launch `BundledRuntime` extracts the tree to
 `filesDir/aland-app` and stamps `bundle.version`; later launches reuse the
 extracted copy until the APK version changes (then the tree is wiped and
 restaged, so files removed in a new build cannot linger). Live data goes to
-`filesDir/aland-data`. Settings only store **host** and **port**.
+`filesDir/aland-data`. Settings store **host**, **port**, and an optional
+**server code path**.
 
-`android_entry.py` is the in-process bootstrap: it puts the extracted root on
+**Server code path** (Settings) overrides the bundled tree: if set to a folder
+that contains `server.py`, that copy is used instead of `filesDir/aland-app`.
+Leave it empty for the packed ALand code. An invalid path is ignored (logged)
+and the bundled tree is used.
+
+`android_entry.py` is the in-process bootstrap: it puts the chosen root on
 `sys.path`, calls `server.run_server()`, and serves on a daemon thread.
 `run_server()` returns `(http_server, tunnel_or_none)` — the entry unpacks that
 pair (and tolerates a bare server object) before `serve_forever()`.

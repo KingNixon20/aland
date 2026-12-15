@@ -18,15 +18,17 @@ import com.google.android.material.textfield.TextInputEditText;
 import com.google.android.material.textfield.TextInputLayout;
 
 /**
- * Connection settings. Python and the ALand tree ship inside the APK, so there
- * are no path fields to configure.
+ * Connection + optional server-code path. Python ships inside the APK; the
+ * ALand tree is bundled too unless the user points at their own copy.
  */
 public class SettingsActivity extends AppCompatActivity {
     private static final String PREFS = "aland_android";
 
     private TextInputEditText hostInput;
     private TextInputEditText portInput;
+    private TextInputEditText codePathInput;
     private TextInputLayout portLayout;
+    private TextInputLayout codePathLayout;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -47,7 +49,9 @@ public class SettingsActivity extends AppCompatActivity {
 
         hostInput = findViewById(R.id.hostInput);
         portInput = findViewById(R.id.portInput);
+        codePathInput = findViewById(R.id.codePathInput);
         portLayout = findViewById(R.id.portLayout);
+        codePathLayout = findViewById(R.id.codePathLayout);
 
         loadValues();
 
@@ -61,6 +65,7 @@ public class SettingsActivity extends AppCompatActivity {
         SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
         hostInput.setText(prefs.getString("host", "127.0.0.1"));
         portInput.setText(String.valueOf(prefs.getInt("port", 8080)));
+        codePathInput.setText(prefs.getString("root", ""));
     }
 
     private void saveAndFinish() {
@@ -80,12 +85,22 @@ public class SettingsActivity extends AppCompatActivity {
         }
         portLayout.setError(null);
 
+        String codePath = textOf(codePathInput);
+        if (!codePath.isEmpty()) {
+            java.io.File dir = new java.io.File(codePath);
+            if (!dir.isDirectory() || !new java.io.File(dir, "server.py").isFile()) {
+                codePathLayout.setError(getString(R.string.settings_code_path_invalid));
+                return;
+            }
+        }
+        codePathLayout.setError(null);
+
         getSharedPreferences(PREFS, MODE_PRIVATE)
                 .edit()
                 .putString("host", host)
                 .putInt("port", port)
+                .putString("root", codePath)
                 .remove("python")
-                .remove("root")
                 .remove("data")
                 .apply();
         Toast.makeText(this, R.string.settings_saved, Toast.LENGTH_SHORT).show();
