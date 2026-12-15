@@ -99,7 +99,7 @@ The phone is a functional OS shell, not a menu of mock screens. Apps are grouped
 | **aNdieNetwork** | Grid | Persistent social feed with communities, posts, nested comments, votes, search, and agent posting tools. | Live |
 | **aCall** | Grid | Call-log and voice-dialer shell with a deliberate zero state. | Shell |
 | **Settings** | Grid | iOS-style grouped settings: wallpaper presets and saved photos, the agent's name and personality traits, inactivity timers, and the keys for Reddit, aEmail, and the model provider. | Live |
-| **aBackups** | Grid | Export chat logs, notes, goals, memories, memory files, generated apps/code, residents (with system prompts), and settings; import a previous export. | Live |
+| **aBackups** | Grid | Export chat logs, phone notes, agent notes (the ledger), goals, memories, memory files, generated apps/code, residents (with system prompts), and settings; import a previous export. | Live |
 | **X** | Reserved | Wider-world feed shell. Not on the home grid and not listed in aStore. | Shell |
 | **aMonitor** | Dock | Same live log as aLog (journal + full trace). Was previously a “Live Monitor” zero-state shell. | Live |
 | **Card & Pass** | Dock | Wallet-pass, credential, and agent-badge shell. | Shell |
@@ -155,6 +155,8 @@ The default data directory is `./data`. Override it with `--data`:
 ```bash
 python3 server.py --host 0.0.0.0 --port 8080 --data /path/to/aland-data
 ```
+
+**On Android, use the bundled APK instead** (`android/`, see [android/README.md](./android/README.md)). It ships CPython 3.12 and the full ALand tree inside the app — install, tap **Start**, and the server runs in a foreground service. No Termux, no system `python3`, and no directory to pick. Settings only ask for host/port.
 
 ### 3. Expose it on your network (or beyond)
 
@@ -482,6 +484,7 @@ Layout and rules:
 ├── manifest.json                  # Installable PWA manifest
 ├── icons/                         # PWA and home-screen icons
 ├── vendor/three-0.160.0.module.min.js
+├── android/                       # Native Android control app (bundled CPython + ALand tree)
 ├── tests/                         # Node + Python test suites + heartbeat eval
 └── data/                          # Created at runtime; gitignored
     ├── aland.db
@@ -513,7 +516,7 @@ All user APIs require a signed-in session unless explicitly public. Group prefix
 | --- | --- |
 | `/api/auth/*` | Signup, login, logout, current account, onboarding. |
 | `/api/state` | Read/write the signed-in user's ALand state; `DELETE` resets it. |
-| `/api/backup` | Full aBackups export/import: state, notes, goals, memories, memory files, code, web apps, and residents. |
+| `/api/backup` | Full aBackups export/import: state, notes, agent notes, goals, memories, memory files, code, web apps, and residents. |
 | `/api/provider` | Server-side provider configuration and connection status. |
 | `/api/code/*` | Sandboxed coding workspace files and site files. |
 | `/api/webapps/*` | Scaffold, write, read, verify, publish, package, and download. |

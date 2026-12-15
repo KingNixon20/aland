@@ -8,7 +8,7 @@ running when the screen is off or the app is backgrounded.
 
 | Surface | Behavior |
 | --- | --- |
-| Start / Stop | Toggles the foreground service and the child `server.py` process |
+| Start / Stop | Toggles the foreground service and the in-process ALand server |
 | Live log | Auto-scrolling stdout/stderr (pause + scroll-lock), capped at 2000 lines |
 | Agents in the world | Live roster from `/api/local/status` (name, state, last activity) |
 | Notification | Ongoing notification with Start / Stop actions |
@@ -18,10 +18,11 @@ running when the screen is off or the app is backgrounded.
 
 1. `ServerService` calls `startForeground` (type `specialUse`).
 2. Acquires `PowerManager.PARTIAL_WAKE_LOCK` + `WifiManager` wifi lock.
-3. Spawns `python3 server.py --host 127.0.0.1 --port 8080` from the ALand root.
+3. Extracts the bundled ALand tree (if needed) and starts `server.run_server()` on
+   a daemon thread inside the app via Chaquopy's CPython — no external `python3`.
 4. Captures stdout/stderr into a ring buffer and polls `/api/local/status`.
 5. On unexpected exit: logs the exit code and restarts with exponential back-off (max 5).
-6. Stop: terminates the child process, releases locks, dismisses the notification.
+6. Stop: shuts the in-process server down, releases locks, dismisses the notification.
 
 ## Layout
 
@@ -69,12 +70,18 @@ The APK ships everything the server needs — the user never picks a directory:
 - **CPython 3.12** via [Chaquopy](https://chaquo.com/chaquopy/) (in-process, no
   Termux and no system `python3`).
 - **The ALand tree** (`server.py` + web UI, `talents/`, `guidance/`, `icons/`,
-  `docs/`) staged into assets by the Gradle `stageAlandBundle` task.
+  `docs/`, `vendor/`) staged into assets by the Gradle `stageAlandBundle` task.
 
 On first launch `BundledRuntime` extracts the tree to
 `filesDir/aland-app` and stamps `bundle.version`; later launches reuse the
-extracted copy until the APK version changes. Live data goes to
+extracted copy until the APK version changes (then the tree is wiped and
+restaged, so files removed in a new build cannot linger). Live data goes to
 `filesDir/aland-data`. Settings only store **host** and **port**.
+
+`android_entry.py` is the in-process bootstrap: it puts the extracted root on
+`sys.path`, calls `server.run_server()`, and serves on a daemon thread.
+`run_server()` returns `(http_server, tunnel_or_none)` — the entry unpacks that
+pair (and tolerates a bare server object) before `serve_forever()`.
 
 If the bundled interpreter is somehow unavailable, the service falls back to an
 external `python3` (`ALAND_PYTHON` / `ALAND_ROOT` env vars, then common Termux
