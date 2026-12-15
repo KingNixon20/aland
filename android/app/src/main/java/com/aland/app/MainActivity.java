@@ -8,12 +8,16 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.PowerManager;
 import android.provider.Settings;
+import android.view.MenuItem;
 import android.view.View;
 import android.widget.Button;
 import android.widget.TextView;
 
 import androidx.appcompat.app.AppCompatActivity;
 import androidx.core.content.ContextCompat;
+import androidx.core.view.ViewCompat;
+import androidx.core.view.WindowCompat;
+import androidx.core.view.WindowInsetsCompat;
 import androidx.recyclerview.widget.LinearLayoutManager;
 import androidx.recyclerview.widget.RecyclerView;
 
@@ -24,7 +28,7 @@ import java.util.List;
 import java.util.Locale;
 
 /**
- * Control surface: Start/Stop, live logs, and agents in the world.
+ * Control surface: Start/Stop, open web app, live logs, and agents.
  */
 public class MainActivity extends AppCompatActivity {
     private static final String PREFS = "aland_android";
@@ -37,6 +41,7 @@ public class MainActivity extends AppCompatActivity {
     private Button toggleButton;
     private Button batteryButton;
     private Button logPauseButton;
+    private Button openWebButton;
     private TextView stateText;
     private TextView portText;
     private TextView batteryText;
@@ -62,15 +67,19 @@ public class MainActivity extends AppCompatActivity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        WindowCompat.setDecorFitsSystemWindows(getWindow(), false);
         setContentView(R.layout.activity_main);
+        applyWindowInsets(findViewById(R.id.root));
 
         MaterialToolbar toolbar = findViewById(R.id.toolbar);
         toolbar.setTitle(R.string.app_name);
         toolbar.setSubtitle(R.string.app_tagline);
+        toolbar.setOnMenuItemClickListener(this::onToolbarMenu);
 
         toggleButton = findViewById(R.id.toggleButton);
         batteryButton = findViewById(R.id.batteryButton);
         logPauseButton = findViewById(R.id.logPauseButton);
+        openWebButton = findViewById(R.id.openWebButton);
         stateText = findViewById(R.id.stateText);
         portText = findViewById(R.id.portText);
         batteryText = findViewById(R.id.batteryText);
@@ -85,6 +94,7 @@ public class MainActivity extends AppCompatActivity {
         agentList.setAdapter(agentAdapter);
 
         toggleButton.setOnClickListener(view -> toggleServer());
+        openWebButton.setOnClickListener(view -> openWebApp());
         batteryButton.setOnClickListener(view -> openBatterySettings());
         logPauseButton.setOnClickListener(view -> {
             logPaused = !logPaused;
@@ -112,7 +122,13 @@ public class MainActivity extends AppCompatActivity {
         renderStatus(ServerService.UI_STATUS.get());
         refreshLogs();
         refreshBattery();
-        maybeAutostart();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        renderState(ServerService.UI_STATE.get(), ServerService.UI_DETAIL.get());
+        refreshBattery();
     }
 
     @Override
@@ -121,8 +137,35 @@ public class MainActivity extends AppCompatActivity {
         super.onDestroy();
     }
 
-    private void maybeAutostart() {
-        // Do not auto-start; the user taps Start. Just reflect current state.
+    private boolean onToolbarMenu(MenuItem item) {
+        if (item.getItemId() == R.id.action_settings) {
+            startActivity(new Intent(this, SettingsActivity.class));
+            return true;
+        }
+        return false;
+    }
+
+    private void applyWindowInsets(View root) {
+        ViewCompat.setOnApplyWindowInsetsListener(root, (view, windowInsets) -> {
+            androidx.core.graphics.Insets insets =
+                    windowInsets.getInsets(WindowInsetsCompat.Type.systemBars());
+            view.setPadding(insets.left, insets.top, insets.right, insets.bottom);
+            return WindowInsetsCompat.CONSUMED;
+        });
+    }
+
+    private void openWebApp() {
+        SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+        String host = prefs.getString(KEY_HOST, "127.0.0.1");
+        int port = prefs.getInt(KEY_PORT, 8080);
+        String displayHost = "127.0.0.1".equals(host) ? "localhost" : host;
+        Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse("http://" + displayHost + ":" + port));
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        try {
+            startActivity(intent);
+        } catch (Exception error) {
+            portText.setText(getString(R.string.status_error, error.getMessage()));
+        }
     }
 
     private void toggleServer() {
@@ -170,20 +213,12 @@ public class MainActivity extends AppCompatActivity {
                 || ServerProcessManager.STATE_STOPPING.equals(label)) {
             bg = R.drawable.bg_status_transition;
             fg = ContextCompat.getColor(this, R.color.md_on_warning_container);
-        } else if (detailLooksLikeError(label)) {
-            bg = R.drawable.bg_status_error;
-            fg = ContextCompat.getColor(this, R.color.md_on_error_container);
         } else {
             bg = R.drawable.bg_status_stopped;
             fg = ContextCompat.getColor(this, R.color.md_on_surface);
         }
         stateText.setBackgroundResource(bg);
         stateText.setTextColor(fg);
-    }
-
-    private static boolean detailLooksLikeError(String label) {
-        return label != null && (label.toLowerCase(Locale.US).contains("error")
-                || label.toLowerCase(Locale.US).contains("failed"));
     }
 
     private void renderStatus(LocalStatusClient.Status status) {

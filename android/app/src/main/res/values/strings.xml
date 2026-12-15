@@ -4,6 +4,7 @@
     <string name="app_tagline">Local agent runtime</string>
     <string name="action_start">Start server</string>
     <string name="action_stop">Stop server</string>
+    <string name="action_open_web">Open web app</string>
     <string name="log_pause">Pause</string>
     <string name="log_resume">Resume</string>
     <string name="state_stopped">Stopped</string>
@@ -21,4 +22,22 @@
     <string name="battery_exempt">Battery optimization: unrestricted</string>
     <string name="battery_restricted">Battery optimization may kill the server</string>
     <string name="server_section">Server</string>
+    <string name="settings_title">Settings</string>
+    <string name="settings_subtitle">Runtime connection and paths</string>
+    <string name="settings_host">Host</string>
+    <string name="settings_host_hint">127.0.0.1</string>
+    <string name="settings_port">Port</string>
+    <string name="settings_port_hint">8080</string>
+    <string name="settings_python">Python binary</string>
+    <string name="settings_python_hint">Empty = auto-detect python3</string>
+    <string name="settings_root">Server root</string>
+    <string name="settings_root_hint">Folder that contains server.py</string>
+    <string name="settings_data">Data directory</string>
+    <string name="settings_data_hint">Empty = server_root/data</string>
+    <string name="settings_save">Save settings</string>
+    <string name="settings_saved">Settings saved</string>
+    <string name="settings_port_invalid">Port must be 1–65535</string>
+    <string name="settings_section_connection">Connection</string>
+    <string name="settings_section_paths">Paths</string>
+    <string name="settings_open_web">Open web app</string>
 </resources>

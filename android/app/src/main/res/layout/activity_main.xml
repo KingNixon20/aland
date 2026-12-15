@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:id="@+id/root"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:background="@color/md_surface"
@@ -11,6 +12,7 @@
         android:layout_width="match_parent"
         android:layout_height="?attr/actionBarSize"
         android:background="@color/md_surface"
+        app:menu="@menu/menu_main"
         app:subtitle="@string/app_tagline"
         app:title="@string/app_name"
         app:titleTextAppearance="?attr/textAppearanceTitleLarge" />
@@ -20,16 +22,16 @@
         android:layout_height="0dp"
         android:layout_weight="1"
         android:orientation="vertical"
-        android:paddingHorizontal="16dp"
+        android:paddingStart="16dp"
+        android:paddingEnd="16dp"
         android:paddingBottom="12dp">
 
-        <!-- Server status card -->
         <com.google.android.material.card.MaterialCardView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="4dp"
             app:cardBackgroundColor="@color/md_surface_container"
-            app:cardCornerRadius="20dp"
+            app:cardCornerRadius="24dp"
             app:cardElevation="0dp"
             app:strokeColor="@color/md_outline_variant"
             app:strokeWidth="1dp">
@@ -38,44 +40,34 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:orientation="vertical"
-                android:padding="20dp">
+                android:padding="22dp">
 
                 <TextView
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:text="@string/server_section"
-                    android:textAppearance="?attr/textAppearanceTitleSmall"
-                    android:textColor="@color/md_on_surface_variant" />
+                    android:textAppearance="?attr/textAppearanceLabelLarge"
+                    android:textColor="@color/md_on_surface_variant"
+                    android:textAllCaps="true"
+                    android:letterSpacing="0.08" />
 
-                <LinearLayout
-                    android:layout_width="match_parent"
+                <TextView
+                    android:id="@+id/stateText"
+                    android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:layout_marginTop="12dp"
-                    android:gravity="center_vertical"
-                    android:orientation="horizontal">
-
-                    <TextView
-                        android:id="@+id/stateText"
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:background="@drawable/bg_status_stopped"
-                        android:paddingHorizontal="12dp"
-                        android:paddingVertical="6dp"
-                        android:text="@string/state_stopped"
-                        android:textAppearance="?attr/textAppearanceLabelLarge"
-                        android:textColor="@color/md_on_surface" />
-
-                    <View
-                        android:layout_width="0dp"
-                        android:layout_height="1dp"
-                        android:layout_weight="1" />
-                </LinearLayout>
+                    android:layout_marginTop="14dp"
+                    android:background="@drawable/bg_status_stopped"
+                    android:paddingHorizontal="14dp"
+                    android:paddingVertical="8dp"
+                    android:text="@string/state_stopped"
+                    android:textAppearance="?attr/textAppearanceTitleMedium"
+                    android:textColor="@color/md_on_surface" />
 
                 <TextView
                     android:id="@+id/portText"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:layout_marginTop="10dp"
+                    android:layout_marginTop="12dp"
                     android:ellipsize="end"
                     android:fontFamily="monospace"
                     android:maxLines="2"
@@ -86,17 +78,31 @@
                     android:id="@+id/toggleButton"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:layout_marginTop="18dp"
+                    android:layout_marginTop="20dp"
+                    android:insetTop="0dp"
+                    android:insetBottom="0dp"
+                    android:paddingVertical="16dp"
+                    android:text="@string/action_start"
+                    android:textAppearance="?attr/textAppearanceTitleSmall"
+                    app:cornerRadius="16dp" />
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/openWebButton"
+                    style="@style/Widget.Material3.Button.TonalButton"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="10dp"
                     android:insetTop="0dp"
                     android:insetBottom="0dp"
                     android:paddingVertical="14dp"
-                    android:text="@string/action_start"
-                    android:textAppearance="?attr/textAppearanceTitleSmall"
-                    app:cornerRadius="14dp" />
+                    android:text="@string/action_open_web"
+                    app:cornerRadius="16dp"
+                    app:icon="@drawable/ic_open_external"
+                    app:iconGravity="textStart"
+                    app:iconTint="@color/md_on_secondary_container" />
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
 
-        <!-- Battery banner -->
         <LinearLayout
             android:id="@+id/batteryBanner"
             android:layout_width="match_parent"
@@ -104,7 +110,7 @@
             android:layout_marginTop="12dp"
             android:background="@drawable/bg_banner_warning"
             android:orientation="vertical"
-            android:padding="14dp">
+            android:padding="16dp">
 
             <TextView
                 android:id="@+id/batteryText"
@@ -118,24 +124,22 @@
                 style="@style/Widget.Material3.Button.TextButton"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="4dp"
                 android:insetTop="0dp"
                 android:insetBottom="0dp"
                 android:minWidth="0dp"
                 android:text="@string/battery_action"
                 android:textColor="@color/md_on_warning_container"
                 android:visibility="gone"
-                app:cornerRadius="10dp" />
+                app:cornerRadius="12dp" />
         </LinearLayout>
 
-        <!-- Agents -->
         <com.google.android.material.card.MaterialCardView
             android:layout_width="match_parent"
             android:layout_height="0dp"
             android:layout_marginTop="12dp"
             android:layout_weight="1"
             app:cardBackgroundColor="@color/md_surface_container"
-            app:cardCornerRadius="20dp"
+            app:cardCornerRadius="24dp"
             app:cardElevation="0dp"
             app:strokeColor="@color/md_outline_variant"
             app:strokeWidth="1dp">
@@ -144,20 +148,22 @@
                 android:layout_width="match_parent"
                 android:layout_height="match_parent"
                 android:orientation="vertical"
-                android:padding="16dp">
+                android:padding="18dp">
 
                 <TextView
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
+                    android:letterSpacing="0.08"
                     android:text="@string/agents_title"
-                    android:textAppearance="?attr/textAppearanceTitleSmall"
+                    android:textAllCaps="true"
+                    android:textAppearance="?attr/textAppearanceLabelLarge"
                     android:textColor="@color/md_on_surface_variant" />
 
                 <TextView
                     android:id="@+id/agentsEmpty"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:layout_marginTop="20dp"
+                    android:layout_marginTop="24dp"
                     android:gravity="center"
                     android:text="@string/agents_empty"
                     android:textAppearance="?attr/textAppearanceBodyMedium"
@@ -168,7 +174,7 @@
                     android:id="@+id/agentList"
                     android:layout_width="match_parent"
                     android:layout_height="0dp"
-                    android:layout_marginTop="8dp"
+                    android:layout_marginTop="10dp"
                     android:layout_weight="1"
                     android:clipToPadding="false"
                     android:minHeight="72dp"
@@ -176,14 +182,13 @@
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
 
-        <!-- Live log -->
         <com.google.android.material.card.MaterialCardView
             android:layout_width="match_parent"
             android:layout_height="0dp"
             android:layout_marginTop="12dp"
-            android:layout_weight="1.15"
+            android:layout_weight="1.1"
             app:cardBackgroundColor="@color/md_log_bg"
-            app:cardCornerRadius="20dp"
+            app:cardCornerRadius="24dp"
             app:cardElevation="0dp"
             app:strokeColor="@color/md_outline_variant"
             app:strokeWidth="1dp">
@@ -192,7 +197,7 @@
                 android:layout_width="match_parent"
                 android:layout_height="match_parent"
                 android:orientation="vertical"
-                android:padding="14dp">
+                android:padding="16dp">
 
                 <LinearLayout
                     android:layout_width="match_parent"
@@ -204,8 +209,10 @@
                         android:layout_width="0dp"
                         android:layout_height="wrap_content"
                         android:layout_weight="1"
+                        android:letterSpacing="0.08"
                         android:text="@string/logs_title"
-                        android:textAppearance="?attr/textAppearanceTitleSmall"
+                        android:textAllCaps="true"
+                        android:textAppearance="?attr/textAppearanceLabelLarge"
                         android:textColor="@color/md_log_dim" />
 
                     <com.google.android.material.button.MaterialButton
@@ -219,7 +226,7 @@
                         android:paddingHorizontal="8dp"
                         android:text="@string/log_pause"
                         android:textColor="@color/md_log_fg"
-                        app:cornerRadius="10dp" />
+                        app:cornerRadius="12dp" />
                 </LinearLayout>
 
                 <androidx.recyclerview.widget.RecyclerView
