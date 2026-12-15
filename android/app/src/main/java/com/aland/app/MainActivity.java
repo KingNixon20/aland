@@ -34,6 +34,7 @@ public class MainActivity extends AppCompatActivity {
     private static final String PREFS = "aland_android";
     private static final String KEY_HOST = "host";
     private static final String KEY_PORT = "port";
+    private static final String KEY_ROOT = "root";
 
     private Button toggleButton;
     private Button batteryButton;
@@ -87,7 +88,10 @@ public class MainActivity extends AppCompatActivity {
 
         logList.setLayoutManager(new LinearLayoutManager(this));
         logList.setAdapter(logAdapter);
+        // The agent roster grows to fit every resident — no inner scrolling.
         agentList.setLayoutManager(new LinearLayoutManager(this));
+        agentList.setHasFixedSize(false);
+        agentList.setNestedScrollingEnabled(false);
         agentList.setAdapter(agentAdapter);
 
         toggleButton.setOnClickListener(view -> toggleServer());
@@ -173,13 +177,13 @@ public class MainActivity extends AppCompatActivity {
             renderState(ServerProcessManager.STATE_STOPPING, "stopping");
         } else {
             SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
-            // Python + ALand tree are bundled; only host/port come from settings.
+            // Bundled Python + ALand tree unless the user set a server code path.
             ServerService.startService(
                     this,
                     prefs.getString(KEY_HOST, "127.0.0.1"),
                     prefs.getInt(KEY_PORT, 8080),
                     "",
-                    "",
+                    prefs.getString(KEY_ROOT, ""),
                     ""
             );
             renderState(ServerProcessManager.STATE_STARTING, "starting");

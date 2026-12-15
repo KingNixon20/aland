@@ -19,8 +19,9 @@ public final class LogBuffer {
             return;
         }
         String text = line;
-        if (text.length() > 2000) {
-            text = text.substring(0, 2000) + "…";
+        // Keep long code/dump lines readable in the panel instead of clipping them.
+        if (text.length() > 8000) {
+            text = text.substring(0, 8000) + "…";
         }
         lines.addLast(text);
         while (lines.size() > capacity) {
