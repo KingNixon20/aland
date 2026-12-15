@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.ALand" parent="Theme.MaterialComponents.DayNight.DarkActionBar">
+        <item name="colorPrimary">#1B3A4B</item>
+        <item name="colorPrimaryVariant">#102630</item>
+        <item name="colorOnPrimary">@android:color/white</item>
+        <item name="colorSecondary">#7FDBDA</item>
+        <item name="android:statusBarColor">#102630</item>
+    </style>
+</resources>

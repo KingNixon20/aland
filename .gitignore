@@ -84,6 +84,12 @@ out/
 dist/
 build/
 
+# Android packaging (android/)
+android/.gradle/
+android/local.properties
+*.apk
+*.aab
+
 # Local scratch & agent tooling — never committed.
 .tmp/
 .mimocode/

@@ -1230,6 +1230,45 @@ def read_server_log_tail(lines=200):
     return kept[-count:]
 
 
+def local_status_payload(log_lines=80):
+    """Bridge for the Android control app: health + live agent roster.
+
+    Only exposed to direct loopback clients (see Handler). Uses the first
+    human account so the companion and residents are both included.
+    """
+    try:
+        count = max(0, min(500, int(log_lines)))
+    except (TypeError, ValueError):
+        count = 80
+    users = list_user_ids()
+    user_id = users[0] if users else CHAT_DEFAULT_USER
+    agents = []
+    agents_error = ""
+    try:
+        world = world_agents_payload(user_id)
+        agents = world.get("agents") or []
+    except Exception as error:
+        agents_error = str(error) or error.__class__.__name__
+        traceback.print_exc()
+    uptime_ms = int(max(0.0, (time.time() - SERVER_STARTED_AT) * 1000))
+    started_at = datetime.fromtimestamp(SERVER_STARTED_AT, timezone.utc).strftime(
+        "%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+    return {
+        "ok": True,
+        "service": "ALand",
+        "bridge": "local",
+        "pid": os.getpid(),
+        "startedAt": started_at,
+        "uptimeMs": uptime_ms,
+        "dataDir": str(DATA),
+        "userId": user_id,
+        "count": len(agents),
+        "agents": agents,
+        "agentsError": agents_error,
+        "logLines": read_server_log_tail(count) if count else [],
+    }
+
+
 # ---- Internal gate log views ---------------------------------------------
 # Normalised log rows for the operator dashboard. Each agent's history is
 # merged from whatever surfaces that agent writes, newest first.
@@ -6658,7 +6697,7 @@ def import_user_backup(user_id, payload):
         raise ValueError("unsupported backup version")
 
     restored = {
-        "state": False, "memories": 0, "notes": 0, "goals": 0,
+        "state": False, "memories": 0, "notes": 0, "agentNotes": 0, "goals": 0,
         "systemPrompt": False, "memoryFiles": 0, "code": 0,
         "webapps": 0, "residents": 0,
     }
@@ -6699,6 +6738,8 @@ def import_user_backup(user_id, payload):
             agent["systemPrompt"] = payload["systemPrompt"][:4000]
         if isinstance(payload.get("goals"), list) and "goals" not in agent:
             agent["goals"] = payload["goals"]
+        if isinstance(payload.get("agentNotes"), list) and "agentNotes" not in state:
+            state["agentNotes"] = payload["agentNotes"]
         state["agent"] = agent
         if isinstance(payload.get("notes"), list) and isinstance(state.get("phoneWorkspace"), dict):
             workspace = state["phoneWorkspace"]
@@ -6709,6 +6750,8 @@ def import_user_backup(user_id, payload):
         restored["memories"] = len(memories)
         workspace = state.get("phoneWorkspace") if isinstance(state.get("phoneWorkspace"), dict) else {}
         restored["notes"] = len(workspace.get("notes") or []) if isinstance(workspace.get("notes"), list) else 0
+        agent_notes = state.get("agentNotes") if isinstance(state.get("agentNotes"), list) else []
+        restored["agentNotes"] = len(agent_notes)
         goals = agent.get("goals") if isinstance(agent.get("goals"), list) else []
         restored["goals"] = len(goals)
         restored["systemPrompt"] = bool(str(agent.get("systemPrompt") or "").strip())
@@ -9911,6 +9954,10 @@ class Handler(BaseHTTPRequestHandler):
             return real
         return self.client_address[0] if self.client_address else "unknown"
 
+    def _direct_client_ip(self):
+        """Socket peer only — never trust forwarded headers for local bridges."""
+        return self.client_address[0] if self.client_address else "unknown"
+
     def _secure_request(self):
         proto = str(self.headers.get("X-Forwarded-Proto", "")).lower()
         if proto == "https":
@@ -9987,6 +10034,20 @@ class Handler(BaseHTTPRequestHandler):
             self._cors = self._cors_headers(path)
         if self.command == "OPTIONS" and self._cors_api(path):
             return self._send(204, b"")
+        # Android / local control bridge: loopback only, no Basic or session
+        # auth. The app polls this for live agent state while the service runs.
+        if path == "/api/local/status":
+            if self._direct_client_ip() not in LOOPBACK:
+                return self._err(403, "local bridge is loopback-only")
+            if self.command not in ("GET", "HEAD"):
+                return self._err(405, "method not allowed")
+            query = urlparse.parse_qs(urlsplit(self.path).query)
+            raw_lines = (query.get("logLines") or ["80"])[0]
+            try:
+                lines = int(raw_lines)
+            except (TypeError, ValueError):
+                lines = 80
+            return self._json(200, local_status_payload(lines))
         if not self._authorized():
             return self._send(401, b'{"error":"authentication required"}', extra={"WWW-Authenticate": 'Basic realm="ALand"'})
         if self.command not in ("GET", "HEAD") and cross_origin and not self._cors:

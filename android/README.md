@@ -1,0 +1,78 @@
+# ALand Android Server App
+
+Minimal native control app that packages the ALand webapp + autonomous agent
+runtime behind an Android **foreground service**, so the local server keeps
+running when the screen is off or the app is backgrounded.
+
+## What it does
+
+| Surface | Behavior |
+| --- | --- |
+| Start / Stop | Toggles the foreground service and the child `server.py` process |
+| Live log | Auto-scrolling stdout/stderr (pause + scroll-lock), capped at 2000 lines |
+| Agents in the world | Live roster from `/api/local/status` (name, state, last activity) |
+| Notification | Ongoing notification with Start / Stop actions |
+| Battery | Detects optimization and opens the whitelist screen when needed |
+
+## Lifecycle
+
+1. `ServerService` calls `startForeground` (type `specialUse`).
+2. Acquires `PowerManager.PARTIAL_WAKE_LOCK` + `WifiManager` wifi lock.
+3. Spawns `python3 server.py --host 127.0.0.1 --port 8080` from the ALand root.
+4. Captures stdout/stderr into a ring buffer and polls `/api/local/status`.
+5. On unexpected exit: logs the exit code and restarts with exponential back-off (max 5).
+6. Stop: terminates the child process, releases locks, dismisses the notification.
+
+## Layout
+
+```
+android/
+  app/src/main/java/com/aland/app/
+    MainActivity.java           # Start/Stop, logs, agent list
+    ServerService.java          # Foreground service + locks + notification
+    ServerProcessManager.java   # Child process lifecycle + restart back-off
+    LocalStatusClient.java      # HTTP client for /api/local/status
+    LogBuffer.java              # Capped in-memory log ring
+    AgentSnapshot.java          # Agent list row model
+```
+
+## Build
+
+Requires JDK 17+, Android SDK (platform 36 / build-tools 36).
+
+```bash
+cd android
+export ANDROID_HOME=/path/to/android-sdk
+./gradlew :app:assembleDebug
+# APK: app/build/outputs/apk/debug/app-debug.apk
+```
+
+## Run on device
+
+1. Install the APK.
+2. Open **ALand Server**.
+3. (Recommended) tap **Allow unrestricted battery** if shown.
+4. Tap **Start**. The notification appears and `http://127.0.0.1:8080` starts.
+5. Confirm logs stream and agents list fills in.
+6. Screen-off for several minutes — server should stay alive.
+7. Tap **Stop** — process dies, locks release, notification clears.
+
+## Interpreter / root discovery
+
+The service resolves, in order:
+
+1. Intent/SharedPreferences overrides (`python`, `root`, `data`)
+2. `ALAND_PYTHON`, `ALAND_ROOT` environment variables
+3. Common Termux paths:
+   - `/data/data/com.termux/files/usr/bin/python3`
+   - `/data/data/com.termux/files/home/ALands-code`
+
+Bind is **127.0.0.1** by default so only local clients (webview, tunnels, adb
+forward) can reach the server.
+
+## Local status bridge
+
+`GET http://127.0.0.1:<port>/api/local/status?logLines=80`
+
+Loopback-only (direct socket peer, ignores `X-Forwarded-For`). Returns health,
+uptime, data dir, and the full `world_agents_payload` roster for the UI.

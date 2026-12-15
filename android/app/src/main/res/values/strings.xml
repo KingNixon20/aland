@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">ALand Server</string>
+    <string name="action_start">Start</string>
+    <string name="action_stop">Stop</string>
+    <string name="log_pause">Pause</string>
+    <string name="log_resume">Resume</string>
+    <string name="state_stopped">Stopped</string>
+    <string name="state_format">%1$s</string>
+    <string name="port_format">%1$s:%2$d · %3$s</string>
+    <string name="status_error">Status: %1$s</string>
+    <string name="agents_title">Agents in the world</string>
+    <string name="agents_empty">No agents loaded yet</string>
+    <string name="logs_title">Live log</string>
+    <string name="notification_channel">ALand server</string>
+    <string name="notification_channel_desc">Keeps the ALand webapp and agent runtime alive</string>
+    <string name="notification_title">ALand server</string>
+    <string name="notification_starting">Starting…</string>
+    <string name="battery_action">Allow unrestricted battery</string>
+    <string name="battery_exempt">Battery optimization: unrestricted</string>
+    <string name="battery_restricted">Battery optimization may kill the server</string>
+</resources>

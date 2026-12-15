@@ -1,0 +1,286 @@
+package com.aland.app;
+
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.PowerManager;
+import android.provider.Settings;
+import android.view.View;
+import android.widget.Button;
+import android.widget.TextView;
+
+import androidx.appcompat.app.AppCompatActivity;
+import androidx.recyclerview.widget.LinearLayoutManager;
+import androidx.recyclerview.widget.RecyclerView;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+
+/**
+ * Minimal control surface: Start/Stop, live logs, and agents in the world.
+ */
+public class MainActivity extends AppCompatActivity {
+    private static final String PREFS = "aland_android";
+    private static final String KEY_HOST = "host";
+    private static final String KEY_PORT = "port";
+    private static final String KEY_PYTHON = "python";
+    private static final String KEY_ROOT = "root";
+    private static final String KEY_DATA = "data";
+
+    private Button toggleButton;
+    private Button batteryButton;
+    private Button logPauseButton;
+    private TextView stateText;
+    private TextView portText;
+    private TextView batteryText;
+    private TextView agentsEmpty;
+    private RecyclerView logList;
+    private RecyclerView agentList;
+
+    private final LogAdapter logAdapter = new LogAdapter();
+    private final AgentAdapter agentAdapter = new AgentAdapter();
+    private final Handler handler = new Handler(Looper.getMainLooper());
+    private boolean logPaused;
+    private boolean scrollToBottom = true;
+
+    private final ServerService.StatusListener statusListener = (state, detail, status) -> handler.post(() -> {
+        renderState(state, detail);
+        renderStatus(status);
+        if (!logPaused) {
+            refreshLogs();
+        }
+    });
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        setContentView(R.layout.activity_main);
+
+        toggleButton = findViewById(R.id.toggleButton);
+        batteryButton = findViewById(R.id.batteryButton);
+        logPauseButton = findViewById(R.id.logPauseButton);
+        stateText = findViewById(R.id.stateText);
+        portText = findViewById(R.id.portText);
+        batteryText = findViewById(R.id.batteryText);
+        agentsEmpty = findViewById(R.id.agentsEmpty);
+        logList = findViewById(R.id.logList);
+        agentList = findViewById(R.id.agentList);
+
+        logList.setLayoutManager(new LinearLayoutManager(this));
+        logList.setAdapter(logAdapter);
+        agentList.setLayoutManager(new LinearLayoutManager(this));
+        agentList.setAdapter(agentAdapter);
+
+        toggleButton.setOnClickListener(view -> toggleServer());
+        batteryButton.setOnClickListener(view -> openBatterySettings());
+        logPauseButton.setOnClickListener(view -> {
+            logPaused = !logPaused;
+            logPauseButton.setText(logPaused ? R.string.log_resume : R.string.log_pause);
+            scrollToBottom = !logPaused;
+            if (!logPaused) {
+                refreshLogs();
+            }
+        });
+        logList.addOnScrollListener(new RecyclerView.OnScrollListener() {
+            @Override
+            public void onScrolled(RecyclerView recyclerView, int dx, int dy) {
+                LinearLayoutManager lm = (LinearLayoutManager) recyclerView.getLayoutManager();
+                if (lm == null) {
+                    return;
+                }
+                int last = lm.findLastVisibleItemPosition();
+                int total = lm.getItemCount();
+                scrollToBottom = last >= total - 3;
+            }
+        });
+
+        ServerService.addStatusListener(statusListener);
+        renderState(ServerService.UI_STATE.get(), ServerService.UI_DETAIL.get());
+        renderStatus(ServerService.UI_STATUS.get());
+        refreshLogs();
+        refreshBattery();
+        maybeAutostart();
+    }
+
+    @Override
+    protected void onDestroy() {
+        ServerService.removeStatusListener(statusListener);
+        super.onDestroy();
+    }
+
+    private void maybeAutostart() {
+        // Do not auto-start; the user taps Start. Just reflect current state.
+    }
+
+    private void toggleServer() {
+        String state = ServerService.UI_STATE.get();
+        if (ServerProcessManager.STATE_RUNNING.equals(state)
+                || ServerProcessManager.STATE_STARTING.equals(state)) {
+            ServerService.stopService(this);
+            renderState(ServerProcessManager.STATE_STOPPING, "stopping");
+        } else {
+            SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+            ServerService.startService(
+                    this,
+                    prefs.getString(KEY_HOST, "127.0.0.1"),
+                    prefs.getInt(KEY_PORT, 8080),
+                    prefs.getString(KEY_PYTHON, ""),
+                    prefs.getString(KEY_ROOT, ""),
+                    prefs.getString(KEY_DATA, "")
+            );
+            renderState(ServerProcessManager.STATE_STARTING, "starting");
+        }
+        handler.postDelayed(this::refreshBattery, 500);
+    }
+
+    private void renderState(String state, String detail) {
+        String label = state == null ? ServerProcessManager.STATE_STOPPED : state;
+        stateText.setText(getString(R.string.state_format, label));
+        boolean active = ServerProcessManager.STATE_RUNNING.equals(label)
+                || ServerProcessManager.STATE_STARTING.equals(label);
+        toggleButton.setText(active ? R.string.action_stop : R.string.action_start);
+        SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+        int port = prefs.getInt(KEY_PORT, 8080);
+        String host = prefs.getString(KEY_HOST, "127.0.0.1");
+        String detailText = detail == null ? "" : detail;
+        portText.setText(getString(R.string.port_format, host, port, detailText));
+    }
+
+    private void renderStatus(LocalStatusClient.Status status) {
+        List<AgentSnapshot> agents = status == null ? new ArrayList<>() : status.agents;
+        agentAdapter.submit(agents);
+        agentsEmpty.setVisibility(agents.isEmpty() ? View.VISIBLE : View.GONE);
+        if (status != null && !status.ok && status.error != null && !status.error.isEmpty()) {
+            if (ServerProcessManager.STATE_RUNNING.equals(ServerService.UI_STATE.get())) {
+                portText.setText(getString(R.string.status_error, status.error));
+            }
+        }
+    }
+
+    private void refreshLogs() {
+        logAdapter.submit(ServerService.LOG_BUFFER.snapshot());
+        if (scrollToBottom && logAdapter.getItemCount() > 0) {
+            logList.scrollToPosition(logAdapter.getItemCount() - 1);
+        }
+    }
+
+    private void refreshBattery() {
+        PowerManager powerManager = (PowerManager) getSystemService(POWER_SERVICE);
+        boolean ignored = powerManager != null && isIgnoringBatteryOptimizations();
+        batteryText.setText(ignored
+                ? R.string.battery_exempt
+                : R.string.battery_restricted);
+        batteryButton.setVisibility(ignored ? View.GONE : View.VISIBLE);
+    }
+
+    private boolean isIgnoringBatteryOptimizations() {
+        PowerManager powerManager = (PowerManager) getSystemService(POWER_SERVICE);
+        if (powerManager == null) {
+            return true;
+        }
+        return powerManager.isIgnoringBatteryOptimizations(getPackageName());
+    }
+
+    private void openBatterySettings() {
+        try {
+            Intent intent = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS);
+            intent.setData(Uri.parse("package:" + getPackageName()));
+            startActivity(intent);
+        } catch (Exception error) {
+            Intent intent = new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS);
+            startActivity(intent);
+        }
+    }
+
+    /** Simple adapters for logs + agents. */
+    private static final class LogAdapter extends RecyclerView.Adapter<LogAdapter.Row> {
+        private final List<String> items = new ArrayList<>();
+
+        void submit(List<String> next) {
+            items.clear();
+            if (next != null) {
+                items.addAll(next);
+            }
+            notifyDataSetChanged();
+        }
+
+        @Override
+        public Row onCreateViewHolder(android.view.ViewGroup parent, int viewType) {
+            View view = android.view.LayoutInflater.from(parent.getContext())
+                    .inflate(R.layout.item_log_line, parent, false);
+            return new Row(view);
+        }
+
+        @Override
+        public void onBindViewHolder(Row holder, int position) {
+            holder.text.setText(items.get(position));
+        }
+
+        @Override
+        public int getItemCount() {
+            return items.size();
+        }
+
+        static final class Row extends RecyclerView.ViewHolder {
+            final TextView text;
+
+            Row(View itemView) {
+                super(itemView);
+                text = itemView.findViewById(R.id.logLine);
+            }
+        }
+    }
+
+    private static final class AgentAdapter extends RecyclerView.Adapter<AgentAdapter.Row> {
+        private final List<AgentSnapshot> items = new ArrayList<>();
+
+        void submit(List<AgentSnapshot> next) {
+            items.clear();
+            if (next != null) {
+                items.addAll(next);
+            }
+            notifyDataSetChanged();
+        }
+
+        @Override
+        public Row onCreateViewHolder(android.view.ViewGroup parent, int viewType) {
+            View view = android.view.LayoutInflater.from(parent.getContext())
+                    .inflate(R.layout.item_agent, parent, false);
+            return new Row(view);
+        }
+
+        @Override
+        public void onBindViewHolder(Row holder, int position) {
+            AgentSnapshot agent = items.get(position);
+            holder.name.setText(agent.name);
+            holder.state.setText(agent.stateLabel);
+            holder.meta.setText(String.format(Locale.US, "%s · %s", agent.role, agent.lastActiveAt));
+            holder.action.setText(agent.lastAction);
+        }
+
+        @Override
+        public int getItemCount() {
+            return items.size();
+        }
+
+        static final class Row extends RecyclerView.ViewHolder {
+            final TextView name;
+            final TextView state;
+            final TextView meta;
+            final TextView action;
+
+            Row(View itemView) {
+                super(itemView);
+                name = itemView.findViewById(R.id.agentName);
+                state = itemView.findViewById(R.id.agentState);
+                meta = itemView.findViewById(R.id.agentMeta);
+                action = itemView.findViewById(R.id.agentAction);
+            }
+        }
+    }
+}
