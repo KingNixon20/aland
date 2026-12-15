@@ -77,7 +77,8 @@ def start(root, host, port, data) -> bool:
     with _start_lock:
         try:
             server = _import_server(root_path)
-            srv = server.run_server(host=str(host), port=int(port), data=data_path)
+            # run_server returns (http_server, tunnel_or_none).
+            srv, _tunnel = server.run_server(host=str(host), port=int(port), data=data_path)
         except Exception as exc:  # pragma: no cover - surfaced to Java logs
             message = "failed to start bundled server: %s" % exc
             if _log_bridge is not None:
