@@ -11934,8 +11934,86 @@ class Handler(BaseHTTPRequestHandler):
         })
 
 
+def run_server(host="0.0.0.0", port=8080, data=None, insecure=False, tunnel="off"):
+    """Bind the HTTP server without blocking. Used by the Android in-process runtime.
+
+    Returns (server, tunnel_or_none). Call ``shutdown_server()`` (or
+    ``server.shutdown()`` / ``server.server_close()``) when done.
+    """
+    global DATA, LOOPBACK_ONLY, _ACTIVE_SERVER
+    DATA = Path(data).resolve() if data else (ROOT / "data")
+    DATA.mkdir(parents=True, exist_ok=True)
+    web_tools_service.configure(DATA)
+    webapps_service.configure(DATA)
+    init_db()
+    start_peer_agent_loop()
+    start_abay_buyer_loop()
+    bind_host = normalize_bind_host(host)
+    LOOPBACK_ONLY = is_loopback_bind(bind_host)
+    tunnel_kind = str(tunnel or "off").strip().lower()
+    wants_tunnel = tunnel_kind not in ("off", "none", "disable", "disabled", "0", "no", "")
+    if not LOOPBACK_ONLY or wants_tunnel:
+        ensure_bind_password(insecure=insecure)
+        if not PASSWORD and not insecure:
+            generated = generate_bind_password()
+            print("ALand HTTP Basic auth enabled (username: aland)")
+            print("  password: %s" % generated)
+            print("  saved to: %s" % (DATA / "aland-password.txt"))
+        elif insecure:
+            print("WARNING: --insecure leaves HTTP Basic auth disabled on a public bind.")
+    try:
+        class ReusableThreadingHTTPServer(ThreadingHTTPServer):
+            allow_reuse_address = True
+            daemon_threads = True
+
+        server = ReusableThreadingHTTPServer((bind_host, port), Handler)
+    except OSError as error:
+        raise OSError("Could not bind %s:%d (%s). Try another --port or host." % (bind_host, port, error))
+    _ACTIVE_SERVER = server
+    print("ALand running at http://%s:%d  (data: %s)" % (bind_host, port, DATA))
+    if not LOOPBACK_ONLY:
+        for url in local_network_urls(port):
+            print("  LAN: %s" % url)
+    tunnel_proc = None
+    if wants_tunnel:
+        print("Starting %s tunnel…" % (tunnel_kind if tunnel_kind != "auto" else "a public"))
+        try:
+            tunnel_proc = start_public_tunnel(port, tunnel_kind)
+        except (RuntimeError, ValueError, OSError) as error:
+            print("Tunnel failed: %s" % error)
+            print("Install cloudflared or ngrok, or run: ssh -R 80:127.0.0.1:%d nokey@localhost.run" % port)
+        if tunnel_proc:
+            print("  Public URL: %s" % tunnel_proc.url)
+            print("  Tunnel via: %s" % tunnel_proc.kind)
+            if PASSWORD:
+                print("  Sign in as user `aland` with the ALand password above.")
+    return server, tunnel_proc
+
+
+def shutdown_server():
+    """Stop a server created by :func:`run_server` (Android / in-process)."""
+    global _ACTIVE_SERVER
+    server = _ACTIVE_SERVER
+    _ACTIVE_SERVER = None
+    if server is None:
+        return
+    try:
+        server.shutdown()
+    except Exception:
+        pass
+    try:
+        server.server_close()
+    finally:
+        try:
+            web_tools_service.shutdown_browser()
+        except Exception:
+            pass
+
+
+_ACTIVE_SERVER = None
+
+
 def main():
-    global DATA, LOOPBACK_ONLY, ALLOW_INSECURE
     parser = argparse.ArgumentParser(description="ALand server")
     parser.add_argument("--host", default="0.0.0.0",
                         help="bind address (default 0.0.0.0 accepts every interface)")
@@ -11947,51 +12025,16 @@ def main():
     parser.add_argument("--tunnel", default="off",
                         help="publish outside the LAN: auto, cloudflared, ngrok, ssh, or off")
     args = parser.parse_args()
-    DATA = Path(args.data).resolve()
-    DATA.mkdir(parents=True, exist_ok=True)
-    web_tools_service.configure(DATA)
-    webapps_service.configure(DATA)
-    init_db()
-    start_peer_agent_loop()
-    start_abay_buyer_loop()
-    bind_host = normalize_bind_host(args.host)
-    LOOPBACK_ONLY = is_loopback_bind(bind_host)
-    tunnel_kind = str(args.tunnel or "off").strip().lower()
-    wants_tunnel = tunnel_kind not in ("off", "none", "disable", "disabled", "0", "no", "")
-    if not LOOPBACK_ONLY or wants_tunnel:
-        ensure_bind_password(insecure=args.insecure)
-        if not PASSWORD and not args.insecure:
-            generated = generate_bind_password()
-            print("ALand HTTP Basic auth enabled (username: aland)")
-            print("  password: %s" % generated)
-            print("  saved to: %s" % (DATA / "aland-password.txt"))
-        elif args.insecure:
-            print("WARNING: --insecure leaves HTTP Basic auth disabled on a public bind.")
     try:
-        class ReusableThreadingHTTPServer(ThreadingHTTPServer):
-            allow_reuse_address = True
-            daemon_threads = True
-
-        server = ReusableThreadingHTTPServer((bind_host, args.port), Handler)
+        server, tunnel = run_server(
+            host=args.host,
+            port=args.port,
+            data=args.data,
+            insecure=args.insecure,
+            tunnel=args.tunnel,
+        )
     except OSError as error:
-        sys.exit("Could not bind %s:%d (%s). Try another --port or host." % (bind_host, args.port, error))
-    print("ALand running at http://%s:%d  (data: %s)" % (bind_host, args.port, DATA))
-    if not LOOPBACK_ONLY:
-        for url in local_network_urls(args.port):
-            print("  LAN: %s" % url)
-    tunnel = None
-    if wants_tunnel:
-        print("Starting %s tunnel…" % (tunnel_kind if tunnel_kind != "auto" else "a public"))
-        try:
-            tunnel = start_public_tunnel(args.port, tunnel_kind)
-        except (RuntimeError, ValueError, OSError) as error:
-            print("Tunnel failed: %s" % error)
-            print("Install cloudflared or ngrok, or run: ssh -R 80:127.0.0.1:%d nokey@localhost.run" % args.port)
-        if tunnel:
-            print("  Public URL: %s" % tunnel.url)
-            print("  Tunnel via: %s" % tunnel.kind)
-            if PASSWORD:
-                print("  Sign in as user `aland` with the ALand password above.")
+        sys.exit(str(error))
     try:
         server.serve_forever()
     except KeyboardInterrupt:

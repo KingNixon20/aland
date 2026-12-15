@@ -141,6 +141,7 @@ public class ServerService extends Service {
         ServerProcessManager processManager = manager;
         if (processManager == null) {
             processManager = new ServerProcessManager(LOG_BUFFER);
+            processManager.attachContext(this);
             processManager.addListener(new ServerProcessManager.Listener() {
                 @Override
                 public void onStateChanged(String state, String detail) {

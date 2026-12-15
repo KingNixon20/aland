@@ -1,5 +1,6 @@
 package com.aland.app;
 
+import android.content.Context;
 import android.util.Log;
 
 import java.io.BufferedReader;
@@ -57,6 +58,8 @@ public final class ServerProcessManager {
     private Thread stdoutThread;
     private Thread stderrThread;
     private Thread supervisorThread;
+    private Context appContext;
+    private boolean bundledMode;
     private String pythonPath = "";
     private String rootPath = "";
     private int port = 8080;
@@ -67,6 +70,10 @@ public final class ServerProcessManager {
 
     public ServerProcessManager(LogBuffer logBuffer) {
         this.logBuffer = logBuffer;
+    }
+
+    public void attachContext(Context context) {
+        this.appContext = context == null ? null : context.getApplicationContext();
     }
 
     public void addListener(Listener listener) {
@@ -148,16 +155,21 @@ public final class ServerProcessManager {
 
     public boolean isAlive() {
         synchronized (lock) {
+            if (bundledMode) {
+                return BundledPython.isRunning();
+            }
             return process != null && process.isAlive();
         }
     }
 
     public void start() {
         synchronized (lock) {
-            if (process != null && process.isAlive()) {
+            if ((bundledMode && BundledPython.isRunning())
+                    || (process != null && process.isAlive())) {
                 setState(STATE_RUNNING, "already running");
                 return;
             }
+            bundledMode = false;
             stopRequested.set(false);
             restartAttempts = 0;
             setState(STATE_STARTING, "launching server");
@@ -170,18 +182,29 @@ public final class ServerProcessManager {
 
     public void stop() {
         stopRequested.set(true);
+        boolean wasBundled;
         Process current;
         Thread supervisor;
         synchronized (lock) {
+            wasBundled = bundledMode;
             current = process;
             supervisor = supervisorThread;
-            if (current == null || !current.isAlive()) {
+            if (wasBundled) {
+                bundledMode = false;
+                setState(STATE_STOPPING, "stopping in-process python");
+            } else if (current == null || !current.isAlive()) {
                 process = null;
                 setState(STATE_STOPPED, "stopped");
                 return;
+            } else {
+                setState(STATE_STOPPING, "terminating child processes");
+                current.destroy();
             }
-            setState(STATE_STOPPING, "terminating child processes");
-            current.destroy();
+        }
+        if (wasBundled) {
+            BundledPython.stop();
+            setState(STATE_STOPPED, "server stopped");
+            return;
         }
         try {
             if (current != null && !current.waitFor(4, TimeUnit.SECONDS)) {
@@ -207,7 +230,47 @@ public final class ServerProcessManager {
         setState(STATE_STOPPED, "server stopped");
     }
 
+    /** Prefer the APK-bundled CPython (Chaquopy). Falls back to an external interpreter. */
+    private boolean launchBundledLocked() {
+        if (appContext == null || !BundledPython.isAvailable()) {
+            return false;
+        }
+        File root = BundledRuntime.ensure(appContext);
+        File serverPy = new File(root, "server.py");
+        if (!serverPy.isFile()) {
+            appendLog("[service] bundled tree missing server.py at " + root);
+            return false;
+        }
+        File data = dataPath.isEmpty()
+                ? BundledRuntime.dataDir(appContext)
+                : new File(dataPath);
+        appendLog("[service] starting bundled Python runtime");
+        boolean ok = BundledPython.start(appContext, root, host, port, data, new BundledPython.LogSink() {
+            @Override
+            public void log(String level, String line) {
+                appendLog(line);
+            }
+        });
+        if (!ok) {
+            lastDetail = "bundled python failed to start";
+            appendLog("[service] " + lastDetail);
+            bundledMode = false;
+            return false;
+        }
+        bundledMode = true;
+        process = null;
+        lastDetail = "bundled python → http://" + host + ":" + port;
+        appendLog("[service] " + lastDetail);
+        setState(STATE_STARTING, lastDetail);
+        setState(STATE_RUNNING, lastDetail);
+        restartAttempts = 0;
+        return true;
+    }
+
     private boolean launchLocked() {
+        if (launchBundledLocked()) {
+            return true;
+        }
         String python = resolvePythonLocked();
         String root = resolveRootLocked();
         File serverPy = new File(root, "server.py");
