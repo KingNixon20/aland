@@ -19,7 +19,7 @@ concurrency:
   cancel-in-progress: true
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build:
@@ -90,6 +90,29 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+      - name: Publish GitHub Release
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.version.outputs.name }}
+          APK: ${{ env.APK_PATH }}
+        run: |
+          set -euo pipefail
+          test -f "$APK"
+          NOTES="Alpha APK for commit ${GITHUB_SHA}."
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$APK" --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$TAG" "$APK" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "ALand Android ${TAG}" \
+              --notes "$NOTES" \
+              --target "$GITHUB_SHA" \
+              --prerelease
+          fi
+          echo "RELEASE_URL=https://github.com/${GITHUB_REPOSITORY}/releases/tag/${TAG}" >> "$GITHUB_ENV"
+          echo "Published release ${TAG}"
+
       - name: Upload build summary
         run: |
           {
@@ -101,4 +124,7 @@ jobs:
             echo "| Version code | \`${{ steps.version.outputs.code }}\` |"
             echo "| Commit | \`${{ github.sha }}\` |"
             echo "| Artifact | \`alands-server-${{ steps.version.outputs.name }}.apk\` |"
+            if [ -n "${RELEASE_URL:-}" ]; then
+              echo "| Release | ${RELEASE_URL} |"
+            fi
           } >> "$GITHUB_STEP_SUMMARY"
