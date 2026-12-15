@@ -4,7 +4,9 @@
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
     android:fontFamily="monospace"
-    android:paddingHorizontal="8dp"
-    android:paddingVertical="2dp"
-    android:textColor="#C8D0D8"
+    android:lineSpacingExtra="2dp"
+    android:paddingHorizontal="2dp"
+    android:paddingVertical="1dp"
+    android:textColor="@color/md_log_fg"
+    android:textIsSelectable="false"
     android:textSize="11sp" />

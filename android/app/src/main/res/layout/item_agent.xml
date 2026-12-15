@@ -1,14 +1,17 @@
 <?xml version="1.0" encoding="utf-8"?>
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
+    android:layout_marginVertical="6dp"
+    android:background="@drawable/bg_log_panel"
     android:orientation="vertical"
-    android:paddingHorizontal="8dp"
-    android:paddingVertical="6dp">
+    android:padding="14dp">
 
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
+        android:gravity="center_vertical"
         android:orientation="horizontal">
 
         <TextView
@@ -16,30 +19,39 @@
             android:layout_width="0dp"
             android:layout_height="wrap_content"
             android:layout_weight="1"
-            android:textStyle="bold"
-            android:textSize="15sp" />
+            android:ellipsize="end"
+            android:maxLines="1"
+            android:textAppearance="?attr/textAppearanceTitleSmall"
+            android:textColor="@color/md_on_surface" />
 
         <TextView
             android:id="@+id/agentState"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:textColor="#2E7D32"
-            android:textSize="13sp"
-            android:textStyle="bold" />
+            android:background="@drawable/bg_status_running"
+            android:paddingHorizontal="10dp"
+            android:paddingVertical="4dp"
+            android:textAppearance="?attr/textAppearanceLabelMedium"
+            android:textColor="@color/md_on_success_container" />
     </LinearLayout>
 
     <TextView
         android:id="@+id/agentMeta"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:textSize="12sp" />
+        android:layout_marginTop="6dp"
+        android:ellipsize="end"
+        android:maxLines="1"
+        android:textAppearance="?attr/textAppearanceBodySmall"
+        android:textColor="@color/md_on_surface_variant" />
 
     <TextView
         android:id="@+id/agentAction"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
+        android:layout_marginTop="4dp"
         android:ellipsize="end"
         android:maxLines="2"
-        android:textSize="12sp"
-        android:textColor="#5F6B76" />
+        android:textAppearance="?attr/textAppearanceBodySmall"
+        android:textColor="@color/md_on_surface_variant" />
 </LinearLayout>

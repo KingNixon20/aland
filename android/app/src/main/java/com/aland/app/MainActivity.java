@@ -3,7 +3,6 @@ package com.aland.app;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.net.Uri;
-import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -14,15 +13,18 @@ import android.widget.Button;
 import android.widget.TextView;
 
 import androidx.appcompat.app.AppCompatActivity;
+import androidx.core.content.ContextCompat;
 import androidx.recyclerview.widget.LinearLayoutManager;
 import androidx.recyclerview.widget.RecyclerView;
+
+import com.google.android.material.appbar.MaterialToolbar;
 
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 
 /**
- * Minimal control surface: Start/Stop, live logs, and agents in the world.
+ * Control surface: Start/Stop, live logs, and agents in the world.
  */
 public class MainActivity extends AppCompatActivity {
     private static final String PREFS = "aland_android";
@@ -39,6 +41,7 @@ public class MainActivity extends AppCompatActivity {
     private TextView portText;
     private TextView batteryText;
     private TextView agentsEmpty;
+    private View batteryBanner;
     private RecyclerView logList;
     private RecyclerView agentList;
 
@@ -61,12 +64,17 @@ public class MainActivity extends AppCompatActivity {
         super.onCreate(savedInstanceState);
         setContentView(R.layout.activity_main);
 
+        MaterialToolbar toolbar = findViewById(R.id.toolbar);
+        toolbar.setTitle(R.string.app_name);
+        toolbar.setSubtitle(R.string.app_tagline);
+
         toggleButton = findViewById(R.id.toggleButton);
         batteryButton = findViewById(R.id.batteryButton);
         logPauseButton = findViewById(R.id.logPauseButton);
         stateText = findViewById(R.id.stateText);
         portText = findViewById(R.id.portText);
         batteryText = findViewById(R.id.batteryText);
+        batteryBanner = findViewById(R.id.batteryBanner);
         agentsEmpty = findViewById(R.id.agentsEmpty);
         logList = findViewById(R.id.logList);
         agentList = findViewById(R.id.agentList);
@@ -141,6 +149,7 @@ public class MainActivity extends AppCompatActivity {
     private void renderState(String state, String detail) {
         String label = state == null ? ServerProcessManager.STATE_STOPPED : state;
         stateText.setText(getString(R.string.state_format, label));
+        applyServerStateChrome(label);
         boolean active = ServerProcessManager.STATE_RUNNING.equals(label)
                 || ServerProcessManager.STATE_STARTING.equals(label);
         toggleButton.setText(active ? R.string.action_stop : R.string.action_start);
@@ -149,6 +158,32 @@ public class MainActivity extends AppCompatActivity {
         String host = prefs.getString(KEY_HOST, "127.0.0.1");
         String detailText = detail == null ? "" : detail;
         portText.setText(getString(R.string.port_format, host, port, detailText));
+    }
+
+    private void applyServerStateChrome(String label) {
+        int bg;
+        int fg;
+        if (ServerProcessManager.STATE_RUNNING.equals(label)) {
+            bg = R.drawable.bg_status_running;
+            fg = ContextCompat.getColor(this, R.color.md_on_success_container);
+        } else if (ServerProcessManager.STATE_STARTING.equals(label)
+                || ServerProcessManager.STATE_STOPPING.equals(label)) {
+            bg = R.drawable.bg_status_transition;
+            fg = ContextCompat.getColor(this, R.color.md_on_warning_container);
+        } else if (detailLooksLikeError(label)) {
+            bg = R.drawable.bg_status_error;
+            fg = ContextCompat.getColor(this, R.color.md_on_error_container);
+        } else {
+            bg = R.drawable.bg_status_stopped;
+            fg = ContextCompat.getColor(this, R.color.md_on_surface);
+        }
+        stateText.setBackgroundResource(bg);
+        stateText.setTextColor(fg);
+    }
+
+    private static boolean detailLooksLikeError(String label) {
+        return label != null && (label.toLowerCase(Locale.US).contains("error")
+                || label.toLowerCase(Locale.US).contains("failed"));
     }
 
     private void renderStatus(LocalStatusClient.Status status) {
@@ -170,12 +205,20 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void refreshBattery() {
-        PowerManager powerManager = (PowerManager) getSystemService(POWER_SERVICE);
-        boolean ignored = powerManager != null && isIgnoringBatteryOptimizations();
+        boolean ignored = isIgnoringBatteryOptimizations();
+        batteryBanner.setVisibility(View.VISIBLE);
         batteryText.setText(ignored
                 ? R.string.battery_exempt
                 : R.string.battery_restricted);
         batteryButton.setVisibility(ignored ? View.GONE : View.VISIBLE);
+        batteryBanner.setBackgroundResource(ignored
+                ? R.drawable.bg_banner_ok
+                : R.drawable.bg_banner_warning);
+        int text = ContextCompat.getColor(this, ignored
+                ? R.color.md_on_success_container
+                : R.color.md_on_warning_container);
+        batteryText.setTextColor(text);
+        batteryButton.setTextColor(text);
     }
 
     private boolean isIgnoringBatteryOptimizations() {
@@ -261,6 +304,24 @@ public class MainActivity extends AppCompatActivity {
             holder.state.setText(agent.stateLabel);
             holder.meta.setText(String.format(Locale.US, "%s · %s", agent.role, agent.lastActiveAt));
             holder.action.setText(agent.lastAction);
+
+            String state = agent.state == null ? "" : agent.state.toLowerCase(Locale.US);
+            int bg = R.drawable.bg_status_stopped;
+            int fg = R.color.md_on_surface_variant;
+            if (state.contains("work") || state.contains("active") || state.contains("run")
+                    || state.contains("think") || state.contains("move") || state.contains("chat")) {
+                bg = R.drawable.bg_status_running;
+                fg = R.color.md_on_success_container;
+            } else if (state.contains("wait") || state.contains("sleep") || state.contains("idle")
+                    || state.contains("start") || state.contains("transition")) {
+                bg = R.drawable.bg_status_transition;
+                fg = R.color.md_on_warning_container;
+            } else if (state.contains("error") || state.contains("fail") || state.contains("stuck")) {
+                bg = R.drawable.bg_status_error;
+                fg = R.color.md_on_error_container;
+            }
+            holder.state.setBackgroundResource(bg);
+            holder.state.setTextColor(ContextCompat.getColor(holder.state.getContext(), fg));
         }
 
         @Override
