@@ -34,6 +34,11 @@
     <string name="settings_code_path_invalid">Path must be a folder containing server.py</string>
     <string name="settings_code_path_unresolved">That folder has no filesystem path. Pick a folder in device storage.</string>
     <string name="settings_code_path_permission">Allow “All files access” so the app can read that folder</string>
+    <string name="settings_data_path">Data path</string>
+    <string name="settings_data_path_hint">Empty = use &lt;code path&gt;/data or app storage</string>
+    <string name="settings_data_path_helper">Optional. Where accounts, chats, and images are stored. Leave empty to use &lt;server code path&gt;/data when a code path is set (survives reinstall), otherwise this app’s private storage.</string>
+    <string name="settings_data_path_invalid">Path must be a writable folder</string>
+    <string name="settings_data_path_unresolved">That folder has no filesystem path. Pick a folder in device storage.</string>
     <string name="settings_save">Save settings</string>
     <string name="settings_saved">Settings saved</string>
     <string name="settings_port_invalid">Port must be 1–65535</string>

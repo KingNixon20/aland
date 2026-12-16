@@ -221,7 +221,7 @@ public class MainActivity extends AppCompatActivity {
                     prefs.getInt(KEY_PORT, 8080),
                     "",
                     prefs.getString(KEY_ROOT, ""),
-                    ""
+                    prefs.getString("data", "")
             );
             renderState(ServerProcessManager.STATE_STARTING, "starting");
         }

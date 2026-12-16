@@ -90,6 +90,18 @@ Framework) and resolved to a real filesystem path. Leave it empty for the
 packed ALand code. An invalid path is ignored (logged) and the bundled tree is
 used.
 
+**Data path** (Settings) controls where accounts, chats, and images live:
+
+| Setting | Data location | Survives reinstall? |
+| --- | --- | --- |
+| empty, no code path | `filesDir/aland-data` (app private) | No |
+| empty, code path set | `<code path>/data` | Yes |
+| explicit path | that folder | Yes |
+
+So a custom code path also moves the data out of app-private storage (matching
+the external `python3` fallback). Set an explicit data path when you want code
+and data in different places.
+
 `android_entry.py` is the in-process bootstrap: it puts the chosen root on
 `sys.path`, calls `server.run_server()`, and serves on a daemon thread.
 `run_server()` returns `(http_server, tunnel_or_none)` — the entry unpacks that

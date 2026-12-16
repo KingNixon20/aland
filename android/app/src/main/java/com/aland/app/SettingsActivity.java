@@ -41,8 +41,10 @@ public class SettingsActivity extends AppCompatActivity {
     private TextInputEditText hostInput;
     private TextInputEditText portInput;
     private TextInputEditText codePathInput;
+    private TextInputEditText dataPathInput;
     private TextInputLayout portLayout;
     private TextInputLayout codePathLayout;
+    private TextInputLayout dataPathLayout;
 
     private final ActivityResultLauncher<Uri> folderPicker =
             registerForActivityResult(new ActivityResultContracts.OpenDocumentTree(), uri -> {
@@ -56,6 +58,20 @@ public class SettingsActivity extends AppCompatActivity {
                 }
                 codePathLayout.setError(null);
                 codePathInput.setText(path);
+            });
+
+    private final ActivityResultLauncher<Uri> dataFolderPicker =
+            registerForActivityResult(new ActivityResultContracts.OpenDocumentTree(), uri -> {
+                if (uri == null) {
+                    return;
+                }
+                String path = resolveTreePath(uri);
+                if (path == null || path.isEmpty()) {
+                    dataPathLayout.setError(getString(R.string.settings_data_path_unresolved));
+                    return;
+                }
+                dataPathLayout.setError(null);
+                dataPathInput.setText(path);
             });
 
     @Override
@@ -78,14 +94,23 @@ public class SettingsActivity extends AppCompatActivity {
         hostInput = findViewById(R.id.hostInput);
         portInput = findViewById(R.id.portInput);
         codePathInput = findViewById(R.id.codePathInput);
+        dataPathInput = findViewById(R.id.dataPathInput);
         portLayout = findViewById(R.id.portLayout);
         codePathLayout = findViewById(R.id.codePathLayout);
+        dataPathLayout = findViewById(R.id.dataPathLayout);
 
         loadValues();
 
         codePathLayout.setEndIconOnClickListener(view -> {
             try {
                 folderPicker.launch(null);
+            } catch (Exception error) {
+                Toast.makeText(this, error.getMessage(), Toast.LENGTH_LONG).show();
+            }
+        });
+        dataPathLayout.setEndIconOnClickListener(view -> {
+            try {
+                dataFolderPicker.launch(null);
             } catch (Exception error) {
                 Toast.makeText(this, error.getMessage(), Toast.LENGTH_LONG).show();
             }
@@ -167,6 +192,7 @@ public class SettingsActivity extends AppCompatActivity {
         hostInput.setText(prefs.getString("host", "127.0.0.1"));
         portInput.setText(String.valueOf(prefs.getInt("port", 8080)));
         codePathInput.setText(prefs.getString("root", ""));
+        dataPathInput.setText(prefs.getString("data", ""));
     }
 
     private void saveAndFinish() {
@@ -201,11 +227,29 @@ public class SettingsActivity extends AppCompatActivity {
         }
         codePathLayout.setError(null);
 
+        String dataPath = textOf(dataPathInput);
+        if (!dataPath.isEmpty()) {
+            File dataDir = new File(dataPath);
+            if (!dataDir.isDirectory()) {
+                // Allow a folder that does not exist yet if its parent is writable.
+                File parent = dataDir.getParentFile();
+                if (parent == null || !parent.isDirectory() || !parent.canWrite()) {
+                    dataPathLayout.setError(getString(R.string.settings_data_path_invalid));
+                    return;
+                }
+            } else if (!dataDir.canWrite()) {
+                dataPathLayout.setError(getString(R.string.settings_data_path_invalid));
+                return;
+            }
+        }
+        dataPathLayout.setError(null);
+
         getSharedPreferences(PREFS, MODE_PRIVATE)
                 .edit()
                 .putString("host", host)
                 .putInt("port", port)
                 .putString("root", codePath)
+                .putString("data", dataPath)
                 .remove("python")
                 .remove("data")
                 .apply();

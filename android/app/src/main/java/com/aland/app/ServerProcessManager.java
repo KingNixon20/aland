@@ -235,10 +235,8 @@ public final class ServerProcessManager {
         if (appContext == null || !BundledPython.isAvailable()) {
             return false;
         }
-        File data = dataPath.isEmpty()
-                ? BundledRuntime.dataDir(appContext)
-                : new File(dataPath);
         File custom = resolveCustomCodeRootLocked();
+        File data = resolveDataDirLocked(custom);
         if (custom != null && startBundledAtLocked(custom, data)) {
             return true;
         }
@@ -277,6 +275,21 @@ public final class ServerProcessManager {
         setState(STATE_RUNNING, lastDetail);
         restartAttempts = 0;
         return true;
+    }
+
+    /**
+     * Data directory priority: explicit setting, then {@code <root>/data} when a
+     * custom code path is set (survives app reinstall), then app-private
+     * {@code filesDir/aland-data}.
+     */
+    private File resolveDataDirLocked(File customRoot) {
+        if (dataPath != null && !dataPath.trim().isEmpty()) {
+            return new File(dataPath.trim());
+        }
+        if (customRoot != null) {
+            return new File(customRoot, "data");
+        }
+        return BundledRuntime.dataDir(appContext);
     }
 
     /** User-supplied server code path, or null when unset/unusable. */
@@ -326,6 +339,7 @@ public final class ServerProcessManager {
         }
         String python = resolvePythonLocked();
         String root = resolveRootLocked();
+        File custom = resolveCustomCodeRootLocked();
         File serverPy = new File(root, "server.py");
         if (python.isEmpty()) {
             lastDetail = "bundled Python unavailable and no system python3 found";
@@ -345,7 +359,8 @@ public final class ServerProcessManager {
         command.add("--port");
         command.add(String.valueOf(port));
         command.add("--data");
-        command.add(dataPath.isEmpty() ? new File(root, "data").getAbsolutePath() : dataPath);
+        File data = resolveDataDirLocked(custom != null ? custom : new File(root));
+        command.add(data.getAbsolutePath());
 
         try {
             ProcessBuilder builder = new ProcessBuilder(command);
