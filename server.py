@@ -11785,6 +11785,17 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError as error:
                 return self._json(400, {"error": str(error)})
             return self._json(200, result)
+        elif path == "/api/agent/heartbeat/tick" and method == "POST":
+            # Server-side companion heartbeat: run one beat now (wake button,
+            # tests, or the Android app). Loopback only, like the other bridges.
+            if self._direct_client_ip() not in LOOPBACK:
+                return self._err(403, "local bridge is loopback-only")
+            body = self._body_json() if self.headers.get("Content-Length") else {}
+            target = (body or {}).get("userId") or user_id
+            import companion_heartbeat
+            with lock:
+                result = companion_heartbeat.wake_companion(target)
+            return self._json(200, result)
         elif path in ("/api/agent/proactive/check", "/api/agent/proactive/reset"):
             if self.headers.get("X-ALand-Agent") != "1":
                 return self._err(403, "agent runtime only")
@@ -12156,6 +12167,11 @@ def run_server(host="0.0.0.0", port=8080, data=None, insecure=False, tunnel="off
     init_db()
     start_peer_agent_loop()
     start_abay_buyer_loop()
+    try:
+        import companion_heartbeat
+        companion_heartbeat.start_companion_heartbeat()
+    except Exception:
+        traceback.print_exc()
     bind_host = normalize_bind_host(host)
     LOOPBACK_ONLY = is_loopback_bind(bind_host)
     tunnel_kind = str(tunnel or "off").strip().lower()

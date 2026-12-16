@@ -6135,6 +6135,10 @@ ${recent}
   window.addEventListener("focus", reconcileOnWake);
   window.addEventListener("pageshow", reconcileOnWake);
 
-  refreshProvider().then(() => scheduleNext());
+  // Heartbeat now runs server-side (companion_heartbeat.py). The browser no
+  // longer arms the autonomous tick. Interactive turns (user typing) still
+  // work through request()/requestWhenIdle(); those are user-driven, not the
+  // heartbeat.
+  refreshProvider();
 })();
 
