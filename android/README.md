@@ -85,8 +85,10 @@ restaged, so files removed in a new build cannot linger). Live data goes to
 
 **Server code path** (Settings) overrides the bundled tree: if set to a folder
 that contains `server.py`, that copy is used instead of `filesDir/aland-app`.
-Leave it empty for the packed ALand code. An invalid path is ignored (logged)
-and the bundled tree is used.
+The folder is chosen with the **system document picker** (Storage Access
+Framework) and resolved to a real filesystem path. Leave it empty for the
+packed ALand code. An invalid path is ignored (logged) and the bundled tree is
+used.
 
 `android_entry.py` is the in-process bootstrap: it puts the chosen root on
 `sys.path`, calls `server.run_server()`, and serves on a daemon thread.

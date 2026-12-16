@@ -38,11 +38,6 @@
             android:windowSoftInputMode="adjustResize" />
 
         <activity
-            android:name=".PathPickerActivity"
-            android:exported="false"
-            android:windowSoftInputMode="adjustResize" />
-
-        <activity
             android:name=".UsersActivity"
             android:exported="false"
             android:windowSoftInputMode="adjustResize" />

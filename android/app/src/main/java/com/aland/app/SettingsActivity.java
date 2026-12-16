@@ -2,8 +2,10 @@ package com.aland.app;
 
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.database.Cursor;
 import android.net.Uri;
 import android.os.Bundle;
+import android.provider.DocumentsContract;
 import android.widget.Toast;
 
 import androidx.activity.OnBackPressedCallback;
@@ -19,9 +21,16 @@ import com.google.android.material.button.MaterialButton;
 import com.google.android.material.textfield.TextInputEditText;
 import com.google.android.material.textfield.TextInputLayout;
 
+import java.io.File;
+
 /**
  * Connection + optional server-code path. Python ships inside the APK; the
  * ALand tree is bundled too unless the user points at their own copy.
+ *
+ * The folder field uses the system document picker ({@code OpenDocumentTree})
+ * and resolves the returned {@code content://} URI to a real filesystem path,
+ * because {@link ServerProcessManager} needs a POSIX path containing
+ * {@code server.py}.
  */
 public class SettingsActivity extends AppCompatActivity {
     private static final String PREFS = "aland_android";
@@ -32,15 +41,18 @@ public class SettingsActivity extends AppCompatActivity {
     private TextInputLayout portLayout;
     private TextInputLayout codePathLayout;
 
-    private final ActivityResultLauncher<Intent> folderPicker =
-            registerForActivityResult(new ActivityResultContracts.StartActivityForResult(), result -> {
-                if (result.getResultCode() != RESULT_OK || result.getData() == null) {
+    private final ActivityResultLauncher<Uri> folderPicker =
+            registerForActivityResult(new ActivityResultContracts.OpenDocumentTree(), uri -> {
+                if (uri == null) {
                     return;
                 }
-                String path = result.getData().getStringExtra(PathPickerActivity.EXTRA_SELECTED_PATH);
-                if (path != null) {
-                    codePathInput.setText(path);
+                String path = resolveTreePath(uri);
+                if (path == null || path.isEmpty()) {
+                    codePathLayout.setError(getString(R.string.settings_code_path_unresolved));
+                    return;
                 }
+                codePathLayout.setError(null);
+                codePathInput.setText(path);
             });
 
     @Override
@@ -68,7 +80,13 @@ public class SettingsActivity extends AppCompatActivity {
 
         loadValues();
 
-        codePathLayout.setEndIconOnClickListener(view -> openFolderPicker());
+        codePathLayout.setEndIconOnClickListener(view -> {
+            try {
+                folderPicker.launch(null);
+            } catch (Exception error) {
+                Toast.makeText(this, error.getMessage(), Toast.LENGTH_LONG).show();
+            }
+        });
 
         MaterialButton saveButton = findViewById(R.id.saveButton);
         saveButton.setOnClickListener(view -> saveAndFinish());
@@ -76,11 +94,69 @@ public class SettingsActivity extends AppCompatActivity {
         openWebButton.setOnClickListener(view -> openWebApp());
     }
 
-    private void openFolderPicker() {
-        Intent intent = new Intent(this, PathPickerActivity.class);
-        intent.putExtra(PathPickerActivity.EXTRA_MODE, PathPickerActivity.MODE_DIR);
-        intent.putExtra(PathPickerActivity.EXTRA_START_PATH, textOf(codePathInput));
-        folderPicker.launch(intent);
+    /**
+     * Maps a system document-tree URI to a real path the server can open.
+     * External-storage trees ({@code primary:…} / {@code XXXX-XXXX:…}) resolve
+     * under {@code /storage}; anything else needs a queryable {@code _data}
+     * column. Returns empty when no filesystem path is available.
+     */
+    private String resolveTreePath(Uri uri) {
+        try {
+            if ("file".equalsIgnoreCase(uri.getScheme())) {
+                return uri.getPath();
+            }
+            if (!DocumentsContract.isTreeUri(uri) && !DocumentsContract.isDocumentUri(this, uri)) {
+                return queryDataPath(uri);
+            }
+            String docId;
+            try {
+                docId = DocumentsContract.getTreeDocumentId(uri);
+            } catch (IllegalArgumentException error) {
+                docId = DocumentsContract.getDocumentId(uri);
+            }
+            if (docId == null || docId.isEmpty()) {
+                return queryDataPath(uri);
+            }
+            // "primary:Download/ALands-code" or "0123-ABCD:ALands-code"
+            int colon = docId.indexOf(':');
+            if (colon > 0) {
+                String volume = docId.substring(0, colon);
+                String rest = docId.substring(colon + 1);
+                if ("primary".equalsIgnoreCase(volume)) {
+                    return new File("/storage/emulated/0", rest).getAbsolutePath();
+                }
+                return new File("/storage/" + volume, rest).getAbsolutePath();
+            }
+            if ("primary".equalsIgnoreCase(docId)) {
+                return "/storage/emulated/0";
+            }
+            return new File("/storage", docId).getAbsolutePath();
+        } catch (Exception error) {
+            return queryDataPath(uri);
+        }
+    }
+
+    private String queryDataPath(Uri uri) {
+        Cursor cursor = null;
+        try {
+            cursor = getContentResolver().query(uri, new String[]{"_data"}, null, null, null);
+            if (cursor != null && cursor.moveToFirst()) {
+                int index = cursor.getColumnIndex("_data");
+                if (index >= 0) {
+                    String path = cursor.getString(index);
+                    if (path != null && !path.isEmpty()) {
+                        return path;
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+            // provider may not expose _data
+        } finally {
+            if (cursor != null) {
+                cursor.close();
+            }
+        }
+        return "";
     }
 
     private void loadValues() {
@@ -109,8 +185,8 @@ public class SettingsActivity extends AppCompatActivity {
 
         String codePath = textOf(codePathInput);
         if (!codePath.isEmpty()) {
-            java.io.File dir = new java.io.File(codePath);
-            if (!dir.isDirectory() || !new java.io.File(dir, "server.py").isFile()) {
+            File dir = new File(codePath);
+            if (!dir.isDirectory() || !new File(dir, "server.py").isFile()) {
                 codePathLayout.setError(getString(R.string.settings_code_path_invalid));
                 return;
             }
