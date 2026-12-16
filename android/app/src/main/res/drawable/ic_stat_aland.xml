@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Status-bar notification glyph: white server-rack silhouette. -->
+<!-- Status-bar glyph: same four-pointed star as the launcher, pure white. -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="24dp"
     android:height="24dp"
@@ -7,8 +7,9 @@
     android:viewportHeight="24">
     <path
         android:fillColor="#FFFFFFFF"
-        android:pathData="M3.5,3.25h17a1.25,1.25 0,0 1 1.25,1.25v3.25a1.25,1.25 0,0 1 -1.25,1.25h-17a1.25,1.25 0,0 1 -1.25,-1.25v-3.25a1.25,1.25 0,0 1 1.25,-1.25zM3.5,10.25h17a1.25,1.25 0,0 1 1.25,1.25v3.25a1.25,1.25 0,0 1 -1.25,1.25h-17a1.25,1.25 0,0 1 -1.25,-1.25v-3.25a1.25,1.25 0,0 1 1.25,-1.25zM3.5,17.25h17a1.25,1.25 0,0 1 1.25,1.25v2.25a1.25,1.25 0,0 1 -1.25,1.25h-17a1.25,1.25 0,0 1 -1.25,-1.25v-2.25a1.25,1.25 0,0 1 1.25,-1.25z" />
-    <path
-        android:fillColor="#FFFFFFFF"
-        android:pathData="M5.75,5.15a1,1 0,1 1 0,2a1,1 0,1 1 0,-2M5.75,12.15a1,1 0,1 1 0,2a1,1 0,1 1 0,-2M5.75,19.15a1,1 0,1 1 0,2a1,1 0,1 1 0,-2" />
+        android:pathData="M12,7
+                         Q13.4,10 17,12
+                         Q13.4,14 12,17
+                         Q10.6,14 7,12
+                         Q10.6,10 12,7 Z" />
 </vector>

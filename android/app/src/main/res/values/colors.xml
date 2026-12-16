@@ -2,7 +2,7 @@
 <resources>
     <!-- Brand -->
     <color name="ic_launcher_bg">#1B3A4B</color>
-    <color name="ic_launcher_fg">#7FDBDA</color>
+    <color name="ic_launcher_fg">#F2FAFA</color>
 
     <!-- Light -->
     <color name="md_primary">#1B3A4B</color>
