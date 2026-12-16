@@ -8,10 +8,12 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.PowerManager;
 import android.provider.Settings;
+import android.view.LayoutInflater;
 import android.view.MenuItem;
 import android.view.View;
 import android.widget.Button;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import androidx.appcompat.app.AppCompatActivity;
 import androidx.core.content.ContextCompat;
@@ -21,11 +23,20 @@ import androidx.core.view.WindowInsetsCompat;
 import androidx.recyclerview.widget.LinearLayoutManager;
 import androidx.recyclerview.widget.RecyclerView;
 
+import androidx.appcompat.app.AlertDialog;
+
 import com.google.android.material.appbar.MaterialToolbar;
+import com.google.android.material.button.MaterialButton;
+import com.google.android.material.checkbox.MaterialCheckBox;
+import com.google.android.material.textfield.TextInputEditText;
+
+import org.json.JSONObject;
 
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 /**
  * Control surface: Start/Stop, open web app, live logs, and agents.
@@ -51,6 +62,7 @@ public class MainActivity extends AppCompatActivity {
     private final LogAdapter logAdapter = new LogAdapter();
     private final AgentAdapter agentAdapter = new AgentAdapter();
     private final Handler handler = new Handler(Looper.getMainLooper());
+    private final ExecutorService io = Executors.newSingleThreadExecutor();
     private boolean logPaused;
     private boolean scrollToBottom = true;
 
@@ -130,6 +142,23 @@ public class MainActivity extends AppCompatActivity {
         super.onResume();
         renderState(ServerService.UI_STATE.get(), ServerService.UI_DETAIL.get());
         refreshBattery();
+        invalidateOptionsMenu();
+    }
+
+    @Override
+    public boolean onPrepareOptionsMenu(android.view.Menu menu) {
+        MenuItem login = menu.findItem(R.id.action_login);
+        if (login != null) {
+            JSONObject user = AuthApi.currentUser(prefs());
+            if (AuthApi.isSignedIn(prefs())) {
+                String name = user == null ? getString(R.string.login_signed_in_as)
+                        : user.optString("username", getString(R.string.login_signed_in_as));
+                login.setTitle(name);
+            } else {
+                login.setTitle(R.string.login_title);
+            }
+        }
+        return super.onPrepareOptionsMenu(menu);
     }
 
     @Override
@@ -145,6 +174,10 @@ public class MainActivity extends AppCompatActivity {
         }
         if (item.getItemId() == R.id.action_users) {
             startActivity(new Intent(this, UsersActivity.class));
+            return true;
+        }
+        if (item.getItemId() == R.id.action_login) {
+            openLoginPanel();
             return true;
         }
         return false;
@@ -279,6 +312,140 @@ public class MainActivity extends AppCompatActivity {
             Intent intent = new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS);
             startActivity(intent);
         }
+    }
+
+    // ---- Login panel ----------------------------------------------------
+
+    private void openLoginPanel() {
+        if (AuthApi.isSignedIn(prefs())) {
+            showSignedInPanel();
+            return;
+        }
+        showLoginDialog();
+    }
+
+    private SharedPreferences prefs() {
+        return getSharedPreferences(PREFS, MODE_PRIVATE);
+    }
+
+    private void showSignedInPanel() {
+        JSONObject user = AuthApi.currentUser(prefs());
+        String name = user == null ? "" : user.optString("displayName", user.optString("username", ""));
+        if (name.isEmpty()) {
+            name = AuthApi.sessionToken(prefs()).isEmpty() ? "" : getString(R.string.login_signed_in_as);
+        }
+        String[] options = {getString(R.string.login_sign_out)};
+        new AlertDialog.Builder(this)
+                .setTitle(getString(R.string.login_success, name))
+                .setItems(options, (dialog, which) -> signOut())
+                .setNegativeButton(android.R.string.cancel, null)
+                .show();
+    }
+
+    private void showLoginDialog() {
+        View form = LayoutInflater.from(this).inflate(R.layout.dialog_login, null, false);
+        TextInputEditText identifier = form.findViewById(R.id.loginIdentifier);
+        TextInputEditText password = form.findViewById(R.id.loginPassword);
+        TextInputEditText username = form.findViewById(R.id.loginUsername);
+        TextInputEditText displayName = form.findViewById(R.id.loginDisplayName);
+        TextInputEditText email = form.findViewById(R.id.loginEmail);
+        MaterialCheckBox remember = form.findViewById(R.id.loginRemember);
+        TextView error = form.findViewById(R.id.loginError);
+        View signupExtra = form.findViewById(R.id.loginSignupExtra);
+        MaterialButton submit = form.findViewById(R.id.loginSubmit);
+        MaterialButton toggle = form.findViewById(R.id.loginSignupToggle);
+
+        final boolean[] signupMode = {false};
+        toggle.setOnClickListener(view -> {
+            signupMode[0] = !signupMode[0];
+            signupExtra.setVisibility(signupMode[0] ? View.VISIBLE : View.GONE);
+            submit.setText(signupMode[0] ? R.string.login_signup_action : R.string.login_action);
+            toggle.setText(signupMode[0] ? R.string.login_to_signin : R.string.login_to_signup);
+        });
+
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setView(form)
+                .setNegativeButton(android.R.string.cancel, null)
+                .create();
+
+        submit.setOnClickListener(view -> {
+            error.setVisibility(View.GONE);
+            String id = text(identifier);
+            String pw = text(password);
+            if (signupMode[0]) {
+                if (text(username).isEmpty() || pw.length() < 8) {
+                    showError(error, getString(R.string.admin_create_invalid));
+                    return;
+                }
+                dialog.dismiss();
+                signup(text(username), text(displayName), text(email), pw, remember.isChecked());
+            } else {
+                if (id.isEmpty() || pw.isEmpty()) {
+                    showError(error, getString(R.string.login_invalid));
+                    return;
+                }
+                dialog.dismiss();
+                login(id, pw, remember.isChecked());
+            }
+        });
+        dialog.show();
+    }
+
+    private static String text(TextInputEditText input) {
+        return input.getText() == null ? "" : input.getText().toString().trim();
+    }
+
+    private static void showError(TextView error, String message) {
+        error.setText(message);
+        error.setVisibility(View.VISIBLE);
+    }
+
+    private void login(String identifier, String password, boolean remember) {
+        SharedPreferences prefs = prefs();
+        String host = prefs.getString(KEY_HOST, "127.0.0.1");
+        int port = prefs.getInt(KEY_PORT, 8080);
+        io.execute(() -> {
+            JSONObject result = AuthApi.login(prefs, host, port, identifier, password, remember);
+            handler.post(() -> afterAuth(result));
+        });
+    }
+
+    private void signup(String username, String displayName, String email, String password, boolean remember) {
+        SharedPreferences prefs = prefs();
+        String host = prefs.getString(KEY_HOST, "127.0.0.1");
+        int port = prefs.getInt(KEY_PORT, 8080);
+        io.execute(() -> {
+            JSONObject result = AuthApi.signup(prefs, host, port, username, displayName, email, password, remember);
+            handler.post(() -> afterAuth(result));
+        });
+    }
+
+    private void signOut() {
+        SharedPreferences prefs = prefs();
+        String host = prefs.getString(KEY_HOST, "127.0.0.1");
+        int port = prefs.getInt(KEY_PORT, 8080);
+        io.execute(() -> {
+            AuthApi.logout(prefs, host, port);
+            handler.post(() -> {
+                Toast.makeText(this, R.string.login_signed_out, Toast.LENGTH_SHORT).show();
+                invalidateOptionsMenu();
+            });
+        });
+    }
+
+    private void afterAuth(JSONObject result) {
+        if (result == null || !result.optBoolean("okHttp", false)) {
+            String message = result == null ? "" : result.optString("error", "");
+            Toast.makeText(this, getString(R.string.login_failed, message), Toast.LENGTH_LONG).show();
+            return;
+        }
+        JSONObject user = result.optJSONObject("user");
+        String name = user == null ? "" : user.optString("displayName", user.optString("username", ""));
+        if (name.isEmpty()) {
+            name = getString(R.string.login_signed_in_as);
+        }
+        Toast.makeText(this, getString(R.string.login_success, name), Toast.LENGTH_SHORT).show();
+        invalidateOptionsMenu();
     }
 
     /** Simple adapters for logs + agents. */
