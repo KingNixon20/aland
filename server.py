@@ -61,6 +61,7 @@ import peer_agent
 import github_service
 import reddit_service
 import resident_service
+import server_log
 import wallet_service
 import web_tools_service
 import webapps_service
@@ -9791,7 +9792,8 @@ def run_peer_agent_beat(agent_id=resident_service.LEGACY_ID, force=False):
         chat=chat,
         search=lambda query: peer_agent_web_search(host, query),
         image_search=lambda query: peer_agent_image_search(host, query),
-        logger=lambda message: print("resident %s: %s" % (agent_id, message)),
+        logger=lambda message: server_log.log_heartbeat(
+            "resident", "%s · %s" % (agent_id, message), color="bright_green"),
     )
     if not configured:
         profile = runtime.load()
@@ -9958,9 +9960,24 @@ def _peer_agent_loop():
             for agent_id in world_resident_ids():
                 try:
                     if peer_agent_due(agent_id):
-                        run_peer_agent_beat(agent_id)
+                        server_log.log_heartbeat(
+                            "peer", "%s · beat due · running resident turn" % agent_id,
+                            color="bright_green")
+                        outcome = run_peer_agent_beat(agent_id)
+                        reason = (outcome or {}).get("reason") or (
+                            "acted" if (outcome or {}).get("acted") else "quiet")
+                        server_log.log_heartbeat(
+                            "peer", "%s · %s%s" % (
+                                agent_id, reason,
+                                " · " + str((outcome or {}).get("error") or "")[:80]
+                                if (outcome or {}).get("error") else "",
+                            ),
+                            level="error" if (outcome or {}).get("error") else "info",
+                            color="bright_green",
+                        )
                 except Exception:
                     traceback.print_exc()
+                    server_log.log_error("peer %s · beat crashed" % agent_id)
         except Exception:
             traceback.print_exc()
         time.sleep(PEER_AGENT_POLL_SEC)
@@ -9975,6 +9992,11 @@ def start_peer_agent_loop():
         target=_peer_agent_loop, name="peer-agent-heartbeat", daemon=True,
     )
     _peer_agent_thread.start()
+    server_log.log_line(
+        "server",
+        "peer-agent heartbeat daemon started · poll every %ss" % PEER_AGENT_POLL_SEC,
+        color="bright_green",
+    )
     return _peer_agent_thread
 
 
@@ -9994,11 +10016,15 @@ def _abay_fake_buyer_loop():
                 try:
                     result = abay_service.maybe_simulate_buyer(user_id)
                     if result.get("order"):
-                        print("aBay fake buyer %s bought %s from %s" % (
-                            (result.get("fakeBuyer") or {}).get("name", "a buyer"),
-                            result["order"].get("listingTitle") or result["order"].get("id"),
-                            user_id,
-                        ))
+                        server_log.log_heartbeat(
+                            "abay",
+                            "%s bought %s from %s" % (
+                                (result.get("fakeBuyer") or {}).get("name", "a buyer"),
+                                result["order"].get("listingTitle") or result["order"].get("id"),
+                                user_id,
+                            ),
+                            color="bright_yellow",
+                        )
                 except Exception:
                     traceback.print_exc()
         except Exception:
@@ -10015,6 +10041,11 @@ def start_abay_buyer_loop():
         target=_abay_fake_buyer_loop, name="abay-fake-buyer", daemon=True,
     )
     _abay_buyer_thread.start()
+    server_log.log_line(
+        "server",
+        "aBay fake-buyer daemon started · poll every %ss" % ABAY_BUYER_POLL_SEC,
+        color="bright_yellow",
+    )
     return _abay_buyer_thread
 
 
@@ -12172,6 +12203,7 @@ def run_server(host="0.0.0.0", port=8080, data=None, insecure=False, tunnel="off
         companion_heartbeat.start_companion_heartbeat()
     except Exception:
         traceback.print_exc()
+        server_log.log_error("companion heartbeat failed to start")
     bind_host = normalize_bind_host(host)
     LOOPBACK_ONLY = is_loopback_bind(bind_host)
     tunnel_kind = str(tunnel or "off").strip().lower()

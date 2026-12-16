@@ -13,6 +13,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import companion_heartbeat  # noqa: E402
+import server_log  # noqa: E402
 import server  # noqa: E402
 
 
@@ -20,6 +21,8 @@ class CompanionHeartbeatTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.mkdtemp(prefix="aland-companion-")
         self.original_data = server.DATA
+        self.original_log = server_log.LOG_PATH_OVERRIDE
+        server_log.LOG_PATH_OVERRIDE = Path(self.temp) / "heartbeat.log"
         server.DATA = Path(self.temp)
         (server.DATA / "users").mkdir(parents=True, exist_ok=True)
         self.user_id = "user-1"
@@ -43,6 +46,7 @@ class CompanionHeartbeatTests(unittest.TestCase):
 
     def tearDown(self):
         server.DATA = self.original_data
+        server_log.LOG_PATH_OVERRIDE = self.original_log
         shutil.rmtree(self.temp, ignore_errors=True)
 
     def _state(self, **agent_extra):
@@ -144,6 +148,8 @@ class CompanionDesireTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.mkdtemp(prefix="aland-desire-")
         self.original_data = server.DATA
+        self.original_log = server_log.LOG_PATH_OVERRIDE
+        server_log.LOG_PATH_OVERRIDE = Path(self.temp) / "heartbeat.log"
         server.DATA = Path(self.temp)
         (server.DATA / "users").mkdir(parents=True, exist_ok=True)
         self.user_id = "user-desire-1"
@@ -166,6 +172,7 @@ class CompanionDesireTests(unittest.TestCase):
 
     def tearDown(self):
         server.DATA = self.original_data
+        server_log.LOG_PATH_OVERRIDE = self.original_log
         shutil.rmtree(self.temp, ignore_errors=True)
 
     def test_desire_executes_an_mcp_tool_server_side(self):

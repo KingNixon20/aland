@@ -17,6 +17,8 @@ import time
 import traceback
 import uuid
 
+import server_log
+
 # Tunables
 COMPANION_POLL_SEC = 30
 MAX_REPLY_TOKENS = 700
@@ -73,6 +75,14 @@ def _beat_lock(user_id: str) -> threading.Lock:
             lock = threading.Lock()
             _beat_locks[user_id] = lock
         return lock
+
+
+def _beat_log(user_id, message, level="info"):
+    """One coloured heartbeat line in the server CLI / aland-server.log."""
+    try:
+        server_log.log_heartbeat("companion", "%s · %s" % (user_id, message), level=level)
+    except Exception:
+        pass
 
 
 def _now_iso() -> str:
@@ -307,22 +317,26 @@ def run_companion_beat(user_id, server_mod=None) -> dict:
     lock = _beat_lock(user_id)
     if not lock.acquire(blocking=False):
         result["reason"] = "busy"
+        _beat_log(user_id, "skipped · previous beat still running")
         return result
     try:
         cfg = server.read_user_provider_config(user_id)
         if not _provider_ready(cfg):
             result["reason"] = "no-provider"
+            _beat_log(user_id, "idle · no provider configured", level="error")
             return result
 
         with server.lock:
             state = server.read_user_state(user_id)
             if not isinstance(state, dict):
                 result["reason"] = "no-state"
+                _beat_log(user_id, "idle · no saved state", level="error")
                 return result
 
             hb = state.get("heartbeat") if isinstance(state.get("heartbeat"), dict) else {}
             if hb.get("paused") is True:
                 result["reason"] = "paused"
+                _beat_log(user_id, "paused · autonomy is paused")
                 return result
 
             status = _status(state)
@@ -343,6 +357,19 @@ def run_companion_beat(user_id, server_mod=None) -> dict:
                 server.write_user_state(user_id, state)
                 result.update({"ok": True, "reason": reason, "acted": acted})
                 result.update(extra)
+                bits = [reason, status, "tick #%s" % hb["tickCount"]]
+                if acted:
+                    bits.insert(0, "ACT")
+                if extra.get("tool"):
+                    bits.append("tool=%s" % extra["tool"])
+                if extra.get("pending"):
+                    bits.append("%s note(s)" % extra["pending"])
+                if extra.get("note"):
+                    bits.append(str(extra["note"])[:80])
+                if extra.get("error"):
+                    bits.append("err=%s" % str(extra["error"])[:80])
+                _beat_log(user_id, " · ".join(bits),
+                          level="error" if extra.get("error") else "info")
                 return result
 
             if pending:
@@ -376,6 +403,7 @@ def run_companion_beat(user_id, server_mod=None) -> dict:
                     server.write_user_state(user_id, state)
                     result["reason"] = "provider-error"
                     result["error"] = str(error)[:200]
+                    _beat_log(user_id, "provider-error · %s" % result["error"], level="error")
                     return result
 
                 # Surface a send_message tool result as the chat reply when the
@@ -483,6 +511,7 @@ def run_companion_beat(user_id, server_mod=None) -> dict:
         traceback.print_exc()
         result["reason"] = "error"
         result["error"] = str(error)[:200]
+        _beat_log(user_id, "error · %s" % result["error"], level="error")
         return result
     finally:
         lock.release()
@@ -785,6 +814,11 @@ def start_companion_heartbeat():
         return _thread
     _thread = threading.Thread(target=_loop, name="companion-heartbeat", daemon=True)
     _thread.start()
+    server_log.log_line(
+        "server",
+        "companion heartbeat daemon started · poll every %ss" % COMPANION_POLL_SEC,
+        color="bright_magenta",
+    )
     return _thread
 
 
