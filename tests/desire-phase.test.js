@@ -162,7 +162,10 @@ async function runDesire(options = {}) {
   vm.createContext(context);
   vm.runInContext(fs.readFileSync(path.join(__dirname, "..", "agent.js"), "utf8"), context, { filename: "agent.js" });
   await wait(25);
-  context.ALandHeartbeat.tick();
+  // Desire/social are server-owned in production; the unit tests drive the
+  // client phase functions in the same order the old tick used to run them.
+  await context.ALandHeartbeat.desirePhase();
+  await context.ALandHeartbeat.socialPhase();
   await wait(options.waitMs || 260);
   return { state, traces, hostCalls, searchCalls, chatPrompts, preferences };
 }

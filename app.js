@@ -1623,8 +1623,13 @@ window.ALandHost = {
   },
   requestHeartbeat(delay = 0) {
     // Queue behind any in-flight turn instead of firing into the busy skip:
-    // "Tick now" then runs the moment the turn releases the beat.
+    // "Tick now" then runs the moment the turn releases the beat. The
+    // autonomous beat itself is server-owned; kick the companion daemon too
+    // so a tab-open wake still advances desire/social work without a tab.
     const hb = window.ALandHeartbeat;
+    if (hb?.requestServerTick) {
+      Promise.resolve(hb.requestServerTick()).catch(() => {});
+    }
     if (hb?.requestWhenIdle) hb.requestWhenIdle(delay);
     else hb?.request?.(delay);
   },

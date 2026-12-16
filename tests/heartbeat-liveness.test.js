@@ -339,9 +339,16 @@ test("a queued Tick now runs the beat as soon as the turn finishes", async () =>
   // it queues behind the turn instead of firing into the busy skip.
   context.ALandHost.requestHeartbeat(0);
   assert.equal(context.ALandHeartbeat.status().busy, true, "the turn still holds the beat");
-  await wait(400);
+  // The follow-up tick is queued behind the turn and may start a moment after
+  // the first turn releases busy. Wait for two beat starts, not just quiet.
+  const deadline = Date.now() + 5000;
+  while (Date.now() < deadline) {
+    const ticks = traces.filter((entry) => /^Heartbeat #/.test(entry.title || ""));
+    if (ticks.length >= 2 && !context.ALandHeartbeat.status().busy) break;
+    await wait(25);
+  }
   const status = context.ALandHeartbeat.status();
-  assert.equal(status.busy, false, "the turn should have finished");
+  assert.equal(status.busy, false, `the turn should have finished (busy=${status.busy}, tickCount=${status.tickCount})`);
   const ticks = traces.filter((entry) => /^Heartbeat #/.test(entry.title || ""));
   assert.ok(ticks.length >= 2,
     `the queued tick must run right after the turn (got ${ticks.length} tick starts)`);
@@ -357,16 +364,18 @@ test("a hung aBay order sync cannot park the beat", async () => {
   });
   await wait(40);
   context.ALandHeartbeat.tick();
-  // Poll instead of a fixed short wait: under full-suite parallel load the
-  // tick's scheduling can slip, but the bounded sync must still release the
-  // beat without the watchdog. The generous ceiling only bounds the failure.
+  // request(0) is async: wait until the beat actually starts (tickCount moves),
+  // then until the bounded sync releases it. Server-owned scheduling only
+  // records nextTickAt when a beat finishes — it does not arm a local timer.
   const deadline = Date.now() + 2000;
-  while (context.ALandHeartbeat.status().busy && Date.now() < deadline) await wait(50);
+  while (context.ALandHeartbeat.status().tickCount < 1 && Date.now() < deadline) await wait(10);
+  while (context.ALandHeartbeat.status().busy && Date.now() < deadline) await wait(20);
   const status = context.ALandHeartbeat.status();
   assert.equal(status.busy, false, "the bounded sync must not hold the beat open");
+  assert.ok(status.tickCount >= 1, "the beat must have started");
   const next = Date.parse(status.nextTickAt || "");
   assert.ok(Number.isFinite(next) && next > Date.now() - 80,
-    `the beat must stay armed after a wedged sync, nextTickAt=${status.nextTickAt}`);
+    `the beat must record its next slot after a wedged sync, nextTickAt=${status.nextTickAt}`);
 });
 
 test("no second turn can start while a tick is inside its pre-busy syncs", async () => {

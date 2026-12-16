@@ -5558,14 +5558,16 @@ ${recent}
   }
 
   function scheduleNext(delay, options = {}) {
+    // The autonomous chain is owned by companion_heartbeat.py on the server.
+    // The browser only records the projected next beat for the UI and for
+    // wake-time reconciliation; it never arms a local timer that would
+    // double-run desire/social work beside the server daemon.
     clearTimeout(timer);
+    timer = null;
     const hb = heartbeat();
     const status = currentState();
     const wait = effectiveWaitMs(status, hb, delay);
     hb.nextTickAt = new Date(Date.now() + wait).toISOString();
-    // Arm the beat before any persistence: a storage failure must never leave
-    // the heartbeat without a scheduled tick (that kills it permanently).
-    timer = setTimeout(() => { timer = null; tick(); }, wait);
     try {
       saveState();
     } catch { /* persistence is best-effort */ }
@@ -5573,8 +5575,8 @@ ${recent}
       trace({
         kind: "heartbeat",
         title: `Next heartbeat in ${Math.max(1, Math.round(wait / 1000))}s`,
-        detail: `Scheduled for ${new Date(hb.nextTickAt).toLocaleTimeString()} while ${status}.`,
-        meta: { nextTickAt: hb.nextTickAt, intervalSec: Math.round(wait / 1000) },
+        detail: `Server-owned beat around ${new Date(hb.nextTickAt).toLocaleTimeString()} while ${status}.`,
+        meta: { nextTickAt: hb.nextTickAt, intervalSec: Math.round(wait / 1000), serverOwned: true },
       });
     }
   }
@@ -5610,18 +5612,9 @@ ${recent}
   }
 
   async function syncAbayOrders(options = {}) {
-    let simulated = null;
-    if (options.simulate && Math.random() < 0.08) {
-      try {
-        const response = await fetch("/api/abay/simulate-buyer", {
-          method: "POST",
-          credentials: "same-origin",
-          headers: { "content-type": "application/json", "X-ALand-Agent": "1" },
-          body: "{}",
-        });
-        if (response.ok) simulated = await response.json().catch(() => null);
-      } catch { /* the marketplace is optional */ }
-    }
+    // Buyer demand is server-owned (abay-fake-buyer daemon). The browser only
+    // refreshes the order list so the UI and prompts stay current — never a
+    // second simulate-buyer roll beside the server loop.
     try {
       const response = await fetch("/api/abay/orders?status=awaiting_delivery", {
         credentials: "same-origin",
@@ -5642,13 +5635,6 @@ ${recent}
       if (before !== JSON.stringify(next)) {
         state.abayOrders = next;
         saveState();
-      }
-      if (simulated && simulated.order) {
-        try {
-          window.dispatchEvent(new CustomEvent("aland:abay-updated", {
-            detail: { source: "heartbeat", order: simulated.order.id },
-          }));
-        } catch { /* the phone may be closed */ }
       }
     } catch { /* the next heartbeat retries */ }
   }
@@ -5817,14 +5803,12 @@ ${recent}
           }
           // else: waiting out its retry window — the 1s fast poll claims it.
         } else {
-          // The heartbeat is idle: this is the only place the agent may act on
-          // its own desires. Existing task handling above is untouched. The
-          // shared desire check goes first, then aNdieNetwork gets its own
-          // guaranteed social moment so the social app cannot be crowded out.
-          // A message that lands mid-phase aborts the autonomous work so the
-          // user's reply is the next thing this agent does.
-          // First wake ever: draw the profile picture before any other
-          // self-directed work. Later wakes skip this entirely.
+          // Self-directed work also runs in companion_heartbeat.py so it keeps
+          // ticking with no tab open. When this browser beat is invoked (Wake,
+          // Tick now, or a one-shot request) the same phases run locally so a
+          // present human still sees the full agent. scheduleNext does not
+          // re-arm a timer, so the browser never becomes a second periodic
+          // source beside the server daemon.
           if (!state.agent.firstWakeProfileDone) {
             await firstWakeProfilePhase(status);
           }
@@ -5845,7 +5829,7 @@ ${recent}
               trace({
                 kind: "chat",
                 title: "Replying to you before more background work",
-                detail: "A user message arrived during the social moment; it was paused.",
+                detail: "A user message arrived during the social moment; they were paused.",
               });
             } else {
               await autonomousTick(status);
@@ -5974,7 +5958,11 @@ ${recent}
     request,
     requestWhenIdle,
     scheduleNext,
+    // Test / diagnostics: run the server-owned autonomous phases locally.
+    // Production ticks do not call these from the browser chain.
+    desirePhase: () => desirePhase(currentState()),
     socialMoment: () => socialPhase(currentState()),
+    socialPhase: () => socialPhase(currentState()),
     cancelFollowup: (reason) => cancelFollowup(reason || "cancelled"),
     parseAgentTurnOutput: (rawContent, nativeToolCalls) => parseTurn(rawContent, nativeToolCalls),
     sanitizeUserFacingText: (text) => sanitizeText(text),
@@ -6135,10 +6123,23 @@ ${recent}
   window.addEventListener("focus", reconcileOnWake);
   window.addEventListener("pageshow", reconcileOnWake);
 
-  // Heartbeat now runs server-side (companion_heartbeat.py). The browser no
-  // longer arms the autonomous tick. Interactive turns (user typing) still
-  // work through request()/requestWhenIdle(); those are user-driven, not the
-  // heartbeat.
+  // Heartbeat now runs server-side (companion_heartbeat.py), including the
+  // desire loop and MCP tool turns. The browser no longer arms the autonomous
+  // tick. Interactive turns (user typing) still work through
+  // request()/requestWhenIdle(); those are user-driven, not the heartbeat.
+  window.ALandHeartbeat.requestServerTick = async () => {
+    try {
+      const response = await fetch("/api/agent/heartbeat/tick", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "content-type": "application/json", "X-ALand-Agent": "1" },
+        body: "{}",
+      });
+      return await response.json().catch(() => ({ ok: false, error: "bad response" }));
+    } catch (error) {
+      return { ok: false, error: String((error && error.message) || error) };
+    }
+  };
   refreshProvider();
 })();
 
