@@ -278,24 +278,34 @@ class PeerAgentRuntimeTests(unittest.TestCase):
     def test_thread_builder_and_state_merge(self):
         profile = peer_agent.new_profile(NOW)
         profile["name"] = "Lumen"
-        profile["messages"] = [
-            {"id": "m1", "role": "peer", "text": "Hi ALander.", "at": NOW},
-            {"id": "m2", "role": "bot", "text": "Hi Lumen.", "at": NOW},
-        ]
-        thread = peer_agent.thread_from_profile(profile)
+        peer_agent.record_conversation(profile, "alice", {"id": "m1", "role": "peer", "text": "Hi ALander.", "at": NOW})
+        peer_agent.record_conversation(profile, "alice", {"id": "m2", "role": "bot", "text": "Hi Lumen.", "at": NOW})
+        thread = peer_agent.thread_for_user(profile, "alice")
         self.assertEqual(thread["id"], peer_agent.THREAD_ID)
         self.assertEqual(thread["contactName"], "Lumen")
         self.assertEqual([m["sender"] for m in thread["messages"]], ["CONTACT", "AGENT"])
 
-        state = {"phoneWorkspace": {"messagesThreads": [
+        state = {"userId": "alice", "phoneWorkspace": {"messagesThreads": [
             {"id": "other", "messages": []},
             {"id": peer_agent.THREAD_ID, "messages": [{"id": "old", "text": "stale"}]},
         ]}}
-        self.assertTrue(peer_agent.merge_thread_into_state(state, profile))
+        self.assertTrue(peer_agent.merge_thread_into_state(state, profile, user_id="alice"))
         threads = state["phoneWorkspace"]["messagesThreads"]
         self.assertEqual([t["id"] for t in threads], ["other", peer_agent.THREAD_ID])
         self.assertEqual(len(threads[-1]["messages"]), 2)
-        self.assertFalse(peer_agent.merge_thread_into_state(state, profile))
+        self.assertFalse(peer_agent.merge_thread_into_state(state, profile, user_id="alice"))
+
+    def test_resident_threads_are_isolated_per_account(self):
+        profile = peer_agent.new_profile(NOW)
+        profile["name"] = "Lumen"
+        peer_agent.record_conversation(profile, "alice", {"id": "a1", "role": "peer", "text": "hi alice", "at": NOW})
+        peer_agent.record_conversation(profile, "bob", {"id": "b1", "role": "peer", "text": "hi bob", "at": NOW})
+        alice = peer_agent.thread_for_user(profile, "alice")
+        bob = peer_agent.thread_for_user(profile, "bob")
+        self.assertEqual([m["text"] for m in alice["messages"]], ["hi alice"])
+        self.assertEqual([m["text"] for m in bob["messages"]], ["hi bob"])
+        # A missing account sees no thread at all — never someone else's.
+        self.assertIsNone(peer_agent.thread_for_user(profile, "carol"))
 
     def test_config_is_bounded(self):
         config = peer_agent.normalize_config({
@@ -375,10 +385,8 @@ class PeerAgentServerTests(unittest.TestCase):
         profile = peer_agent.new_profile(NOW)
         profile["name"] = "Lumen"
         profile["nextBeatAt"] = NOW
-        profile["messages"] = [
-            {"id": "m1", "role": "peer", "text": "Hello ALander.", "at": NOW},
-            {"id": "m2", "role": "bot", "text": "Hello Lumen.", "at": NOW},
-        ]
+        peer_agent.record_conversation(profile, self.user_id, {"id": "m1", "role": "peer", "text": "Hello ALander.", "at": NOW})
+        peer_agent.record_conversation(profile, self.user_id, {"id": "m2", "role": "bot", "text": "Hello Lumen.", "at": NOW})
         peer_agent.save_profile(server.world_root(), profile)
 
         state = server.read_user_state_for_client(self.user_id)

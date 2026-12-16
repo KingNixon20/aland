@@ -674,8 +674,9 @@ function readCachedState(userId) {
     const saved = JSON.parse(raw);
     if (!saved || typeof saved !== "object" || Array.isArray(saved)) return null;
     const cachedUser = String(saved.userId || "").trim();
-    // A cache written for someone else must never hydrate this account.
-    if (cachedUser && cachedUser !== wanted) return null;
+    // A cache written for someone else — or with no owner — must never hydrate
+    // this account. In-flight chats stay with their author.
+    if (cachedUser !== wanted) return null;
     return saved;
   } catch {
     return null;

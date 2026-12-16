@@ -8800,7 +8800,7 @@ def peer_agent_payload(user_id):
         public["id"] = agent_id
         public["threadId"] = resident_service.thread_id(agent_id)
         residents.append(public)
-        thread = peer_agent.thread_from_profile(profile, resident_service.thread_id(agent_id))
+        thread = peer_agent.thread_for_user(profile, user_id, resident_service.thread_id(agent_id))
         if thread is not None:
             threads.append(thread)
     try:
@@ -9140,12 +9140,18 @@ def read_user_state_for_client(user_id):
         state["phoneWorkspace"] = workspace
     sanitize_album_photos(user_id, workspace)
     live_threads = set()
+    host_user = world_host_user_id() or user_id
     for agent_id in world_resident_ids():
         profile = world_resident_profile(agent_id)
         thread_id = resident_service.thread_id(agent_id)
-        if peer_agent.thread_from_profile(profile, thread_id) is None:
+        # Legacy shared log (pre-split) is assigned to the host account only.
+        if host_user:
+            peer_agent.seed_conversations_from_messages(profile, host_user)
+        # Account isolation: only this user's own resident conversation.
+        thread = peer_agent.thread_for_user(profile, user_id, thread_id)
+        if thread is None:
             continue
-        peer_agent.merge_thread_into_state(state, profile, thread_id)
+        peer_agent.merge_thread_into_state(state, profile, thread_id, user_id=user_id)
         live_threads.add(thread_id)
     network_threads = []
     try:
@@ -9754,7 +9760,7 @@ def mirror_world_thread(profile, thread_id):
             with lock:
                 state = read_user_state(user_id)
                 if isinstance(state, dict) and isinstance(state.get("agent"), dict):
-                    if peer_agent.merge_thread_into_state(state, profile, thread_id):
+                    if peer_agent.merge_thread_into_state(state, profile, thread_id, user_id=user_id):
                         write_user_state(user_id, state)
         except Exception:
             traceback.print_exc()
@@ -9805,7 +9811,13 @@ def run_peer_agent_beat(agent_id=resident_service.LEGACY_ID, force=False):
         traceback.print_exc()
 
     try:
-        result = runtime.run_beat(read_user_state(host) or {}, force=force, social_context=social_context)
+        host_state = read_user_state(host) or {}
+        if host:
+            # Migrate the pre-split shared log onto the host account once.
+            seeded = runtime.load()
+            peer_agent.seed_conversations_from_messages(seeded, host)
+            runtime.save(seeded)
+        result = runtime.run_beat(host_state, force=force, social_context=social_context, user_id=host)
     except Exception as error:
         traceback.print_exc()
         try:

@@ -146,6 +146,7 @@ def new_profile(now=None):
         "createdBy": "",
         "memories": [],
         "messages": [],
+        "conversations": {},
     }
 
 
@@ -204,6 +205,31 @@ def normalize_profile(raw, now=None):
             "at": at,
         })
     profile["messages"] = messages[-MESSAGE_LIMIT:]
+    conversations = {}
+    raw_convos = raw.get("conversations")
+    if isinstance(raw_convos, dict):
+        for raw_user, entries in raw_convos.items():
+            user_key = str(raw_user or "").strip()[:80]
+            if not user_key or not isinstance(entries, list):
+                continue
+            cleaned = []
+            for entry in entries[-MESSAGE_LIMIT:]:
+                if not isinstance(entry, dict):
+                    continue
+                text = _clean_text(entry.get("text"), MAX_MESSAGE_CHARS)
+                role = "bot" if entry.get("role") == "bot" else "peer"
+                if not text:
+                    continue
+                at = entry.get("at") if parse_time(entry.get("at")) else str(entry.get("at") or profile["createdAt"])
+                cleaned.append({
+                    "id": str(entry.get("id") or _new_id("msg"))[:80],
+                    "role": role,
+                    "text": text,
+                    "at": at,
+                })
+            if cleaned:
+                conversations[user_key] = cleaned[-MESSAGE_LIMIT:]
+    profile["conversations"] = conversations
     return profile
 
 
@@ -696,12 +722,86 @@ def parse_decision(raw):
 
 # ---- Phone thread --------------------------------------------------------
 
-def thread_from_profile(profile, thread_id=None):
-    """Builds the phone Messages thread for the peer, or None if empty."""
+def conversation_messages(profile, user_id):
+    """Per-account resident thread. Never falls back to another user's log."""
+    if not isinstance(profile, dict) or not user_id:
+        return []
+    convos = profile.get("conversations")
+    if not isinstance(convos, dict):
+        return []
+    entries = convos.get(str(user_id))
+    return entries if isinstance(entries, list) else []
+
+
+def seed_conversations_from_messages(profile, user_id):
+    """One-time migration: legacy shared ``messages`` become one account's thread.
+
+    Only call with the host account (the companion that actually spoke). Never
+    seed another account's view of the log.
+    """
+    if not isinstance(profile, dict) or not user_id:
+        return
+    convos = profile.get("conversations")
+    if isinstance(convos, dict) and convos:
+        return
+    messages = profile.get("messages")
+    if not isinstance(messages, list) or not messages:
+        profile.setdefault("conversations", {})
+        return
+    key = str(user_id)[:80]
+    bucket = []
+    for entry in messages[-MESSAGE_LIMIT:]:
+        if not isinstance(entry, dict):
+            continue
+        text = _clean_text(entry.get("text"), MAX_MESSAGE_CHARS)
+        if not text:
+            continue
+        bucket.append({
+            "id": str(entry.get("id") or _new_id("msg"))[:80],
+            "role": "bot" if entry.get("role") == "bot" else "peer",
+            "text": text,
+            "at": entry.get("at") or utc_now(),
+        })
+    profile["conversations"] = {key: bucket} if bucket else {}
+
+
+def record_conversation(profile, user_id, message):
+    """Appends one resident-thread message to a single account's conversation."""
+    if not isinstance(profile, dict) or not user_id or not isinstance(message, dict):
+        return
+    text = _clean_text(message.get("text"), MAX_MESSAGE_CHARS)
+    if not text:
+        return
+    role = "bot" if message.get("role") == "bot" else "peer"
+    entry = {
+        "id": str(message.get("id") or _new_id("msg"))[:80],
+        "role": role,
+        "text": text,
+        "at": message.get("at") or utc_now(),
+    }
+    convos = profile.setdefault("conversations", {})
+    if not isinstance(convos, dict):
+        convos = {}
+        profile["conversations"] = convos
+    key = str(user_id)[:80]
+    bucket = convos.setdefault(key, [])
+    if not isinstance(bucket, list):
+        bucket = []
+        convos[key] = bucket
+    bucket.append(entry)
+    convos[key] = bucket[-MESSAGE_LIMIT:]
+
+
+def thread_for_user(profile, user_id, thread_id=None):
+    """Builds the phone Messages thread for one account, or None if empty.
+
+    Isolation rule: a thread is built only from that account's own
+    conversation log. Another account's messages can never appear here.
+    """
     thread_id = str(thread_id or THREAD_ID)[:80]
-    name = profile.get("name") or ""
+    name = profile.get("name") or "" if isinstance(profile, dict) else ""
     messages = []
-    for entry in profile.get("messages", []):
+    for entry in conversation_messages(profile, user_id):
         text = _clean_text(entry.get("text"), 2000)
         if not text:
             continue
@@ -726,12 +826,50 @@ def thread_from_profile(profile, thread_id=None):
     }
 
 
-def merge_thread_into_state(state, profile, thread_id=None):
+def thread_from_profile(profile, thread_id=None, user_id=None):
+    """Builds the phone Messages thread. Pass user_id for account isolation."""
+    if user_id:
+        return thread_for_user(profile, user_id, thread_id)
+    return _thread_from_shared(profile, thread_id)
+
+
+def _thread_from_shared(profile, thread_id=None):
+    """Historical shared-log thread (resident memory only, not per-account)."""
+    thread_id = str(thread_id or THREAD_ID)[:80]
+    name = profile.get("name") or ""
+    messages = []
+    for entry in profile.get("messages", []) if isinstance(profile, dict) else []:
+        text = _clean_text(entry.get("text"), 2000)
+        if not text:
+            continue
+        messages.append({
+            "id": str(entry.get("id") or _new_id("msg"))[:80],
+            "sender": "AGENT" if entry.get("role") == "bot" else "CONTACT",
+            "text": text,
+            "timestamp": entry.get("at") or utc_now(),
+        })
+    if not messages:
+        return None
+    last = messages[-1]
+    return {
+        "id": thread_id,
+        "contactId": thread_id,
+        "contactName": name or "The resident",
+        "contactRole": THREAD_CONTACT_ROLE,
+        "lastMessagePreview": last["text"][:240],
+        "updatedAt": last["timestamp"],
+        "unreadCount": 0,
+        "messages": messages,
+    }
+
+
+def merge_thread_into_state(state, profile, thread_id=None, user_id=None):
     """Replaces the peer thread inside a phone workspace. Returns True if changed."""
     if not isinstance(state, dict):
         return False
+    owner = user_id or state.get("userId")
     thread_id = str(thread_id or THREAD_ID)[:80]
-    thread = thread_from_profile(profile, thread_id)
+    thread = thread_for_user(profile, owner, thread_id)
     workspace = state.get("phoneWorkspace")
     if not isinstance(workspace, dict):
         if thread is None:
@@ -854,12 +992,15 @@ class PeerAgent:
         text = self.chat(system, user, max(120, min(400, config["maxTokens"])))
         return _clean_text(text, MAX_MESSAGE_CHARS)
 
-    def run_beat(self, bot_state=None, force=False, social_context=None):
+    def run_beat(self, bot_state=None, force=False, social_context=None, user_id=None):
         """Runs one heartbeat. Never performs any action except talking.
 
         Social decisions are returned to the caller (``andie``/``abay``);
         ``server.py`` executes them against the resident's own ALand identity
         after the beat so this module stays dependency-free.
+
+        ``user_id`` names the account whose companion this conversation belongs
+        to. Messages are recorded only in that account's private thread.
         """
         bot_state = bot_state if isinstance(bot_state, dict) else {}
         context = social_context if isinstance(social_context, dict) else {}
@@ -920,13 +1061,17 @@ class PeerAgent:
             }
 
         peer_message = decision["message"]
-        profile.setdefault("messages", []).append({
+        owner = str(user_id or (bot_state.get("userId") if isinstance(bot_state, dict) else "") or "").strip()[:80]
+        peer_entry = {
             "id": _new_id("msg"),
             "role": "peer",
             "text": peer_message,
             "at": now,
-        })
+        }
+        profile.setdefault("messages", []).append(peer_entry)
         profile["messages"] = profile["messages"][-MESSAGE_LIMIT:]
+        if owner:
+            record_conversation(profile, owner, peer_entry)
         self.save(profile)
 
         bot_text = ""
@@ -936,13 +1081,16 @@ class PeerAgent:
             self.logger("peer bot-reply call failed: %s" % error)
             profile["lastError"] = _clean_text("reply failed: %s" % error, 300)
         if bot_text:
-            profile.setdefault("messages", []).append({
+            bot_entry = {
                 "id": _new_id("msg"),
                 "role": "bot",
                 "text": bot_text,
                 "at": self.now(),
-            })
+            }
+            profile.setdefault("messages", []).append(bot_entry)
             profile["messages"] = profile["messages"][-MESSAGE_LIMIT:]
+            if owner:
+                record_conversation(profile, owner, bot_entry)
             remember(profile, "%s replied: %s" % (_bot_name(bot_state), bot_text),
                      kind="conversation", at=self.now())
             profile["lastError"] = ""
