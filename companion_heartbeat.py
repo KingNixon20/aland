@@ -11,6 +11,7 @@ aNdie social moments, lifecycle nudges, and housekeeping.
 """
 from __future__ import annotations
 
+import calendar
 import json
 import threading
 import time
@@ -23,7 +24,11 @@ import server_log
 COMPANION_POLL_SEC = 30
 MAX_REPLY_TOKENS = 700
 MAX_CONTEXT_MESSAGES = 16
+# Unattended default when the account has no inactivitySleepMin. Generous on
+# purpose: the daemon keeps beating with no tab open, and a short idle timer
+# would park the companion every time the human closes the browser.
 AUTO_SLEEP_AFTER_MIN = 90
+AUTO_WAKE_HOUR_DEFAULT = 8
 MAX_TOOL_STEPS = 4
 
 _thread = None
@@ -85,6 +90,13 @@ def _beat_log(user_id, message, level="info"):
         pass
 
 
+def _persist(user_id, state):
+    """Write user state under the global lock (short critical section only)."""
+    import server
+    with server.lock:
+        server.write_user_state(user_id, state)
+
+
 def _now_iso() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime()) + "Z"
 
@@ -93,7 +105,8 @@ def _parse_iso(value):
     if not value or not isinstance(value, str):
         return None
     try:
-        return time.mktime(time.strptime(value[:19], "%Y-%m-%dT%H:%M:%S"))
+        # Timestamps are UTC ("...Z"); never feed them to mktime() as local time.
+        return calendar.timegm(time.strptime(value[:19], "%Y-%m-%dT%H:%M:%S"))
     except ValueError:
         return None
 
@@ -115,6 +128,86 @@ def _status(state) -> str:
     agent = state.get("agent") if isinstance(state.get("agent"), dict) else {}
     status = str(agent.get("status") or "ASLEEP").strip().upper()
     return status if status in ("AWAKE", "ASLEEP", "DEEP_SLEEP") else "ASLEEP"
+
+
+def _inactivity_sleep_min(agent) -> int:
+    try:
+        value = float(agent.get("inactivitySleepMin"))
+    except (TypeError, ValueError):
+        return AUTO_SLEEP_AFTER_MIN
+    return int(value) if value > 0 else AUTO_SLEEP_AFTER_MIN
+
+
+def _inactivity_deep_sleep_min(agent) -> int:
+    sleep_min = _inactivity_sleep_min(agent)
+    try:
+        value = float(agent.get("inactivityDeepSleepMin"))
+    except (TypeError, ValueError):
+        value = 0
+    deep = int(value) if value > 0 else max(60, sleep_min + 1)
+    return max(deep, sleep_min + 1)
+
+
+def _auto_wake_hour(agent) -> int:
+    try:
+        value = float(agent.get("autoWakeHour"))
+    except (TypeError, ValueError):
+        return AUTO_WAKE_HOUR_DEFAULT
+    return int(value) if 0 <= value <= 23 else AUTO_WAKE_HOUR_DEFAULT
+
+
+def _idle_minutes(agent, now_iso=None) -> float | None:
+    """Minutes since the last human/agent activity (not since the last poll)."""
+    last = _parse_iso(agent.get("lastActiveAt"))
+    if not last:
+        return None
+    now = _parse_iso(now_iso) or time.time()
+    return max(0.0, (now - last) / 60.0)
+
+
+def _auto_wake_if_due(agent, now_iso) -> bool:
+    """Wake once per local day at the configured hour (mirrors the webapp)."""
+    hour = _auto_wake_hour(agent)
+    now = time.localtime(_parse_iso(now_iso) or time.time())
+    if now.tm_hour < hour or now.tm_hour >= hour + 1:
+        return False
+    last = _parse_iso(agent.get("lastAutoWakeAt"))
+    if last:
+        last_local = time.localtime(last)
+        if (last_local.tm_year, last_local.tm_yday) == (now.tm_year, now.tm_yday):
+            return False
+    agent["lastAutoWakeAt"] = now_iso
+    agent["lastActiveAt"] = now_iso
+    agent["status"] = "AWAKE"
+    return True
+
+
+def _apply_rest_ladder(agent, status, now_iso):
+    """AWAKE → ASLEEP → DEEP_SLEEP on human quiet; auto-wake while resting.
+
+    Returns the (possibly new) status. Pending notes are handled *before* this
+    ladder, so a note left while the tab is closed is always answered.
+    """
+    if status != "AWAKE":
+        if _auto_wake_if_due(agent, now_iso):
+            return "AWAKE"
+        if status != "ASLEEP":
+            return status
+        idle = _idle_minutes(agent, now_iso)
+        if idle is not None and idle >= _inactivity_deep_sleep_min(agent):
+            agent["status"] = "DEEP_SLEEP"
+            return "DEEP_SLEEP"
+        return status
+    idle = _idle_minutes(agent, now_iso)
+    if idle is None:
+        return status
+    if idle >= _inactivity_deep_sleep_min(agent):
+        agent["status"] = "DEEP_SLEEP"
+        return "DEEP_SLEEP"
+    if idle >= _inactivity_sleep_min(agent):
+        agent["status"] = "ASLEEP"
+        return "ASLEEP"
+    return status
 
 
 def _claimable_messages(state):
@@ -326,193 +419,194 @@ def run_companion_beat(user_id, server_mod=None) -> dict:
             _beat_log(user_id, "idle · no provider configured", level="error")
             return result
 
-        with server.lock:
-            state = server.read_user_state(user_id)
-            if not isinstance(state, dict):
-                result["reason"] = "no-state"
-                _beat_log(user_id, "idle · no saved state", level="error")
-                return result
+        # Per-user `_beat_lock` already serializes this account's beats. Do NOT
+        # hold `server.lock` across provider/tool I/O (up to 300s per call):
+        # a chat thread that dies mid-stream after a client disconnect would
+        # otherwise freeze every later heartbeat with no log line at all.
+        # Only state writes take the global lock (see _persist).
+        state = server.read_user_state(user_id)
+        if not isinstance(state, dict):
+            result["reason"] = "no-state"
+            _beat_log(user_id, "idle · no saved state", level="error")
+            return result
 
-            hb = state.get("heartbeat") if isinstance(state.get("heartbeat"), dict) else {}
-            if hb.get("paused") is True:
-                result["reason"] = "paused"
-                _beat_log(user_id, "paused · autonomy is paused")
-                return result
+        hb = state.get("heartbeat") if isinstance(state.get("heartbeat"), dict) else {}
+        if hb.get("paused") is True:
+            result["reason"] = "paused"
+            _beat_log(user_id, "paused · autonomy is paused")
+            return result
 
-            status = _status(state)
-            agent = state.get("agent") if isinstance(state.get("agent"), dict) else {}
-            name = _agent_name(state)
-            custom = _custom_prompt(state)
+        status = _status(state)
+        agent = state.get("agent") if isinstance(state.get("agent"), dict) else {}
+        name = _agent_name(state)
+        custom = _custom_prompt(state)
 
-            pending = _claimable_messages(state)
-            now_iso = _now_iso()
+        pending = _claimable_messages(state)
+        now_iso = _now_iso()
 
-            def finish(reason, acted=False, **extra):
-                hb["lastTickAt"] = now_iso
-                hb["lastTickState"] = status
-                hb["tickCount"] = int(hb.get("tickCount") or 0) + 1
-                hb["nextTickAt"] = _next_tick_at(status)
-                state["heartbeat"] = hb
-                state["agent"] = agent
-                # A live beat is proof the companion is running: keep
-                # lastActiveAt fresh so AUTO_SLEEP_AFTER_MIN does not park the
-                # agent just because no browser tab is sending traffic.
-                if acted:
-                    agent["lastActiveAt"] = now_iso
-                state["savedAt"] = int(time.time() * 1000)
-                server.write_user_state(user_id, state)
-                result.update({"ok": True, "reason": reason, "acted": acted})
-                result.update(extra)
-                bits = [reason, status, "tick #%s" % hb["tickCount"]]
-                if acted:
-                    bits.insert(0, "ACT")
-                if extra.get("tool"):
-                    bits.append("tool=%s" % extra["tool"])
-                if extra.get("pending"):
-                    bits.append("%s note(s)" % extra["pending"])
-                if extra.get("note"):
-                    bits.append(str(extra["note"])[:80])
-                if extra.get("error"):
-                    bits.append("err=%s" % str(extra["error"])[:80])
-                _beat_log(user_id, " · ".join(bits),
-                          level="error" if extra.get("error") else "info")
-                return result
+        def finish(reason, acted=False, **extra):
+            hb["lastTickAt"] = now_iso
+            hb["lastTickState"] = status
+            hb["tickCount"] = int(hb.get("tickCount") or 0) + 1
+            hb["nextTickAt"] = _next_tick_at(status)
+            state["heartbeat"] = hb
+            state["agent"] = agent
+            # A live beat is proof the companion is running: keep
+            # lastActiveAt fresh so AUTO_SLEEP_AFTER_MIN does not park the
+            # agent just because no browser tab is sending traffic.
+            if acted:
+                agent["lastActiveAt"] = now_iso
+            state["savedAt"] = int(time.time() * 1000)
+            _persist(user_id, state)
+            result.update({"ok": True, "reason": reason, "acted": acted})
+            result.update(extra)
+            bits = [reason, status, "tick #%s" % hb["tickCount"]]
+            if acted:
+                bits.insert(0, "ACT")
+            if extra.get("tool"):
+                bits.append("tool=%s" % extra["tool"])
+            if extra.get("pending"):
+                bits.append("%s note(s)" % extra["pending"])
+            if extra.get("note"):
+                bits.append(str(extra["note"])[:80])
+            if extra.get("error"):
+                bits.append("err=%s" % str(extra["error"])[:80])
+            _beat_log(user_id, " · ".join(bits),
+                      level="error" if extra.get("error") else "info")
+            return result
 
-            if pending:
-                # Highest priority: answer the waiting human (with tools).
-                _mark_handled(pending, now_iso, status="READ")
-                notes = "\n".join(
-                    ("- %s" % str(m.get("text") or "").strip()[:500])
-                    for m in pending if str(m.get("text") or "").strip()
-                )
-                system = REPLY_SYSTEM.format(name=name)
-                if custom:
-                    system += "\n\nIdentity and instructions from the human:\n" + custom
-                user_prompt = (
-                    "Recent conversation:\n%s\n\n"
-                    "The human just left you:\n%s\n\n"
-                    "Use tools if they help, then write only your reply text."
-                    % (_recent_transcript(state), notes or "(empty note)")
-                )
-                try:
-                    loop = _run_tools(cfg, system, user_prompt, user_id, status)
-                    text = server.sanitize_chat_text(str(loop.get("text") or "")).strip()
-                    results = loop.get("results") or []
-                except Exception as error:
-                    retry_at = _now_iso()
-                    for message in pending:
-                        if isinstance(message, dict):
-                            message.pop("handledAt", None)
-                            message["status"] = "QUEUED"
-                            message["retryAt"] = retry_at
-                    state["agent"] = agent
-                    server.write_user_state(user_id, state)
-                    result["reason"] = "provider-error"
-                    result["error"] = str(error)[:200]
-                    _beat_log(user_id, "provider-error · %s" % result["error"], level="error")
-                    return result
-
-                # Surface a send_message tool result as the chat reply when the
-                # model used the structured tool instead of plain text.
-                if not text:
-                    for entry in results:
-                        if entry.get("name") == "send_message" and entry.get("ok"):
-                            inner = entry.get("result") or {}
-                            message = inner.get("message") if isinstance(inner, dict) else None
-                            if isinstance(message, dict) and message.get("text"):
-                                text = server.sanitize_chat_text(str(message["text"])).strip()
-                                break
-                if text:
-                    # Avoid duplicating a message already pushed by send_message.
-                    messages = state.get("messages") if isinstance(state.get("messages"), list) else []
-                    last = messages[-1] if messages else None
-                    if not (isinstance(last, dict) and last.get("role") == "agent"
-                            and str(last.get("text") or "") == text):
-                        _append_agent_message(state, text)
-                    _mark_handled(pending, now_iso, status="REPLIED")
-                else:
-                    _mark_handled(pending, now_iso, status="READ")
-                return finish("replied", acted=True, pending=len(pending),
-                              tools=[e.get("name") for e in results])
-
-            # No waiting human. Lifecycle + self-directed work.
-            if status != "AWAKE":
-                if status == "DEEP_SLEEP":
-                    try:
-                        _deep_sleep_maintenance(cfg, state, user_id, name, custom)
-                    except Exception:
-                        traceback.print_exc()
-                return finish("idle-resting")
-
-            last_active = _parse_iso(agent.get("lastActiveAt"))
-            if last_active and (time.time() - last_active) > AUTO_SLEEP_AFTER_MIN * 60:
-                agent["status"] = "ASLEEP"
-                state["agent"] = agent
-                return finish("auto-sleep", acted=True)
-
-            # Housekeeping that is cheap and silent.
-            try:
-                _housekeeping(user_id)
-            except Exception:
-                traceback.print_exc()
-
-            heartbeat_state = server.read_user_heartbeat_state(user_id)
-            social = _social_due(heartbeat_state)
-
-            # Desire check first (shared action budget), then a social moment.
-            desire = _desire_phase(cfg, state, user_id, name, custom, status, heartbeat_state, social)
-            if desire.get("acted") and desire.get("message"):
-                _append_agent_message(state, desire["message"])
-            if desire.get("memory_append"):
-                _remember(state, desire["memory_append"])
-            if desire.get("tool"):
-                return finish("desire", acted=True, tool=desire.get("tool"),
-                              note=desire.get("note"))
-
-            if social["due"] and not (desire.get("acted") and desire.get("tool", "").startswith("andie")):
-                social_result = _social_phase(cfg, state, user_id, name, custom, status, social)
-                if social_result.get("acted"):
-                    if social_result.get("message"):
-                        _append_agent_message(state, social_result["message"])
-                    if social_result.get("memory_append"):
-                        _remember(state, social_result["memory_append"])
-                    return finish("social", acted=True, tool=social_result.get("tool"))
-
-            # Simple outreach so the companion feels alive. At most one
-            # unanswered outreach in a row (mirrors the client's budget).
-            messages = state.get("messages") if isinstance(state.get("messages"), list) else []
-            last = messages[-1] if messages else None
-            last_role = str(last.get("role") or "").lower() if isinstance(last, dict) else ""
-            if last_role == "agent":
-                return finish("outreach-budget")
-
-            cooldown = int(heartbeat_state.get("cooldown") or 0)
-            if cooldown > 0:
-                server.write_user_heartbeat_state(user_id, {"cooldown": cooldown - 1})
-                return finish("cooldown")
-
-            system = OUTREACH_SYSTEM.format(name=name)
+        if pending:
+            # Highest priority: answer the waiting human (with tools).
+            _mark_handled(pending, now_iso, status="READ")
+            notes = "\n".join(
+                ("- %s" % str(m.get("text") or "").strip()[:500])
+                for m in pending if str(m.get("text") or "").strip()
+            )
+            system = REPLY_SYSTEM.format(name=name)
             if custom:
                 system += "\n\nIdentity and instructions from the human:\n" + custom
+            user_prompt = (
+                "Recent conversation:\n%s\n\n"
+                "The human just left you:\n%s\n\n"
+                "Use tools if they help, then write only your reply text."
+                % (_recent_transcript(state), notes or "(empty note)")
+            )
             try:
-                text = server.sanitize_chat_text(
-                    server.call_provider_text(
-                        cfg, system,
-                        "Write one short message now. Recent conversation:\n%s" % _recent_transcript(state),
-                        max_tokens=200,
-                    )
-                ).strip()
-            except Exception:
-                text = ""
+                loop = _run_tools(cfg, system, user_prompt, user_id, status)
+                text = server.sanitize_chat_text(str(loop.get("text") or "")).strip()
+                results = loop.get("results") or []
+            except Exception as error:
+                retry_at = _now_iso()
+                for message in pending:
+                    if isinstance(message, dict):
+                        message.pop("handledAt", None)
+                        message["status"] = "QUEUED"
+                        message["retryAt"] = retry_at
+                state["agent"] = agent
+                _persist(user_id, state)
+                result["reason"] = "provider-error"
+                result["error"] = str(error)[:200]
+                _beat_log(user_id, "provider-error · %s" % result["error"], level="error")
+                return result
+
+            # Surface a send_message tool result as the chat reply when the
+            # model used the structured tool instead of plain text.
+            if not text:
+                for entry in results:
+                    if entry.get("name") == "send_message" and entry.get("ok"):
+                        inner = entry.get("result") or {}
+                        message = inner.get("message") if isinstance(inner, dict) else None
+                        if isinstance(message, dict) and message.get("text"):
+                            text = server.sanitize_chat_text(str(message["text"])).strip()
+                            break
             if text:
-                _append_agent_message(state, text)
-                server.write_user_heartbeat_state(user_id, {
-                    "cooldown": 4,
-                    "daily_count": int(heartbeat_state.get("daily_count") or 0) + 1,
-                })
-                return finish("outreach", acted=True)
-            return finish("quiet")
-        # end with server.lock
+                # Avoid duplicating a message already pushed by send_message.
+                messages = state.get("messages") if isinstance(state.get("messages"), list) else []
+                last = messages[-1] if messages else None
+                if not (isinstance(last, dict) and last.get("role") == "agent"
+                        and str(last.get("text") or "") == text):
+                    _append_agent_message(state, text)
+                _mark_handled(pending, now_iso, status="REPLIED")
+            else:
+                _mark_handled(pending, now_iso, status="READ")
+            return finish("replied", acted=True, pending=len(pending),
+                          tools=[e.get("name") for e in results])
+
+        # No waiting human. Lifecycle + self-directed work. The rest ladder
+        # (inactivity sleep / scheduled auto-wake) is applied here so the
+        # daemon keeps the companion alive with no open tab: notes still
+        # get replies above, and a daily wake restores desire/social work.
+        status = _apply_rest_ladder(agent, status, now_iso)
+        if status != "AWAKE":
+            if status == "DEEP_SLEEP":
+                try:
+                    _deep_sleep_maintenance(cfg, state, user_id, name, custom)
+                except Exception:
+                    traceback.print_exc()
+            return finish("idle-resting")
+
+        # Housekeeping that is cheap and silent.
+        try:
+            _housekeeping(user_id)
+        except Exception:
+            traceback.print_exc()
+
+        heartbeat_state = server.read_user_heartbeat_state(user_id)
+        social = _social_due(heartbeat_state)
+
+        # Desire check first (shared action budget), then a social moment.
+        desire = _desire_phase(cfg, state, user_id, name, custom, status, heartbeat_state, social)
+        if desire.get("acted") and desire.get("message"):
+            _append_agent_message(state, desire["message"])
+        if desire.get("memory_append"):
+            _remember(state, desire["memory_append"])
+        if desire.get("tool"):
+            return finish("desire", acted=True, tool=desire.get("tool"),
+                          note=desire.get("note"))
+
+        if social["due"] and not (desire.get("acted") and desire.get("tool", "").startswith("andie")):
+            social_result = _social_phase(cfg, state, user_id, name, custom, status, social)
+            if social_result.get("acted"):
+                if social_result.get("message"):
+                    _append_agent_message(state, social_result["message"])
+                if social_result.get("memory_append"):
+                    _remember(state, social_result["memory_append"])
+                return finish("social", acted=True, tool=social_result.get("tool"))
+
+        # Simple outreach so the companion feels alive. At most one
+        # unanswered outreach in a row (mirrors the client's budget).
+        messages = state.get("messages") if isinstance(state.get("messages"), list) else []
+        last = messages[-1] if messages else None
+        last_role = str(last.get("role") or "").lower() if isinstance(last, dict) else ""
+        if last_role == "agent":
+            return finish("outreach-budget")
+
+        cooldown = int(heartbeat_state.get("cooldown") or 0)
+        if cooldown > 0:
+            server.write_user_heartbeat_state(user_id, {"cooldown": cooldown - 1})
+            return finish("cooldown")
+
+        system = OUTREACH_SYSTEM.format(name=name)
+        if custom:
+            system += "\n\nIdentity and instructions from the human:\n" + custom
+        try:
+            text = server.sanitize_chat_text(
+                server.call_provider_text(
+                    cfg, system,
+                    "Write one short message now. Recent conversation:\n%s" % _recent_transcript(state),
+                    max_tokens=200,
+                )
+            ).strip()
+        except Exception:
+            text = ""
+        if text:
+            _append_agent_message(state, text)
+            server.write_user_heartbeat_state(user_id, {
+                "cooldown": 4,
+                "daily_count": int(heartbeat_state.get("daily_count") or 0) + 1,
+            })
+            return finish("outreach", acted=True)
+        return finish("quiet")
     except Exception as error:
         traceback.print_exc()
         result["reason"] = "error"
@@ -801,27 +895,52 @@ def _social_phase(cfg, state, user_id, name, custom, status, social):
 
 def _loop():
     import server
+    last_keepalive = 0.0
     while True:
         try:
             users = server.list_user_ids()
+            now = time.time()
             if not users:
-                _beat_log("-", "poll · no accounts yet", level="info")
+                if now - last_keepalive > 120:
+                    last_keepalive = now
+                    _beat_log("-", "poll · no accounts yet", level="info")
             for user_id in users:
                 try:
                     run_companion_beat(user_id, server)
                 except Exception:
                     traceback.print_exc()
+            # Proof of life even on quiet cycles: operators can see the daemon
+            # is still polling after a browser tab closes.
+            if now - last_keepalive > 120:
+                last_keepalive = now
+                _beat_log("-", "poll · daemon alive · %d account(s)" % len(users))
         except Exception:
             traceback.print_exc()
         time.sleep(COMPANION_POLL_SEC)
 
 
 def start_companion_heartbeat():
-    """Start the single companion heartbeat thread (idempotent)."""
+    """Start the single companion heartbeat thread (idempotent).
+
+    The thread is a daemon so it dies with the process, but it must outlive
+    every browser tab: this is the only thing that keeps beating when nobody
+    is signed in. `_loop` catches its own errors so one bad account cannot
+    kill the poller.
+    """
     global _thread
     if _thread is not None and _thread.is_alive():
         return _thread
-    _thread = threading.Thread(target=_loop, name="companion-heartbeat", daemon=True)
+
+    def _guarded_loop():
+        while True:
+            try:
+                _loop()
+            except Exception:
+                traceback.print_exc()
+                server_log.log_error("companion heartbeat loop crashed — restarting")
+                time.sleep(5)
+
+    _thread = threading.Thread(target=_guarded_loop, name="companion-heartbeat", daemon=True)
     _thread.start()
     server_log.log_line(
         "server",

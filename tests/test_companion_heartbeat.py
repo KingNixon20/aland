@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import shutil
 import threading
+import time
 import urllib.error
 import urllib.request
 import sys
@@ -420,3 +421,112 @@ class HeartbeatTickBridgeTest(unittest.TestCase):
         self.assertNotEqual(payload.get("error"), "authentication required", payload)
         self.assertIn("reason", payload, payload)
         self.assertNotEqual(payload.get("reason"), "no-user", payload)
+
+
+class UnattendedLifecycleTests(unittest.TestCase):
+    """No open tab: the daemon still replies and wakes the companion daily."""
+
+    def setUp(self):
+        self.temp = tempfile.mkdtemp(prefix="aland-unattended-")
+        self.original_data = server.DATA
+        self.original_log = server_log.LOG_PATH_OVERRIDE
+        server_log.LOG_PATH_OVERRIDE = Path(self.temp) / "heartbeat.log"
+        server.DATA = Path(self.temp)
+        (server.DATA / "users").mkdir(parents=True, exist_ok=True)
+        self.user_id = "user-unattended"
+        (server.DATA / "users" / self.user_id).mkdir(parents=True, exist_ok=True)
+        try:
+            server.init_db()
+        except Exception:
+            pass
+        try:
+            conn = server._auth_connection()
+            with conn:
+                conn.execute(
+                    "INSERT OR IGNORE INTO users (id, username, display_name, email, password_hash, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    (self.user_id, "uun", "Un", "un@example.com", "x", server._utc_now()),
+                )
+            conn.close()
+        except Exception:
+            pass
+
+    def tearDown(self):
+        server.DATA = self.original_data
+        server_log.LOG_PATH_OVERRIDE = self.original_log
+        shutil.rmtree(self.temp, ignore_errors=True)
+
+    def _seed(self, **agent_extra):
+        agent = {
+            "name": "ALander", "status": "DEEP_SLEEP",
+            "lastActiveAt": "2020-01-01T00:00:00Z",
+            **agent_extra,
+        }
+        server.write_user_state(self.user_id, {
+            "userId": self.user_id,
+            "threadId": "default",
+            "agent": agent,
+            "heartbeat": {"paused": False, "tickCount": 0},
+            "messages": [],
+        })
+        return server.read_user_state(self.user_id)
+
+    def test_parse_iso_treats_zulu_timestamps_as_utc(self):
+        self.assertEqual(companion_heartbeat._parse_iso("1970-01-01T00:00:00Z"), 0)
+        self.assertEqual(companion_heartbeat._parse_iso("2026-01-01T00:00:00Z"), 1767225600)
+
+    def test_auto_wake_brings_the_companion_back_once_per_day(self):
+        agent = {"status": "ASLEEP", "lastActiveAt": "2020-01-01T00:00:00Z", "autoWakeHour": 8}
+        now = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime()) + "Z"
+        # Force the wake window regardless of the wall clock.
+        hour = time.gmtime().tm_hour
+        agent["autoWakeHour"] = hour
+        self.assertTrue(companion_heartbeat._auto_wake_if_due(agent, now))
+        self.assertEqual(agent["status"], "AWAKE")
+        self.assertFalse(companion_heartbeat._auto_wake_if_due(agent, now))
+
+    def test_pending_note_is_answered_with_no_tab_and_no_session(self):
+        self._seed(status="DEEP_SLEEP")
+        state = server.read_user_state(self.user_id)
+        now = "2026-11-26T12:00:00.000Z"
+        state["messages"] = [{
+            "id": "msg-1", "role": "user", "text": "hello from the closed tab",
+            "createdAt": now, "status": "QUEUED",
+        }]
+        server.write_user_state(self.user_id, state)
+        original_cfg = server.read_user_provider_config
+        original_loop = None
+        try:
+            import agent_tools
+            original_loop = agent_tools.run_tool_loop
+            server.read_user_provider_config = lambda uid: {
+                "baseUrl": "https://example.invalid", "model": "m", "apiKey": "k",
+            }
+            agent_tools.run_tool_loop = lambda *a, **k: {
+                "ok": True, "text": "I am here even with no tab open.", "results": [],
+            }
+            result = companion_heartbeat.run_companion_beat(self.user_id)
+        finally:
+            server.read_user_provider_config = original_cfg
+            if original_loop is not None:
+                import agent_tools
+                agent_tools.run_tool_loop = original_loop
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result.get("reason"), "replied", result)
+        saved = server.read_user_state(self.user_id)
+        texts = [m.get("text") for m in saved.get("messages") or []]
+        self.assertTrue(any("no tab open" in t for t in texts), texts)
+        self.assertTrue(saved["heartbeat"].get("tickCount"))
+
+    def test_idle_ladder_sleeps_then_stays_until_scheduled_wake(self):
+        agent = {
+            "status": "AWAKE",
+            "lastActiveAt": "2020-01-01T00:00:00Z",
+            "inactivitySleepMin": 1,
+            "inactivityDeepSleepMin": 2,
+            "autoWakeHour": 25,  # disable auto-wake for this assertion
+        }
+        now = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime()) + "Z"
+        self.assertEqual(companion_heartbeat._apply_rest_ladder(agent, "AWAKE", now), "DEEP_SLEEP")
+        agent["status"] = "DEEP_SLEEP"
+        self.assertEqual(companion_heartbeat._apply_rest_ladder(agent, "DEEP_SLEEP", now), "DEEP_SLEEP")
