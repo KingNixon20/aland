@@ -1600,12 +1600,24 @@ def _messages_tool(server, user_id, name, args, state):
 
 def _akea_tool(server, user_id, name, args, state):
     """aKea catalog + room placement without the Three.js host."""
+    # Mirrors the refined akea.js collection so agent tools can buy the same
+    # HD furniture the 3D room renders. type is used by decorate_room.
     catalog = [
-        {"id": "akea-plant", "name": "Window plant", "category": "decor", "price": 12},
-        {"id": "akea-rug", "name": "Woven rug", "category": "decor", "price": 18},
-        {"id": "akea-shelf", "name": "Oak shelf", "category": "furniture", "price": 30},
-        {"id": "akea-lamp", "name": "Paper lamp", "category": "lighting", "price": 15},
-        {"id": "akea-art", "name": "Soft print", "category": "wall", "price": 10},
+        {"id": "akea-plant", "name": "Window plant", "category": "decor", "price": 12, "type": "PLANT"},
+        {"id": "akea-rug", "name": "Woven rug", "category": "decor", "price": 18, "type": "RUG"},
+        {"id": "akea-shelf", "name": "Oak shelf", "category": "furniture", "price": 30, "type": "SHELF"},
+        {"id": "akea-lamp", "name": "Paper lamp", "category": "lighting", "price": 15, "type": "LIGHT_FIXTURE"},
+        {"id": "akea-art", "name": "Soft print", "category": "wall", "price": 10, "type": "ARTWORK"},
+        {"id": "sofa-solstrale", "name": "SOLSTRÅLE Curved Sofa", "category": "furniture", "price": 48, "type": "SOFA"},
+        {"id": "ottoman-moln", "name": "MOLN Bouclé Ottoman", "category": "furniture", "price": 18, "type": "OTTOMAN"},
+        {"id": "desk-skriv", "name": "SKRIV Walnut Writing Desk", "category": "furniture", "price": 42, "type": "DESK"},
+        {"id": "mirror-spel", "name": "SPEL Brass Floor Mirror", "category": "decor", "price": 28, "type": "MIRROR"},
+        {"id": "barcart-skanek", "name": "SKÄNK Brass Bar Cart", "category": "furniture", "price": 36, "type": "BAR_CART"},
+        {"id": "screen-vav", "name": "VÄV Rattan Room Screen", "category": "furniture", "price": 26, "type": "SCREEN"},
+        {"id": "bench-bank", "name": "BÄNK Linen Window Bench", "category": "furniture", "price": 24, "type": "BENCH"},
+        {"id": "sideboard-flode", "name": "FLÖDE Fluted Sideboard", "category": "furniture", "price": 44, "type": "SIDEBOARD"},
+        {"id": "pedestal-kolon", "name": "KOLON Marble Pedestal", "category": "decor", "price": 16, "type": "PEDESTAL"},
+        {"id": "etagere-hylla", "name": "HYLLA Open Étagère", "category": "furniture", "price": 32, "type": "ETAGERE"},
     ]
     if name == "browse_akea":
         workspace = _workspace(state)
@@ -1640,7 +1652,9 @@ def _akea_tool(server, user_id, name, args, state):
         return {"ok": True, "tool": name,
                 "result": {"item": item, "balance": agent["cashBalance"]}}
     # decorate_room → place as room item
-    kind = "PLANT" if "plant" in item["name"].lower() else "RUG" if "rug" in item["name"].lower() else "TRINKET"
+    kind = item.get("type") or (
+        "PLANT" if "plant" in item["name"].lower() else "RUG" if "rug" in item["name"].lower() else "TRINKET"
+    )
     place_args = {
         "type": kind,
         "surface": _text(args.get("surface"), 24) or "FLOOR",

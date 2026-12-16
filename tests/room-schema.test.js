@@ -16,7 +16,7 @@ function extraItems(count) {
 }
 
 test("new small-object types and photo artwork are supported", () => {
-  for (const type of ["VASE", "CLOCK", "CANDLE", "BOOKS", "TRINKET"]) {
+  for (const type of ["VASE", "CLOCK", "CANDLE", "BOOKS", "TRINKET", "SOFA", "DESK", "ETAGERE"]) {
     assert.ok(schema.DECOR_TYPES.includes(type), type);
   }
   const room = schema.createInitialRoom();
@@ -212,7 +212,7 @@ test("place_decor_item rejects invalid requests", () => {
   const room = schema.createInitialRoom();
   const cases = [
     [{}, "type"],
-    [{ type: "SOFA", surface: "FLOOR", position: [0, 0, 0] }, "type"],
+    [{ type: "THRONE", surface: "FLOOR", position: [0, 0, 0] }, "type"],
     [{ type: "PLANT", surface: "ROOF", position: [0, 0, 0] }, "surface"],
     [{ type: "PLANT", surface: "FLOOR", position: [0, 0] }, "position"],
     [{ type: "PLANT", surface: "FLOOR", position: [0, "x", 0] }, "position"],

@@ -616,12 +616,17 @@ function makeDetailCanvas(size, paint) {
 }
 
 function detailTexture(kind, repeatX, repeatY) {
-  const size = 512;
+  // HD canvases so grain, weave, and veining stay crisp at product-shot scale.
+  const size = 1024;
   const painters = {
     wood: paintWood, fabric: paintFabric, brushed: paintBrushed,
     ceramic: paintCeramic, marble: paintMarble,
+    leather: paintLeather, linen: paintLinen, travertine: paintTravertine,
+    rattan: paintRattan, boucle: paintBoucle,
   };
-  let seed = kind === "wood" ? 113 : kind === "fabric" ? 227 : kind === "brushed" ? 331 : kind === "ceramic" ? 449 : 557;
+  let seed = kind === "wood" ? 113 : kind === "fabric" ? 227 : kind === "brushed" ? 331
+    : kind === "ceramic" ? 449 : kind === "marble" ? 557 : kind === "leather" ? 661
+      : kind === "linen" ? 773 : kind === "travertine" ? 887 : kind === "rattan" ? 991 : 1231;
   const random = () => {
     seed = (seed * 1664525 + 1013904223) % 4294967296;
     return seed / 4294967296;
@@ -750,6 +755,118 @@ function paintMarble(context, size, random) {
   }
 }
 
+function paintLeather(context, size, random) {
+  // Pebble grain: clustered cells with soft highlight edges.
+  for (let cell = 0; cell < 5200; cell += 1) {
+    const x = random() * size;
+    const y = random() * size;
+    const radius = 2.5 + random() * 7;
+    const shade = 168 + Math.floor(random() * 70);
+    context.fillStyle = `rgba(${shade},${shade},${shade},${0.12 + random() * 0.28})`;
+    context.beginPath();
+    context.ellipse(x, y, radius, radius * (0.7 + random() * 0.55), random() * Math.PI, 0, Math.PI * 2);
+    context.fill();
+  }
+  for (let crease = 0; crease < 48; crease += 1) {
+    context.strokeStyle = `rgba(90,90,90,${0.08 + random() * 0.16})`;
+    context.lineWidth = 1 + random() * 2.4;
+    context.beginPath();
+    let x = random() * size;
+    let y = random() * size;
+    context.moveTo(x, y);
+    for (let step = 0; step < 5; step += 1) {
+      x += (random() - 0.5) * 70;
+      y += (random() - 0.5) * 40;
+      context.lineTo(x, y);
+    }
+    context.stroke();
+  }
+}
+
+function paintLinen(context, size, random) {
+  // Coarse warp/weft with slubs thicker than fabric — raw linen.
+  const step = 7;
+  for (let index = 0; index < size; index += step) {
+    const alpha = 0.12 + random() * 0.22;
+    context.fillStyle = `rgba(130,130,130,${alpha})`;
+    context.fillRect(index, 0, 2.4 + random() * 1.2, size);
+    context.fillStyle = `rgba(255,255,255,${alpha * 0.85})`;
+    context.fillRect(index + 3.2, 0, 2 + random(), size);
+    context.fillStyle = `rgba(130,130,130,${alpha})`;
+    context.fillRect(0, index, size, 2.4 + random() * 1.2);
+    context.fillStyle = `rgba(255,255,255,${alpha * 0.85})`;
+    context.fillRect(0, index + 3.2, size, 2 + random());
+  }
+  for (let slub = 0; slub < 1800; slub += 1) {
+    const shade = 210 + Math.floor(random() * 45);
+    context.fillStyle = `rgba(${shade},${shade},${shade},${0.12 + random() * 0.28})`;
+    context.fillRect(random() * size, random() * size, 2 + random() * 8, 1.5 + random() * 3);
+  }
+}
+
+function paintTravertine(context, size, random) {
+  // Pitted stone: horizontal bedding plus porous holes.
+  for (let band = 0; band < 28; band += 1) {
+    const y = random() * size;
+    const shade = 175 + Math.floor(random() * 55);
+    context.fillStyle = `rgba(${shade},${shade},${shade},${0.08 + random() * 0.18})`;
+    context.fillRect(0, y, size, 8 + random() * 28);
+  }
+  for (let pit = 0; pit < 420; pit += 1) {
+    const x = random() * size;
+    const y = random() * size;
+    const radius = 1.5 + random() * 9;
+    const gradient = context.createRadialGradient(x, y, 0, x, y, radius);
+    gradient.addColorStop(0, `rgba(90,90,90,${0.12 + random() * 0.28})`);
+    gradient.addColorStop(0.55, `rgba(160,160,160,${0.08 + random() * 0.12})`);
+    gradient.addColorStop(1, "rgba(255,255,255,0)");
+    context.fillStyle = gradient;
+    context.beginPath();
+    context.arc(x, y, radius, 0, Math.PI * 2);
+    context.fill();
+  }
+}
+
+function paintRattan(context, size, random) {
+  // Woven cane: crossed open lattice with soft shadow under each strand.
+  const cell = 42;
+  for (let x = 0; x < size; x += cell) {
+    for (let y = 0; y < size; y += cell) {
+      const shade = 170 + Math.floor(random() * 70);
+      context.fillStyle = `rgba(${shade},${Math.floor(shade * 0.92)},${Math.floor(shade * 0.78)},0.35)`;
+      context.fillRect(x + 2, y + 6, cell - 6, 8);
+      context.fillRect(x + 6, y + 2, 8, cell - 6);
+      context.fillStyle = `rgba(255,255,255,${0.12 + random() * 0.18})`;
+      context.fillRect(x + 2, y + 4, cell - 6, 2);
+      context.fillRect(x + 4, y + 2, 2, cell - 6);
+    }
+  }
+}
+
+function paintBoucle(context, size, random) {
+  // Loop-pile curls: dense soft circles reading as bouclé yarn.
+  for (let loop = 0; loop < 3600; loop += 1) {
+    const x = random() * size;
+    const y = random() * size;
+    const radius = 2 + random() * 6;
+    const shade = 190 + Math.floor(random() * 55);
+    context.fillStyle = `rgba(${shade},${shade},${shade},${0.18 + random() * 0.32})`;
+    context.beginPath();
+    context.arc(x, y, radius, 0, Math.PI * 2);
+    context.fill();
+  }
+  for (let shadePass = 0; shadePass < 18; shadePass += 1) {
+    const x = random() * size;
+    const y = random() * size;
+    const radius = 40 + random() * 120;
+    const gradient = context.createRadialGradient(x, y, 0, x, y, radius);
+    gradient.addColorStop(0, `rgba(255,255,255,${0.05 + random() * 0.1})`);
+    gradient.addColorStop(1, "rgba(255,255,255,0)");
+    context.fillStyle = gradient;
+    context.fillRect(x - radius, y - radius, radius * 2, radius * 2);
+  }
+}
+
 function makeItemTextures() {
   if (textures.wood) return;
   textures.wood = detailTexture("wood", 1.5, 1.5);
@@ -757,6 +874,11 @@ function makeItemTextures() {
   textures.brushed = detailTexture("brushed", 2, 2);
   textures.ceramic = detailTexture("ceramic", 1, 1);
   textures.marble = detailTexture("marble", 1, 1);
+  textures.leather = detailTexture("leather", 2, 2);
+  textures.linen = detailTexture("linen", 2.5, 2.5);
+  textures.travertine = detailTexture("travertine", 1.2, 1.2);
+  textures.rattan = detailTexture("rattan", 3, 3);
+  textures.boucle = detailTexture("boucle", 3, 3);
 }
 
 function upgradeTextureQuality() {
@@ -944,6 +1066,11 @@ const FINISHES = {
   ceramic: { roughness: 0.3, metalness: 0.02, envMapIntensity: 0.55, surface: "ceramic", relief: 0.0012, clearcoat: 0.6, clearcoatRoughness: 0.2 },
   stone: { roughness: 0.3, metalness: 0.02, envMapIntensity: 0.5, surface: "marble", relief: 0.0012, clearcoat: 0.3, clearcoatRoughness: 0.34 },
   matte: { roughness: 0.88, metalness: 0.02, envMapIntensity: 0.18 },
+  leather: { roughness: 0.62, metalness: 0.02, envMapIntensity: 0.28, surface: "leather", relief: 0.004, clearcoat: 0.22, clearcoatRoughness: 0.55 },
+  linen: { roughness: 0.94, metalness: 0, envMapIntensity: 0.12, surface: "linen", relief: 0.0032, sheen: 0.2, sheenRoughness: 0.9 },
+  travertine: { roughness: 0.48, metalness: 0.02, envMapIntensity: 0.42, surface: "travertine", relief: 0.0028, clearcoat: 0.18, clearcoatRoughness: 0.42 },
+  rattan: { roughness: 0.82, metalness: 0, envMapIntensity: 0.16, surface: "rattan", relief: 0.0038 },
+  boucle: { roughness: 0.9, metalness: 0, envMapIntensity: 0.1, surface: "boucle", relief: 0.0035, sheen: 0.35, sheenRoughness: 0.8 },
 };
 
 function itemMaterial(color, finishName = "matte", options = {}) {
@@ -1700,6 +1827,438 @@ function buildLightFixture(item) {
   return group;
 }
 
+/* ---- refined collection builders ---------------------------------------- */
+/* New aKea pieces use dedicated silhouettes and the HD finish kit (leather,
+ * linen, bouclé, travertine, rattan) so each object reads as a real material
+ * rather than a recoloured primitive. */
+
+function buildSofa(item) {
+  const group = new THREE.Group();
+  const inner = new THREE.Group();
+  group.add(inner);
+  group.userData.idle = inner;
+
+  const palette = item.palette || {};
+  const body = itemMaterial(palette.primary || "#6b5344", "linen", { repeat: [3, 2] });
+  const cushion = itemMaterial(palette.primary || "#6b5344", "boucle", { repeat: [3, 3] });
+  const piped = itemMaterial(tint(palette.primary || "#6b5344", 0.78), "linen", { repeat: [3, 2] });
+  const pillowA = itemMaterial(palette.accent || "#c4a882", "linen", { repeat: [2, 2] });
+  const pillowB = itemMaterial(tint(palette.accent || "#c4a882", 0.82), "boucle", { repeat: [2, 2] });
+  const walnut = itemMaterial("#3a2a1c", "wood", { repeat: [2, 2] });
+
+  // Tapered walnut feet with brass ferrules.
+  for (const [x, z] of [[-0.95, 0.32], [0.95, 0.32], [-0.95, -0.32], [0.95, -0.32]]) {
+    addRod(inner, walnut, [x, 0.02, z], [x * 0.92, 0.16, z * 0.92], 0.018, 0.03, { segments: 12 });
+    addMesh(inner, new THREE.CylinderGeometry(0.022, 0.024, 0.028, 12), itemMaterial("#b08d57", "metal"), [x, 0.014, z]);
+  }
+
+  // Low platform + seat deck with a welt seam.
+  addMesh(inner, roundedBoxGeometry(2.25, 0.12, 0.92, 0.05), walnut, [0, 0.2, 0]);
+  addMesh(inner, roundedBoxGeometry(2.22, 0.18, 0.9, 0.08, 10), body, [0, 0.34, 0]);
+  addMesh(inner, roundedBoxGeometry(2.24, 0.028, 0.92, 0.03, 10), piped, [0, 0.28, 0]);
+
+  // Three seat cushions with a subtle crown.
+  for (let index = 0; index < 3; index += 1) {
+    const x = -0.72 + index * 0.72;
+    addMesh(inner, roundedBoxGeometry(0.68, 0.16, 0.82, 0.07, 10), cushion, [x, 0.5, 0.02]);
+    addMesh(inner, roundedBoxGeometry(0.64, 0.03, 0.78, 0.025, 8), piped, [x, 0.575, 0.02]);
+  }
+
+  // Channel-tufted back: padded vertical rolls leaning slightly back.
+  for (let index = 0; index < 6; index += 1) {
+    const x = -0.92 + index * 0.368;
+    addMesh(inner, roundedBoxGeometry(0.34, 0.52, 0.16, 0.07, 10), cushion,
+      [x, 0.72, -0.34], { rotation: [-0.16, 0, 0] });
+    addMesh(inner, roundedBoxGeometry(0.3, 0.46, 0.05, 0.03, 8), piped,
+      [x, 0.72, -0.24], { rotation: [-0.16, 0, 0] });
+  }
+  addRod(inner, walnut, [-1.05, 1.0, -0.42], [1.05, 1.0, -0.42], 0.028, 0.028, { segments: 12 });
+
+  // Soft arms that wrap the ends.
+  for (const side of [-1, 1]) {
+    addMesh(inner, roundedBoxGeometry(0.22, 0.42, 0.88, 0.1, 10), body,
+      [side * 1.12, 0.55, 0.02], { rotation: [0, 0, side * -0.04] });
+    addTube(inner, piped, [
+      [side * 1.12, 0.76, -0.38],
+      [side * 1.18, 0.78, 0],
+      [side * 1.12, 0.76, 0.4],
+    ], 0.022, { tubularSegments: 20, radialSegments: 8 });
+  }
+
+  // Throw pillows on the outer seats.
+  addMesh(inner, roundedBoxGeometry(0.36, 0.36, 0.12, 0.06, 10), pillowA,
+    [-0.62, 0.68, -0.12], { rotation: [-0.35, 0.15, 0.12] });
+  addMesh(inner, roundedBoxGeometry(0.32, 0.32, 0.11, 0.055, 10), pillowB,
+    [0.58, 0.66, -0.1], { rotation: [-0.28, -0.2, -0.1] });
+
+  addContactShadow(group, 1.35, 0.5);
+  return group;
+}
+
+function buildOttoman(item) {
+  const group = new THREE.Group();
+  const palette = item.palette || {};
+  const body = itemMaterial(palette.primary || "#c9b8a4", "boucle", { repeat: [3, 3] });
+  const seam = itemMaterial(palette.accent || "#8a7360", "boucle", { repeat: [3, 3] });
+  const foot = itemMaterial("#3a2a1c", "wood", { repeat: [1, 1] });
+
+  addMesh(group, new THREE.CylinderGeometry(0.28, 0.31, 0.06, 36), foot, [0, 0.03, 0]);
+  addLathe(group, body, [
+    [0, 0], [0.32, 0], [0.36, 0.04], [0.375, 0.14], [0.37, 0.28],
+    [0.34, 0.35], [0.28, 0.385], [0.18, 0.4], [0, 0.405],
+  ], [0, 0.055, 0], { segments: 56 });
+
+  // Deep button tufting on the crown.
+  const button = itemMaterial(tint(palette.accent || "#8a7360", 0.9), "matte", { roughness: 0.7 });
+  for (let ring = 0; ring < 2; ring += 1) {
+    const count = ring === 0 ? 6 : 1;
+    const radius = ring === 0 ? 0.16 : 0;
+    for (let index = 0; index < count; index += 1) {
+      const angle = (index / count) * Math.PI * 2;
+      const x = Math.cos(angle) * radius;
+      const z = Math.sin(angle) * radius;
+      addMesh(group, new THREE.SphereGeometry(0.022, 12, 8), button, [x, 0.392, z], { castShadow: false });
+      addRing(group, seam, 0.035, 0.004, [x, 0.398, z], { radialSegments: 6, tubularSegments: 16 });
+    }
+  }
+  addRing(group, seam, 0.3, 0.008, [0, 0.4, 0], { radialSegments: 8, tubularSegments: 48 });
+  addContactShadow(group, 0.52, 0.35);
+  return group;
+}
+
+function buildDesk(item) {
+  const group = new THREE.Group();
+  const palette = item.palette || {};
+  const walnut = itemMaterial(palette.primary || "#4a3426", "wood", { repeat: [2, 2] });
+  const top = itemMaterial(tint(palette.primary || "#4a3426", 1.08), "wood", { repeat: [2.5, 1.5] });
+  const leather = itemMaterial("#5c4030", "leather", { repeat: [2, 1.4] });
+  const brass = itemMaterial(palette.accent || "#b08d57", "metal", { repeat: [2, 2] });
+  const drawer = itemMaterial(tint(palette.primary || "#4a3426", 0.92), "wood", { repeat: [2, 1] });
+
+  // Leather writing inlay inside a solid walnut top.
+  addMesh(group, roundedBoxGeometry(1.38, 0.05, 0.68, 0.018), top, [0, 0.74, 0]);
+  addMesh(group, roundedBoxGeometry(1.05, 0.012, 0.48, 0.01), leather, [0, 0.772, 0.02], { castShadow: false });
+  addMesh(group, roundedBoxGeometry(1.38, 0.02, 0.68, 0.012), walnut, [0, 0.708, 0]);
+
+  // Apron and three drawers on the right pedestal.
+  addMesh(group, roundedBoxGeometry(1.28, 0.1, 0.58, 0.015), walnut, [0, 0.64, 0]);
+  addMesh(group, roundedBoxGeometry(0.48, 0.58, 0.56, 0.02), walnut, [0.38, 0.36, 0]);
+  for (let index = 0; index < 3; index += 1) {
+    const y = 0.18 + index * 0.18;
+    addMesh(group, roundedBoxGeometry(0.42, 0.15, 0.03, 0.012), drawer, [0.38, y, 0.295]);
+    addPull(group, brass, 0.16, y, 0.312, { reach: 0.028, radius: 0.006 });
+    if (index < 2) addMesh(group, new THREE.BoxGeometry(0.42, 0.008, 0.006), walnut, [0.38, y + 0.085, 0.288], { castShadow: false });
+  }
+
+  // Tapered legs on the left, pedestal feet on the right.
+  for (const [x, z] of [[-0.58, 0.28], [-0.58, -0.28]]) {
+    addRod(group, walnut, [x, 0.02, z], [x + 0.04, 0.7, z + 0.02], 0.018, 0.032, { segments: 14 });
+    addMesh(group, new THREE.CylinderGeometry(0.02, 0.022, 0.024, 10), brass, [x, 0.012, z]);
+  }
+  addMesh(group, roundedBoxGeometry(0.42, 0.06, 0.5, 0.012), walnut, [0.38, 0.045, 0]);
+  for (const z of [-0.18, 0.18]) {
+    addMesh(group, new THREE.CylinderGeometry(0.018, 0.02, 0.03, 10), brass, [0.22, 0.015, z]);
+    addMesh(group, new THREE.CylinderGeometry(0.018, 0.02, 0.03, 10), brass, [0.54, 0.015, z]);
+  }
+
+  // Slim brass gallery rail along the back of the top.
+  addRod(group, brass, [-0.55, 0.79, -0.28], [0.55, 0.79, -0.28], 0.008, 0.008, { segments: 10 });
+  for (const x of [-0.55, -0.2, 0.2, 0.55]) {
+    addRod(group, brass, [x, 0.77, -0.28], [x, 0.86, -0.28], 0.006, 0.006, { segments: 8 });
+  }
+
+  addContactShadow(group, 0.95, 0.42);
+  return group;
+}
+
+function buildMirror(item) {
+  const group = new THREE.Group();
+  const palette = item.palette || {};
+  const brass = itemMaterial(palette.primary || "#b08d57", "metal", { repeat: [2, 2] });
+  const darkBrass = itemMaterial(tint(palette.primary || "#b08d57", 0.78), "metal", { repeat: [2, 2], roughness: 0.48 });
+  const glassMap = makeDetailCanvas(512, (context, size) => {
+    const gradient = context.createLinearGradient(0, 0, size, size);
+    gradient.addColorStop(0, "#d5e0e6");
+    gradient.addColorStop(0.35, "#f2f5f7");
+    gradient.addColorStop(0.55, "#c5d2da");
+    gradient.addColorStop(1, "#e8eef2");
+    context.fillStyle = gradient;
+    context.fillRect(0, 0, size, size);
+    context.fillStyle = "rgba(255,255,255,0.22)";
+    context.beginPath();
+    context.moveTo(size * 0.1, 0);
+    context.lineTo(size * 0.42, 0);
+    context.lineTo(size * 0.18, size);
+    context.lineTo(0, size);
+    context.closePath();
+    context.fill();
+    for (let i = 0; i < 40; i += 1) {
+      context.fillStyle = `rgba(255,255,255,${0.04 + Math.random() * 0.06})`;
+      context.fillRect(Math.random() * size, Math.random() * size, 2 + Math.random() * 30, 1 + Math.random() * 3);
+    }
+  });
+  const glassTexture = new THREE.CanvasTexture(glassMap);
+  glassTexture.colorSpace = THREE.SRGBColorSpace;
+  glassTexture.anisotropy = textureAnisotropy;
+  const glass = standardMaterial(palette.accent || "#d7e0e4", {
+    map: glassTexture, roughness: 0.08, metalness: 0.35, envMapIntensity: 1.1,
+    physical: true, clearcoat: 1, clearcoatRoughness: 0.04,
+  });
+
+  // Standing A-frame lean with a bevelled glass panel.
+  addMesh(group, roundedBoxGeometry(0.78, 1.78, 0.045, 0.04), brass, [0, 1.0, 0]);
+  addMesh(group, roundedBoxGeometry(0.68, 1.68, 0.012, 0.02), darkBrass, [0, 1.0, 0.032]);
+  addMesh(group, new THREE.PlaneGeometry(0.62, 1.62), glass, [0, 1.0, 0.042], { castShadow: false, receiveShadow: true });
+  addRing(group, darkBrass, 0.36, 0.012, [0, 1.0, 0.04], { radialSegments: 8, tubularSegments: 4, rotation: [0, 0, 0] });
+
+  // Rear easel legs and a cross brace.
+  addRod(group, brass, [-0.22, 0.02, -0.28], [-0.18, 1.55, -0.05], 0.016, 0.014, { segments: 10 });
+  addRod(group, brass, [0.22, 0.02, -0.28], [0.18, 1.55, -0.05], 0.016, 0.014, { segments: 10 });
+  addRod(group, brass, [-0.2, 0.35, -0.2], [0.2, 0.35, -0.2], 0.012, 0.012, { segments: 8 });
+  for (const x of [-0.22, 0.22]) {
+    addMesh(group, new THREE.CylinderGeometry(0.018, 0.02, 0.03, 10), darkBrass, [x, 0.015, -0.28]);
+  }
+
+  group.userData.disposableTextures = [glassTexture];
+  addContactShadow(group, 0.62, 0.28);
+  return group;
+}
+
+function buildBarCart(item) {
+  const group = new THREE.Group();
+  const palette = item.palette || {};
+  const brass = itemMaterial(palette.primary || "#b08d57", "metal", { repeat: [2, 2] });
+  const darkMetal = itemMaterial(palette.accent || "#2f2c31", "darkMetal", { repeat: [2, 2] });
+  const walnut = itemMaterial("#3a2a1c", "wood", { repeat: [2, 1] });
+  const glass = standardMaterial("#cfe0e8", {
+    roughness: 0.12, metalness: 0.05, transparent: true, opacity: 0.28,
+    envMapIntensity: 0.9, physical: true, transmission: 0.35, thickness: 0.02, ior: 1.45,
+  });
+  const bottleMats = [
+    itemMaterial("#2f4a3c", "ceramic", { repeat: [1, 1], roughness: 0.18 }),
+    itemMaterial("#6b3a2e", "ceramic", { repeat: [1, 1], roughness: 0.18 }),
+    itemMaterial("#c4a574", "ceramic", { repeat: [1, 1], roughness: 0.2 }),
+    itemMaterial("#1f2c3a", "ceramic", { repeat: [1, 1], roughness: 0.16 }),
+  ];
+
+  // Frame, two walnut trays, and glass side rails.
+  for (const y of [0.28, 0.62]) {
+    addMesh(group, roundedBoxGeometry(0.82, 0.035, 0.46, 0.012), walnut, [0, y, 0]);
+    addMesh(group, roundedBoxGeometry(0.86, 0.018, 0.5, 0.01), brass, [0, y - 0.028, 0]);
+    for (const side of [-1, 1]) {
+      addMesh(group, new THREE.BoxGeometry(0.012, 0.12, 0.42), glass, [side * 0.4, y + 0.08, 0], { castShadow: false });
+      addRod(group, brass, [side * 0.4, y + 0.14, -0.2], [side * 0.4, y + 0.14, 0.2], 0.007, 0.007, { segments: 8 });
+    }
+    addRod(group, brass, [-0.4, y + 0.14, -0.2], [0.4, y + 0.14, -0.2], 0.007, 0.007, { segments: 8 });
+    addRod(group, brass, [-0.4, y + 0.14, 0.2], [0.4, y + 0.14, 0.2], 0.007, 0.007, { segments: 8 });
+  }
+
+  // Uprights and caster wheels.
+  for (const [x, z] of [[-0.38, -0.2], [0.38, -0.2], [-0.38, 0.2], [0.38, 0.2]]) {
+    addRod(group, brass, [x, 0.08, z], [x, 0.78, z], 0.012, 0.012, { segments: 10 });
+    addMesh(group, new THREE.CylinderGeometry(0.055, 0.055, 0.03, 18), darkMetal,
+      [x, 0.055, z], { rotation: [Math.PI / 2, 0, 0] });
+    addMesh(group, new THREE.CylinderGeometry(0.022, 0.022, 0.02, 12), brass, [x, 0.055, z], { rotation: [Math.PI / 2, 0, 0] });
+  }
+  addRod(group, brass, [-0.38, 0.78, -0.2], [0.38, 0.78, -0.2], 0.014, 0.014, { segments: 10 });
+  addRod(group, brass, [-0.38, 0.78, 0.2], [0.38, 0.78, 0.2], 0.014, 0.014, { segments: 10 });
+
+  // Bottles and glassware staged on both shelves.
+  const bottles = [
+    { x: -0.22, z: -0.06, y: 0.28, h: 0.28, r: 0.055, mat: bottleMats[0] },
+    { x: -0.05, z: 0.08, y: 0.28, h: 0.24, r: 0.048, mat: bottleMats[1] },
+    { x: 0.16, z: -0.04, y: 0.28, h: 0.3, r: 0.052, mat: bottleMats[3] },
+    { x: -0.18, z: 0.04, y: 0.62, h: 0.22, r: 0.045, mat: bottleMats[2] },
+    { x: 0.08, z: -0.08, y: 0.62, h: 0.26, r: 0.05, mat: bottleMats[0] },
+  ];
+  for (const bottle of bottles) {
+    addLathe(group, bottle.mat, [
+      [0, 0], [bottle.r, 0], [bottle.r * 1.05, 0.02], [bottle.r, bottle.h * 0.55],
+      [bottle.r * 0.55, bottle.h * 0.78], [bottle.r * 0.42, bottle.h], [bottle.r * 0.4, bottle.h + 0.03], [0, bottle.h + 0.032],
+    ], [bottle.x, bottle.y, bottle.z], { segments: 24 });
+  }
+  for (const [x, z, y] of [[0.28, 0.1, 0.28], [0.3, -0.1, 0.28], [0.22, 0.12, 0.62]]) {
+    addLathe(group, glass, [
+      [0, 0], [0.035, 0], [0.042, 0.01], [0.045, 0.07], [0.038, 0.1], [0.012, 0.1], [0, 0.1],
+    ], [x, y, z], { segments: 20, castShadow: false });
+  }
+
+  addContactShadow(group, 0.7, 0.34);
+  return group;
+}
+
+function buildScreen(item) {
+  const group = new THREE.Group();
+  const palette = item.palette || {};
+  const oak = itemMaterial(palette.accent || "#5c4632", "wood", { repeat: [2, 2] });
+  const cane = itemMaterial(palette.primary || "#b7a07a", "rattan", { repeat: [4, 3] });
+  const hinge = itemMaterial("#8a7360", "metal", { repeat: [1, 1], roughness: 0.45 });
+
+  const panelWidth = 0.62;
+  const panelHeight = 1.62;
+  for (let index = 0; index < 3; index += 1) {
+    const panel = new THREE.Group();
+    const x = (index - 1) * panelWidth * 0.92;
+    panel.position.set(x, 0, index === 1 ? -0.04 : 0.06);
+    panel.rotation.y = (index - 1) * 0.28;
+    group.add(panel);
+
+    // Solid oak frame with a recessed cane infill.
+    addMesh(panel, roundedBoxGeometry(panelWidth, 0.06, 0.045, 0.012), oak, [0, panelHeight - 0.03, 0]);
+    addMesh(panel, roundedBoxGeometry(panelWidth, 0.06, 0.045, 0.012), oak, [0, 0.03, 0]);
+    addMesh(panel, roundedBoxGeometry(0.055, panelHeight, 0.045, 0.012), oak, [-panelWidth / 2 + 0.028, panelHeight / 2, 0]);
+    addMesh(panel, roundedBoxGeometry(0.055, panelHeight, 0.045, 0.012), oak, [panelWidth / 2 - 0.028, panelHeight / 2, 0]);
+    addMesh(panel, roundedBoxGeometry(panelWidth - 0.1, panelHeight - 0.12, 0.012, 0.008), cane, [0, panelHeight / 2, 0], {
+      castShadow: false, receiveShadow: true,
+    });
+    // Inner rail keeps the weave from reading as a flat sticker.
+    addMesh(panel, roundedBoxGeometry(panelWidth - 0.08, 0.025, 0.02, 0.008), oak, [0, panelHeight / 2, 0.01]);
+    addMesh(panel, roundedBoxGeometry(0.025, panelHeight - 0.1, 0.02, 0.008), oak, [0, panelHeight / 2, 0.01]);
+
+    // Floor feet.
+    for (const side of [-1, 1]) {
+      addMesh(panel, new THREE.CylinderGeometry(0.028, 0.032, 0.04, 12), hinge,
+        [side * (panelWidth / 2 - 0.06), 0.02, 0]);
+    }
+    if (index < 2) {
+      addMesh(group, new THREE.CylinderGeometry(0.012, 0.012, 0.1, 8), hinge,
+        [x + panelWidth * 0.46, panelHeight * 0.55, 0.02], { rotation: [Math.PI / 2, 0, 0] });
+    }
+  }
+
+  addContactShadow(group, 1.25, 0.36);
+  return group;
+}
+
+function buildBench(item) {
+  const group = new THREE.Group();
+  const palette = item.palette || {};
+  const linen = itemMaterial(palette.primary || "#8a7a68", "linen", { repeat: [3, 2] });
+  const piped = itemMaterial(tint(palette.primary || "#8a7a68", 0.78), "linen", { repeat: [3, 2] });
+  const cushion = itemMaterial(tint(palette.primary || "#8a7a68", 1.08), "boucle", { repeat: [2.5, 2] });
+  const oak = itemMaterial(palette.accent || "#4a3426", "wood", { repeat: [2, 2] });
+
+  addMesh(group, roundedBoxGeometry(1.42, 0.12, 0.42, 0.035), oak, [0, 0.28, 0]);
+  addMesh(group, roundedBoxGeometry(1.38, 0.16, 0.4, 0.07, 10), linen, [0, 0.4, 0]);
+  addMesh(group, roundedBoxGeometry(1.4, 0.028, 0.42, 0.03, 10), piped, [0, 0.335, 0]);
+  addMesh(group, roundedBoxGeometry(1.22, 0.1, 0.34, 0.05, 10), cushion, [0, 0.5, 0.01]);
+
+  for (const [x, z] of [[-0.58, 0.14], [0.58, 0.14], [-0.58, -0.14], [0.58, -0.14]]) {
+    addRod(group, oak, [x, 0.02, z], [x * 0.94, 0.3, z * 0.94], 0.018, 0.028, { segments: 12 });
+    addMesh(group, new THREE.CylinderGeometry(0.02, 0.022, 0.022, 10), itemMaterial("#b08d57", "metal"), [x, 0.012, z]);
+  }
+  addRod(group, oak, [-0.56, 0.12, 0], [0.56, 0.12, 0], 0.014, 0.014, { segments: 8 });
+
+  addContactShadow(group, 0.95, 0.38);
+  return group;
+}
+
+function buildSideboard(item) {
+  const group = new THREE.Group();
+  const palette = item.palette || {};
+  const body = itemMaterial(palette.primary || "#c4b09a", "wood", { repeat: [2, 1.5] });
+  const fluted = itemMaterial(tint(palette.primary || "#c4b09a", 0.94), "wood", { repeat: [2, 1.5] });
+  const top = itemMaterial("#e8e2d6", "travertine", { repeat: [1.4, 0.8] });
+  const brass = itemMaterial(palette.accent || "#b08d57", "metal", { repeat: [2, 2] });
+  const dark = itemMaterial("#2a221c", "wood", { repeat: [2, 2] });
+
+  addMesh(group, roundedBoxGeometry(1.72, 0.08, 0.42, 0.012), dark, [0, 0.1, 0]);
+  for (const [x, z] of [[-0.72, -0.14], [0.72, -0.14], [-0.72, 0.14], [0.72, 0.14]]) {
+    addRod(group, dark, [x, 0.015, z], [x * 0.92, 0.1, z * 0.92], 0.016, 0.028, { segments: 12 });
+    addMesh(group, new THREE.CylinderGeometry(0.018, 0.02, 0.022, 10), brass, [x, 0.012, z]);
+  }
+
+  addMesh(group, roundedBoxGeometry(1.68, 0.52, 0.42, 0.018), body, [0, 0.4, 0]);
+  addMesh(group, roundedBoxGeometry(1.78, 0.04, 0.48, 0.014), top, [0, 0.68, 0]);
+
+  // Fluted door panels with recessed brass pulls.
+  for (let door = 0; door < 2; door += 1) {
+    const x = (door === 0 ? -1 : 1) * 0.42;
+    addMesh(group, roundedBoxGeometry(0.78, 0.46, 0.03, 0.012), fluted, [x, 0.4, 0.22]);
+    for (let flute = 0; flute < 8; flute += 1) {
+      const fx = x - 0.32 + flute * 0.09;
+      addMesh(group, new THREE.BoxGeometry(0.055, 0.42, 0.012), body, [fx, 0.4, 0.24], { castShadow: false });
+    }
+    addPull(group, brass, 0.18, 0.4, 0.265, { reach: 0.03, radius: 0.006 });
+  }
+
+  // Open centre niche with a thin brass shelf.
+  addMesh(group, roundedBoxGeometry(0.34, 0.34, 0.32, 0.01), dark, [0, 0.4, 0.06], { castShadow: false });
+  addMesh(group, roundedBoxGeometry(0.32, 0.012, 0.3, 0.006), brass, [0, 0.42, 0.08], { castShadow: false });
+
+  addContactShadow(group, 1.1, 0.42);
+  return group;
+}
+
+function buildPedestal(item) {
+  const group = new THREE.Group();
+  const palette = item.palette || {};
+  const marble = itemMaterial(palette.primary || "#d9d2c5", "stone", { repeat: [1.2, 1.6] });
+  const base = itemMaterial(tint(palette.primary || "#d9d2c5", 0.92), "travertine", { repeat: [1, 1] });
+  const accent = itemMaterial(palette.accent || "#8a7360", "matte", { roughness: 0.7 });
+
+  // Classical base, shaft, necking and square capital.
+  addLathe(group, base, [
+    [0, 0], [0.2, 0], [0.21, 0.018], [0.19, 0.03], [0.17, 0.055], [0.155, 0.07], [0, 0.07],
+  ], [0, 0.002, 0], { segments: 40 });
+  addLathe(group, marble, [
+    [0, 0], [0.125, 0], [0.132, 0.012], [0.128, 0.04], [0.118, 0.2],
+    [0.112, 0.72], [0.118, 0.86], [0.13, 0.9], [0, 0.9],
+  ], [0, 0.07, 0], { segments: 48 });
+  addMesh(group, roundedBoxGeometry(0.32, 0.045, 0.32, 0.01), marble, [0, 0.995, 0]);
+  addMesh(group, roundedBoxGeometry(0.28, 0.02, 0.28, 0.008), base, [0, 1.03, 0]);
+  addRing(group, accent, 0.125, 0.008, [0, 0.97, 0], { radialSegments: 8, tubularSegments: 36 });
+
+  // A small abstract stone form on top so the piece can stand alone.
+  const form = addMesh(group, new THREE.SphereGeometry(0.12, 28, 18), accent, [0, 1.16, 0]);
+  form.scale.set(1.15, 0.72, 0.95);
+  addMesh(group, new THREE.SphereGeometry(0.055, 18, 12), marble, [0.08, 1.24, 0.02]);
+
+  addContactShadow(group, 0.42, 0.32);
+  return group;
+}
+
+function buildEtagere(item) {
+  const group = new THREE.Group();
+  const palette = item.palette || {};
+  const steel = itemMaterial(palette.primary || "#2f2c31", "darkMetal", { repeat: [2, 2] });
+  const walnut = itemMaterial(palette.accent || "#b08d57", "wood", { repeat: [2, 1] });
+  const brass = itemMaterial("#b08d57", "metal", { repeat: [2, 2] });
+  const ceramic = itemMaterial("#8a9a90", "ceramic", { repeat: [1, 1] });
+  const book = itemMaterial("#5c6b62", "fabric", { repeat: [2, 2], roughness: 0.9 });
+
+  const shelfYs = [0.08, 0.55, 1.02, 1.48];
+  for (const y of shelfYs) {
+    addMesh(group, roundedBoxGeometry(0.86, 0.035, 0.38, 0.012), walnut, [0, y, 0]);
+  }
+
+  // Slim blackened-steel uprights and cross braces.
+  for (const [x, z] of [[-0.4, -0.16], [0.4, -0.16], [-0.4, 0.16], [0.4, 0.16]]) {
+    addRod(group, steel, [x, 0.02, z], [x, 1.72, z], 0.014, 0.014, { segments: 10 });
+    addMesh(group, new THREE.CylinderGeometry(0.018, 0.02, 0.024, 10), brass, [x, 0.012, z]);
+  }
+  for (const z of [-0.16, 0.16]) {
+    addRod(group, steel, [-0.4, 1.72, z], [0.4, 1.72, z], 0.012, 0.012, { segments: 8 });
+    addRod(group, steel, [-0.4, 0.3, z], [0.4, 0.3, z], 0.01, 0.01, { segments: 8 });
+  }
+
+  // Staged books and a ceramic vessel on alternating shelves.
+  for (let index = 0; index < 3; index += 1) {
+    const x = -0.22 + index * 0.12;
+    addMesh(group, roundedBoxGeometry(0.1, 0.16 + index * 0.01, 0.22, 0.008), book,
+      [x, 0.08 + 0.1, -0.02], { rotation: [0, 0.08 * (index % 2 ? 1 : -1), 0] });
+  }
+  addLathe(group, ceramic, [
+    [0, 0], [0.07, 0], [0.082, 0.012], [0.1, 0.08], [0.095, 0.14], [0.07, 0.18], [0.065, 0.19], [0, 0.19],
+  ], [0.18, 1.02, 0], { segments: 32 });
+  addLathe(group, ceramic, [
+    [0, 0], [0.06, 0], [0.072, 0.01], [0.055, 0.09], [0.04, 0.14], [0, 0.145],
+  ], [-0.18, 1.48, 0], { segments: 28 });
+
+  addContactShadow(group, 0.7, 0.38);
+  return group;
+}
+
 function buildItem(item) {
   switch (item.type) {
     case "CHAIR": return buildChair(item);
@@ -1716,6 +2275,16 @@ function buildItem(item) {
     case "CANDLE": return buildCandle(item);
     case "BOOKS": return buildBooks(item);
     case "TRINKET": return buildTrinket(item);
+    case "SOFA": return buildSofa(item);
+    case "OTTOMAN": return buildOttoman(item);
+    case "DESK": return buildDesk(item);
+    case "MIRROR": return buildMirror(item);
+    case "BAR_CART": return buildBarCart(item);
+    case "SCREEN": return buildScreen(item);
+    case "BENCH": return buildBench(item);
+    case "SIDEBOARD": return buildSideboard(item);
+    case "PEDESTAL": return buildPedestal(item);
+    case "ETAGERE": return buildEtagere(item);
     default: return null;
   }
 }

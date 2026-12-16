@@ -18,7 +18,8 @@
 
   const ROOM_SURFACES = ["FLOOR", "WALL_BACK", "WALL_LEFT", "WALL_RIGHT", "CEILING"];
   const DECOR_TYPES = ["CHAIR", "LAMP", "PLANT", "RUG", "TABLE", "SHELF", "CABINET", "ARTWORK", "LIGHT_FIXTURE",
-    "VASE", "CLOCK", "CANDLE", "BOOKS", "TRINKET"];
+    "VASE", "CLOCK", "CANDLE", "BOOKS", "TRINKET",
+    "SOFA", "OTTOMAN", "DESK", "MIRROR", "BAR_CART", "SCREEN", "BENCH", "SIDEBOARD", "PEDESTAL", "ETAGERE"];
   const TRINKET_VARIANTS = ["SCULPTURE", "GEM_CLUSTER", "GLOBE", "STONE_STACK", "TEAPOT", "FIGURINE"];
   const MOOD_LIGHTING = ["REST_DIM", "DAYLIGHT_SOFT", "WARM_EVENING", "DREAM_TINT"];
   const FLOOR_TEXTURES = ["POLISHED", "WOOD", "TILE", "CARPET", "STONE"];
@@ -62,6 +63,8 @@
     CHAIR: "FLOOR", LAMP: "FLOOR", PLANT: "FLOOR", RUG: "FLOOR", TABLE: "FLOOR",
     SHELF: "WALL_BACK", CABINET: "FLOOR", ARTWORK: "WALL_BACK", LIGHT_FIXTURE: "CEILING",
     VASE: "FLOOR", CLOCK: "WALL_BACK", CANDLE: "FLOOR", BOOKS: "FLOOR", TRINKET: "FLOOR",
+    SOFA: "FLOOR", OTTOMAN: "FLOOR", DESK: "FLOOR", MIRROR: "FLOOR", BAR_CART: "FLOOR",
+    SCREEN: "FLOOR", BENCH: "FLOOR", SIDEBOARD: "FLOOR", PEDESTAL: "FLOOR", ETAGERE: "FLOOR",
   });
 
   const DEFAULT_NAMES = Object.freeze({
@@ -69,6 +72,9 @@
     TABLE: "Side table", SHELF: "Wall shelf", CABINET: "Dresser", ARTWORK: "Framed artwork", LIGHT_FIXTURE: "Light fixture",
     VASE: "Ceramic vase", CLOCK: "Wall clock", CANDLE: "Candle holder", BOOKS: "Book stack",
     TRINKET: "Tabletop trinket",
+    SOFA: "Sofa", OTTOMAN: "Ottoman", DESK: "Writing desk", MIRROR: "Floor mirror",
+    BAR_CART: "Bar cart", SCREEN: "Room screen", BENCH: "Bench", SIDEBOARD: "Sideboard",
+    PEDESTAL: "Pedestal", ETAGERE: "Étagère",
   });
 
   const DEFAULT_PALETTES = Object.freeze({
@@ -86,6 +92,16 @@
     CANDLE: { primary: "#c6a46a", accent: "#f2dfb8", emissive: "#ffc477" },
     BOOKS: { primary: "#7a3f36", accent: "#c7a766" },
     TRINKET: { primary: "#7d6b57", accent: "#c9b291" },
+    SOFA: { primary: "#6b5344", accent: "#c4a882" },
+    OTTOMAN: { primary: "#c9b8a4", accent: "#8a7360" },
+    DESK: { primary: "#4a3426", accent: "#b08d57" },
+    MIRROR: { primary: "#b08d57", accent: "#d7e0e4" },
+    BAR_CART: { primary: "#b08d57", accent: "#2f2c31" },
+    SCREEN: { primary: "#b7a07a", accent: "#5c4632" },
+    BENCH: { primary: "#8a7a68", accent: "#4a3426" },
+    SIDEBOARD: { primary: "#c4b09a", accent: "#b08d57" },
+    PEDESTAL: { primary: "#d9d2c5", accent: "#8a7360" },
+    ETAGERE: { primary: "#2f2c31", accent: "#b08d57" },
   });
 
   const STATUS_MOOD = Object.freeze({
