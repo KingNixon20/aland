@@ -65,14 +65,36 @@ def _import_server(root: Path):
     ]
     for name in doomed:
         sys.modules.pop(name, None)
-    import server  # noqa: PLC0415 — path is staged above
-    return server
+    # Load server.py by absolute file path. Plain `import server` can miss the
+    # tree on Android even when the file is readable (sys.path vs FUSE/sdcardfs).
+    import importlib.util
+    server_py = root / "server.py"
+    spec = importlib.util.spec_from_file_location("server", server_py)
+    if spec is None or spec.loader is None:
+        raise ImportError("cannot load server.py from %s" % server_py)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["server"] = module
+    spec.loader.exec_module(module)
+    return module
 
 
 def start(root, host, port, data) -> bool:
     """Start the HTTP server on a daemon thread. Returns True on success."""
     global _server_thread
-    root_path = Path(str(root)).resolve()
+    # Do NOT Path.resolve() the root: on Android that rewrites
+    # /storage/emulated/0/... to /data/media/0/... which the app cannot read,
+    # and `import server` then fails with "No module named server".
+    root_path = Path(str(root).strip())
+    if not root_path.is_absolute():
+        root_path = root_path.absolute()
+    server_py = root_path / "server.py"
+    if not server_py.is_file():
+        message = "server.py not found at %s" % root_path
+        if _log_bridge is not None:
+            _log_bridge.log("err", message)
+        else:
+            print(message, file=sys.stderr)
+        return False
     data_path = str(data) if data else str(root_path / "data")
     with _start_lock:
         try:
@@ -87,6 +109,11 @@ def start(root, host, port, data) -> bool:
             message = "failed to start bundled server: %s" % exc
             if _log_bridge is not None:
                 _log_bridge.log("err", message)
+                try:
+                    listing = sorted(p.name for p in root_path.iterdir())[:30]
+                    _log_bridge.log("err", "root listing: %s" % listing)
+                except Exception:
+                    pass
             else:
                 print(message, file=sys.stderr)
             return False

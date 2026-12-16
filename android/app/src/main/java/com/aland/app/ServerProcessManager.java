@@ -235,15 +235,27 @@ public final class ServerProcessManager {
         if (appContext == null || !BundledPython.isAvailable()) {
             return false;
         }
-        File root = resolveCodeRootLocked(appContext);
-        File serverPy = new File(root, "server.py");
-        if (!serverPy.isFile()) {
-            appendLog("[service] server code missing server.py at " + root);
-            return false;
-        }
         File data = dataPath.isEmpty()
                 ? BundledRuntime.dataDir(appContext)
                 : new File(dataPath);
+        File custom = resolveCustomCodeRootLocked();
+        if (custom != null && startBundledAtLocked(custom, data)) {
+            return true;
+        }
+        File bundled = BundledRuntime.ensure(appContext);
+        if (custom != null && bundled.equals(custom)) {
+            return false;
+        }
+        appendLog("[service] custom code path failed — trying bundled ALand code");
+        return startBundledAtLocked(bundled, data);
+    }
+
+    private boolean startBundledAtLocked(File root, File data) {
+        File serverPy = new File(root, "server.py");
+        if (!serverPy.isFile() || !serverPy.canRead()) {
+            appendLog("[service] server code missing or unreadable at " + root);
+            return false;
+        }
         appendLog("[service] starting bundled Python runtime (code: " + root + ")");
         boolean ok = BundledPython.start(appContext, root, host, port, data, new BundledPython.LogSink() {
             @Override
@@ -267,19 +279,45 @@ public final class ServerProcessManager {
         return true;
     }
 
-    /**
-     * User-supplied server code path wins; otherwise the tree extracted from
-     * the APK. Returns a directory that must contain {@code server.py}.
-     */
-    private File resolveCodeRootLocked(Context context) {
-        if (rootPath != null && !rootPath.isEmpty()) {
-            File custom = new File(rootPath);
-            if (custom.isDirectory() && new File(custom, "server.py").isFile()) {
-                return custom;
-            }
-            appendLog("[service] ignoring invalid code path " + rootPath + " — using bundled code");
+    /** User-supplied server code path, or null when unset/unusable. */
+    private File resolveCustomCodeRootLocked() {
+        if (rootPath == null || rootPath.trim().isEmpty()) {
+            return null;
         }
-        return BundledRuntime.ensure(context);
+        File custom = new File(rootPath.trim());
+        if (!hasServerPy(custom)) {
+            // SAF / hand-edited prefs sometimes store "Alands/ ALands-code"
+            // (stray space). Retry with collapsed path segments.
+            File collapsed = collapsePathSpaces(custom);
+            if (collapsed != null && hasServerPy(collapsed)) {
+                appendLog("[service] code path had extra spaces — using " + collapsed);
+                custom = collapsed;
+            } else {
+                appendLog("[service] ignoring invalid code path " + rootPath + " — using bundled code");
+                return null;
+            }
+        }
+        return custom;
+    }
+
+    private static boolean hasServerPy(File dir) {
+        File serverPy = new File(dir, "server.py");
+        return dir.isDirectory() && serverPy.isFile() && serverPy.canRead();
+    }
+
+    /** Trims accidental spaces around `/` (e.g. "Alands/ ALands-code"). Keeps spaces inside a name. */
+    private static File collapsePathSpaces(File file) {
+        String raw = file.getAbsolutePath();
+        String[] parts = raw.split("/", -1);
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < parts.length; i++) {
+            if (i > 0) {
+                sb.append('/');
+            }
+            sb.append(parts[i].trim());
+        }
+        File out = new File(sb.toString());
+        return out.equals(file) ? null : out;
     }
 
     private boolean launchLocked() {

@@ -33,6 +33,7 @@
     <string name="settings_code_path_helper">Optional. Absolute path to a folder that contains server.py. Leave empty to use the code packed inside this app.</string>
     <string name="settings_code_path_invalid">Path must be a folder containing server.py</string>
     <string name="settings_code_path_unresolved">That folder has no filesystem path. Pick a folder in device storage.</string>
+    <string name="settings_code_path_permission">Allow “All files access” so the app can read that folder</string>
     <string name="settings_save">Save settings</string>
     <string name="settings_saved">Settings saved</string>
     <string name="settings_port_invalid">Port must be 1–65535</string>

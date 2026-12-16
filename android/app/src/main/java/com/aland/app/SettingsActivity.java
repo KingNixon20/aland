@@ -4,8 +4,11 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.database.Cursor;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
+import android.os.Environment;
 import android.provider.DocumentsContract;
+import android.provider.Settings;
 import android.widget.Toast;
 
 import androidx.activity.OnBackPressedCallback;
@@ -190,6 +193,11 @@ public class SettingsActivity extends AppCompatActivity {
                 codePathLayout.setError(getString(R.string.settings_code_path_invalid));
                 return;
             }
+            if (!canReadCodePath(dir) && !hasAllFilesAccess()) {
+                codePathLayout.setError(getString(R.string.settings_code_path_permission));
+                requestAllFilesAccess();
+                return;
+            }
         }
         codePathLayout.setError(null);
 
@@ -228,6 +236,35 @@ public class SettingsActivity extends AppCompatActivity {
 
     private static String textOf(TextInputEditText input) {
         return input.getText() == null ? "" : input.getText().toString().trim();
+    }
+
+    private static boolean canReadCodePath(File dir) {
+        File serverPy = new File(dir, "server.py");
+        return serverPy.canRead();
+    }
+
+    private boolean hasAllFilesAccess() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            return true;
+        }
+        return Environment.isExternalStorageManager();
+    }
+
+    private void requestAllFilesAccess() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            return;
+        }
+        try {
+            Intent intent = new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION);
+            intent.setData(Uri.parse("package:" + getPackageName()));
+            startActivity(intent);
+        } catch (Exception error) {
+            try {
+                startActivity(new Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION));
+            } catch (Exception ignored) {
+                Toast.makeText(this, R.string.settings_code_path_permission, Toast.LENGTH_LONG).show();
+            }
+        }
     }
 
     private void applyWindowInsets(android.view.View root) {
