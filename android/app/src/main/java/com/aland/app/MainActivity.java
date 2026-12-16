@@ -143,6 +143,10 @@ public class MainActivity extends AppCompatActivity {
             startActivity(new Intent(this, SettingsActivity.class));
             return true;
         }
+        if (item.getItemId() == R.id.action_users) {
+            startActivity(new Intent(this, UsersActivity.class));
+            return true;
+        }
         return false;
     }
 

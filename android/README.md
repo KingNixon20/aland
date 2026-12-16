@@ -13,6 +13,7 @@ running when the screen is off or the app is backgrounded.
 | Agents in the world | Live roster from `/api/local/status` (name, state, last activity) |
 | Notification | Ongoing notification with Start / Stop actions |
 | Battery | Detects optimization and opens the whitelist screen when needed |
+| Users | Registered accounts: identity, hashed password summary, agent, residents, chat, logs, create / reset / delete |
 
 ## Lifecycle
 
@@ -30,7 +31,10 @@ running when the screen is off or the app is backgrounded.
 android/
   app/src/main/java/com/aland/app/
     MainActivity.java           # Start/Stop, logs, agent list
-    SettingsActivity.java       # Host/port only — no path fields
+    SettingsActivity.java       # Host/port + optional server code path
+    UsersActivity.java          # Admin: list of registered accounts
+    UserDetailActivity.java     # Admin: chat, logs, create/reset/delete
+    AdminApi.java               # Loopback /api/admin/users client
     ServerService.java          # Foreground service + locks + notification
     ServerProcessManager.java   # Launch bundled runtime, restart back-off
     BundledPython.java          # Chaquopy (CPython 3.12) façade

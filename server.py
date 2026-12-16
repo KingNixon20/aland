@@ -1393,6 +1393,132 @@ def dev_agent_summary(user_id, agent_id, rows=None):
     }
 
 
+# ---- Admin bridge (Android control app) ---------------------------------
+# Loopback-only account administration. The on-device app lists every
+# registered user, opens one account's chat/logs, and creates or deletes
+# accounts. Passwords are never returned in plaintext — only a hash summary.
+
+def admin_password_summary(user_id):
+    conn = _auth_connection()
+    try:
+        row = conn.execute("SELECT password_hash FROM users WHERE id = ?", (user_id,)).fetchone()
+    finally:
+        conn.close()
+    raw = str(row["password_hash"] or "") if row else ""
+    if not raw:
+        return {"set": False, "algorithm": "", "preview": ""}
+    algorithm = raw.split("$", 1)[0] if "$" in raw else ("pbkdf2_sha256" if raw.startswith("pbkdf2_") else "unknown")
+    if raw.startswith("pbkdf2_sha256$"):
+        algorithm = "pbkdf2_sha256"
+    elif raw.startswith(("$argon2", "$2a$", "$2b$", "$2y$")):
+        algorithm = "argon2" if raw.startswith("$argon2") else "bcrypt"
+    preview = raw[:18] + "…" if len(raw) > 18 else raw
+    return {"set": True, "algorithm": algorithm, "preview": preview}
+
+
+def admin_list_users():
+    rows = []
+    for account_id in list_user_ids():
+        user = get_user_by_id(account_id) or {}
+        profile = get_profile(account_id) or {}
+        state = read_user_state(account_id) or {}
+        agent = state.get("agent") if isinstance(state.get("agent"), dict) else {}
+        rows.append({
+            "userId": account_id,
+            "username": user.get("username") or "",
+            "displayName": user.get("displayName") or "",
+            "email": user.get("email") or "",
+            "createdAt": user.get("createdAt") or "",
+            "lastLoginAt": user.get("lastLoginAt") or "",
+            "agentName": _action_text(agent.get("name"), 40) or profile.get("agent_name") or "ALander",
+            "agentStatus": str(agent.get("status") or "ASLEEP").upper(),
+            "residentCount": len(resident_service.list_owned_ids(world_root(), account_id)),
+        })
+    return {"ok": True, "users": rows, "count": len(rows)}
+
+
+def admin_user_detail(user_id):
+    user = get_user_by_id(user_id)
+    if not user:
+        raise ValueError("account not found")
+    profile = get_profile(user_id) or {}
+    state = read_user_state(user_id) or {}
+    agent = state.get("agent") if isinstance(state.get("agent"), dict) else {}
+    companion = dev_agent_summary(user_id, "companion")
+    companion["name"] = _action_text(agent.get("name"), 40) or profile.get("agent_name") or "ALander"
+    companion["level"] = profile.get("level") or 0
+    companion["xp"] = profile.get("xp") or 0
+    companion["heartbeatState"] = profile.get("heartbeat_state") or "DEEP_SLEEP"
+    companion["systemPrompt"] = str(agent.get("systemPrompt") or "").replace("\r\n", "\n")[:2000]
+    residents = []
+    for agent_id in resident_service.list_owned_ids(world_root(), user_id):
+        summary = dev_agent_summary(user_id, agent_id)
+        resident_profile = world_resident_profile(agent_id) or {}
+        summary["systemPrompt"] = str(resident_profile.get("systemPrompt") or "").replace("\r\n", "\n")[:2000]
+        residents.append(summary)
+    return {
+        "ok": True,
+        "user": {
+            "userId": user.get("id") or user_id,
+            "username": user.get("username") or "",
+            "displayName": user.get("displayName") or "",
+            "email": user.get("email") or "",
+            "createdAt": user.get("createdAt") or "",
+            "lastLoginAt": user.get("lastLoginAt") or "",
+            "password": admin_password_summary(user_id),
+        },
+        "agent": companion,
+        "residents": residents,
+    }
+
+
+def admin_user_chat(user_id, limit=100):
+    if not get_user_by_id(user_id):
+        raise ValueError("account not found")
+    payload = list_user_chat_messages(user_id, "HOME_CHAT", limit=limit)
+    return {"ok": True, "userId": user_id, "channel": "HOME_CHAT", "messages": payload.get("messages") or []}
+
+
+def admin_user_logs(user_id, agent_id="companion", limit=200):
+    if not get_user_by_id(user_id):
+        raise ValueError("account not found")
+    if agent_id != "companion" and agent_id != resident_service.LEGACY_ID \
+            and not resident_service.valid_id(agent_id):
+        raise ValueError("invalid agent id")
+    if agent_id == "companion":
+        rows = dev_companion_rows(user_id, limit=limit)
+    else:
+        rows = dev_resident_rows(user_id, agent_id, limit=limit)
+    return {"ok": True, "userId": user_id, "agent": dev_agent_summary(user_id, agent_id, rows=rows), "entries": rows}
+
+
+def admin_create_user(body):
+    if not isinstance(body, dict):
+        raise ValueError("body must be an object")
+    created = create_user(
+        body.get("username"),
+        body.get("displayName") or body.get("display_name") or body.get("username"),
+        body.get("email"),
+        body.get("password"),
+    )
+    return {"ok": True, "user": created}
+
+
+def admin_delete_user(user_id):
+    if not get_user_by_id(user_id):
+        raise ValueError("account not found")
+    delete_user_account(user_id)
+    return {"ok": True, "deleted": True, "userId": user_id}
+
+
+def admin_reset_user(user_id):
+    if not get_user_by_id(user_id):
+        raise ValueError("account not found")
+    result = reset_user_account(user_id)
+    result["ok"] = True
+    return result
+
+
 def _dev_control_companion(user_id, action):
     """Lifecycle writes for the companion. Its runtime lives in the browser."""
     state = read_user_state(user_id) or {}
@@ -10048,6 +10174,12 @@ class Handler(BaseHTTPRequestHandler):
             except (TypeError, ValueError):
                 lines = 80
             return self._json(200, local_status_payload(lines))
+        # Android admin bridge: loopback only, no session. Lists accounts,
+        # opens one account's chat/logs, and creates/deletes/resets users.
+        if path == "/api/admin/users" or path.startswith("/api/admin/users/"):
+            if self._direct_client_ip() not in LOOPBACK:
+                return self._err(403, "admin bridge is loopback-only")
+            return self._admin_api(path)
         if not self._authorized():
             return self._send(401, b'{"error":"authentication required"}', extra={"WWW-Authenticate": 'Basic realm="ALand"'})
         if self.command not in ("GET", "HEAD") and cross_origin and not self._cors:
@@ -10214,6 +10346,70 @@ class Handler(BaseHTTPRequestHandler):
             "Cross-Origin-Resource-Policy": "cross-origin",
         }
         self._send(200, body, ctype, extra=extra, cache="no-store")
+
+    def _admin_api(self, path):
+        """Loopback-only account administration for the Android control app."""
+        method = self.command
+        query = urlparse.parse_qs(urlsplit(self.path).query)
+
+        def q(*names):
+            for name in names:
+                values = query.get(name)
+                if values:
+                    return values[0]
+            return ""
+
+        if path == "/api/admin/users":
+            if method in ("GET", "HEAD"):
+                return self._json(200, admin_list_users())
+            if method == "POST":
+                try:
+                    return self._json(201, admin_create_user(self._body_json()))
+                except (sqlite3.IntegrityError, ValueError) as error:
+                    return self._err(400, str(error))
+            return self._err(405, "method not allowed")
+
+        rest = path[len("/api/admin/users/"):]
+        if not rest or "/" in rest:
+            # /api/admin/users/<id>/chat|logs|reset
+            parts = rest.split("/") if rest else []
+            if len(parts) != 2:
+                return self._err(404, "not found")
+            user_id, action = parts
+            try:
+                if action == "chat" and method in ("GET", "HEAD"):
+                    limit = 100
+                    try:
+                        limit = int(q("limit") or 100)
+                    except (TypeError, ValueError):
+                        limit = 100
+                    return self._json(200, admin_user_chat(user_id, limit=limit))
+                if action == "logs" and method in ("GET", "HEAD"):
+                    limit = 200
+                    try:
+                        limit = int(q("limit") or 200)
+                    except (TypeError, ValueError):
+                        limit = 200
+                    return self._json(200, admin_user_logs(
+                        user_id,
+                        agent_id=q("agent") or "companion",
+                        limit=limit,
+                    ))
+                if action == "reset" and method == "POST":
+                    return self._json(200, admin_reset_user(user_id))
+                return self._err(404, "not found")
+            except ValueError as error:
+                return self._err(400, str(error))
+
+        user_id = rest
+        try:
+            if method in ("GET", "HEAD"):
+                return self._json(200, admin_user_detail(user_id))
+            if method == "DELETE":
+                return self._json(200, admin_delete_user(user_id))
+            return self._err(405, "method not allowed")
+        except ValueError as error:
+            return self._err(400, str(error))
 
     def _api(self, path):
         method = self.command
