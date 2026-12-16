@@ -3568,11 +3568,47 @@ def sanitize_album_photos(user_id, workspace):
 
 
 def write_user_state(user_id, state):
-    """Persists one user's state and mirrors its messages into their chat file."""
+    """Persists one user's state and mirrors its messages into their chat file.
+
+    ``savedAt`` is always advanced here so server-owned writes (companion
+    heartbeat, resident beats, tool loops) win the client's remote-vs-local
+    merge in sync.js. Without this, a beat that ran while no tab was open left
+    the old timestamp in place and the browser either ignored the new ticks or
+    overwrote them with a stale localStorage snapshot.
+    """
     if isinstance(state, dict):
         workspace = state.get("phoneWorkspace")
         if isinstance(workspace, dict):
             sanitize_album_photos(user_id, workspace)
+        # Never let a stale client push erase monotonic heartbeat progress
+        # (tick counters and last-tick stamps) that the server wrote while the
+        # tab was closed.
+        try:
+            existing = read_json(user_state_file(user_id))
+        except Exception:
+            existing = None
+        if isinstance(existing, dict):
+            old_hb = existing.get("heartbeat") if isinstance(existing.get("heartbeat"), dict) else {}
+            new_hb = state.get("heartbeat") if isinstance(state.get("heartbeat"), dict) else {}
+            if old_hb and isinstance(new_hb, dict):
+                for key in ("tickCount", "skippedTicks"):
+                    try:
+                        old_val = int(old_hb.get(key) or 0)
+                        new_val = int(new_hb.get(key) or 0)
+                    except (TypeError, ValueError):
+                        continue
+                    if old_val > new_val:
+                        new_hb[key] = old_val
+                for key in ("lastTickAt", "lastTickState", "nextTickAt"):
+                    old_val = old_hb.get(key)
+                    new_val = new_hb.get(key)
+                    if old_val and not new_val:
+                        new_hb[key] = old_val
+                    elif key == "lastTickAt" and old_val and new_val and str(old_val) > str(new_val):
+                        new_hb[key] = old_val
+                if old_hb.get("lastTickAt") and not new_hb.get("lastTickAt"):
+                    new_hb["lastTickAt"] = old_hb.get("lastTickAt")
+        state["savedAt"] = int(time.time() * 1000)
     write_json(user_state_file(user_id), state)
     room = state.get("room") if isinstance(state, dict) else None
     if isinstance(room, dict):
@@ -10217,6 +10253,32 @@ class Handler(BaseHTTPRequestHandler):
             except (TypeError, ValueError):
                 lines = 80
             return self._json(200, local_status_payload(lines))
+        # Companion heartbeat tick: same loopback bridge family as local/status.
+        # Must run BEFORE the Basic-auth gate — fetch() from the WebView does
+        # not replay the origin's Basic credentials, so a tab-side "Tick now"
+        # would otherwise 401 with "authentication required".
+        if path == "/api/agent/heartbeat/tick" and self.command == "POST":
+            if self._direct_client_ip() not in LOOPBACK:
+                return self._err(403, "local bridge is loopback-only")
+            body = self._body_json() if self.headers.get("Content-Length") else {}
+            target = None
+            try:
+                target = (get_session_user(self._session_token()) or {}).get("id")
+            except Exception:
+                target = None
+            if not target:
+                target = str((body or {}).get("userId") or "").strip() or None
+            if not target:
+                users = list_user_ids()
+                target = users[0] if users else None
+            if not target:
+                return self._err(400, "no account to beat")
+            import companion_heartbeat
+            # Do not hold `lock` here: run_companion_beat acquires it, and the
+            # plain threading.Lock is not reentrant — nesting deadlocks the
+            # request (and any tab-side "Tick now") forever.
+            result = companion_heartbeat.wake_companion(target)
+            return self._json(200, result)
         # Android admin bridge: loopback only, no session. Lists accounts,
         # opens one account's chat/logs, and creates/deletes/resets users.
         if path == "/api/admin/users" or path.startswith("/api/admin/users/"):
@@ -11815,17 +11877,6 @@ class Handler(BaseHTTPRequestHandler):
                 )
             except ValueError as error:
                 return self._json(400, {"error": str(error)})
-            return self._json(200, result)
-        elif path == "/api/agent/heartbeat/tick" and method == "POST":
-            # Server-side companion heartbeat: run one beat now (wake button,
-            # tests, or the Android app). Loopback only, like the other bridges.
-            if self._direct_client_ip() not in LOOPBACK:
-                return self._err(403, "local bridge is loopback-only")
-            body = self._body_json() if self.headers.get("Content-Length") else {}
-            target = (body or {}).get("userId") or user_id
-            import companion_heartbeat
-            with lock:
-                result = companion_heartbeat.wake_companion(target)
             return self._json(200, result)
         elif path in ("/api/agent/proactive/check", "/api/agent/proactive/reset"):
             if self.headers.get("X-ALand-Agent") != "1":

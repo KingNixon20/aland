@@ -354,6 +354,12 @@ def run_companion_beat(user_id, server_mod=None) -> dict:
                 hb["nextTickAt"] = _next_tick_at(status)
                 state["heartbeat"] = hb
                 state["agent"] = agent
+                # A live beat is proof the companion is running: keep
+                # lastActiveAt fresh so AUTO_SLEEP_AFTER_MIN does not park the
+                # agent just because no browser tab is sending traffic.
+                if acted:
+                    agent["lastActiveAt"] = now_iso
+                state["savedAt"] = int(time.time() * 1000)
                 server.write_user_state(user_id, state)
                 result.update({"ok": True, "reason": reason, "acted": acted})
                 result.update(extra)
@@ -797,7 +803,10 @@ def _loop():
     import server
     while True:
         try:
-            for user_id in server.list_user_ids():
+            users = server.list_user_ids()
+            if not users:
+                _beat_log("-", "poll · no accounts yet", level="info")
+            for user_id in users:
                 try:
                     run_companion_beat(user_id, server)
                 except Exception:

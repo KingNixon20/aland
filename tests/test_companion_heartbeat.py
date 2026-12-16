@@ -3,6 +3,9 @@ from __future__ import annotations
 
 import json
 import shutil
+import threading
+import urllib.error
+import urllib.request
 import sys
 import tempfile
 import unittest
@@ -235,3 +238,185 @@ class CompanionDesireTests(unittest.TestCase):
         self.assertTrue(any("lamp corner" in t for t in texts), texts)
         hb = server.read_user_heartbeat_state(self.user_id)
         self.assertGreaterEqual(int(hb.get("daily_count") or 0), 1)
+
+
+class ServerSideLivenessTests(unittest.TestCase):
+    """Beats must stay visible to the browser even when no tab is open."""
+
+    def setUp(self):
+        self.temp = tempfile.mkdtemp(prefix="aland-hb-live-")
+        self.original_data = server.DATA
+        self.original_log = server_log.LOG_PATH_OVERRIDE
+        server_log.LOG_PATH_OVERRIDE = Path(self.temp) / "heartbeat.log"
+        server.DATA = Path(self.temp)
+        (server.DATA / "users").mkdir(parents=True, exist_ok=True)
+        self.user_id = "user-live"
+        (server.DATA / "users" / self.user_id).mkdir(parents=True, exist_ok=True)
+        try:
+            server.init_db()
+        except Exception:
+            pass
+        try:
+            conn = server._auth_connection()
+            with conn:
+                conn.execute(
+                    "INSERT OR IGNORE INTO users (id, username, display_name, email, password_hash, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    (self.user_id, "ulive", "Live", "live@example.com", "x", server._utc_now()),
+                )
+                conn.execute(
+                    "INSERT OR IGNORE INTO agent_profiles (user_id, agent_name, endpoint_config_json, updated_at) "
+                    "VALUES (?, ?, ?, ?)",
+                    (
+                        self.user_id,
+                        "ALander",
+                        json.dumps({"baseUrl": "https://example.invalid", "model": "m", "apiKey": "k"}),
+                        server._utc_now(),
+                    ),
+                )
+            conn.close()
+        except Exception:
+            pass
+        server.write_user_provider_config(self.user_id, {
+            "baseUrl": "https://example.invalid", "model": "m", "apiKey": "k",
+        })
+        server.write_user_state(self.user_id, {
+            "userId": self.user_id,
+            "threadId": "default",
+            "agent": {
+                "name": "ALander", "status": "AWAKE",
+                "lastActiveAt": "2020-01-01T00:00:00Z",
+            },
+            "heartbeat": {"paused": False, "tickCount": 0},
+            "messages": [],
+        })
+
+    def tearDown(self):
+        server.DATA = self.original_data
+        server_log.LOG_PATH_OVERRIDE = self.original_log
+        shutil.rmtree(self.temp, ignore_errors=True)
+
+    def test_beat_without_a_tab_bumps_saved_and_tick_counters(self):
+        before = server.read_user_state(self.user_id)
+        self.assertTrue(before.get("savedAt"))
+        original_provider = server.call_provider_text
+        original_cfg = server.read_user_provider_config
+
+        def fake_provider(*args, **kwargs):
+            return "quiet"
+
+        server.call_provider_text = fake_provider
+        server.read_user_provider_config = lambda uid: {
+            "baseUrl": "https://example.invalid", "model": "m", "apiKey": "k",
+        }
+        try:
+            result = companion_heartbeat.run_companion_beat(self.user_id)
+        finally:
+            server.call_provider_text = original_provider
+            server.read_user_provider_config = original_cfg
+        self.assertTrue(result["ok"], result)
+        after = server.read_user_state(self.user_id)
+        self.assertGreater(int(after.get("savedAt") or 0), int(before.get("savedAt") or 0),
+                           "server beats must advance savedAt so sync.js can see them")
+        self.assertGreater(int(after["heartbeat"].get("tickCount") or 0),
+                           int(before["heartbeat"].get("tickCount") or 0))
+        self.assertTrue(after["heartbeat"].get("lastTickAt"))
+
+    def test_stale_client_push_cannot_erase_server_heartbeat(self):
+        original_provider = server.call_provider_text
+        original_cfg = server.read_user_provider_config
+        server.call_provider_text = lambda *a, **k: "quiet"
+        server.read_user_provider_config = lambda uid: {
+            "baseUrl": "https://example.invalid", "model": "m", "apiKey": "k",
+        }
+        try:
+            companion_heartbeat.run_companion_beat(self.user_id)
+        finally:
+            server.call_provider_text = original_provider
+            server.read_user_provider_config = original_cfg
+        live = server.read_user_state(self.user_id)
+        self.assertGreater(int(live["heartbeat"].get("tickCount") or 0), 0)
+
+        stale = dict(live)
+        stale["heartbeat"] = dict(live.get("heartbeat") or {}, tickCount=0, lastTickAt=None)
+        stale["savedAt"] = 1
+        server.write_user_state(self.user_id, stale)
+        after = server.read_user_state(self.user_id)
+        self.assertGreaterEqual(int(after["heartbeat"].get("tickCount") or 0),
+                                int(live["heartbeat"].get("tickCount") or 0))
+        self.assertTrue(after["heartbeat"].get("lastTickAt"))
+        self.assertGreater(int(after.get("savedAt") or 0), 1)
+
+
+class HeartbeatTickBridgeTest(unittest.TestCase):
+    """/api/agent/heartbeat/tick is a loopback bridge — no Basic auth required."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.temp = tempfile.mkdtemp(prefix="aland-tick-")
+        cls.original_data = server.DATA
+        cls.original_password = server.PASSWORD
+        cls.original_log = server_log.LOG_PATH_OVERRIDE
+        server_log.LOG_PATH_OVERRIDE = Path(cls.temp) / "heartbeat.log"
+        server.DATA = Path(cls.temp)
+        (server.DATA / "users").mkdir(parents=True, exist_ok=True)
+        try:
+            server.init_db()
+        except Exception:
+            pass
+        cls.user_id = "user-tick"
+        (server.DATA / "users" / cls.user_id).mkdir(parents=True, exist_ok=True)
+        try:
+            conn = server._auth_connection()
+            with conn:
+                conn.execute(
+                    "INSERT OR IGNORE INTO users (id, username, display_name, email, password_hash, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    (cls.user_id, "utick", "Tick", "tick@example.com", "x", server._utc_now()),
+                )
+            conn.close()
+        except Exception:
+            pass
+        server.write_user_provider_config(cls.user_id, {
+            "baseUrl": "https://example.invalid", "model": "m", "apiKey": "k",
+        })
+        server.write_user_state(cls.user_id, {
+            "userId": cls.user_id,
+            "threadId": "default",
+            "agent": {"name": "ALander", "status": "DEEP_SLEEP"},
+            "heartbeat": {"paused": False, "tickCount": 0},
+            "messages": [],
+        })
+        # Simulate a LAN/tunnel bind so Basic auth would normally be required.
+        server.PASSWORD = "gateway-pass"
+        cls.httpd = server.ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
+        cls.port = cls.httpd.server_address[1]
+        cls.base = "http://127.0.0.1:%d" % cls.port
+        cls.thread = threading.Thread(target=cls.httpd.serve_forever, daemon=True)
+        cls.thread.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+        cls.thread.join(timeout=2)
+        server.DATA = cls.original_data
+        server.PASSWORD = cls.original_password
+        server_log.LOG_PATH_OVERRIDE = cls.original_log
+        shutil.rmtree(cls.temp, ignore_errors=True)
+
+    def test_tick_does_not_require_basic_auth(self):
+        request = urllib.request.Request(
+            self.base + "/api/agent/heartbeat/tick",
+            data=json.dumps({"userId": self.user_id}).encode(),
+            headers={"content-type": "application/json", "X-ALand-Agent": "1"},
+            method="POST",
+        )
+        with urllib.request.urlopen(request, timeout=8) as response:
+            self.assertEqual(response.status, 200)
+            payload = json.loads(response.read().decode("utf-8"))
+        # Auth is the regression under test: a 401 "authentication required"
+        # never reaches wake_companion. The beat itself may be a quiet idle.
+        self.assertNotEqual(payload.get("error"), "authentication required", payload)
+        self.assertIn("reason", payload, payload)
+        self.assertNotEqual(payload.get("reason"), "no-user", payload)
