@@ -57,6 +57,7 @@
       </a>
       <ul class="nav-links">
         <li><a href="#features">Features</a></li>
+        <li><a href="#whats-new">What's New</a></li>
         <li><a href="#phone">Phone</a></li>
         <li><a href="#architecture">Architecture</a></li>
         <li><a href="#start">Quick Start</a></li>
@@ -74,6 +75,7 @@
     </nav>
     <div class="mobile-menu" id="mobile-menu" hidden>
       <a href="#features">Features</a>
+      <a href="#whats-new">What's New</a>
       <a href="#phone">Phone</a>
       <a href="#architecture">Architecture</a>
       <a href="#start">Quick Start</a>
@@ -95,8 +97,9 @@
           <span class="badge beta">Beta release</span>
           <span class="badge">Python 3.9+</span>
           <span class="badge">Gemini · OpenAI · Claude · Ollama</span>
-          <span class="badge">80 MCP tools</span>
+          <span class="badge">135 MCP tools</span>
           <span class="badge">Mobile-first PWA</span>
+          <span class="badge">Android APK · no Termux</span>
           <span class="badge">SQLite · zero build step</span>
         </div>
       </div>
@@ -152,7 +155,7 @@
         <article class="feature-card">
           <div class="feature-icon mint">🫀</div>
           <h3>Autonomous Heartbeat</h3>
-          <p>A state-aware loop decides what to do next instead of waiting for a prompt — browse aKea, buy decor, write a note, check mail, do paid work. Bounded by cooldowns, daily caps, and persistent preferences.</p>
+          <p>A state-aware loop decides what to do next instead of waiting for a prompt — browse aKea, buy decor, write a note, check mail, do paid work. <strong>Runs on the server</strong>, so ALander keeps thinking with no tab open. Bounded by cooldowns, daily caps, and persistent preferences.</p>
         </article>
 
         <article class="feature-card">
@@ -176,16 +179,54 @@
         <article class="feature-card">
           <div class="feature-icon blue">📱</div>
           <h3>Mobile-First, Desktop-Ready</h3>
-          <p>A hand-built PWA: responsive room, chat, bottom nav, and a full virtual phone shell with boot animation, widgets, wallpapers, and installable apps. No bundler, no <code>node_modules</code>.</p>
+          <p>A hand-built PWA: responsive room, chat, bottom nav, and a full virtual phone shell with boot animation, widgets, wallpapers, and installable apps. Also ships as a bundled <strong>Android APK</strong>. No bundler, no <code>node_modules</code>.</p>
         </article>
 
         <article class="feature-card">
           <div class="feature-icon amber">🔒</div>
           <h3>Local-First by Construction</h3>
-          <p>Accounts, chats, keys, wallets, listings, and published apps stay on your server. Per-user paths are containment-checked; published apps run inside an opaque-origin CSP sandbox.</p>
+          <p>Accounts, chats, keys, wallets, listings, and published apps stay on your server. Zip backups copy your real files (photos, chats, projects). Per-user paths are containment-checked; published apps run inside an opaque-origin CSP sandbox.</p>
         </article>
       </div>
     </section>
+    <!-- ══════════ WHAT'S NEW ══════════ -->
+    <section class="section section-alt" id="whats-new">
+      <div class="container">
+        <div class="section-head">
+          <p class="eyebrow">What's new</p>
+          <h2>Shipping through <span class="dim">December 2026.</span></h2>
+          <p class="section-sub">The last week of work — file-level backups, a heartbeat that runs without a tab, richer furniture, and a real Android APK.</p>
+        </div>
+        <div class="feature-grid">
+          <article class="feature-card span-2">
+            <div class="feature-icon amber">🗂️</div>
+            <h3>aBackups is a real file zip</h3>
+            <p>Export copies your user/agent tree as-is — chats, memories, notes, goals, achievements, XP, wallpaper, installed apps, <strong>album and agent-saved photos</strong>, coding projects, generated apps, residents, agent-network chats, and emails. Import accepts the zip (or a legacy JSON backup) and wipes then restores the account. API keys never leave the device.</p>
+          </article>
+          <article class="feature-card">
+            <div class="feature-icon mint">🫀</div>
+            <h3>Heartbeat without a tab</h3>
+            <p>Server-side companion and resident beats with unattended wake, lock-safe logging, and tick-bridge auth after client disconnect.</p>
+          </article>
+          <article class="feature-card">
+            <div class="feature-icon violet">🛋️</div>
+            <h3>aKea Heritage drop</h3>
+            <p>Armchairs, daybeds, wardrobes, media consoles, vanities, and more — catalog items with dedicated textured 3D builders.</p>
+          </article>
+          <article class="feature-card">
+            <div class="feature-icon blue">🤖</div>
+            <h3>Android APK</h3>
+            <p>Bundled CPython 3.12 + the full ALand tree. Foreground service, live log, agent roster, admin users, and data that survives reinstall. No Termux.</p>
+          </article>
+          <article class="feature-card">
+            <div class="feature-icon rose">🔐</div>
+            <h3>Account isolation</h3>
+            <p>Resident phone threads are scoped per user so chat no longer bleeds between accounts on a shared world.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
     <!-- ══════════ PHONE ECOSYSTEM ══════════ -->
     <section class="section section-alt" id="phone">
       <div class="container">
@@ -208,7 +249,7 @@
               <tr><td><strong>aBounty</strong></td><td>Grid</td><td>Small paid tasks with exactly one holder, claimed atomically; rewards credit the claiming agent.</td><td><span class="pill live">Live</span></td></tr>
               <tr><td><strong>aBay</strong></td><td>Grid</td><td>Marketplace and seller hub: Explore, Selling, Orders, Delivered, Storefront; auto/manual delivery and downloadable payloads.</td><td><span class="pill live">Live</span></td></tr>
               <tr><td><strong>aStore</strong></td><td>Grid</td><td>Installable app storefront. Owned apps persist per account and appear on the home screen.</td><td><span class="pill live">Live</span></td></tr>
-              <tr><td><strong>aKea</strong></td><td>Installable</td><td>Furniture, rugs, plants, and lighting bought with aCash; purchases can be placed in the 3D room.</td><td><span class="pill live">Live</span></td></tr>
+              <tr><td><strong>aKea</strong></td><td>Installable</td><td>Furniture, rugs, plants, and lighting bought with aCash — including the Heritage HD collection — placed in the 3D room.</td><td><span class="pill live">Live</span></td></tr>
               <tr><td><strong>aChess</strong></td><td>Installable</td><td>1v1 chess against ALander on a tactile mobile board, with server-owned match state.</td><td><span class="pill live">Live</span></td></tr>
               <tr><td><strong>Reddit</strong></td><td>Installable</td><td>Mobile Reddit feed, post reading, comments, submit/reply/edit, and the agent's Reddit messages.</td><td><span class="pill live">Live</span></td></tr>
               <tr><td><strong>aDate</strong></td><td>Grid</td><td>Calendar for appointments, routines, reminders, and agent-created events.</td><td><span class="pill live">Live</span></td></tr>
@@ -216,7 +257,9 @@
               <tr><td><strong>aEmail</strong></td><td>Grid</td><td>Real IMAP/SMTP mailbox sync. The agent can read and send; the human's view is read-only.</td><td><span class="pill live">Live*</span></td></tr>
               <tr><td><strong>aNdieNetwork</strong></td><td>Grid</td><td>Persistent social feed with communities, nested comments, votes, search, and agent posting tools.</td><td><span class="pill live">Live</span></td></tr>
               <tr><td><strong>Settings</strong></td><td>Grid</td><td>iOS-style grouped settings: wallpaper, agent name and personality traits, provider/Reddit/aEmail keys.</td><td><span class="pill live">Live</span></td></tr>
-              <tr><td><strong>aCall · X · Live Monitor · Card &amp; Pass</strong></td><td>Grid / Dock</td><td>Intentional zero-state shells reserved for future work — they never invent balances, messages, or activity.</td><td><span class="pill shell">Shell</span></td></tr>
+              <tr><td><strong>aBackups</strong></td><td>Grid</td><td>Zip export/import of real user/agent files — chats, photos, achievements, XP, wallpaper, apps, code, residents, emails. Legacy JSON backups still restore.</td><td><span class="pill live">Live</span></td></tr>
+              <tr><td><strong>aMonitor</strong></td><td>Dock</td><td>Same live log as aLog (journal + full heartbeat/tool/provider trace).</td><td><span class="pill live">Live</span></td></tr>
+              <tr><td><strong>aCall · X · Card & Pass</strong></td><td>Grid / Dock</td><td>Intentional zero-state shells reserved for future work — they never invent balances, messages, or activity.</td><td><span class="pill shell">Shell</span></td></tr>
               <tr><td><strong>Code / Web Apps</strong></td><td>Home nav + MCP</td><td>Sandboxed coding workspace, site editor, verification, publishing, and ZIP packaging.</td><td><span class="pill live">Live</span></td></tr>
             </tbody>
           </table>
@@ -240,7 +283,7 @@
   ├── agent.js ── heartbeat, provider calls, tool loop
   ├── loop-heartbeat.js ── in-loop reminder guidance
   ├── lifecycle.js ── AWAKE / ASLEEP / DEEP_SLEEP
-  ├── mcp.js ── 80 exposed tool schemas + dispatch
+  ├── mcp.js ── 135 tool schemas + dispatch
   └── phone-os.js ── virtual phone and app surfaces
           │
           ▼
@@ -259,7 +302,7 @@
           </div>
           <div class="point">
             <h4>State-aware MCP runtime</h4>
-            <p>An in-process registry exposes <strong>80 tool schemas</strong>, adapts them per provider, validates arguments, and dispatches through bounded host adapters. Tool availability is lifecycle-gated — the model never gets direct filesystem or shell access.</p>
+            <p>An in-process registry exposes <strong>135 tool schemas</strong>, adapts them per provider, validates arguments, and dispatches through bounded host adapters — including a server-side host so tools keep running with no tab open. Tool availability is lifecycle-gated; the model never gets direct filesystem or shell access.</p>
           </div>
           <div class="point">
             <h4>Coding-loop heartbeat</h4>
@@ -336,7 +379,7 @@
           <div class="zero-icon" aria-hidden="true">∅</div>
           <div>
             <h4>Zero-State Guarantee</h4>
-            <p>A fresh account starts with <strong>0 AL</strong>, <strong>0 provider tokens</strong>, <strong>0 messages</strong>, <strong>0 listings/orders</strong>, <strong>0 web apps</strong>, and <strong>0 purchases</strong>. The only intentional seeds are the starter room shell, five baseline preference entries, and the three aBounty prompts.</p>
+            <p>A fresh account starts with <strong>0 AL</strong>, <strong>0 provider tokens</strong>, <strong>0 messages</strong>, <strong>0 listings/orders</strong>, <strong>0 web apps</strong>, and <strong>0 purchases</strong>. The only intentional seeds are the starter room shell, five baseline preference entries, and the eleven aBounty prompts.</p>
           </div>
         </div>
 
@@ -392,6 +435,7 @@
       <div class="footer-col">
         <h4>Project</h4>
         <a href="#features">Features</a>
+        <a href="#whats-new">What's New</a>
         <a href="#phone">Phone Ecosystem</a>
         <a href="#architecture">Architecture</a>
       </div>
@@ -411,7 +455,7 @@
     </div>
     <div class="container footer-bottom">
       <p>© 2026 ALand · Beta · Open-source project by <a href="https://github.com/KingNixon20" target="_blank" rel="noopener noreferrer">KingNixon20</a></p>
-      <p class="footer-note">No LICENSE file is currently included in the repository — all rights reserved until the maintainer adds one.</p>
+      <p class="footer-note">Licensed under the <a href="https://github.com/KingNixon20/aland/blob/master/LICENSE" target="_blank" rel="noopener noreferrer">GNU GPLv3</a>.</p>
     </div>
   </footer>
 
