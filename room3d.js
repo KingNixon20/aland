@@ -2259,6 +2259,441 @@ function buildEtagere(item) {
   return group;
 }
 
+
+function buildArmchair(item) {
+  const group = new THREE.Group();
+  const inner = new THREE.Group();
+  group.add(inner);
+  group.userData.idle = inner;
+
+  const palette = item.palette || {};
+  const leather = itemMaterial(palette.primary || "#6b3f2e", "leather", { repeat: [2.2, 2.2] });
+  const leatherDark = itemMaterial(tint(palette.primary || "#6b3f2e", 0.82), "leather", { repeat: [2, 2] });
+  const piped = itemMaterial(tint(palette.primary || "#6b3f2e", 0.72), "leather", { repeat: [2, 2] });
+  const brass = itemMaterial(palette.accent || "#b08d57", "metal", { repeat: [2, 2] });
+  const walnut = itemMaterial("#3a2a1c", "wood", { repeat: [2, 2] });
+
+  // Claw-and-ball style tapered walnut feet with brass ferrules.
+  for (const [x, z] of [[-0.32, 0.3], [0.32, 0.3], [-0.32, -0.28], [0.32, -0.28]]) {
+    addRod(inner, walnut, [x, 0.02, z], [x * 1.04, 0.18, z * 1.02], 0.022, 0.034, { segments: 12 });
+    addMesh(inner, new THREE.CylinderGeometry(0.024, 0.026, 0.026, 12), brass, [x, 0.012, z]);
+  }
+
+  // Seat platform + crowned cushion.
+  addMesh(inner, roundedBoxGeometry(0.78, 0.1, 0.72, 0.04), walnut, [0, 0.22, 0.02]);
+  addMesh(inner, roundedBoxGeometry(0.76, 0.14, 0.7, 0.06, 10), leather, [0, 0.34, 0.02]);
+  addMesh(inner, roundedBoxGeometry(0.7, 0.12, 0.64, 0.055, 10), leatherDark, [0, 0.44, 0.04]);
+  addMesh(inner, roundedBoxGeometry(0.72, 0.022, 0.66, 0.025, 8), piped, [0, 0.5, 0.04]);
+
+  // Tall wingback with deep button tufting.
+  addMesh(inner, roundedBoxGeometry(0.72, 0.78, 0.18, 0.07, 10), leather, [0, 0.82, -0.28], { rotation: [-0.12, 0, 0] });
+  addMesh(inner, roundedBoxGeometry(0.62, 0.68, 0.08, 0.05, 8), leatherDark, [0, 0.82, -0.18], { rotation: [-0.12, 0, 0] });
+  for (let row = 0; row < 3; row += 1) {
+    for (let col = 0; col < 3; col += 1) {
+      const x = -0.18 + col * 0.18;
+      const y = 0.62 + row * 0.18;
+      addMesh(inner, new THREE.SphereGeometry(0.018, 10, 8), brass, [x, y, -0.14], { castShadow: false, rotation: [-0.12, 0, 0] });
+    }
+  }
+
+  // Wings and rolled arms.
+  for (const side of [-1, 1]) {
+    addMesh(inner, roundedBoxGeometry(0.14, 0.72, 0.48, 0.06, 10), leather,
+      [side * 0.38, 0.72, -0.12], { rotation: [0, side * -0.12, side * -0.03] });
+    addTube(inner, piped, [
+      [side * 0.38, 1.06, -0.32],
+      [side * 0.42, 1.08, -0.05],
+      [side * 0.38, 1.02, 0.22],
+    ], 0.028, { tubularSegments: 22, radialSegments: 8 });
+    addMesh(inner, roundedBoxGeometry(0.18, 0.34, 0.68, 0.08, 10), leather,
+      [side * 0.36, 0.52, 0.06], { rotation: [0, 0, side * -0.02] });
+    // Brass nailhead trim along the arm front.
+    for (let nail = 0; nail < 5; nail += 1) {
+      const z = -0.18 + nail * 0.11;
+      addMesh(inner, new THREE.SphereGeometry(0.011, 8, 6), brass,
+        [side * 0.455, 0.58, z], { castShadow: false });
+    }
+  }
+
+  addContactShadow(group, 0.72, 0.42);
+  return group;
+}
+
+function buildCoffeeTable(item) {
+  const group = new THREE.Group();
+  const palette = item.palette || {};
+  const stone = itemMaterial(palette.primary || "#d8d0c2", "travertine", { repeat: [1.6, 1.1] });
+  const stoneEdge = itemMaterial(tint(palette.primary || "#d8d0c2", 0.92), "stone", { repeat: [1.2, 1] });
+  const oak = itemMaterial(palette.accent || "#5c4632", "wood", { repeat: [2, 1.4] });
+  const oakDark = itemMaterial(tint(palette.accent || "#5c4632", 0.82), "wood", { repeat: [2, 1.4] });
+
+  // Oval travertine slab with a soft bevelled edge.
+  const top = addMesh(group, new THREE.CylinderGeometry(0.68, 0.68, 0.075, 64), stone, [0, 0.36, 0]);
+  top.scale.set(1.0, 1, 0.56);
+  const lip = addMesh(group, new THREE.CylinderGeometry(0.7, 0.7, 0.03, 64), stoneEdge, [0, 0.315, 0]);
+  lip.scale.set(1.0, 1, 0.56);
+
+  // Sculpted oak plinth: two curved fins + centre spine.
+  addMesh(group, roundedBoxGeometry(0.16, 0.28, 0.42, 0.05, 10), oak, [-0.22, 0.16, 0], { rotation: [0, 0, 0.08] });
+  addMesh(group, roundedBoxGeometry(0.16, 0.28, 0.42, 0.05, 10), oak, [0.22, 0.16, 0], { rotation: [0, 0, -0.08] });
+  addMesh(group, roundedBoxGeometry(0.5, 0.08, 0.34, 0.03), oakDark, [0, 0.08, 0]);
+  addTube(group, oakDark, [
+    [-0.28, 0.1, 0],
+    [-0.1, 0.22, 0],
+    [0.1, 0.22, 0],
+    [0.28, 0.1, 0],
+  ], 0.035, { tubularSegments: 28, radialSegments: 10 });
+
+  // A thin brass reveal under the stone.
+  addMesh(group, new THREE.CylinderGeometry(0.58, 0.58, 0.012, 48), itemMaterial("#b08d57", "metal"), [0, 0.3, 0]).scale.set(1, 1, 0.56);
+
+  addContactShadow(group, 0.85, 0.34);
+  return group;
+}
+
+function buildDaybed(item) {
+  const group = new THREE.Group();
+  const palette = item.palette || {};
+  const linen = itemMaterial(palette.primary || "#7a6a58", "linen", { repeat: [3, 2] });
+  const piped = itemMaterial(tint(palette.primary || "#7a6a58", 0.78), "linen", { repeat: [3, 2] });
+  const cushion = itemMaterial(palette.accent || "#c9b8a4", "boucle", { repeat: [2.5, 2] });
+  const ash = itemMaterial("#c4a882", "oak", { repeat: [2, 2] });
+  const ashDark = itemMaterial("#8a7360", "wood", { repeat: [2, 2] });
+
+  // Ash platform with slat detail.
+  addMesh(group, roundedBoxGeometry(1.88, 0.12, 0.84, 0.035), ash, [0, 0.22, 0]);
+  for (let slat = 0; slat < 8; slat += 1) {
+    addMesh(group, new THREE.BoxGeometry(0.14, 0.02, 0.78), ashDark, [-0.72 + slat * 0.2, 0.285, 0], { castShadow: false });
+  }
+
+  // Long mattress with channel quilting.
+  addMesh(group, roundedBoxGeometry(1.82, 0.18, 0.8, 0.08, 10), linen, [0, 0.38, 0]);
+  for (let channel = 0; channel < 7; channel += 1) {
+    const x = -0.72 + channel * 0.24;
+    addMesh(group, roundedBoxGeometry(0.2, 0.14, 0.74, 0.05, 8), cushion, [x, 0.48, 0.01]);
+    addMesh(group, roundedBoxGeometry(0.18, 0.018, 0.7, 0.02), piped, [x, 0.555, 0.01], { castShadow: false });
+  }
+
+  // Bolster pillows and a throw cushion.
+  addLathe(group, linen, [
+    [0, 0], [0.1, 0], [0.12, 0.03], [0.12, 0.52], [0.1, 0.55], [0, 0.55],
+  ], [-0.82, 0.56, 0], { segments: 28, rotation: [0, 0, Math.PI / 2] });
+  addLathe(group, cushion, [
+    [0, 0], [0.09, 0], [0.11, 0.03], [0.11, 0.42], [0.09, 0.45], [0, 0.45],
+  ], [0.78, 0.56, 0], { segments: 28, rotation: [0, 0, Math.PI / 2] });
+  addMesh(group, roundedBoxGeometry(0.34, 0.34, 0.12, 0.055, 10), cushion,
+    [-0.35, 0.68, -0.1], { rotation: [-0.4, 0.2, 0.12] });
+
+  // Tapered legs with brass shoes.
+  for (const [x, z] of [[-0.78, 0.3], [0.78, 0.3], [-0.78, -0.3], [0.78, -0.3]]) {
+    addRod(group, ash, [x, 0.02, z], [x * 0.96, 0.18, z * 0.96], 0.02, 0.032, { segments: 12 });
+    addMesh(group, new THREE.CylinderGeometry(0.022, 0.024, 0.024, 12), itemMaterial("#b08d57", "metal"), [x, 0.012, z]);
+  }
+
+  addContactShadow(group, 1.15, 0.4);
+  return group;
+}
+
+function buildNightstand(item) {
+  const group = new THREE.Group();
+  const palette = item.palette || {};
+  const walnut = itemMaterial(palette.primary || "#4a3426", "wood", { repeat: [2, 1.6] });
+  const drawer = itemMaterial(tint(palette.primary || "#4a3426", 0.92), "wood", { repeat: [1.6, 1] });
+  const marble = itemMaterial("#e8e2d6", "stone", { repeat: [1.1, 0.9] });
+  const brass = itemMaterial(palette.accent || "#b08d57", "metal", { repeat: [2, 2] });
+
+  // Case + stone top with a thin brass reveal.
+  addMesh(group, roundedBoxGeometry(0.44, 0.42, 0.38, 0.018), walnut, [0, 0.32, 0]);
+  addMesh(group, roundedBoxGeometry(0.48, 0.035, 0.42, 0.012), marble, [0, 0.55, 0]);
+  addMesh(group, roundedBoxGeometry(0.46, 0.012, 0.4, 0.008), brass, [0, 0.525, 0], { castShadow: false });
+
+  // Drawer face, pull, and a slim open cubby below.
+  addMesh(group, roundedBoxGeometry(0.38, 0.15, 0.028, 0.012), drawer, [0, 0.42, 0.2]);
+  addPull(group, brass, 0.14, 0.42, 0.22, { reach: 0.028, radius: 0.006 });
+  addMesh(group, roundedBoxGeometry(0.36, 0.12, 0.3, 0.01), itemMaterial("#2a221c", "matte", { roughness: 0.8 }), [0, 0.26, 0.02], { castShadow: false });
+  addMesh(group, roundedBoxGeometry(0.36, 0.018, 0.3, 0.008), walnut, [0, 0.32, 0.02], { castShadow: false });
+
+  // Legs and a lower stretch.
+  for (const [x, z] of [[-0.17, 0.14], [0.17, 0.14], [-0.17, -0.14], [0.17, -0.14]]) {
+    addRod(group, walnut, [x, 0.015, z], [x * 1.08, 0.22, z * 1.06], 0.014, 0.022, { segments: 12 });
+    addMesh(group, new THREE.CylinderGeometry(0.014, 0.016, 0.018, 10), brass, [x, 0.01, z]);
+  }
+  addRod(group, walnut, [-0.16, 0.1, 0], [0.16, 0.1, 0], 0.012, 0.012, { segments: 8 });
+
+  addContactShadow(group, 0.42, 0.34);
+  return group;
+}
+
+function buildWardrobe(item) {
+  const group = new THREE.Group();
+  const palette = item.palette || {};
+  const oak = itemMaterial(palette.primary || "#c4b09a", "wood", { repeat: [2, 1.6] });
+  const fluted = itemMaterial(tint(palette.primary || "#c4b09a", 0.94), "wood", { repeat: [2, 1.6] });
+  const dark = itemMaterial("#2a221c", "wood", { repeat: [2, 2] });
+  const brass = itemMaterial(palette.accent || "#b08d57", "metal", { repeat: [2, 2] });
+  const linen = itemMaterial("#c9b8a4", "linen", { repeat: [1.2, 1.2] });
+
+  // Crown, plinth, and carcass.
+  addMesh(group, roundedBoxGeometry(1.16, 0.06, 0.58, 0.014), dark, [0, 2.0, 0]);
+  addMesh(group, roundedBoxGeometry(1.12, 0.1, 0.54, 0.016), oak, [0, 0.1, 0]);
+  addMesh(group, roundedBoxGeometry(1.08, 1.78, 0.52, 0.02), oak, [0, 1.05, 0]);
+
+  // Fluted doors with recessed brass pulls.
+  for (let door = 0; door < 2; door += 1) {
+    const x = door === 0 ? -0.26 : 0.26;
+    addMesh(group, roundedBoxGeometry(0.48, 1.62, 0.035, 0.012), fluted, [x, 1.08, 0.27]);
+    for (let flute = 0; flute < 7; flute += 1) {
+      const fx = x - 0.2 + flute * 0.068;
+      addMesh(group, new THREE.BoxGeometry(0.04, 1.54, 0.012), oak, [fx, 1.08, 0.292], { castShadow: false });
+    }
+    addPull(group, brass, 0.22, 1.08, 0.315, { reach: 0.032, radius: 0.007 });
+    // Toe-kick shadow line.
+    addMesh(group, new THREE.BoxGeometry(0.48, 0.01, 0.01), dark, [x, 0.22, 0.27], { castShadow: false });
+  }
+
+  // Base feet with brass shoes.
+  for (const [x, z] of [[-0.46, 0.2], [0.46, 0.2], [-0.46, -0.2], [0.46, -0.2]]) {
+    addMesh(group, new THREE.CylinderGeometry(0.03, 0.035, 0.08, 12), dark, [x, 0.04, z]);
+    addMesh(group, new THREE.CylinderGeometry(0.032, 0.034, 0.018, 12), brass, [x, 0.01, z]);
+  }
+
+  // A hint of hanging linen through the door gap.
+  addMesh(group, roundedBoxGeometry(0.18, 0.9, 0.04, 0.02), linen, [0, 1.15, 0.18], { castShadow: false });
+
+  addContactShadow(group, 0.85, 0.42);
+  return group;
+}
+
+function buildMediaConsole(item) {
+  const group = new THREE.Group();
+  const palette = item.palette || {};
+  const oak = itemMaterial(palette.primary || "#3a2f28", "wood", { repeat: [2, 1.4] });
+  const slat = itemMaterial(tint(palette.primary || "#3a2f28", 1.08), "wood", { repeat: [1.6, 1.2] });
+  const steel = itemMaterial(palette.accent || "#b08d57", "darkMetal", { repeat: [2, 2] });
+  const brass = itemMaterial(palette.accent || "#b08d57", "metal", { repeat: [2, 2] });
+  const dark = itemMaterial("#1c1816", "matte", { roughness: 0.82 });
+
+  // Top slab, carcass, and floating base.
+  addMesh(group, roundedBoxGeometry(1.82, 0.055, 0.4, 0.014), oak, [0, 0.5, 0]);
+  addMesh(group, roundedBoxGeometry(1.76, 0.36, 0.38, 0.018), oak, [0, 0.3, 0]);
+  addMesh(group, roundedBoxGeometry(1.7, 0.06, 0.32, 0.012), dark, [0, 0.12, 0]);
+
+  // Slatted doors with soft brass pulls.
+  for (let bay = 0; bay < 3; bay += 1) {
+    const x = -0.56 + bay * 0.56;
+    addMesh(group, roundedBoxGeometry(0.5, 0.3, 0.028, 0.01), slat, [x, 0.3, 0.2]);
+    for (let slatIndex = 0; slatIndex < 6; slatIndex += 1) {
+      addMesh(group, new THREE.BoxGeometry(0.045, 0.26, 0.01), oak, [x - 0.18 + slatIndex * 0.072, 0.3, 0.218], { castShadow: false });
+    }
+    addPull(group, brass, 0.12, 0.3, 0.228, { reach: 0.024, radius: 0.005 });
+  }
+
+  // Open media bay and cable grommet.
+  addMesh(group, roundedBoxGeometry(0.52, 0.18, 0.28, 0.01), dark, [0, 0.3, 0.02], { castShadow: false });
+  addMesh(group, new THREE.CylinderGeometry(0.028, 0.028, 0.02, 16), steel, [0, 0.2, -0.16], { rotation: [Math.PI / 2, 0, 0], castShadow: false });
+
+  // Brass feet.
+  for (const [x, z] of [[-0.72, 0.14], [0.72, 0.14], [-0.72, -0.14], [0.72, -0.14]]) {
+    addMesh(group, new THREE.CylinderGeometry(0.028, 0.034, 0.1, 12), brass, [x, 0.05, z]);
+    addMesh(group, new THREE.CylinderGeometry(0.03, 0.032, 0.016, 12), dark, [x, 0.01, z]);
+  }
+
+  addContactShadow(group, 1.15, 0.38);
+  return group;
+}
+
+function buildVanity(item) {
+  const group = new THREE.Group();
+  const palette = item.palette || {};
+  const paint = itemMaterial(palette.primary || "#d4c4b0", "matte", { roughness: 0.55, clearcoat: 0.25, clearcoatRoughness: 0.35 });
+  const paintSoft = itemMaterial(tint(palette.primary || "#d4c4b0", 0.94), "matte", { roughness: 0.6 });
+  const marble = itemMaterial("#efe8dc", "marble", { repeat: [1.1, 0.8] });
+  const brass = itemMaterial(palette.accent || "#b08d57", "metal", { repeat: [2, 2] });
+  const glass = standardMaterial("#d7e0e4", {
+    roughness: 0.1, metalness: 0.25, envMapIntensity: 1.05,
+    physical: true, clearcoat: 1, clearcoatRoughness: 0.05,
+  });
+
+  // Tabletop with marble inlay and apron.
+  addMesh(group, roundedBoxGeometry(1.0, 0.05, 0.42, 0.016), paint, [0, 0.72, 0]);
+  addMesh(group, roundedBoxGeometry(0.72, 0.012, 0.28, 0.01), marble, [0, 0.752, 0.02], { castShadow: false });
+  addMesh(group, roundedBoxGeometry(0.94, 0.08, 0.36, 0.014), paintSoft, [0, 0.66, 0]);
+
+  // Centre drawer + two side drawers with brass pulls.
+  for (const [x, w] of [[-0.28, 0.28], [0, 0.3], [0.28, 0.28]]) {
+    addMesh(group, roundedBoxGeometry(w, 0.12, 0.026, 0.01), paintSoft, [x, 0.58, 0.19]);
+    addPull(group, brass, 0.1, 0.58, 0.21, { reach: 0.024, radius: 0.005 });
+  }
+
+  // Slim brass legs with stretchers.
+  for (const [x, z] of [[-0.4, 0.15], [0.4, 0.15], [-0.4, -0.15], [0.4, -0.15]]) {
+    addRod(group, brass, [x, 0.015, z], [x * 0.92, 0.62, z * 0.92], 0.012, 0.018, { segments: 12 });
+  }
+  addRod(group, brass, [-0.38, 0.18, 0], [0.38, 0.18, 0], 0.01, 0.01, { segments: 8 });
+  addRod(group, brass, [-0.38, 0.18, -0.14], [-0.38, 0.18, 0.14], 0.01, 0.01, { segments: 8 });
+  addRod(group, brass, [0.38, 0.18, -0.14], [0.38, 0.18, 0.14], 0.01, 0.01, { segments: 8 });
+
+  // Oval bevelled mirror on a brass stand.
+  addRod(group, brass, [0, 0.74, -0.14], [0, 1.18, -0.18], 0.016, 0.014, { segments: 12 });
+  const mirrorFrame = addMesh(group, new THREE.TorusGeometry(0.28, 0.022, 12, 48), brass, [0, 1.32, -0.18]);
+  mirrorFrame.scale.set(0.72, 1, 1);
+  mirrorFrame.rotation.y = 0;
+  const glassPanel = addMesh(group, new THREE.CircleGeometry(0.27, 48), glass, [0, 1.32, -0.175], { castShadow: false });
+  glassPanel.scale.set(0.72, 1, 1);
+
+  // Small perfume bottles staged on the marble.
+  const bottle = itemMaterial("#c9a882", "ceramic", { repeat: [1, 1], roughness: 0.18 });
+  addLathe(group, bottle, [
+    [0, 0], [0.035, 0], [0.042, 0.01], [0.038, 0.08], [0.022, 0.11], [0.018, 0.13], [0, 0.132],
+  ], [-0.22, 0.756, 0.06], { segments: 22 });
+  addLathe(group, glass, [
+    [0, 0], [0.028, 0], [0.034, 0.008], [0.03, 0.07], [0.018, 0.095], [0, 0.098],
+  ], [0.2, 0.756, -0.02], { segments: 20, castShadow: false });
+
+  addContactShadow(group, 0.72, 0.32);
+  return group;
+}
+
+function buildStool(item) {
+  const group = new THREE.Group();
+  const palette = item.palette || {};
+  const leather = itemMaterial(palette.primary || "#5c4030", "leather", { repeat: [2, 2] });
+  const leatherDark = itemMaterial(tint(palette.primary || "#5c4030", 0.8), "leather", { repeat: [2, 2] });
+  const steel = itemMaterial(palette.accent || "#2f2c31", "darkMetal", { repeat: [2, 2] });
+  const brass = itemMaterial("#b08d57", "metal", { repeat: [2, 2] });
+
+  // Sculpted saddle seat with stitched edge.
+  addLathe(group, leather, [
+    [0, 0], [0.18, 0], [0.2, 0.02], [0.205, 0.06], [0.19, 0.1], [0.14, 0.115], [0, 0.12],
+  ], [0, 0.58, 0], { segments: 40 });
+  addRing(group, leatherDark, 0.185, 0.012, [0, 0.64, 0], { radialSegments: 8, tubularSegments: 36 });
+  for (let stitch = 0; stitch < 8; stitch += 1) {
+    const angle = (stitch / 8) * Math.PI * 2;
+    addMesh(group, new THREE.SphereGeometry(0.008, 8, 6), brass,
+      [Math.cos(angle) * 0.17, 0.66, Math.sin(angle) * 0.17], { castShadow: false });
+  }
+
+  // Four splayed steel legs, ring stretcher, and brass feet.
+  for (let index = 0; index < 4; index += 1) {
+    const angle = (index / 4) * Math.PI * 2 + Math.PI / 4;
+    const top = [Math.cos(angle) * 0.1, 0.58, Math.sin(angle) * 0.1];
+    const foot = [Math.cos(angle) * 0.2, 0.02, Math.sin(angle) * 0.2];
+    addRod(group, steel, top, foot, 0.014, 0.018, { segments: 10 });
+    addMesh(group, new THREE.CylinderGeometry(0.02, 0.022, 0.018, 10), brass, [foot[0], 0.01, foot[2]]);
+  }
+  addRing(group, steel, 0.17, 0.008, [0, 0.22, 0], { radialSegments: 8, tubularSegments: 32 });
+  addMesh(group, new THREE.CylinderGeometry(0.12, 0.14, 0.02, 24), steel, [0, 0.52, 0]);
+
+  addContactShadow(group, 0.36, 0.34);
+  return group;
+}
+
+function buildChest(item) {
+  const group = new THREE.Group();
+  const palette = item.palette || {};
+  const leather = itemMaterial(palette.primary || "#6b3f2e", "leather", { repeat: [2.2, 1.6] });
+  const leatherDark = itemMaterial(tint(palette.primary || "#6b3f2e", 0.78), "leather", { repeat: [2, 1.5] });
+  const brass = itemMaterial(palette.accent || "#b08d57", "metal", { repeat: [2, 2] });
+  const wood = itemMaterial("#3a2a1c", "wood", { repeat: [2, 1.4] });
+
+  // Body and lid with stitched panels.
+  addMesh(group, roundedBoxGeometry(1.02, 0.38, 0.46, 0.035), leather, [0, 0.28, 0]);
+  addMesh(group, roundedBoxGeometry(1.0, 0.06, 0.44, 0.025), leatherDark, [0, 0.5, 0]);
+  addMesh(group, roundedBoxGeometry(0.9, 0.28, 0.02, 0.012), leatherDark, [0, 0.3, 0.235]);
+  for (let stitch = 0; stitch < 10; stitch += 1) {
+    const x = -0.4 + stitch * 0.09;
+    addMesh(group, new THREE.BoxGeometry(0.012, 0.24, 0.008), brass, [x, 0.3, 0.248], { castShadow: false });
+  }
+
+  // Brass corner caps, lock plate, and handles.
+  for (const [x, z] of [[-0.48, 0.2], [0.48, 0.2], [-0.48, -0.2], [0.48, -0.2]]) {
+    addMesh(group, roundedBoxGeometry(0.1, 0.1, 0.06, 0.012), brass, [x, 0.1, z]);
+    addMesh(group, roundedBoxGeometry(0.1, 0.06, 0.1, 0.012), brass, [x, 0.5, z]);
+  }
+  addMesh(group, roundedBoxGeometry(0.14, 0.12, 0.03, 0.012), brass, [0, 0.36, 0.25]);
+  addMesh(group, new THREE.CylinderGeometry(0.018, 0.018, 0.03, 12), brass, [0, 0.36, 0.27], { rotation: [Math.PI / 2, 0, 0], castShadow: false });
+  for (const side of [-1, 1]) {
+    addTube(group, brass, [
+      [side * 0.52, 0.32, -0.08],
+      [side * 0.58, 0.32, 0],
+      [side * 0.52, 0.32, 0.08],
+    ], 0.012, { tubularSegments: 18, radialSegments: 8 });
+    addMesh(group, new THREE.CylinderGeometry(0.018, 0.02, 0.022, 10), brass, [side * 0.52, 0.32, -0.08]);
+    addMesh(group, new THREE.CylinderGeometry(0.018, 0.02, 0.022, 10), brass, [side * 0.52, 0.32, 0.08]);
+  }
+
+  // Wood feet.
+  for (const [x, z] of [[-0.4, 0.16], [0.4, 0.16], [-0.4, -0.16], [0.4, -0.16]]) {
+    addMesh(group, roundedBoxGeometry(0.1, 0.08, 0.1, 0.02), wood, [x, 0.06, z]);
+    addMesh(group, new THREE.CylinderGeometry(0.018, 0.02, 0.016, 10), brass, [x, 0.012, z]);
+  }
+
+  addContactShadow(group, 0.72, 0.38);
+  return group;
+}
+
+function buildBookcase(item) {
+  const group = new THREE.Group();
+  const palette = item.palette || {};
+  const oak = itemMaterial(palette.primary || "#7a5a3e", "wood", { repeat: [2, 1.6] });
+  const shelfMat = itemMaterial(tint(palette.primary || "#7a5a3e", 1.06), "oak", { repeat: [2, 1.2] });
+  const steel = itemMaterial(palette.accent || "#2f2c31", "darkMetal", { repeat: [2, 2] });
+  const brass = itemMaterial("#b08d57", "metal", { repeat: [2, 2] });
+  const bookMats = [
+    itemMaterial("#5c6b62", "fabric", { repeat: [1.5, 1.5], roughness: 0.9 }),
+    itemMaterial("#7a3f36", "fabric", { repeat: [1.5, 1.5], roughness: 0.9 }),
+    itemMaterial("#c4a574", "fabric", { repeat: [1.5, 1.5], roughness: 0.88 }),
+    itemMaterial("#2f4766", "fabric", { repeat: [1.5, 1.5], roughness: 0.9 }),
+    itemMaterial("#d8cbb8", "fabric", { repeat: [1.5, 1.5], roughness: 0.88 }),
+  ];
+
+  // Tall carcass sides + back panel.
+  addMesh(group, roundedBoxGeometry(0.06, 1.92, 0.34, 0.012), oak, [-0.43, 1.0, 0]);
+  addMesh(group, roundedBoxGeometry(0.06, 1.92, 0.34, 0.012), oak, [0.43, 1.0, 0]);
+  addMesh(group, roundedBoxGeometry(0.86, 1.88, 0.03, 0.008), oak, [0, 1.0, -0.155]);
+  addMesh(group, roundedBoxGeometry(0.92, 0.05, 0.38, 0.012), oak, [0, 1.98, 0]);
+  addMesh(group, roundedBoxGeometry(0.92, 0.08, 0.38, 0.012), oak, [0, 0.08, 0]);
+
+  // Adjustable shelves (last one left intentionally empty).
+  const shelfYs = [0.22, 0.55, 0.88, 1.21, 1.54, 1.82];
+  shelfYs.forEach((y, index) => {
+    addMesh(group, roundedBoxGeometry(0.82, 0.035, 0.32, 0.01), shelfMat, [0, y, 0]);
+    // Brass shelf pins.
+    if (index > 0 && index < shelfYs.length - 1) {
+      for (const side of [-1, 1]) {
+        addMesh(group, new THREE.CylinderGeometry(0.01, 0.01, 0.02, 8), brass,
+          [side * 0.38, y - 0.03, 0.08], { rotation: [0, 0, Math.PI / 2], castShadow: false });
+      }
+    }
+  });
+
+  // Steel uprights along the face edges.
+  for (const side of [-1, 1]) {
+    addRod(group, steel, [side * 0.46, 0.12, 0.16], [side * 0.46, 1.94, 0.16], 0.012, 0.012, { segments: 10 });
+    addMesh(group, new THREE.CylinderGeometry(0.018, 0.02, 0.024, 10), brass, [side * 0.46, 0.04, 0.16]);
+  }
+
+  // Staged books on three shelves.
+  for (let shelf = 0; shelf < 3; shelf += 1) {
+    const y = shelfYs[shelf] + 0.12;
+    for (let book = 0; book < 5; book += 1) {
+      const x = -0.28 + book * 0.12;
+      const height = 0.18 + ((book + shelf) % 3) * 0.025;
+      addMesh(group, roundedBoxGeometry(0.085, height, 0.22, 0.006), bookMats[(book + shelf) % bookMats.length],
+        [x, y + (height - 0.18) * 0.5, -0.01], { rotation: [0, (book % 2 ? 0.06 : -0.04), 0] });
+    }
+    if (shelf === 1) {
+      // One ceramic vessel between shelf stacks.
+      addLathe(group, itemMaterial("#8a9a90", "ceramic", { repeat: [1, 1] }), [
+        [0, 0], [0.055, 0], [0.07, 0.012], [0.085, 0.07], [0.075, 0.13], [0.05, 0.16], [0.048, 0.17], [0, 0.17],
+      ], [0.28, y, 0], { segments: 28 });
+    }
+  }
+
+  addContactShadow(group, 0.78, 0.4);
+  return group;
+}
+
 function buildItem(item) {
   switch (item.type) {
     case "CHAIR": return buildChair(item);
@@ -2285,6 +2720,16 @@ function buildItem(item) {
     case "SIDEBOARD": return buildSideboard(item);
     case "PEDESTAL": return buildPedestal(item);
     case "ETAGERE": return buildEtagere(item);
+    case "ARMCHAIR": return buildArmchair(item);
+    case "COFFEE_TABLE": return buildCoffeeTable(item);
+    case "DAYBED": return buildDaybed(item);
+    case "NIGHTSTAND": return buildNightstand(item);
+    case "WARDROBE": return buildWardrobe(item);
+    case "MEDIA_CONSOLE": return buildMediaConsole(item);
+    case "VANITY": return buildVanity(item);
+    case "STOOL": return buildStool(item);
+    case "CHEST": return buildChest(item);
+    case "BOOKCASE": return buildBookcase(item);
     default: return null;
   }
 }

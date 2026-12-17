@@ -5,16 +5,16 @@ const roomSchema = require("../room-schema.js");
 
 test("aKea catalog includes rugs, lights, furniture, plants, objects, trinkets, and photo art", () => {
   const items = akea.catalog();
-  assert.equal(items.length, 49);
+  assert.equal(items.length, 59);
   assert.equal(items.filter((item) => item.category === "rug").length, 3);
   assert.equal(items.filter((item) => item.category === "light").length, 7);
-  assert.equal(items.filter((item) => item.category === "furniture").length, 14);
+  assert.equal(items.filter((item) => item.category === "furniture").length, 24);
   assert.equal(items.filter((item) => item.category === "decor").length, 19);
   assert.equal(items.filter((item) => item.category === "trinket").length, 6);
   assert.equal(items.filter((item) => item.type === "PLANT").length, 4);
   assert.equal(items.filter((item) => item.type === "ARTWORK").length, 5);
   assert.equal(items.filter((item) => item.type === "TRINKET").length, 6);
-  assert.equal(new Set(items.map((item) => item.id)).size, 49);
+  assert.equal(new Set(items.map((item) => item.id)).size, 59);
   for (const id of [
     "shelf-bara", "plant-gronska", "chair-snurr", "art-ramfjall",
     "table-lisabo", "chair-poang", "shelf-lack", "cabinet-hemnes",
@@ -29,6 +29,9 @@ test("aKea catalog includes rugs, lights, furniture, plants, objects, trinkets, 
     "sofa-solstrale", "ottoman-moln", "desk-skriv", "mirror-spel",
     "barcart-skanek", "screen-vav", "bench-bank", "sideboard-flode",
     "pedestal-kolon", "etagere-hylla",
+    "armchair-vinge", "table-runda", "daybed-solvag", "nightstand-natt",
+    "wardrobe-svala", "media-bild", "vanity-spegel", "stool-hogd",
+    "chest-kista", "bookcase-bokhylla",
   ]) {
     const item = akea.find(id);
     assert.ok(item, id);
@@ -41,9 +44,13 @@ test("aKea catalog includes rugs, lights, furniture, plants, objects, trinkets, 
   assert.equal(akea.find("SOLSTRÅLE Curved Sofa").type, "SOFA");
   assert.equal(akea.find("SKRIV Walnut Writing Desk").type, "DESK");
   assert.equal(akea.find("HYLLA Open Étagère").type, "ETAGERE");
-  for (const type of ["SOFA", "OTTOMAN", "DESK", "MIRROR", "BAR_CART", "SCREEN", "BENCH", "SIDEBOARD", "PEDESTAL", "ETAGERE"]) {
+  for (const type of ["SOFA", "OTTOMAN", "DESK", "MIRROR", "BAR_CART", "SCREEN", "BENCH", "SIDEBOARD", "PEDESTAL", "ETAGERE",
+    "ARMCHAIR", "COFFEE_TABLE", "DAYBED", "NIGHTSTAND", "WARDROBE", "MEDIA_CONSOLE", "VANITY", "STOOL", "CHEST", "BOOKCASE"]) {
     assert.ok(roomSchema.DECOR_TYPES.includes(type), type);
   }
+  assert.equal(akea.find("VINGE Leather Wingback Armchair").type, "ARMCHAIR");
+  assert.equal(akea.find("RUNDA Travertine Coffee Table").type, "COFFEE_TABLE");
+  assert.equal(akea.find("BOKHYLLA Tall Bookcase").type, "BOOKCASE");
   for (const id of ["art-cola-1954", "art-dolomites-1928", "art-casino-1920"]) {
     const art = akea.find(id);
     assert.match(art.imageUrl, /^https:\/\//);
@@ -55,6 +62,26 @@ test("aKea catalog includes rugs, lights, furniture, plants, objects, trinkets, 
 test("refined collection pieces place with their dedicated furniture types", () => {
   let room = roomSchema.createInitialRoom();
   for (const id of ["sofa-solstrale", "desk-skriv", "mirror-spel", "sideboard-flode", "pedestal-kolon"]) {
+    const placed = akea.decorate(room, id, "place", {
+      owned: [id],
+      placements: [],
+      status: "AWAKE",
+      now: "2026-11-26T12:00:00.000Z",
+    });
+    assert.equal(placed.ok, true, id);
+    assert.ok(roomSchema.DECOR_TYPES.includes(placed.item.type), id);
+    assert.ok(placed.item.palette.primary.startsWith("#"), id);
+    room = placed.room;
+  }
+});
+
+test("heritage collection pieces place with their dedicated furniture types", () => {
+  let room = roomSchema.createInitialRoom();
+  for (const id of [
+    "armchair-vinge", "table-runda", "daybed-solvag", "nightstand-natt",
+    "wardrobe-svala", "media-bild", "vanity-spegel", "stool-hogd",
+    "chest-kista", "bookcase-bokhylla",
+  ]) {
     const placed = akea.decorate(room, id, "place", {
       owned: [id],
       placements: [],

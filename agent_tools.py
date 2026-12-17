@@ -107,6 +107,8 @@ _HEX = re.compile(r"^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$")
 _DECOR_TYPES = {
     "CHAIR", "TABLE", "LAMP", "PLANT", "SHELF", "RUG", "WINDOW", "PAINTING",
     "DESK", "BED", "SOFA", "BOOKCASE", "TRINKET", "SCREEN", "GLOBE", "STORAGE",
+    "ARMCHAIR", "COFFEE_TABLE", "DAYBED", "NIGHTSTAND", "WARDROBE", "MEDIA_CONSOLE",
+    "VANITY", "STOOL", "CHEST", "ETAGERE", "SIDEBOARD", "BAR_CART", "BENCH", "PEDESTAL",
 }
 _ROOM_SURFACES = {"FLOOR", "WALL", "CEILING", "DESK", "TABLE", "SHELF", "WINDOW_SILL"}
 _FLOOR_TEXTURES = {"polished", "wood", "tile", "carpet", "stone"}
@@ -1618,6 +1620,16 @@ def _akea_tool(server, user_id, name, args, state):
         {"id": "sideboard-flode", "name": "FLÖDE Fluted Sideboard", "category": "furniture", "price": 44, "type": "SIDEBOARD"},
         {"id": "pedestal-kolon", "name": "KOLON Marble Pedestal", "category": "decor", "price": 16, "type": "PEDESTAL"},
         {"id": "etagere-hylla", "name": "HYLLA Open Étagère", "category": "furniture", "price": 32, "type": "ETAGERE"},
+        {"id": "armchair-vinge", "name": "VINGE Leather Wingback Armchair", "category": "furniture", "price": 46, "type": "ARMCHAIR"},
+        {"id": "table-runda", "name": "RUNDA Travertine Coffee Table", "category": "furniture", "price": 38, "type": "COFFEE_TABLE"},
+        {"id": "daybed-solvag", "name": "SOLVAG Linen Daybed", "category": "furniture", "price": 52, "type": "DAYBED"},
+        {"id": "nightstand-natt", "name": "NATT Walnut Nightstand", "category": "furniture", "price": 22, "type": "NIGHTSTAND"},
+        {"id": "wardrobe-svala", "name": "SVALA Fluted Wardrobe", "category": "furniture", "price": 58, "type": "WARDROBE"},
+        {"id": "media-bild", "name": "BILD Media Console", "category": "furniture", "price": 40, "type": "MEDIA_CONSOLE"},
+        {"id": "vanity-spegel", "name": "SPEGEL Dressing Vanity", "category": "furniture", "price": 44, "type": "VANITY"},
+        {"id": "stool-hogd", "name": "HÖJD Leather Counter Stool", "category": "furniture", "price": 18, "type": "STOOL"},
+        {"id": "chest-kista", "name": "KISTA Leather Storage Trunk", "category": "furniture", "price": 34, "type": "CHEST"},
+        {"id": "bookcase-bokhylla", "name": "BOKHYLLA Tall Bookcase", "category": "furniture", "price": 42, "type": "BOOKCASE"},
     ]
     if name == "browse_akea":
         workspace = _workspace(state)
