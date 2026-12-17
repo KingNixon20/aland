@@ -22,6 +22,7 @@ import hashlib
 import hmac
 import http.client
 import imaplib
+import io
 import ipaddress
 import json
 import os
@@ -3526,7 +3527,14 @@ def sanitize_album_photos(user_id, workspace):
         workspace["albumPhotos"] = []
         return workspace
     try:
-        directory = web_tools_service._images_dir(user_id)
+        # Prefer the web-tools images dir; fall back to workspace/images so a
+        # sanitize before web tools are configured cannot wipe the album.
+        try:
+            web_tools_service.configure(DATA)
+            directory = web_tools_service._images_dir(user_id)
+        except (OSError, ValueError):
+            directory = user_dir(user_id) / "workspace" / "images"
+            directory.mkdir(parents=True, exist_ok=True)
     except (OSError, ValueError):
         workspace["albumPhotos"] = []
         return workspace
@@ -6509,12 +6517,66 @@ def write_saved_state(state):
 
 
 # ---- Full account backup (export / import) --------------------------------
-# One portable JSON for aBackups: live state (notes, goals, memories, system
-# prompt), the agent's memory files, coding workspace, generated web apps,
-# and world residents with their system prompts and settings.
+# aBackups ships a zip of the user's real files (not a re-serialized JSON blob):
+# the whole data/users/<id>/ tree (state, chats, memories, notes, goals, room,
+# wallet, achievements, XP, wallpaper, installed apps, coding workspace, sites,
+# talent books, workspace images/zips), world residents, agent-network chats,
+# and the user-scoped SQLite rows. Import wipes the account first and then
+# restores the archive, so a restore never leaves stale data behind.
+# API keys and other credentials are never exported.
 
-BACKUP_VERSION = 2
+BACKUP_VERSION = 4
 BACKUP_KIND = "aland-backup"
+BACKUP_FORMAT = "zip"
+BACKUP_ARCHIVE_KIND = "application/zip"
+BACKUP_USER_PREFIX = "user"
+BACKUP_WORLD_PREFIX = "world"
+BACKUP_DATABASE_NAME = "database.json"
+BACKUP_CHATS_NAME = "chats.json"
+BACKUP_MANIFEST_NAME = "manifest.json"
+
+# Credentials are never exported. Everything else travels with the backup.
+_SECRET_KEY_EXACT = frozenset({
+    "apikey", "api_key", "apikeys", "api_keys", "apitoken", "api_token",
+    "accesstoken", "access_token", "refreshtoken", "refresh_token",
+    "password", "password_or_app_password", "password_hash", "passwd",
+    "secret", "clientsecret", "client_secret", "authorization",
+    "credential", "credentials", "privatekey", "private_key",
+    "token", "authtoken", "auth_token",
+})
+_SECRET_KEY_RE = re.compile(
+    r"(api_?keys?|api_?tokens?|access_?tokens?|refresh_?tokens?|"
+    r"client_?secrets?|passwords?|passwd|private_?keys?|auth_?tokens?)$"
+)
+# Names that look secret but are ordinary domain fields.
+_SECRET_KEY_ALLOW = frozenset({
+    "token_balance", "provider_tokens", "provider_tokens_used",
+    "message_hash", "topic_key", "agent_key", "hasapikey", "has_api_key",
+    "requireskey", "requires_key", "keyhint", "key_hint",
+})
+
+
+def _is_secret_key(key):
+    """True when a JSON/SQL field name is an API key or other credential."""
+    name = re.sub(r"[^a-z0-9_]", "", str(key or "").strip().lower().replace("-", "_"))
+    if not name or name in _SECRET_KEY_ALLOW:
+        return False
+    if name in _SECRET_KEY_EXACT:
+        return True
+    return bool(_SECRET_KEY_RE.search(name))
+
+
+def _strip_api_keys(value):
+    """Deep-copies a payload with every API key / credential field removed."""
+    if isinstance(value, dict):
+        return {
+            key: _strip_api_keys(item)
+            for key, item in value.items()
+            if not _is_secret_key(key)
+        }
+    if isinstance(value, list):
+        return [_strip_api_keys(item) for item in value]
+    return value
 
 
 def _read_text_or_empty(path):
@@ -6623,11 +6685,948 @@ def _export_memory_files(user_id):
     }
 
 
-def export_user_backup(user_id):
-    """Builds the full aBackups payload for one account."""
+def _export_talents(user_id):
+    """Unlocked talent rows plus every custom/purchased book on disk."""
+    unlocked = []
+    try:
+        unlocked = [
+            {"slug": str(row.get("slug") or ""), "unlockedAt": str(row.get("unlocked_at") or "")}
+            for row in list_user_talent_rows(user_id)
+            if row.get("slug")
+        ]
+    except (sqlite3.Error, OSError):
+        unlocked = []
+    books = []
+    try:
+        root = user_talent_dir(user_id)
+    except ValueError:
+        root = None
+    if root and root.is_dir():
+        for entry in sorted(root.iterdir(), key=lambda item: item.name):
+            if not entry.is_dir() or entry.name.startswith("."):
+                continue
+            files = []
+            for path in sorted(entry.rglob("*")):
+                if not path.is_file():
+                    continue
+                relative = path.relative_to(entry).as_posix()
+                if path.suffix.lower() in (".png", ".jpg", ".jpeg", ".gif", ".webp", ".zip", ".pdf"):
+                    try:
+                        files.append({
+                            "path": relative,
+                            "encoding": "base64",
+                            "content": base64.b64encode(path.read_bytes()).decode("ascii"),
+                        })
+                    except OSError:
+                        continue
+                else:
+                    files.append({"path": relative, "content": _read_text_or_empty(path)})
+            if files:
+                books.append({"slug": entry.name, "files": files})
+    return {"unlocked": unlocked, "books": books}
+
+
+def _restore_talents(user_id, talents):
+    restored = 0
+    if not isinstance(talents, dict):
+        return restored
+    books = talents.get("books") if isinstance(talents.get("books"), list) else []
+    try:
+        root = user_talent_dir(user_id)
+    except ValueError:
+        return restored
+    for book in books:
+        if not isinstance(book, dict):
+            continue
+        slug = str(book.get("slug") or "").strip().lower()
+        if not slug or not TALENT_SLUG_RE.match(slug):
+            continue
+        directory = root / slug
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            continue
+        wrote = False
+        for entry in book.get("files") if isinstance(book.get("files"), list) else []:
+            if not isinstance(entry, dict):
+                continue
+            relative = str(entry.get("path") or "").replace("\\", "/").strip("/")
+            if not relative or ".." in relative.split("/"):
+                continue
+            target = directory / relative
+            try:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                encoding = str(entry.get("encoding") or "").lower()
+                if encoding == "base64":
+                    target.write_bytes(base64.b64decode(str(entry.get("content") or ""), validate=False))
+                else:
+                    _write_text_atomic(target, str(entry.get("content") or ""))
+                wrote = True
+            except (OSError, ValueError):
+                continue
+        if wrote:
+            restored += 1
+    unlocked = talents.get("unlocked") if isinstance(talents.get("unlocked"), list) else []
+    now = _utc_now()
+    try:
+        conn = _auth_connection()
+    except sqlite3.Error:
+        return restored
+    try:
+        with conn:
+            for row in unlocked:
+                if not isinstance(row, dict):
+                    continue
+                slug = str(row.get("slug") or "").strip().lower()
+                if not slug:
+                    continue
+                conn.execute(
+                    "INSERT OR REPLACE INTO user_talents (user_id, slug, unlocked_at) VALUES (?, ?, ?)",
+                    (user_id, slug, str(row.get("unlockedAt") or now)[:80]),
+                )
+                restored += 1
+    except sqlite3.Error:
+        pass
+    finally:
+        conn.close()
+    return restored
+
+
+def _export_bounties(user_id):
+    try:
+        return bounty_service.load_store(user_dir(user_id))
+    except (ValueError, OSError):
+        return None
+
+
+def _restore_bounties(user_id, store):
+    if not isinstance(store, dict):
+        return False
+    try:
+        bounty_service.save_store(user_dir(user_id), store)
+        return True
+    except (ValueError, OSError):
+        return False
+
+
+def _export_browser_state(user_id):
+    path = user_dir(user_id) / "browser_state.json"
+    raw = read_json(path)
+    return raw if isinstance(raw, (dict, list)) else None
+
+
+def _restore_browser_state(user_id, data):
+    if not isinstance(data, (dict, list)):
+        return False
+    try:
+        write_json(user_dir(user_id) / "browser_state.json", data)
+        return True
+    except (ValueError, OSError):
+        return False
+
+
+def _export_workspace_files(user_id):
+    """Album images, generated zips, and search logs under the user's workspace."""
+    files = []
+    try:
+        root = (user_dir(user_id) / "workspace")
+    except ValueError:
+        return files
+    if not root.is_dir():
+        return files
+    for path in sorted(root.rglob("*")):
+        if not path.is_file():
+            continue
+        relative = path.relative_to(root).as_posix()
+        if relative.startswith(".") or "/." in relative:
+            continue
+        try:
+            if path.stat().st_size > 12 * 1024 * 1024:
+                continue
+            raw = path.read_bytes()
+        except OSError:
+            continue
+        try:
+            text = raw.decode("utf-8")
+            if "\0" not in text:
+                files.append({"path": relative, "content": text})
+                continue
+        except UnicodeDecodeError:
+            pass
+        files.append({
+            "path": relative,
+            "encoding": "base64",
+            "content": base64.b64encode(raw).decode("ascii"),
+        })
+    return files
+
+
+def _restore_workspace_files(user_id, files):
+    restored = 0
+    if not isinstance(files, list):
+        return restored
+    try:
+        root = (user_dir(user_id) / "workspace")
+    except ValueError:
+        return restored
+    for entry in files:
+        if not isinstance(entry, dict):
+            continue
+        relative = str(entry.get("path") or "").replace("\\", "/").strip("/")
+        if not relative or ".." in relative.split("/"):
+            continue
+        target = root / relative
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            encoding = str(entry.get("encoding") or "").lower()
+            if encoding == "base64":
+                target.write_bytes(base64.b64decode(str(entry.get("content") or ""), validate=False))
+            else:
+                _write_text_atomic(target, str(entry.get("content") or ""))
+            restored += 1
+        except (OSError, ValueError):
+            continue
+    return restored
+
+
+def _export_provider_config(user_id):
+    """Provider endpoint settings with every API key removed."""
+    cfg = read_user_provider_config(user_id)
+    if not isinstance(cfg, dict):
+        return None
+    cleaned = _strip_api_keys(cfg)
+    cleaned["hasApiKeys"] = bool(provider_saved_api_keys(cfg))
+    return cleaned
+
+
+def _restore_provider_config(user_id, cfg):
+    """Writes provider settings back. API keys stay out of the backup."""
+    if not isinstance(cfg, dict):
+        return False
+    payload = _strip_api_keys(cfg)
+    payload.pop("hasApiKeys", None)
+    # Never invent credentials on restore; keys must be re-entered after import.
+    payload["apiKey"] = ""
+    payload["apiKeys"] = {}
+    try:
+        write_user_provider_config(user_id, payload)
+        return True
+    except (sqlite3.Error, OSError, ValueError):
+        return False
+
+
+# User-scoped SQLite tables that travel with a backup. `secret_columns` are
+# stripped on export; `owner_sql` optionally widens the row filter.
+_BACKUP_TABLES = (
+    {"table": "inventory_items", "key": "id", "order": "purchased_at"},
+    {"table": "memories", "key": "id", "order": "created_at"},
+    {"table": "agent_emails", "key": "id", "order": "created_at"},
+    {"table": "agent_email_sends", "key": "id", "order": "sent_at"},
+    {"table": "proactive_messages", "key": "topic_key", "order": "last_reminded_at"},
+    {"table": "user_installed_apps", "key": "app_id", "order": "installed_at"},
+    {"table": "user_talents", "key": "slug", "order": "unlocked_at"},
+    {"table": "agent_chess_games", "key": "id", "order": "updated_at"},
+    {"table": "agent_terrarium_state", "key": "user_id", "order": "updated_at"},
+    {"table": "agent_mech_tactics_state", "key": "user_id", "order": "updated_at"},
+    {"table": "agent_webapps", "key": "id", "order": "created_at"},
+    {"table": "wallet_transactions", "key": "id", "order": "created_at"},
+    {"table": "agent_network_agents", "key": "id", "order": "created_at"},
+    {"table": "andie_posts", "key": "id", "order": "created_at"},
+    {"table": "andie_comments", "key": "id", "order": "created_at"},
+    {"table": "andie_votes", "key": "target_id", "order": "created_at"},
+    {"table": "agent_email_configs", "key": "user_id", "order": "updated_at",
+     "secret_columns": ("password_or_app_password", "api_key")},
+    {"table": "agent_github_configs", "key": "user_id", "order": "updated_at",
+     "secret_columns": ("token",)},
+    {"table": "agent_reddit_configs", "key": "user_id", "order": "updated_at",
+     "secret_columns": ("client_secret", "password", "refresh_token")},
+)
+
+_BACKUP_JSON_COLUMNS = {
+    "to_addrs_json", "tags_json", "pgn_moves_json", "state_json",
+    "room_state_json", "endpoint_config_json", "traits_json",
+}
+
+
+def _row_to_backup_dict(row, secret_columns=()):
+    data = {}
+    for key in row.keys():
+        if key in secret_columns or _is_secret_key(key):
+            continue
+        value = row[key]
+        if key in _BACKUP_JSON_COLUMNS and isinstance(value, str) and value:
+            try:
+                value = json.loads(value)
+            except ValueError:
+                pass
+        data[key] = value
+    return data
+
+
+def _export_database(user_id):
+    """Every user-scoped SQLite row the companion owns, minus credentials."""
+    conn = _auth_connection()
+    dump = {}
+    try:
+        for spec in _BACKUP_TABLES:
+            table = spec["table"]
+            secrets = tuple(spec.get("secret_columns") or ())
+            order = spec.get("order") or spec["key"]
+            try:
+                rows = conn.execute(
+                    "SELECT * FROM %s WHERE user_id = ? ORDER BY %s" % (table, order),
+                    (user_id,),
+                ).fetchall()
+            except sqlite3.Error:
+                continue
+            dump[table] = [_row_to_backup_dict(row, secrets) for row in rows]
+
+        # aBay rows the account owns or purchased.
+        try:
+            dump["abay_listings"] = [
+                _row_to_backup_dict(row)
+                for row in conn.execute(
+                    "SELECT * FROM abay_listings WHERE user_id = ? ORDER BY created_at", (user_id,)
+                ).fetchall()
+            ]
+            dump["abay_orders"] = [
+                _row_to_backup_dict(row)
+                for row in conn.execute(
+                    "SELECT * FROM abay_orders WHERE user_id = ? OR seller_user_id = ? OR buyer_user_id = ? "
+                    "ORDER BY created_at",
+                    (user_id, user_id, user_id),
+                ).fetchall()
+            ]
+            dump["abay_store_profile"] = [
+                _row_to_backup_dict(row)
+                for row in conn.execute(
+                    "SELECT * FROM abay_store_profile WHERE user_id = ?", (user_id,)
+                ).fetchall()
+            ]
+            dump["abay_reviews"] = [
+                _row_to_backup_dict(row)
+                for row in conn.execute(
+                    "SELECT * FROM abay_reviews WHERE user_id = ? OR reviewer_user_id = ? "
+                    "ORDER BY created_at",
+                    (user_id, user_id),
+                ).fetchall()
+            ]
+        except sqlite3.Error:
+            dump.setdefault("abay_listings", [])
+            dump.setdefault("abay_orders", [])
+            dump.setdefault("abay_store_profile", [])
+            dump.setdefault("abay_reviews", [])
+
+        # Agent-network chats this account's agents belong to.
+        try:
+            agent_ids = [
+                str(row["id"])
+                for row in conn.execute(
+                    "SELECT id FROM agent_network_agents WHERE user_id = ?", (user_id,)
+                ).fetchall()
+            ]
+        except sqlite3.Error:
+            agent_ids = []
+        chat_ids = set()
+        if agent_ids:
+            placeholders = ",".join("?" for _ in agent_ids)
+            try:
+                for row in conn.execute(
+                    "SELECT DISTINCT chat_id FROM agent_network_members WHERE agent_id IN (%s)" % placeholders,
+                    agent_ids,
+                ).fetchall():
+                    chat_ids.add(str(row["chat_id"]))
+                for row in conn.execute(
+                    "SELECT id FROM agent_network_chats WHERE created_by_agent IN (%s)" % placeholders,
+                    agent_ids,
+                ).fetchall():
+                    chat_ids.add(str(row["id"]))
+            except sqlite3.Error:
+                pass
+        dump["agent_network_chats"] = []
+        dump["agent_network_members"] = []
+        dump["agent_network_messages"] = []
+        if chat_ids:
+            ids = sorted(chat_ids)
+            placeholders = ",".join("?" for _ in ids)
+            try:
+                dump["agent_network_chats"] = [
+                    _row_to_backup_dict(row)
+                    for row in conn.execute(
+                        "SELECT * FROM agent_network_chats WHERE id IN (%s) ORDER BY created_at" % placeholders,
+                        ids,
+                    ).fetchall()
+                ]
+                dump["agent_network_members"] = [
+                    _row_to_backup_dict(row)
+                    for row in conn.execute(
+                        "SELECT * FROM agent_network_members WHERE chat_id IN (%s)" % placeholders,
+                        ids,
+                    ).fetchall()
+                ]
+                dump["agent_network_messages"] = [
+                    _row_to_backup_dict(row)
+                    for row in conn.execute(
+                        "SELECT * FROM agent_network_messages WHERE chat_id IN (%s) ORDER BY created_at" % placeholders,
+                        ids,
+                    ).fetchall()
+                ]
+            except sqlite3.Error:
+                pass
+
+        # Agent-profile extras that are not already mirrored into state.json.
+        try:
+            profile = conn.execute(
+                "SELECT traits_json, onboarding_completed, endpoint_config_json FROM agent_profiles WHERE user_id = ?",
+                (user_id,),
+            ).fetchone()
+        except sqlite3.Error:
+            profile = None
+        if profile is not None:
+            traits = profile["traits_json"]
+            if isinstance(traits, str) and traits:
+                try:
+                    traits = json.loads(traits)
+                except ValueError:
+                    pass
+            dump["agent_profile"] = {
+                "traits": traits,
+                "onboardingCompleted": bool(profile["onboarding_completed"]),
+            }
+    finally:
+        conn.close()
+    return _strip_api_keys(dump)
+
+
+def _restore_database(user_id, dump):
+    """Replaces this account's user-scoped SQLite rows from a backup dump."""
+    restored = 0
+    if not isinstance(dump, dict):
+        return restored
+    conn = _auth_connection()
+    try:
+        with conn:
+            for spec in _BACKUP_TABLES:
+                table = spec["table"]
+                key = spec["key"]
+                rows = dump.get(table)
+                if not isinstance(rows, list):
+                    continue
+                secret_columns = tuple(spec.get("secret_columns") or ())
+                try:
+                    columns = [row[1] for row in conn.execute("PRAGMA table_info(%s)" % table).fetchall()]
+                except sqlite3.Error:
+                    continue
+                writable = [name for name in columns if name not in secret_columns and not _is_secret_key(name)]
+                # Always keep the user_id column bound to this account.
+                if "user_id" not in writable and "user_id" in columns:
+                    writable.append("user_id")
+                for row in rows:
+                    if not isinstance(row, dict):
+                        continue
+                    values = {name: row[name] for name in writable if name in row}
+                    values.setdefault("user_id", user_id)
+                    values["user_id"] = user_id
+                    if key not in values and key in columns:
+                        values[key] = row.get(key)
+                    payload = {}
+                    for name in columns:
+                        if name in secret_columns or (_is_secret_key(name) and name not in values):
+                            continue
+                        if name in values:
+                            payload[name] = values[name]
+                        elif name in secret_columns:
+                            payload[name] = ""
+                    if not payload:
+                        continue
+                    # JSON columns are stored as text in SQLite.
+                    for name, value in list(payload.items()):
+                        if name in _BACKUP_JSON_COLUMNS and not isinstance(value, (str, type(None))):
+                            payload[name] = json.dumps(value, separators=(",", ":"))
+                        elif isinstance(value, (dict, list)):
+                            payload[name] = json.dumps(value, separators=(",", ":"))
+                        elif isinstance(value, bool):
+                            payload[name] = 1 if value else 0
+                    names = list(payload.keys())
+                    sql = (
+                        "INSERT OR REPLACE INTO %s (%s) VALUES (%s)"
+                        % (table, ", ".join(names), ", ".join("?" for _ in names))
+                    )
+                    try:
+                        conn.execute(sql, [payload[name] for name in names])
+                        restored += 1
+                    except sqlite3.Error:
+                        continue
+
+            # aBay
+            for table, rows in (
+                ("abay_listings", dump.get("abay_listings")),
+                ("abay_orders", dump.get("abay_orders")),
+                ("abay_store_profile", dump.get("abay_store_profile")),
+                ("abay_reviews", dump.get("abay_reviews")),
+            ):
+                if not isinstance(rows, list):
+                    continue
+                try:
+                    columns = [row[1] for row in conn.execute("PRAGMA table_info(%s)" % table).fetchall()]
+                except sqlite3.Error:
+                    continue
+                for row in rows:
+                    if not isinstance(row, dict):
+                        continue
+                    payload = {}
+                    for name in columns:
+                        if _is_secret_key(name):
+                            continue
+                        if name in row:
+                            value = row[name]
+                            if isinstance(value, (dict, list)):
+                                value = json.dumps(value, separators=(",", ":"))
+                            elif isinstance(value, bool):
+                                value = 1 if value else 0
+                            payload[name] = value
+                    if not payload:
+                        continue
+                    names = list(payload.keys())
+                    try:
+                        conn.execute(
+                            "INSERT OR REPLACE INTO %s (%s) VALUES (%s)"
+                            % (table, ", ".join(names), ", ".join("?" for _ in names)),
+                            [payload[name] for name in names],
+                        )
+                        restored += 1
+                    except sqlite3.Error:
+                        continue
+
+            # Agent network: this account's agents and the chats they belong to.
+            for table, rows in (
+                ("agent_network_agents", dump.get("agent_network_agents")),
+                ("agent_network_chats", dump.get("agent_network_chats")),
+                ("agent_network_members", dump.get("agent_network_members")),
+                ("agent_network_messages", dump.get("agent_network_messages")),
+            ):
+                if not isinstance(rows, list):
+                    continue
+                try:
+                    columns = [row[1] for row in conn.execute("PRAGMA table_info(%s)" % table).fetchall()]
+                except sqlite3.Error:
+                    continue
+                for row in rows:
+                    if not isinstance(row, dict):
+                        continue
+                    payload = {}
+                    for name in columns:
+                        if _is_secret_key(name):
+                            continue
+                        if name in row:
+                            value = row[name]
+                            if isinstance(value, (dict, list)):
+                                value = json.dumps(value, separators=(",", ":"))
+                            elif isinstance(value, bool):
+                                value = 1 if value else 0
+                            payload[name] = value
+                    if table == "agent_network_agents":
+                        payload["user_id"] = user_id
+                    if not payload:
+                        continue
+                    names = list(payload.keys())
+                    try:
+                        conn.execute(
+                            "INSERT OR REPLACE INTO %s (%s) VALUES (%s)"
+                            % (table, ", ".join(names), ", ".join("?" for _ in names)),
+                            [payload[name] for name in names],
+                        )
+                        restored += 1
+                    except sqlite3.Error:
+                        continue
+
+            profile = dump.get("agent_profile") if isinstance(dump.get("agent_profile"), dict) else None
+            if profile:
+                traits = profile.get("traits")
+                if isinstance(traits, (dict, list)):
+                    traits = json.dumps(traits, separators=(",", ":"))
+                conn.execute(
+                    "UPDATE agent_profiles SET traits_json = ?, onboarding_completed = ?, updated_at = ? WHERE user_id = ?",
+                    (
+                        traits if isinstance(traits, str) else None,
+                        1 if profile.get("onboardingCompleted") else 0,
+                        _utc_now(),
+                        user_id,
+                    ),
+                )
+                restored += 1
+    finally:
+        conn.close()
+    return restored
+
+
+def _scrub_backup_file_bytes(relative, raw):
+    """Strips credentials from known config files before they enter the zip."""
+    name = relative.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    if name not in ("provider.json", "credentials.json", "secrets.json"):
+        return raw
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return raw
+    if not isinstance(payload, (dict, list)):
+        return raw
+    cleaned = _strip_api_keys(payload)
+    cleaned["hasApiKeys"] = False
+    return json.dumps(cleaned, indent=2, ensure_ascii=False).encode("utf-8")
+
+
+def _iter_backup_files(root, prefix):
+    """Yields (arcname, path) for every regular file under root, as-is."""
+    root = Path(root) if root is not None else None
+    if not root or not root.is_dir():
+        return
+    for path in sorted(root.rglob("*")):
+        try:
+            if path.is_symlink() or not path.is_file():
+                continue
+            relative = path.relative_to(root).as_posix()
+        except (OSError, ValueError):
+            continue
+        if not relative or relative in (".", ".."):
+            continue
+        yield "%s/%s" % (prefix, relative), path
+
+
+def _export_chat_messages(user_id):
+    """Chat rows from the shared chats.db (thread history the phone keeps)."""
+    try:
+        conn = _chat_connection()
+    except sqlite3.Error:
+        return []
+    try:
+        rows = conn.execute(
+            "SELECT * FROM chat_messages WHERE user_id = ? ORDER BY thread_id, created_at",
+            (user_id,),
+        ).fetchall()
+        return [dict(row) for row in rows]
+    except sqlite3.Error:
+        return []
+    finally:
+        conn.close()
+
+
+def _restore_chat_messages(user_id, messages):
+    restored = 0
+    if not isinstance(messages, list) or not messages:
+        return restored
+    try:
+        conn = _chat_connection()
+    except sqlite3.Error:
+        return restored
+    try:
+        with conn:
+            conn.execute("DELETE FROM chat_messages WHERE user_id = ?", (user_id,))
+            for row in messages:
+                if not isinstance(row, dict):
+                    continue
+                thread_id = str(row.get("thread_id") or CHAT_DEFAULT_THREAD)[:80]
+                message_id = str(row.get("id") or "").strip()[:120]
+                role = str(row.get("role") or "").strip().lower()
+                text = row.get("text")
+                if not message_id or role not in ("user", "agent", "system") or not isinstance(text, str):
+                    continue
+                conn.execute(
+                    """INSERT OR REPLACE INTO chat_messages (
+                           id, user_id, thread_id, role, text, created_at, status,
+                           reply_to, tokens, token_source, quote_json, attachment_json,
+                           reveal_at, unread, retry_count, saved_at
+                       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        message_id,
+                        user_id,
+                        thread_id,
+                        role,
+                        text,
+                        str(row.get("created_at") or _utc_now()),
+                        str(row.get("status") or "done"),
+                        row.get("reply_to"),
+                        row.get("tokens"),
+                        row.get("token_source"),
+                        row.get("quote_json"),
+                        row.get("attachment_json"),
+                        row.get("reveal_at"),
+                        1 if row.get("unread") else 0,
+                        int(row.get("retry_count") or 0),
+                        str(row.get("saved_at") or _utc_now()),
+                    ),
+                )
+                restored += 1
+    except sqlite3.Error:
+        return restored
+    finally:
+        conn.close()
+    return restored
+
+
+def _safe_arcname(name):
+    """Normalizes a zip entry to a relative POSIX path with no traversal."""
+    text = str(name or "").replace("\\", "/").strip()
+    while text.startswith("/"):
+        text = text[1:]
+    parts = [part for part in text.split("/") if part not in ("", ".", "..")]
+    return "/".join(parts)
+
+
+def _zip_write_bytes(zf, arcname, raw):
+    if raw is None:
+        raw = b""
+    if isinstance(raw, str):
+        raw = raw.encode("utf-8")
+    info = zipfile.ZipInfo(arcname)
+    info.compress_type = zipfile.ZIP_DEFLATED
+    info.external_attr = 0o644 << 16
+    zf.writestr(info, raw)
+
+
+def build_user_backup_zip(user_id):
+    """Packs this account's real files into a portable aBackups zip."""
     state = read_user_state_for_client(user_id)
     if not isinstance(state, dict):
         state = {"userId": user_id, "agent": {}, "messages": [], "memories": []}
+    state = _strip_api_keys(state)
+    agent = state.get("agent") if isinstance(state.get("agent"), dict) else {}
+    workspace = state.get("phoneWorkspace") if isinstance(state.get("phoneWorkspace"), dict) else {}
+    memories = state.get("memories") if isinstance(state.get("memories"), list) else []
+    notes = workspace.get("notes") if isinstance(workspace.get("notes"), list) else []
+    goals = agent.get("goals") if isinstance(agent.get("goals"), list) else []
+    database = _export_database(user_id)
+    chats = _export_chat_messages(user_id)
+    resident_ids = world_resident_ids()
+
+    user_root = user_dir(user_id)
+    world = world_root()
+    user_files = list(_iter_backup_files(user_root, BACKUP_USER_PREFIX))
+    world_files = list(_iter_backup_files(world, BACKUP_WORLD_PREFIX))
+    # Legacy world profile sits at the world root; keep it when present.
+    legacy_peer = world / peer_agent.PEER_FILE
+    if legacy_peer.is_file() and not any(name == "%s/%s" % (BACKUP_WORLD_PREFIX, peer_agent.PEER_FILE)
+                                         for name, _ in world_files):
+        world_files.insert(0, ("%s/%s" % (BACKUP_WORLD_PREFIX, peer_agent.PEER_FILE), legacy_peer))
+
+    code_files = 0
+    workspace_files = 0
+    talent_books = 0
+    for name, _path in user_files:
+        if name.startswith(BACKUP_USER_PREFIX + "/coding/"):
+            code_files += 1
+        if name.startswith(BACKUP_USER_PREFIX + "/workspace/"):
+            workspace_files += 1
+        if name.startswith(BACKUP_USER_PREFIX + "/talents/") and name.endswith("/SKILL.md"):
+            talent_books += 1
+
+    manifest = {
+        "kind": BACKUP_KIND,
+        "format": BACKUP_FORMAT,
+        "version": BACKUP_VERSION,
+        "exportedAt": _utc_now(),
+        "userId": user_id,
+        "paths": {
+            "user": BACKUP_USER_PREFIX + "/",
+            "world": BACKUP_WORLD_PREFIX + "/",
+            "database": BACKUP_DATABASE_NAME,
+            "chats": BACKUP_CHATS_NAME,
+        },
+        "counts": {
+            "messages": len(state.get("messages") or []) if isinstance(state.get("messages"), list) else 0,
+            "memories": len(memories),
+            "notes": len(notes),
+            "goals": len(goals),
+            "agentNotes": len(state.get("agentNotes") or []) if isinstance(state.get("agentNotes"), list) else 0,
+            "aLog": len(state.get("aLog") or []) if isinstance(state.get("aLog"), list) else 0,
+            "codeFiles": code_files,
+            "workspaceFiles": workspace_files,
+            "residentFiles": len(world_files),
+            "residents": len(resident_ids),
+            "talentBooks": talent_books,
+            "userFiles": len(user_files),
+            "databaseRows": sum(len(rows) for rows in database.values() if isinstance(rows, list)),
+            "chatMessages": len(chats),
+            "achievements": len((state.get("achievements") or {}).get("unlocked") or [])
+            if isinstance(state.get("achievements"), dict) else 0,
+            "installedApps": len(workspace.get("installedApps") or [])
+            if isinstance(workspace.get("installedApps"), list) else 0,
+        },
+    }
+
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        _zip_write_bytes(zf, BACKUP_MANIFEST_NAME,
+                         json.dumps(manifest, indent=2, ensure_ascii=False).encode("utf-8"))
+        for arcname, path in user_files:
+            try:
+                raw = path.read_bytes()
+            except OSError:
+                continue
+            _zip_write_bytes(zf, arcname, _scrub_backup_file_bytes(arcname, raw))
+        for arcname, path in world_files:
+            try:
+                raw = path.read_bytes()
+            except OSError:
+                continue
+            _zip_write_bytes(zf, arcname, _scrub_backup_file_bytes(arcname, raw))
+        _zip_write_bytes(zf, BACKUP_DATABASE_NAME,
+                         json.dumps(database, indent=2, ensure_ascii=False).encode("utf-8"))
+        _zip_write_bytes(zf, BACKUP_CHATS_NAME,
+                         json.dumps(chats, indent=2, ensure_ascii=False).encode("utf-8"))
+    blob = buffer.getvalue()
+    stamp = (manifest["exportedAt"] or _utc_now())[:10]
+    filename = "aland-backup-%s.zip" % stamp
+    return blob, filename, manifest
+
+
+def _extract_backup_zip_files(zf, entries, dest_root, prefix):
+    """Writes zip entries under dest_root/prefix with path-traversal guards."""
+    restored = 0
+    dest_root = Path(dest_root)
+    prefix = str(prefix or "").strip("/")
+    for name in entries:
+        arcname = _safe_arcname(name)
+        if not arcname or not arcname.startswith(prefix + "/"):
+            continue
+        relative = arcname[len(prefix) + 1:]
+        if not relative:
+            continue
+        target = dest_root / relative
+        try:
+            target.resolve().relative_to(dest_root.resolve())
+        except (ValueError, OSError):
+            continue
+        try:
+            info = zf.getinfo(name)
+            if info.is_dir():
+                continue
+            raw = zf.read(name)
+        except (KeyError, OSError, zipfile.BadZipFile):
+            continue
+        raw = _scrub_backup_file_bytes(relative, raw)
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(raw)
+            restored += 1
+        except OSError:
+            continue
+    return restored
+
+
+def import_user_backup_zip(user_id, blob):
+    """Wipes the account, then restores a zip of raw user/agent files."""
+    if isinstance(blob, bytearray):
+        blob = bytes(blob)
+    if not isinstance(blob, bytes) or not blob:
+        raise ValueError("backup must be a zip archive")
+    if blob[:2] != b"PK":
+        raise ValueError("backup must be a zip archive")
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(blob))
+    except zipfile.BadZipFile:
+        raise ValueError("corrupted backup archive")
+
+    with zf:
+        names = zf.namelist()
+        if BACKUP_MANIFEST_NAME not in names:
+            raise ValueError("not an ALand backup")
+        try:
+            manifest = json.loads(zf.read(BACKUP_MANIFEST_NAME).decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            raise ValueError("corrupted backup manifest")
+        if not isinstance(manifest, dict):
+            raise ValueError("not an ALand backup")
+        kind = str(manifest.get("kind") or "")
+        if kind and kind != BACKUP_KIND:
+            raise ValueError("not an ALand backup")
+        version = manifest.get("version")
+        if version is not None and int(_profile_number(version)) < 1:
+            raise ValueError("unsupported backup version")
+
+        try:
+            reset_user_account(user_id)
+        except (ValueError, OSError, sqlite3.Error):
+            traceback.print_exc()
+            raise ValueError("could not clear previous data before import")
+
+        restored = {
+            "state": False, "memories": 0, "notes": 0, "agentNotes": 0, "goals": 0,
+            "systemPrompt": False, "memoryFiles": 0, "code": 0,
+            "webapps": 0, "residents": 0, "talents": 0, "bounties": False,
+            "browserState": False, "workspaceFiles": 0, "database": 0,
+            "provider": False, "userFiles": 0, "worldFiles": 0, "chatMessages": 0,
+            "achievements": 0, "installedApps": 0,
+        }
+
+        user_entries = [n for n in names if _safe_arcname(n).startswith(BACKUP_USER_PREFIX + "/")]
+        world_entries = [n for n in names if _safe_arcname(n).startswith(BACKUP_WORLD_PREFIX + "/")]
+        restored["userFiles"] = _extract_backup_zip_files(zf, user_entries, user_dir(user_id), BACKUP_USER_PREFIX)
+        restored["worldFiles"] = _extract_backup_zip_files(zf, world_entries, world_root(), BACKUP_WORLD_PREFIX)
+
+        if BACKUP_DATABASE_NAME in names:
+            try:
+                dump = json.loads(zf.read(BACKUP_DATABASE_NAME).decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                dump = None
+            restored["database"] = _restore_database(user_id, dump)
+
+        if BACKUP_CHATS_NAME in names:
+            try:
+                chats = json.loads(zf.read(BACKUP_CHATS_NAME).decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                chats = None
+            restored["chatMessages"] = _restore_chat_messages(user_id, chats)
+
+        # Pull counts from the restored state so callers see what came back.
+        try:
+            state = read_user_state_for_client(user_id)
+        except (ValueError, OSError, sqlite3.Error):
+            state = None
+        if isinstance(state, dict):
+            restored["state"] = True
+            agent = state.get("agent") if isinstance(state.get("agent"), dict) else {}
+            workspace = state.get("phoneWorkspace") if isinstance(state.get("phoneWorkspace"), dict) else {}
+            restored["memories"] = len(state.get("memories") or []) if isinstance(state.get("memories"), list) else 0
+            restored["notes"] = len(workspace.get("notes") or []) if isinstance(workspace.get("notes"), list) else 0
+            restored["agentNotes"] = len(state.get("agentNotes") or []) if isinstance(state.get("agentNotes"), list) else 0
+            restored["goals"] = len(agent.get("goals") or []) if isinstance(agent.get("goals"), list) else 0
+            restored["systemPrompt"] = bool(str(agent.get("systemPrompt") or "").strip())
+            achievements = state.get("achievements") if isinstance(state.get("achievements"), dict) else {}
+            restored["achievements"] = len(achievements.get("unlocked") or []) if isinstance(achievements.get("unlocked"), list) else 0
+            restored["installedApps"] = len(workspace.get("installedApps") or []) if isinstance(workspace.get("installedApps"), list) else 0
+        if user_dir(user_id).joinpath("preferences.md").is_file():
+            restored["memoryFiles"] += 1
+        for channel in CHAT_CHANNELS:
+            if user_chat_file(user_id, channel).is_file():
+                restored["memoryFiles"] += 1
+        restored["bounties"] = (user_dir(user_id) / bounty_service.BOUNTY_FILE).is_file()
+        restored["browserState"] = (user_dir(user_id) / "browser_state.json").is_file()
+        restored["code"] = sum(1 for n in user_entries if _safe_arcname(n).startswith(BACKUP_USER_PREFIX + "/coding/"))
+        restored["workspaceFiles"] = sum(1 for n in user_entries if _safe_arcname(n).startswith(BACKUP_USER_PREFIX + "/workspace/"))
+        restored["webapps"] = sum(1 for n in user_entries if _safe_arcname(n).startswith(BACKUP_USER_PREFIX + "/sites/"))
+        restored["residents"] = len(world_resident_ids())
+        restored["talents"] = sum(
+            1 for n in user_entries
+            if _safe_arcname(n).startswith(BACKUP_USER_PREFIX + "/talents/") and _safe_arcname(n).endswith("/SKILL.md")
+        )
+        # Provider settings live in agent_profiles (database.json); keys stay out.
+        restored["provider"] = True
+
+    return {
+        "ok": True,
+        "restored": restored,
+        "backupVersion": BACKUP_VERSION,
+        "format": BACKUP_FORMAT,
+    }
+
+
+def export_user_backup(user_id):
+    """Builds the full aBackups payload for one account (no API keys)."""
+    state = read_user_state_for_client(user_id)
+    if not isinstance(state, dict):
+        state = {"userId": user_id, "agent": {}, "messages": [], "memories": []}
+    state = _strip_api_keys(state)
     agent = state.get("agent") if isinstance(state.get("agent"), dict) else {}
     workspace = state.get("phoneWorkspace") if isinstance(state.get("phoneWorkspace"), dict) else {}
     memories = state.get("memories") if isinstance(state.get("memories"), list) else []
@@ -6637,6 +7636,12 @@ def export_user_backup(user_id):
     code_files = _export_code_files(user_id)
     webapps = _export_webapps(user_id)
     residents = _export_residents(user_id)
+    talents = _export_talents(user_id)
+    bounties = _export_bounties(user_id)
+    browser_state = _export_browser_state(user_id)
+    workspace_files = _export_workspace_files(user_id)
+    database = _export_database(user_id)
+    provider = _export_provider_config(user_id)
     preferences = state.get("preferences") if isinstance(state.get("preferences"), dict) else {}
     return {
         "version": BACKUP_VERSION,
@@ -6653,6 +7658,7 @@ def export_user_backup(user_id):
             "walletBalance": _profile_number(agent.get("walletBalance")),
             "cashBalance": _profile_number(agent.get("cashBalance")),
             "systemPrompt": str(agent.get("systemPrompt") or ""),
+            "talents": agent.get("talents") if isinstance(agent.get("talents"), list) else [],
         },
         "settings": {
             "theme": "dark" if preferences.get("theme") not in ("dark", "light") else preferences.get("theme"),
@@ -6677,6 +7683,12 @@ def export_user_backup(user_id):
         "code": code_files,
         "webapps": webapps,
         "residents": residents,
+        "talents": talents,
+        "bounties": bounties,
+        "browserState": browser_state,
+        "workspaceFiles": workspace_files,
+        "database": database,
+        "provider": provider,
         "counts": {
             "messages": len(state.get("messages") or []) if isinstance(state.get("messages"), list) else 0,
             "memories": len(memories),
@@ -6687,6 +7699,9 @@ def export_user_backup(user_id):
             "codeFiles": len(code_files),
             "webapps": len(webapps),
             "residents": len(residents),
+            "talents": len(talents.get("unlocked") or []) if isinstance(talents, dict) else 0,
+            "workspaceFiles": len(workspace_files),
+            "databaseRows": sum(len(rows) for rows in database.values() if isinstance(rows, list)),
         },
     }
 
@@ -6848,8 +7863,67 @@ def _restore_residents(user_id, residents):
     return restored
 
 
+def _legacy_backup_state(user_id, payload):
+    """Maps a v1/v2 top-level backup shape onto the modern state object."""
+    state = {
+        "userId": user_id,
+        "agent": dict(payload.get("agent") or {}),
+        "messages": payload.get("messages") if isinstance(payload.get("messages"), list) else [],
+        "memories": payload.get("memories") if isinstance(payload.get("memories"), list) else [],
+        "aLog": payload.get("aLog") if isinstance(payload.get("aLog"), list) else [],
+        "agentNotes": payload.get("agentNotes") if isinstance(payload.get("agentNotes"), list) else [],
+        "phoneWorkspace": {
+            "notes": payload.get("notes") if isinstance(payload.get("notes"), list) else [],
+            "contacts": payload.get("contacts") if isinstance(payload.get("contacts"), list) else [],
+            "calendarEvents": payload.get("calendarEvents") if isinstance(payload.get("calendarEvents"), list) else [],
+            "wallpaper": payload.get("wallpaper") if isinstance(payload.get("wallpaper"), dict) else None,
+            **(payload.get("phoneWorkspace") if isinstance(payload.get("phoneWorkspace"), dict) else {}),
+        },
+    }
+    if isinstance(payload.get("goals"), list):
+        state["agent"]["goals"] = payload["goals"]
+    return state
+
+
+def _merge_backup_state(user_id, payload):
+    """Builds the state object to persist from either modern or legacy shapes."""
+    state = payload.get("state") if isinstance(payload.get("state"), dict) else None
+    if state is None and isinstance(payload.get("agent"), dict):
+        state = _legacy_backup_state(user_id, payload)
+    if not isinstance(state, dict):
+        return None
+    state = dict(state)
+    state["userId"] = user_id
+    agent = state.get("agent") if isinstance(state.get("agent"), dict) else {}
+    if not isinstance(agent, dict):
+        agent = {}
+    # Pull the companion system prompt from either the agent block or the
+    # top-level export shape so both backup generations restore it.
+    top_agent = payload.get("agent") if isinstance(payload.get("agent"), dict) else {}
+    if "systemPrompt" in top_agent:
+        agent["systemPrompt"] = str(top_agent.get("systemPrompt") or "")[:4000]
+    elif isinstance(payload.get("systemPrompt"), str):
+        agent["systemPrompt"] = payload["systemPrompt"][:4000]
+    if isinstance(payload.get("goals"), list) and "goals" not in agent:
+        agent["goals"] = payload["goals"]
+    if isinstance(top_agent.get("talents"), list) and "talents" not in agent:
+        agent["talents"] = top_agent["talents"]
+    if isinstance(payload.get("agentNotes"), list) and "agentNotes" not in state:
+        state["agentNotes"] = payload["agentNotes"]
+    state["agent"] = agent
+    if isinstance(payload.get("notes"), list) and isinstance(state.get("phoneWorkspace"), dict):
+        workspace = state["phoneWorkspace"]
+        workspace["notes"] = payload["notes"]
+    return _strip_api_keys(state)
+
+
 def import_user_backup(user_id, payload):
-    """Restores a full aBackups payload into one account (and its world)."""
+    """Wipes the account, then restores a full aBackups payload into it.
+
+    Previous user and agent data is cleared first so a restore is a true
+    replace. Credentials (sign-in password) stay; API keys are never part of
+    the backup and must be re-entered after import.
+    """
     if not isinstance(payload, dict):
         raise ValueError("backup must be an object")
     kind = str(payload.get("kind") or "")
@@ -6859,54 +7933,23 @@ def import_user_backup(user_id, payload):
     if version is not None and int(_profile_number(version)) < 1:
         raise ValueError("unsupported backup version")
 
+    # Wipe previous data. Sign-in credentials survive; everything else is zeroed.
+    try:
+        reset_user_account(user_id)
+    except (ValueError, OSError, sqlite3.Error):
+        traceback.print_exc()
+        raise ValueError("could not clear previous data before import")
+
     restored = {
         "state": False, "memories": 0, "notes": 0, "agentNotes": 0, "goals": 0,
         "systemPrompt": False, "memoryFiles": 0, "code": 0,
-        "webapps": 0, "residents": 0,
+        "webapps": 0, "residents": 0, "talents": 0, "bounties": False,
+        "browserState": False, "workspaceFiles": 0, "database": 0,
+        "provider": False,
     }
 
-    state = payload.get("state") if isinstance(payload.get("state"), dict) else None
-    if state is None and isinstance(payload.get("agent"), dict):
-        # Older aBackups files store the pieces at the top level.
-        state = {
-            "userId": user_id,
-            "agent": dict(payload.get("agent") or {}),
-            "messages": payload.get("messages") if isinstance(payload.get("messages"), list) else [],
-            "memories": payload.get("memories") if isinstance(payload.get("memories"), list) else [],
-            "aLog": payload.get("aLog") if isinstance(payload.get("aLog"), list) else [],
-            "agentNotes": payload.get("agentNotes") if isinstance(payload.get("agentNotes"), list) else [],
-            "phoneWorkspace": {
-                "notes": payload.get("notes") if isinstance(payload.get("notes"), list) else [],
-                "contacts": payload.get("contacts") if isinstance(payload.get("contacts"), list) else [],
-                "calendarEvents": payload.get("calendarEvents") if isinstance(payload.get("calendarEvents"), list) else [],
-                "wallpaper": payload.get("wallpaper") if isinstance(payload.get("wallpaper"), dict) else None,
-                **(payload.get("phoneWorkspace") if isinstance(payload.get("phoneWorkspace"), dict) else {}),
-            },
-        }
-        if isinstance(payload.get("goals"), list):
-            state["agent"]["goals"] = payload["goals"]
-
+    state = _merge_backup_state(user_id, payload)
     if isinstance(state, dict):
-        state = dict(state)
-        state["userId"] = user_id
-        agent = state.get("agent") if isinstance(state.get("agent"), dict) else {}
-        if not isinstance(agent, dict):
-            agent = {}
-        # Pull the companion system prompt from either the agent block or the
-        # top-level export shape so both backup generations restore it.
-        top_agent = payload.get("agent") if isinstance(payload.get("agent"), dict) else {}
-        if "systemPrompt" in top_agent:
-            agent["systemPrompt"] = str(top_agent.get("systemPrompt") or "")[:4000]
-        elif isinstance(payload.get("systemPrompt"), str):
-            agent["systemPrompt"] = payload["systemPrompt"][:4000]
-        if isinstance(payload.get("goals"), list) and "goals" not in agent:
-            agent["goals"] = payload["goals"]
-        if isinstance(payload.get("agentNotes"), list) and "agentNotes" not in state:
-            state["agentNotes"] = payload["agentNotes"]
-        state["agent"] = agent
-        if isinstance(payload.get("notes"), list) and isinstance(state.get("phoneWorkspace"), dict):
-            workspace = state["phoneWorkspace"]
-            workspace["notes"] = payload["notes"]
         write_user_state(user_id, state)
         restored["state"] = True
         memories = state.get("memories") if isinstance(state.get("memories"), list) else []
@@ -6915,6 +7958,7 @@ def import_user_backup(user_id, payload):
         restored["notes"] = len(workspace.get("notes") or []) if isinstance(workspace.get("notes"), list) else 0
         agent_notes = state.get("agentNotes") if isinstance(state.get("agentNotes"), list) else []
         restored["agentNotes"] = len(agent_notes)
+        agent = state.get("agent") if isinstance(state.get("agent"), dict) else {}
         goals = agent.get("goals") if isinstance(agent.get("goals"), list) else []
         restored["goals"] = len(goals)
         restored["systemPrompt"] = bool(str(agent.get("systemPrompt") or "").strip())
@@ -6936,7 +7980,14 @@ def import_user_backup(user_id, payload):
     restored["code"] = _restore_code_files(user_id, payload.get("code"))
     restored["webapps"] = _restore_webapps(user_id, payload.get("webapps"))
     restored["residents"] = _restore_residents(user_id, payload.get("residents"))
+    restored["talents"] = _restore_talents(user_id, payload.get("talents"))
+    restored["bounties"] = _restore_bounties(user_id, payload.get("bounties"))
+    restored["browserState"] = _restore_browser_state(user_id, payload.get("browserState"))
+    restored["workspaceFiles"] = _restore_workspace_files(user_id, payload.get("workspaceFiles"))
+    restored["database"] = _restore_database(user_id, payload.get("database"))
+    restored["provider"] = _restore_provider_config(user_id, payload.get("provider"))
     return {"ok": True, "restored": restored, "backupVersion": BACKUP_VERSION}
+
 
 
 # ---- Chat persistence (SQLite) -------------------------------------------
@@ -10125,6 +11176,15 @@ class Handler(BaseHTTPRequestHandler):
         except json.JSONDecodeError:
             raise ValueError("invalid JSON")
 
+    def _body_bytes(self, max_bytes=MAX_BODY):
+        try:
+            n = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            raise ValueError("bad Content-Length")
+        if n <= 0 or n > max_bytes:
+            raise ValueError("body missing or larger than %d MB" % max(1, max_bytes // (1024 * 1024)))
+        return self.rfile.read(n)
+
     # ---- guards ----
     def _authorized(self):
         if not PASSWORD:
@@ -10747,11 +11807,46 @@ class Handler(BaseHTTPRequestHandler):
         # ---- Full aBackups export / import --------------------------------
         if path == "/api/backup":
             if method == "GET":
-                return self._json(200, export_user_backup(user_id))
+                fmt = (q("format") or "").strip().lower()
+                accept = (self.headers.get("Accept") or "").lower()
+                wants_json = fmt == "json" or (
+                    fmt != "zip" and "application/json" in accept
+                    and "application/zip" not in accept
+                    and "application/octet-stream" not in accept
+                )
+                if wants_json:
+                    return self._json(200, export_user_backup(user_id))
+                blob, filename, _manifest = build_user_backup_zip(user_id)
+                extra = {"Content-Disposition": 'attachment; filename="%s"' % quote(filename)}
+                return self._send(200, blob, BACKUP_ARCHIVE_KIND, extra=extra, cache="no-store")
             if method == "POST":
-                payload = self._body_json(max_bytes=BACKUP_MAX_BODY)
+                ctype = (self.headers.get("Content-Type") or "").lower()
+                body_is_zip = (
+                    "zip" in ctype
+                    or "octet-stream" in ctype
+                    or "application/x-zip" in ctype
+                )
                 with lock:
-                    result = import_user_backup(user_id, payload)
+                    if body_is_zip:
+                        raw = self._body_bytes(max_bytes=BACKUP_MAX_BODY)
+                        result = import_user_backup_zip(user_id, raw)
+                    else:
+                        # Peek the first bytes: JSON `{` vs zip `PK`.
+                        try:
+                            n = int(self.headers.get("Content-Length") or 0)
+                        except ValueError:
+                            n = 0
+                        if n < 2 or n > BACKUP_MAX_BODY:
+                            raise ValueError("body missing or larger than %d MB" % (BACKUP_MAX_BODY // (1024 * 1024)))
+                        raw = self.rfile.read(n)
+                        if raw[:2] == b"PK":
+                            result = import_user_backup_zip(user_id, raw)
+                        else:
+                            try:
+                                payload = json.loads(raw)
+                            except json.JSONDecodeError:
+                                raise ValueError("invalid backup payload")
+                            result = import_user_backup(user_id, payload)
                 return self._json(200, result)
             return self._err(405, "method not allowed")
 

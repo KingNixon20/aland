@@ -10793,6 +10793,10 @@
   }
 
   // ---- aBackups: export & import user data --------------------------------
+  // Backups are zip archives of the real user/agent files (not a re-encoded
+  // JSON blob): state (achievements, XP, wallpaper, installed apps, chats),
+  // memories, notes, goals, coding projects, generated apps, residents, and
+  // the rest of the account. API keys are never included.
   let abackupsNotice = "";
   let abackupsBusy = false;
   let abackupsRenderSignature = "";
@@ -10801,53 +10805,180 @@
     return JSON.stringify({
       notice: abackupsNotice,
       busy: abackupsBusy,
-      messages: state.messages.length,
-      memories: state.memories.length,
+      messages: Array.isArray(state.messages) ? state.messages.length : 0,
+      memories: Array.isArray(state.memories) ? state.memories.length : 0,
       notes: Array.isArray(state.phoneWorkspace?.notes) ? state.phoneWorkspace.notes.length : 0,
       agentNotes: Array.isArray(state.agentNotes) ? state.agentNotes.length : 0,
       goals: Array.isArray(state.agent?.goals) ? state.agent.goals.length : 0,
     });
   }
 
-  function abackupsExportPayload() {
-    return {
-      version: 2,
+  function abackupsLocalState() {
+    // Full live state so achievements, talents, room, wallet, chat history,
+    // wallpaper, installed apps, and the rest of the agent data ride along.
+    try {
+      return JSON.parse(JSON.stringify(state));
+    } catch {
+      return { userId: state.userId, agent: {}, messages: [], memories: [] };
+    }
+  }
+
+  const ABACKUPS_CRC_TABLE = (() => {
+    const table = new Uint32Array(256);
+    for (let n = 0; n < 256; n += 1) {
+      let c = n;
+      for (let k = 0; k < 8; k += 1) {
+        c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+      }
+      table[n] = c >>> 0;
+    }
+    return table;
+  })();
+
+  function abackupsCrc32(bytes) {
+    let crc = 0xffffffff;
+    for (let i = 0; i < bytes.length; i += 1) {
+      crc = ABACKUPS_CRC_TABLE[(crc ^ bytes[i]) & 0xff] ^ (crc >>> 8);
+    }
+    return (crc ^ 0xffffffff) >>> 0;
+  }
+
+  function abackupsBuildZip(entries) {
+    // Minimal STORE-method zip so offline exports are real archives too.
+    const encoder = new TextEncoder();
+    const chunks = [];
+    const central = [];
+    let offset = 0;
+    const now = new Date();
+    const dosTime = (now.getHours() << 11) | (now.getMinutes() << 5) | (now.getSeconds() >> 1);
+    const dosDate = ((now.getFullYear() - 1980) << 9) | ((now.getMonth() + 1) << 5) | now.getDate();
+    for (const entry of entries) {
+      const nameBytes = encoder.encode(entry.name);
+      let data = entry.data;
+      if (typeof data === "string") data = encoder.encode(data);
+      else if (data instanceof Uint8Array) data = data;
+      else data = encoder.encode(JSON.stringify(data ?? null, null, 2));
+      const crc = abackupsCrc32(data);
+      const header = new Uint8Array(30 + nameBytes.length);
+      const view = new DataView(header.buffer);
+      view.setUint32(0, 0x04034b50, true);
+      view.setUint16(4, 20, true);
+      view.setUint16(6, 0, true);
+      view.setUint16(8, 0, true);
+      view.setUint16(10, dosTime, true);
+      view.setUint16(12, dosDate, true);
+      view.setUint32(14, crc, true);
+      view.setUint32(18, data.length, true);
+      view.setUint32(22, data.length, true);
+      view.setUint16(26, nameBytes.length, true);
+      view.setUint16(28, 0, true);
+      header.set(nameBytes, 30);
+      chunks.push(header, data);
+      const cd = new Uint8Array(46 + nameBytes.length);
+      const cdView = new DataView(cd.buffer);
+      cdView.setUint32(0, 0x02014b50, true);
+      cdView.setUint16(4, 20, true);
+      cdView.setUint16(6, 20, true);
+      cdView.setUint16(8, 0, true);
+      cdView.setUint16(10, 0, true);
+      cdView.setUint16(12, dosTime, true);
+      cdView.setUint16(14, dosDate, true);
+      cdView.setUint32(16, crc, true);
+      cdView.setUint32(20, data.length, true);
+      cdView.setUint32(24, data.length, true);
+      cdView.setUint16(28, nameBytes.length, true);
+      cdView.setUint32(42, offset, true);
+      cd.set(nameBytes, 46);
+      central.push(cd);
+      offset += header.length + data.length;
+    }
+    let centralSize = 0;
+    for (const cd of central) centralSize += cd.length;
+    const end = new Uint8Array(22);
+    const endView = new DataView(end.buffer);
+    endView.setUint32(0, 0x06054b50, true);
+    endView.setUint16(8, central.length, true);
+    endView.setUint16(10, central.length, true);
+    endView.setUint32(12, centralSize, true);
+    endView.setUint32(16, offset, true);
+    return new Blob([...chunks, ...central, end], { type: "application/zip" });
+  }
+
+  function abackupsReadZip(blob) {
+    // Reads STORE/DEFLATE entries from a zip Blob (used to pull state.json
+    // out of an archive before/after posting it to the server).
+    return blob.arrayBuffer().then((buffer) => {
+      const bytes = new Uint8Array(buffer);
+      const view = new DataView(buffer);
+      const entries = {};
+      let ptr = 0;
+      while (ptr + 30 <= bytes.length) {
+        const sig = view.getUint32(ptr, true);
+        if (sig !== 0x04034b50) break;
+        const method = view.getUint16(ptr + 8, true);
+        const compressed = view.getUint32(ptr + 18, true);
+        const nameLen = view.getUint16(ptr + 26, true);
+        const extraLen = view.getUint16(ptr + 28, true);
+        const nameStart = ptr + 30;
+        const name = new TextDecoder().decode(bytes.subarray(nameStart, nameStart + nameLen));
+        const dataStart = nameStart + nameLen + extraLen;
+        const raw = bytes.subarray(dataStart, dataStart + compressed);
+        entries[name] = { method, raw };
+        ptr = dataStart + compressed;
+      }
+      return entries;
+    });
+  }
+
+  async function abackupsDecodeZipEntry(entries, name) {
+    const entry = entries[name];
+    if (!entry) return null;
+    if (entry.method === 0) {
+      return new TextDecoder().decode(entry.raw);
+    }
+    if (typeof DecompressionStream === "function" && entry.method === 8) {
+      const stream = new Blob([entry.raw]).stream().pipeThrough(new DecompressionStream("deflate-raw"));
+      const buf = await new Response(stream).arrayBuffer();
+      return new TextDecoder().decode(buf);
+    }
+    return null;
+  }
+
+  function abackupsLocalZipPayload() {
+    const localState = abackupsLocalState();
+    const agent = localState.agent || {};
+    const workspace = localState.phoneWorkspace || {};
+    const achievements = localState.achievements && typeof localState.achievements === "object"
+      ? localState.achievements : { unlocked: [], stats: {} };
+    const manifest = {
       kind: "aland-backup",
+      format: "zip",
+      version: 4,
       exportedAt: new Date().toISOString(),
-      agent: {
-        name: state.agent?.name || "",
-        status: state.agent?.status || "AWAKE",
-        level: state.agent?.level || 1,
-        xp: state.agent?.xp || 0,
-        traits: Array.isArray(state.agent?.traits) ? state.agent.traits : [],
-        walletBalance: state.agent?.walletBalance || 0,
-        cashBalance: state.agent?.cashBalance || 0,
-        systemPrompt: String(state.agent?.systemPrompt || ""),
+      userId: localState.userId || state.userId || "",
+      source: "offline",
+      counts: {
+        messages: Array.isArray(localState.messages) ? localState.messages.length : 0,
+        memories: Array.isArray(localState.memories) ? localState.memories.length : 0,
+        notes: Array.isArray(workspace.notes) ? workspace.notes.length : 0,
+        goals: Array.isArray(agent.goals) ? agent.goals.length : 0,
+        agentNotes: Array.isArray(localState.agentNotes) ? localState.agentNotes.length : 0,
+        aLog: Array.isArray(localState.aLog) ? localState.aLog.length : 0,
+        achievements: Array.isArray(achievements.unlocked) ? achievements.unlocked.length : 0,
+        installedApps: Array.isArray(workspace.installedApps) ? workspace.installedApps.length : 0,
       },
-      settings: {
-        theme: state.preferences?.theme || "dark",
-        widgetVisible: state.preferences?.widgetVisible !== false,
-        ambientSound: state.preferences?.ambientSound === true,
-      },
-      wallpaper: state.phoneWorkspace?.wallpaper || { kind: "preset", preset: "sand" },
-      messages: Array.isArray(state.messages) ? state.messages : [],
-      memories: Array.isArray(state.memories) ? state.memories : [],
-      aLog: Array.isArray(state.aLog) ? state.aLog : [],
-      notes: Array.isArray(state.phoneWorkspace?.notes) ? state.phoneWorkspace.notes : [],
-      contacts: Array.isArray(state.phoneWorkspace?.contacts) ? state.phoneWorkspace.contacts : [],
-      calendarEvents: Array.isArray(state.phoneWorkspace?.calendarEvents) ? state.phoneWorkspace.calendarEvents : [],
-      agentNotes: Array.isArray(state.agentNotes) ? state.agentNotes : [],
-      goals: Array.isArray(state.agent?.goals) ? state.agent.goals : [],
-      phoneWorkspace: {
-        installedApps: Array.isArray(state.phoneWorkspace?.installedApps) ? state.phoneWorkspace.installedApps : [],
-        messagesThreads: Array.isArray(state.phoneWorkspace?.messagesThreads) ? state.phoneWorkspace.messagesThreads : [],
-        liveState: state.phoneWorkspace?.liveState || "",
-      },
+      paths: { user: "user/", state: "user/state.json" },
+    };
+    return {
+      manifest,
+      zip: abackupsBuildZip([
+        { name: "manifest.json", data: JSON.stringify(manifest, null, 2) },
+        { name: "user/state.json", data: JSON.stringify(localState, null, 2) },
+      ]),
     };
   }
 
-  function abackupsDownload(filename, data) {
-    const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
+  function abackupsDownloadBlob(filename, blob) {
     const url = URL.createObjectURL(blob);
     const anchor = document.createElement("a");
     anchor.href = url;
@@ -10858,68 +10989,108 @@
     URL.revokeObjectURL(url);
   }
 
-  async function abackupsBuildFullPayload() {
-    // Local snapshot first so notes, goals, memories, and the system prompt
-    // always ride along even if the server extras are unavailable.
-    const payload = abackupsExportPayload();
-    payload.memoryFiles = payload.memoryFiles || null;
-    payload.code = payload.code || [];
-    payload.webapps = payload.webapps || [];
-    payload.residents = payload.residents || [];
+  async function abackupsExportArchive() {
+    // Prefer the server archive: it carries every on-disk user/agent file.
     try {
-      const response = await fetch("/api/backup", { credentials: "same-origin" });
+      const response = await fetch("/api/backup", {
+        credentials: "same-origin",
+        headers: { accept: "application/zip" },
+      });
       if (response.ok) {
-        const remote = await response.json();
-        if (remote && typeof remote === "object") {
-          if (remote.memoryFiles) payload.memoryFiles = remote.memoryFiles;
-          if (Array.isArray(remote.code)) payload.code = remote.code;
-          if (Array.isArray(remote.webapps)) payload.webapps = remote.webapps;
-          if (Array.isArray(remote.residents)) payload.residents = remote.residents;
-          // Prefer the server's live state for fields the phone may not hold
-          // yet (already-synced memories, generated apps, resident threads).
-          if (remote.state && typeof remote.state === "object") {
-            const remoteState = remote.state;
-            if (Array.isArray(remoteState.memories) && remoteState.memories.length > payload.memories.length) {
-              payload.memories = remoteState.memories;
-            }
-            if (Array.isArray(remoteState.agentNotes) && remoteState.agentNotes.length > payload.agentNotes.length) {
-              payload.agentNotes = remoteState.agentNotes;
-            }
-            const remoteAgent = remoteState.agent && typeof remoteState.agent === "object" ? remoteState.agent : {};
-            if (Array.isArray(remoteAgent.goals) && remoteAgent.goals.length > payload.goals.length) {
-              payload.goals = remoteAgent.goals;
-            }
-            if (!payload.agent.systemPrompt && typeof remoteAgent.systemPrompt === "string") {
-              payload.agent.systemPrompt = remoteAgent.systemPrompt;
-            }
-            const remoteWorkspace = remoteState.phoneWorkspace && typeof remoteState.phoneWorkspace === "object"
-              ? remoteState.phoneWorkspace : {};
-            if (Array.isArray(remoteWorkspace.notes) && remoteWorkspace.notes.length > payload.notes.length) {
-              payload.notes = remoteWorkspace.notes;
-            }
-          }
+        const blob = await response.blob();
+        if (blob && blob.size > 0) {
+          let filename = `aland-backup-${new Date().toISOString().slice(0, 10)}.zip`;
+          const disposition = (response.headers && typeof response.headers.get === "function")
+            ? response.headers.get("content-disposition") : "";
+          const match = disposition && /filename="?([^"]+)"?/i.exec(disposition);
+          if (match && match[1]) filename = match[1];
+          abackupsDownloadBlob(filename, blob);
+          return { filename, source: "server" };
         }
       }
     } catch {
-      // Offline export still includes notes, goals, memories, and the prompt.
+      // Offline export still packs the live phone state as a real zip.
     }
-    payload.counts = {
-      messages: payload.messages.length,
-      memories: payload.memories.length,
-      notes: payload.notes.length,
-      goals: payload.goals.length,
-      agentNotes: payload.agentNotes.length,
-      aLog: payload.aLog.length,
-      codeFiles: payload.code.length,
-      webapps: payload.webapps.length,
-      residents: payload.residents.length,
-    };
-    return payload;
+    const offline = abackupsLocalZipPayload();
+    const filename = `aland-backup-${new Date().toISOString().slice(0, 10)}.zip`;
+    abackupsDownloadBlob(filename, offline.zip);
+    return { filename, source: "offline", counts: offline.manifest.counts };
   }
 
   function abackupsApplySettings(data) {
     if (!data || typeof data !== "object") return false;
     let applied = 0;
+    // Prefer the full state snapshot (achievements, talents, room, wallet,
+    // chat history, wallpaper, installed apps, billing, and the rest).
+    const snapshot = data.state && typeof data.state === "object" && !Array.isArray(data.state)
+      ? data.state
+      : (data.userId && data.agent ? data : null);
+    if (snapshot) {
+      const defaults = typeof cloneDefault === "function" ? cloneDefault() : {};
+      try {
+        // Keep live collections the snapshot does not mention so a partial
+        // zip (offline phone export) never drops chat history or aLog.
+        const merged = {
+          messages: [],
+          aLog: [],
+          agentNotes: [],
+          memories: [],
+          traceLog: [],
+          inbox: [],
+          visitMessages: [],
+          ...defaults,
+          ...state,
+          ...snapshot,
+          userId: state.userId || snapshot.userId,
+          savedAt: Date.now(),
+        };
+        if (defaults.agent || snapshot.agent) {
+          merged.agent = { ...(defaults.agent || {}), ...(snapshot.agent || {}) };
+        }
+        if (defaults.phoneWorkspace || snapshot.phoneWorkspace) {
+          merged.phoneWorkspace = {
+            ...(defaults.phoneWorkspace || {}),
+            ...(snapshot.phoneWorkspace || {}),
+          };
+        }
+        if (defaults.preferences || snapshot.preferences) {
+          merged.preferences = {
+            ...(defaults.preferences || {}),
+            ...(snapshot.preferences || {}),
+          };
+        }
+        if (defaults.heartbeat || snapshot.heartbeat) {
+          merged.heartbeat = { ...(defaults.heartbeat || {}), ...(snapshot.heartbeat || {}) };
+        }
+        // Mutate the live state object in place so holders of the reference
+        // (UI, caches, tests) see the restore without rebinding.
+        if (typeof writeCachedState === "function") {
+          writeCachedState(merged.userId, merged);
+          if (typeof loadState === "function") {
+            const reloaded = loadState(merged.userId);
+            if (reloaded && typeof reloaded === "object") {
+              for (const key of Object.keys(state)) {
+                if (!(key in reloaded)) delete state[key];
+              }
+              Object.assign(state, reloaded);
+            }
+          } else {
+            for (const key of Object.keys(state)) {
+              if (!(key in merged)) delete state[key];
+            }
+            Object.assign(state, merged);
+          }
+        } else {
+          for (const key of Object.keys(state)) {
+            if (!(key in merged)) delete state[key];
+          }
+          Object.assign(state, merged);
+        }
+        applied += 1;
+      } catch {
+        /* fall through to field-by-field apply */
+      }
+    }
     const agent = data.agent;
     if (agent && typeof agent === "object") {
       if (typeof agent.name === "string" && agent.name.trim()) {
@@ -10936,6 +11107,10 @@
         state.agent.systemPrompt = agent.systemPrompt.slice(0, 4000);
         state.agent.systemPromptSentAt = null;
         state.agent.systemPromptSignature = "";
+        applied += 1;
+      }
+      if (Array.isArray(agent.talents)) {
+        state.agent.talents = agent.talents.filter((t) => typeof t === "string" || (t && typeof t === "object"));
         applied += 1;
       }
     }
@@ -11027,16 +11202,29 @@
     return applied > 0;
   }
 
+  async function abackupsRestoreServerZip(blob) {
+    try {
+      const response = await fetch("/api/backup", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "content-type": "application/zip" },
+        body: blob,
+      });
+      let payload = {};
+      try { payload = await response.json(); } catch { /* empty body */ }
+      if (!response.ok) {
+        return { ok: false, error: payload.error || "Server restore failed." };
+      }
+      return { ok: true, restored: payload.restored || null };
+    } catch {
+      return { ok: false, error: "Could not reach the server to restore this backup." };
+    }
+  }
+
   async function abackupsRestoreServerPieces(data) {
-    // Memory files, generated apps/code, and residents live on the server.
+    // Legacy JSON backups still restore through the server so previous data
+    // is wiped and the account is rebuilt from the archive contents.
     if (!data || typeof data !== "object") return { ok: false, restored: null };
-    const hasServerPieces = Boolean(
-      data.memoryFiles
-      || (Array.isArray(data.code) && data.code.length)
-      || (Array.isArray(data.webapps) && data.webapps.length)
-      || (Array.isArray(data.residents) && data.residents.length)
-    );
-    if (!hasServerPieces) return { ok: true, restored: null };
     try {
       const response = await fetch("/api/backup", {
         method: "POST",
@@ -11051,8 +11239,29 @@
       }
       return { ok: true, restored: payload.restored || null };
     } catch {
-      return { ok: false, error: "Could not reach the server to restore apps, code, residents, or memory files." };
+      return { ok: false, error: "Could not reach the server to restore this backup." };
     }
+  }
+
+  async function abackupsPullRestoredState() {
+    // Pull the freshly restored state so the phone UI matches the account.
+    try {
+      const stateRes = await fetch("/api/state", { credentials: "same-origin" });
+      if (stateRes.ok) {
+        const body = await stateRes.json();
+        const remote = body && body.state;
+        if (remote && typeof remote === "object") {
+          const userId = remote.userId || state.userId;
+          if (typeof writeCachedState === "function") {
+            writeCachedState(userId, remote);
+            if (typeof loadState === "function") state = loadState(userId);
+          } else {
+            state = remote;
+          }
+          try { saveState(); } catch { /* optional */ }
+        }
+      }
+    } catch { /* local apply already ran */ }
   }
 
   function abackupsSummarizeRestore(restored) {
@@ -11062,11 +11271,43 @@
     if (restored.notes) parts.push(`${restored.notes} notes`);
     if (restored.agentNotes) parts.push(`${restored.agentNotes} agent notes`);
     if (restored.goals) parts.push(`${restored.goals} goals`);
+    if (restored.achievements) parts.push(`${restored.achievements} achievements`);
+    if (restored.installedApps) parts.push(`${restored.installedApps} installed apps`);
     if (restored.memoryFiles) parts.push(`${restored.memoryFiles} memory files`);
     if (restored.code) parts.push(`${restored.code} code files`);
     if (restored.webapps) parts.push(`${restored.webapps} apps`);
     if (restored.residents) parts.push(`${restored.residents} residents`);
+    if (restored.talents) parts.push(`${restored.talents} talents`);
+    if (restored.workspaceFiles) parts.push(`${restored.workspaceFiles} workspace files`);
+    if (restored.chatMessages) parts.push(`${restored.chatMessages} chat messages`);
+    if (restored.userFiles) parts.push(`${restored.userFiles} files`);
+    if (restored.database) parts.push(`${restored.database} database rows`);
     return parts.length ? ` Restored ${parts.join(", ")}.` : "";
+  }
+
+  async function abackupsImportZip(blob) {
+    const entries = await abackupsReadZip(blob);
+    let localState = null;
+    const stateText = await abackupsDecodeZipEntry(entries, "user/state.json");
+    if (stateText) {
+      try {
+        localState = JSON.parse(stateText);
+      } catch {
+        localState = null;
+      }
+    }
+    if (localState && typeof localState === "object") {
+      abackupsApplySettings(localState);
+    }
+    const serverRestore = await abackupsRestoreServerZip(blob);
+    if (!serverRestore.ok) {
+      return {
+        ok: false,
+        error: (localState ? "Local data imported. " : "") + (serverRestore.error || "Server-side restore failed."),
+      };
+    }
+    await abackupsPullRestoredState();
+    return { ok: true, restored: serverRestore.restored };
   }
 
   async function abackupsImportFile(file) {
@@ -11074,36 +11315,61 @@
     abackupsBusy = true;
     abackupsNotice = "";
     renderAbackupsApp();
-    const reader = new FileReader();
-    reader.onload = async () => {
-      try {
-        const data = JSON.parse(String(reader.result || ""));
+    const isZip = /\.zip$/i.test(file.name || "")
+      || file.type === "application/zip"
+      || file.type === "application/x-zip"
+      || file.type === "application/octet-stream";
+    try {
+      if (isZip) {
+        const buffer = file.arrayBuffer
+          ? await file.arrayBuffer()
+          : await new Promise((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onload = () => resolve(reader.result);
+            reader.onerror = () => reject(new Error("read failed"));
+            reader.readAsArrayBuffer(file);
+          });
+        const result = await abackupsImportZip(new Blob([buffer], { type: "application/zip" }));
+        if (!result.ok) {
+          abackupsNotice = result.error || "Could not import that backup.";
+        } else {
+          abackupsNotice = "Backup imported. Previous data was replaced."
+            + abackupsSummarizeRestore(result.restored);
+          try { render(); } catch { /* optional */ }
+          try { window.ALandPhone?.refresh?.(); } catch { /* optional */ }
+        }
+      } else {
+        const text = await new Promise((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result || ""));
+          reader.onerror = () => reject(new Error("read failed"));
+          reader.readAsText(file);
+        });
+        const data = JSON.parse(text);
         if (!data || typeof data !== "object" || !data.version) {
           abackupsNotice = "That file doesn't look like an aBackups export.";
         } else {
+          // Apply locally first so the phone is usable even if the server is
+          // offline; the server call then wipes and restores the full account.
           const applied = abackupsApplySettings(data);
           const serverRestore = await abackupsRestoreServerPieces(data);
           if (!serverRestore.ok) {
-            abackupsNotice = (applied ? "Settings, notes, agent notes, goals, and memories imported. " : "")
+            abackupsNotice = (applied ? "Local data imported. " : "")
               + (serverRestore.error || "Server-side restore failed.");
-          } else if (applied || serverRestore.restored) {
-            abackupsNotice = "Backup imported successfully." + abackupsSummarizeRestore(serverRestore.restored);
           } else {
-            abackupsNotice = "The file was valid but contained no importable data.";
+            abackupsNotice = "Backup imported. Previous data was replaced."
+              + abackupsSummarizeRestore(serverRestore.restored);
+            await abackupsPullRestoredState();
+            try { render(); } catch { /* optional */ }
+            try { window.ALandPhone?.refresh?.(); } catch { /* optional */ }
           }
         }
-      } catch {
-        abackupsNotice = "Could not read that file — it may be corrupted.";
       }
-      abackupsBusy = false;
-      renderAbackupsApp();
-    };
-    reader.onerror = () => {
-      abackupsNotice = "Could not read the selected file.";
-      abackupsBusy = false;
-      renderAbackupsApp();
-    };
-    reader.readAsText(file);
+    } catch {
+      abackupsNotice = "Could not read that file — it may be corrupted.";
+    }
+    abackupsBusy = false;
+    renderAbackupsApp();
   }
 
   function abackupsAppMarkup() {
@@ -11126,7 +11392,7 @@
           </div>
           <section class="abackups-section">
             <h3 class="abackups-section-title">Export</h3>
-            <p class="abackups-section-copy">Download a JSON file with chat logs, phone notes, agent notes (the ledger), goals, memories, memory files, generated apps and code, residents (with their system prompts), and settings.</p>
+            <p class="abackups-section-copy">Download a complete zip of your account files: chat history, achievements, XP, talents, notes, goals, memories, wallpaper, installed apps, room and wallet, coding projects, generated apps, residents, agent chats, emails, and settings. API keys are never included.</p>
             <div class="abackups-stats">
               <span class="abackups-stat"><strong>${msgCount}</strong> messages</span>
               <span class="abackups-stat"><strong>${memCount}</strong> memories</span>
@@ -11136,19 +11402,19 @@
               <span class="abackups-stat"><strong>${logCount}</strong> log entries</span>
             </div>
             <button class="abackups-btn abackups-btn-primary" type="button" data-abackups-export>
-              ${lucide("download")} <span>${abackupsBusy ? "Preparing…" : "Download backup file"}</span>
+              ${lucide("download")} <span>${abackupsBusy ? "Preparing…" : "Download backup zip"}</span>
             </button>
           </section>
           <section class="abackups-section">
             <h3 class="abackups-section-title">Import backup</h3>
-            <p class="abackups-section-copy">Restore settings, phone notes, agent notes (the ledger), goals, memories, memory files, generated apps and code, and residents from a previously exported aBackups file.</p>
+            <p class="abackups-section-copy">Restore a previous zip export (or an older JSON export). Importing replaces all current user and agent data with the backup (sign-in stays; API keys must be re-entered).</p>
             <label class="abackups-btn abackups-btn-secondary" data-abackups-import-label>
               ${lucide("upload")} <span>${abackupsBusy ? "Reading file…" : "Choose backup file"}</span>
-              <input type="file" accept=".json,application/json" data-abackups-import hidden ${abackupsBusy ? "disabled" : ""} />
+              <input type="file" accept=".zip,.json,application/zip,application/json" data-abackups-import hidden ${abackupsBusy ? "disabled" : ""} />
             </label>
             ${abackupsNotice ? `<div class="abackups-notice" role="status">${escape(abackupsNotice)}</div>` : ""}
           </section>
-          <p class="abackups-foot">Backups are generated on this device. Apps, code, residents, and memory files are included from your ALand server when you are signed in.</p>
+          <p class="abackups-foot">Backups copy your real user and agent files into a zip. Apps, code, residents, chats, and memory files are included from your ALand server when you are signed in.</p>
         </div>
       </div>`;
   }
@@ -11480,13 +11746,13 @@
     if (phoneApp === "abackups") {
       const exportTarget = event.target.closest("[data-abackups-export]");
       if (exportTarget) {
-        const filename = `aland-backup-${new Date().toISOString().slice(0, 10)}.json`;
         abackupsBusy = true;
         renderAbackupsApp();
-        abackupsBuildFullPayload()
-          .then((payload) => {
-            abackupsDownload(filename, payload);
-            abackupsNotice = `Downloaded ${filename}`;
+        abackupsExportArchive()
+          .then((result) => {
+            abackupsNotice = result.source === "server"
+              ? `Downloaded ${result.filename}`
+              : `Downloaded ${result.filename} (offline snapshot)`;
           })
           .catch(() => {
             abackupsNotice = "Could not build the backup file.";

@@ -99,7 +99,7 @@ The phone is a functional OS shell, not a menu of mock screens. Apps are grouped
 | **aNdieNetwork** | Grid | Persistent social feed with communities, posts, nested comments, votes, search, and agent posting tools. | Live |
 | **aCall** | Grid | Call-log and voice-dialer shell with a deliberate zero state. | Shell |
 | **Settings** | Grid | iOS-style grouped settings: wallpaper presets and saved photos, the agent's name and personality traits, inactivity timers, and the keys for Reddit, aEmail, and the model provider. | Live |
-| **aBackups** | Grid | Export chat logs, phone notes, agent notes (the ledger), goals, memories, memory files, generated apps/code, residents (with system prompts), and settings; import a previous export. | Live |
+| **aBackups** | Grid | Export a zip of your real user/agent files (chats, phone notes, agent notes, goals, memories, achievements, XP, wallpaper, installed apps, generated apps/code, residents, agent chats, emails, settings); import a previous zip or older JSON export. | Live |
 | **X** | Reserved | Wider-world feed shell. Not on the home grid and not listed in aStore. | Shell |
 | **aMonitor** | Dock | Same live log as aLog (journal + full trace). Was previously a “Live Monitor” zero-state shell. | Live |
 | **Card & Pass** | Dock | Wallet-pass, credential, and agent-badge shell. | Shell |
@@ -516,7 +516,7 @@ All user APIs require a signed-in session unless explicitly public. Group prefix
 | --- | --- |
 | `/api/auth/*` | Signup, login, logout, current account, onboarding. |
 | `/api/state` | Read/write the signed-in user's ALand state; `DELETE` resets it. |
-| `/api/backup` | Full aBackups export/import: state, notes, agent notes, goals, memories, memory files, code, web apps, and residents. |
+| `/api/backup` | Full aBackups export/import as a zip of raw user/agent files (`user/`, `world/`, `database.json`, `chats.json`). GET returns the zip; POST accepts a zip or a legacy JSON backup. `?format=json` still returns the older JSON shape. |
 | `/api/provider` | Server-side provider configuration and connection status. |
 | `/api/code/*` | Sandboxed coding workspace files and site files. |
 | `/api/webapps/*` | Scaffold, write, read, verify, publish, package, and download. |

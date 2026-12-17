@@ -135,31 +135,199 @@ function buildPhone(options = {}) {
 
   const calls = [];
   const downloads = [];
+  const blobs = [];
   const toasts = [];
   const objectUrls = [];
   let fetchedBackup = options.backupPayload || null;
+
+  class FakeBlob {
+    constructor(parts, opts = {}) {
+      this.parts = parts || [];
+      this.type = opts.type || "";
+      this.size = this.parts.reduce((n, part) => {
+        if (part instanceof Uint8Array) return n + part.length;
+        if (part instanceof ArrayBuffer) return n + part.byteLength;
+        return n + String(part).length;
+      }, 0);
+      blobs.push(this);
+      if (this.type !== "application/zip") {
+        downloads.push(this.parts.map((part) => {
+          if (part instanceof Uint8Array) return new TextDecoder().decode(part);
+          return String(part);
+        }).join(""));
+      } else {
+        downloads.push(`[zip ${this.size} bytes]`);
+      }
+    }
+    async arrayBuffer() {
+      const chunks = this.parts.map((part) => {
+        if (part instanceof Uint8Array) return part;
+        if (part instanceof ArrayBuffer) return new Uint8Array(part);
+        if (part instanceof FakeBlob) return part;
+        return new TextEncoder().encode(String(part));
+      });
+      let total = 0;
+      const resolved = [];
+      for (const chunk of chunks) {
+        if (chunk instanceof FakeBlob) {
+          const nested = new Uint8Array(await chunk.arrayBuffer());
+          resolved.push(nested);
+          total += nested.length;
+        } else {
+          resolved.push(chunk);
+          total += chunk.length;
+        }
+      }
+      const out = new Uint8Array(total);
+      let offset = 0;
+      for (const chunk of resolved) {
+        out.set(chunk, offset);
+        offset += chunk.length;
+      }
+      return out.buffer;
+    }
+    async text() {
+      return new TextDecoder().decode(new Uint8Array(await this.arrayBuffer()));
+    }
+  }
+
+  function buildStoreZip(entries) {
+    // Matches phone-os.js aBackups STORE zip so tests can round-trip archives.
+    const encoder = new TextEncoder();
+    const chunks = [];
+    const central = [];
+    let offset = 0;
+    for (const entry of entries) {
+      const nameBytes = encoder.encode(entry.name);
+      const data = typeof entry.data === "string" ? encoder.encode(entry.data) : entry.data;
+      const header = new Uint8Array(30 + nameBytes.length);
+      const view = new DataView(header.buffer);
+      view.setUint32(0, 0x04034b50, true);
+      view.setUint16(4, 20, true);
+      view.setUint32(14, 0, true);
+      view.setUint32(18, data.length, true);
+      view.setUint32(22, data.length, true);
+      view.setUint16(26, nameBytes.length, true);
+      header.set(nameBytes, 30);
+      chunks.push(header, data);
+      const cd = new Uint8Array(46 + nameBytes.length);
+      const cdView = new DataView(cd.buffer);
+      cdView.setUint32(0, 0x02014b50, true);
+      cdView.setUint16(4, 20, true);
+      cdView.setUint16(6, 20, true);
+      cdView.setUint32(20, data.length, true);
+      cdView.setUint32(24, data.length, true);
+      cdView.setUint16(28, nameBytes.length, true);
+      cdView.setUint32(42, offset, true);
+      cd.set(nameBytes, 46);
+      central.push(cd);
+      offset += header.length + data.length;
+    }
+    let centralSize = 0;
+    for (const cd of central) centralSize += cd.length;
+    const end = new Uint8Array(22);
+    const endView = new DataView(end.buffer);
+    endView.setUint32(0, 0x06054b50, true);
+    endView.setUint16(8, central.length, true);
+    endView.setUint16(10, central.length, true);
+    endView.setUint32(12, centralSize, true);
+    endView.setUint32(16, offset, true);
+    return new FakeBlob([...chunks, ...central, end], { type: "application/zip" });
+  }
+
+  function readStoreZip(blob) {
+    return blob.arrayBuffer().then((buffer) => {
+      const bytes = new Uint8Array(buffer);
+      const view = new DataView(buffer);
+      const entries = {};
+      let ptr = 0;
+      while (ptr + 30 <= bytes.length) {
+        const sig = view.getUint32(ptr, true);
+        if (sig !== 0x04034b50) break;
+        const nameLen = view.getUint16(ptr + 26, true);
+        const extraLen = view.getUint16(ptr + 28, true);
+        const compressed = view.getUint32(ptr + 18, true);
+        const nameStart = ptr + 30;
+        const name = new TextDecoder().decode(bytes.subarray(nameStart, nameStart + nameLen));
+        const dataStart = nameStart + nameLen + extraLen;
+        entries[name] = new TextDecoder().decode(bytes.subarray(dataStart, dataStart + compressed));
+        ptr = dataStart + compressed;
+      }
+      return entries;
+    });
+  }
 
   function jsonResponse(data, ok = true) {
     return { ok, status: ok ? 200 : 500, json: async () => data };
   }
 
+  function zipResponse(entries) {
+    const blob = buildStoreZip(entries);
+    return {
+      ok: true,
+      status: 200,
+      blob: async () => blob,
+      headers: {
+        get(name) {
+          return String(name).toLowerCase() === "content-disposition"
+            ? 'attachment; filename="aland-backup-2024-01-01.zip"'
+            : null;
+        },
+      },
+      json: async () => ({ ok: true, kind: "aland-backup", format: "zip" }),
+    };
+  }
+
   async function fetchMock(url, opts = {}) {
     const method = opts.method || "GET";
-    calls.push({ url, method, body: opts.body ? JSON.parse(opts.body) : null });
+    const body = opts.body;
+    let parsed = null;
+    if (typeof body === "string") {
+      try { parsed = JSON.parse(body); } catch { parsed = body; }
+    } else if (body && typeof body === "object" && !(body instanceof FakeBlob)) {
+      parsed = body;
+    }
+    calls.push({ url, method, body: parsed, bodyType: typeof body, headers: opts.headers || {} });
     if (url === "/api/backup" && method === "GET") {
-      return jsonResponse(fetchedBackup || {
-        ok: true,
-        kind: "aland-backup",
-        version: 2,
-        memoryFiles: { preferences: "prefs", heartbeatState: {}, heartbeatLog: "", channels: {} },
-        code: [{ path: "projects/notes.md", content: "# Generated" }],
-        webapps: [{ slug: "habit-tracker", title: "Habits", files: [{ path: "app.js", content: "x" }] }],
-        residents: [{ id: "resident-abc123", name: "Sage", systemPrompt: "Quiet gardener", config: {} }],
-        state: { memories: [], agent: {}, phoneWorkspace: {} },
-      });
+      if (fetchedBackup) {
+        return zipResponse([
+          { name: "manifest.json", data: JSON.stringify({ kind: "aland-backup", format: "zip", version: 4 }) },
+          { name: "user/state.json", data: JSON.stringify(fetchedBackup) },
+        ]);
+      }
+      return zipResponse([
+        {
+          name: "manifest.json",
+          data: JSON.stringify({ kind: "aland-backup", format: "zip", version: 4, counts: { agentNotes: 1, goals: 1 } }),
+        },
+        {
+          name: "user/state.json",
+          data: JSON.stringify({
+            kind: "aland-backup",
+            version: 4,
+            agentNotes: [{ id: "n1", kind: "note", text: "Wrote a haiku" }],
+            agent: {
+              name: "Theo",
+              systemPrompt: "You are Theo.",
+              goals: [{ id: "goal-1", title: "Keep the room tidy" }],
+            },
+            phoneWorkspace: {
+              notes: [{ title: "Buy tea", body: "Oolong" }],
+            },
+            counts: { agentNotes: 1, goals: 1 },
+          }),
+        },
+      ]);
     }
     if (url === "/api/backup" && method === "POST") {
-      return jsonResponse({ ok: true, restored: options.restored || { code: 1, webapps: 1, residents: 1, memoryFiles: 2, agentNotes: 1, goals: 1, notes: 1 } });
+      return jsonResponse({
+        ok: true,
+        format: "zip",
+        restored: options.restored || {
+          code: 1, webapps: 1, residents: 1, memoryFiles: 2,
+          agentNotes: 1, goals: 1, notes: 1, userFiles: 4, achievements: 1,
+        },
+      });
     }
     return jsonResponse({ ok: true });
   }
@@ -177,12 +345,13 @@ function buildPhone(options = {}) {
     String,
     Array,
     Object,
-    Blob: class Blob {
-      constructor(parts) {
-        this.parts = parts;
-        downloads.push(parts.map((part) => String(part)).join(""));
-      }
-    },
+    Uint8Array,
+    Uint32Array,
+    ArrayBuffer,
+    DataView,
+    TextEncoder,
+    TextDecoder,
+    Blob: FakeBlob,
     URL: {
       createObjectURL() {
         const url = `blob:test-${objectUrls.length + 1}`;
@@ -222,7 +391,10 @@ function buildPhone(options = {}) {
   context.dispatchEvent = () => {};
   vm.createContext(context);
   vm.runInContext(fs.readFileSync(path.join(__dirname, "..", "phone-os.js"), "utf8"), context, { filename: "phone-os.js" });
-  return { phone: context.ALandPhone, root, state, listeners, toasts, calls, created, downloads, document, context };
+  return {
+    phone: context.ALandPhone, root, state, listeners, toasts, calls, created,
+    downloads, blobs, document, context, readStoreZip, buildStoreZip,
+  };
 }
 
 function clickTarget(selector, dataset = {}) {
@@ -250,13 +422,14 @@ test("aBackups copy lists notes, agent notes, goals, memories, apps, code, and r
   phone.openApp("abackups");
   const markup = shell(root);
   assert.match(markup, /notes/i);
-  assert.match(markup, /agent notes/i);
   assert.match(markup, /goals/i);
   assert.match(markup, /memories/i);
-  assert.match(markup, /generated apps and code/i);
+  assert.match(markup, /generated apps/i);
   assert.match(markup, /residents/i);
-  assert.match(markup, /memory files/i);
-  assert.match(markup, /system prompts/i);
+  assert.match(markup, /achievements/i);
+  assert.match(markup, /talents/i);
+  assert.match(markup, /chat history/i);
+  assert.match(markup, /API keys are never included/i);
   assert.match(markup, /data-abackups-export/);
   assert.match(markup, /data-abackups-import/);
   assert.match(markup, /<strong>1<\/strong> agent notes/);
@@ -271,16 +444,19 @@ test("export payload includes agent notes, goals, phone notes, and the system pr
   await settle();
 
   const exportCall = harness.calls.find((call) => call.url === "/api/backup" && call.method === "GET");
-  assert.ok(exportCall, "export asks the server for apps, code, residents, and memory files");
-  assert.ok(harness.created.some((node) => node.tagName === "A" && /aland-backup-\d{4}-\d{2}-\d{2}\.json/.test(node.download)),
-    "a backup JSON is downloaded");
+  assert.ok(exportCall, "export asks the server for the zip of user/agent files");
+  assert.ok(harness.created.some((node) => node.tagName === "A" && /aland-backup-\d{4}-\d{2}-\d{2}\.zip/.test(node.download)),
+    "a backup zip is downloaded");
 
-  const raw = harness.downloads.find((text) => text.includes('"kind": "aland-backup"'));
-  assert.ok(raw, "the download payload is captured");
-  const payload = JSON.parse(raw);
+  const zipBlob = harness.blobs.find((blob) => blob.type === "application/zip");
+  assert.ok(zipBlob, "the download is a zip archive");
+  const entries = await harness.readStoreZip(zipBlob);
+  assert.ok(entries["manifest.json"], "zip carries a manifest");
+  assert.ok(entries["user/state.json"], "zip carries the user state file as-is");
+  const payload = JSON.parse(entries["user/state.json"]);
   assert.equal(payload.agentNotes[0].text, "Wrote a haiku");
-  assert.equal(payload.goals[0].title, "Keep the room tidy");
-  assert.equal(payload.notes[0].title, "Buy tea");
+  assert.equal(payload.agent.goals[0].title, "Keep the room tidy");
+  assert.equal(payload.phoneWorkspace.notes[0].title, "Buy tea");
   assert.equal(payload.agent.systemPrompt, "You are Theo.");
   assert.equal(payload.counts.agentNotes, 1);
   assert.equal(payload.counts.goals, 1);
@@ -299,12 +475,17 @@ test("export still includes local agent notes/goals/memories when the server is 
   await settle();
   assert.ok(contextCalls.some((call) => call.url === "/api/backup"));
   assert.ok(harness.created.some((node) => node.tagName === "A"), "local export still downloads");
-  const raw = harness.downloads.find((text) => text.includes('"kind": "aland-backup"'));
-  assert.ok(raw, "offline export still writes a backup file");
-  const payload = JSON.parse(raw);
+  assert.ok(harness.created.some((node) => /\.zip$/.test(node.download || "")), "offline export is a zip");
+  const zipBlob = harness.blobs.find((blob) => blob.type === "application/zip");
+  assert.ok(zipBlob, "offline export still writes a zip archive");
+  const entries = await harness.readStoreZip(zipBlob);
+  const manifest = JSON.parse(entries["manifest.json"]);
+  assert.equal(manifest.kind, "aland-backup");
+  assert.equal(manifest.format, "zip");
+  const payload = JSON.parse(entries["user/state.json"]);
   assert.equal(payload.agentNotes[0].text, "Wrote a haiku");
-  assert.equal(payload.goals[0].title, "Keep the room tidy");
-  assert.equal(payload.notes[0].title, "Buy tea");
+  assert.equal(payload.agent.goals[0].title, "Keep the room tidy");
+  assert.equal(payload.phoneWorkspace.notes[0].title, "Buy tea");
 });
 
 test("import restores notes, goals, memories, system prompt, and server pieces", async () => {
@@ -384,7 +565,7 @@ test("import restores notes, goals, memories, system prompt, and server pieces",
   assert.equal(restoreCall.body.residents[0].systemPrompt, "Quiet gardener");
   assert.match(restoreCall.body.agentNotes[0].text, /Restored agent note/);
   assert.equal(restoreCall.body.goals[0].title, "Restored goal");
-  assert.match(shell(harness.root), /Backup imported successfully/);
+  assert.match(shell(harness.root), /Backup imported/);
   assert.match(shell(harness.root), /agent notes/);
 });
 
@@ -417,6 +598,56 @@ test("import of a settings-only file still applies local settings", async () => 
   assert.equal(harness.state.preferences.theme, "light");
   assert.equal(harness.state.preferences.widgetVisible, false);
   assert.equal(harness.state.phoneWorkspace.wallpaper.preset, "midnight");
-  assert.ok(!harness.calls.some((call) => call.method === "POST" && call.url === "/api/backup"),
-    "no server restore when the file has no server pieces");
+  assert.ok(harness.calls.some((call) => call.method === "POST" && call.url === "/api/backup"),
+    "import always posts to the server so previous data is wiped and restored");
+});
+
+test("import of a zip archive restores user/state.json and posts the zip", async () => {
+  const harness = buildPhone();
+  harness.phone.open();
+  harness.phone.openApp("abackups");
+  const localState = {
+    userId: "test",
+    agent: {
+      name: "ZipNova",
+      systemPrompt: "Restored from zip",
+      goals: [{ id: "g1", title: "Zip goal", status: "active", steps: [] }],
+    },
+    agentNotes: [{ id: "n1", kind: "note", text: "Zip note" }],
+    phoneWorkspace: {
+      notes: [{ title: "Zip note title", body: "from zip", at: "2024-02-01T00:00:00.000Z" }],
+      wallpaper: { kind: "preset", preset: "meadow" },
+    },
+    memories: [{ id: "m1", topic: "t", content: "Zip memory", importance: 2, createdAt: "2024-02-02T00:00:00.000Z" }],
+    preferences: { theme: "light" },
+    achievements: { unlocked: [{ id: "zip-achievement" }], stats: {} },
+  };
+  const zip = harness.buildStoreZip([
+    { name: "manifest.json", data: JSON.stringify({ kind: "aland-backup", format: "zip", version: 4 }) },
+    { name: "user/state.json", data: JSON.stringify(localState) },
+    { name: "user/workspace/images/album.png", data: "not-really-png" },
+    { name: "database.json", data: JSON.stringify({ wallet_transactions: [] }) },
+  ]);
+  const buffer = await zip.arrayBuffer();
+  harness.listeners.root.change({
+    target: {
+      closest: (selector) => (selector === "[data-abackups-import]"
+        ? { files: [{ name: "aland-backup-2024-01-01.zip", type: "application/zip", arrayBuffer: async () => buffer }] }
+        : null),
+    },
+  });
+  await settle();
+
+  assert.equal(harness.state.agent.name, "ZipNova");
+  assert.equal(harness.state.agent.systemPrompt, "Restored from zip");
+  assert.equal(harness.state.agentNotes[0].text, "Zip note");
+  assert.equal(harness.state.phoneWorkspace.notes[0].title, "Zip note title");
+  assert.equal(harness.state.memories[0].content, "Zip memory");
+  assert.equal(harness.state.phoneWorkspace.wallpaper.preset, "meadow");
+  assert.equal(harness.state.achievements.unlocked[0].id, "zip-achievement");
+
+  const restoreCall = harness.calls.find((call) => call.url === "/api/backup" && call.method === "POST");
+  assert.ok(restoreCall, "zip import posts to the server");
+  assert.equal((restoreCall.headers || {})["content-type"], "application/zip");
+  assert.match(shell(harness.root), /Backup imported/);
 });
