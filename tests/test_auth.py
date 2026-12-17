@@ -468,6 +468,21 @@ class AuthHTTPTests(unittest.TestCase):
         })
         self.assertEqual(status, 401)
 
+    def test_account_endpoints_with_residents_do_not_deadlock(self):
+        status, payload, _ = self.request("/api/auth/signup", "POST", {
+            "displayName": "Alice", "username": "alice", "password": "correct horse battery",
+        })
+        self.assertEqual(status, 201)
+        user_id = payload["user"]["id"]
+        resident_id, _ = resident_service.create(server.world_root(), {"name": "Sage"}, owner_id=user_id)
+
+        status, payload, _ = self.request("/api/account/reset", "POST", {})
+        self.assertEqual(status, 200, payload)
+        status, payload, _ = self.request("/api/account", "DELETE")
+        self.assertEqual(status, 200, payload)
+        self.assertTrue(payload["deleted"])
+        self.assertFalse(resident_service.exists(server.world_root(), resident_id))
+
     def test_onboarding_endpoint_completes_once(self):
         status, payload, _ = self.request("/api/auth/signup", "POST", {
             "displayName": "Alice", "username": "alice", "password": "correct horse battery",

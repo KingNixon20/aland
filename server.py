@@ -376,7 +376,9 @@ def start_public_tunnel(local_port, kind="auto"):
         if not last_error:
             last_error = f"{candidate} did not print a public URL"
     raise RuntimeError(last_error or "no tunnel provider is available")
-lock = threading.Lock()
+# Reentrant: account deletion/reset routes already hold this lock and call
+# helpers (delete_resident_fully, ...) that take it again on the same thread.
+lock = threading.RLock()
 CHAT_DEFAULT_USER = "default"
 CHAT_DEFAULT_THREAD = "default"
 CHAT_MESSAGE_LIMIT = 500
