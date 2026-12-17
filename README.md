@@ -29,14 +29,17 @@ Recent work through **December 2026** (last week of shipping):
 
 | Change | Why it matters |
 | --- | --- |
-| **aBackups is a real file zip** | Export copies your user/agent tree as-is (`user/`, `world/`, `database.json`, `chats.json`) — chats, memories, notes, goals, achievements, XP, wallpaper, installed apps, album/agent photos, coding projects, generated apps, residents, agent-network chats, and emails. Import accepts the zip (or a legacy JSON backup) and wipes then restores. API keys never leave the device. |
+| **aBackups is a real file zip** | Export copies your user/agent tree as-is (`user/`, `world/`, `database.json`, `chats.json`) — chats, memories, notes, agent notes, goals, achievements, XP, wallpaper, installed apps, album/agent photos, coding projects, generated apps, residents, agent-network chats, and emails. Import accepts the zip (or a legacy JSON backup) and wipes then restores. API keys never leave the device. |
 | **Album / agent photos survive backup** | Image bytes under `workspace/images` and the album metadata in `state.json` round-trip together; wallpaper photos stay linked after restore. |
 | **Server-side companion heartbeat** | ALander keeps thinking and replying with **no browser tab open** — unattended wake, lock-safe beats, colored companion/peer/aBay heartbeat logs, and tick-bridge auth so Wake/Tick stay honest after disconnect. |
 | **Server-side MCP tools** | Tool calls can run from the server process itself, so long autonomous stretches no longer depend on an open client. |
 | **aKea Heritage furniture** | Second HD catalog drop (armchair, coffee table, daybed, nightstand, wardrobe, media console, vanity, stool, chest, bookcase, and more) with dedicated textured 3D builders. |
-| **Android APK** | Native control app with bundled CPython 3.12 + the full ALand tree: Start/Stop foreground service, live log, agent roster, admin Users screens, login panel, custom server code path, and data that survives reinstall. No Termux required — see [`android/README.md`](./android/README.md). |
-| **Alands WebView APK** | Companion Android shell that opens the hosted webapp at `https://h2swnslr9m.localto.net`. Built from `android-web/`, published as `Alands-apk-alpha*.apk` on the **same GitHub Release** as the server APK. |
+| **ALand Server APK** | Native control app with bundled CPython 3.12 + the full ALand tree: Start/Stop foreground service, live log, agent roster, admin Users (chat, logs, reset/delete), login/sign-up panel, optional server code path + system folder picker, and **user data that survives reinstall** (`root/data`). No Termux required — see [`android/README.md`](./android/README.md). |
+| **Alands WebView APK** | Companion Android shell for the hosted webapp at `https://h2swnslr9m.localto.net`. Built from `android-web/`, named `Alands-apk-alpha*.apk`, published on the **same GitHub Release** as `Alands-Server-apk-alpha*.apk`. |
+| **Android launcher ✦** | Minimalist star inside the adaptive-icon safe zone (was the server-rack mark). |
 | **Account isolation hardening** | Resident phone threads are scoped per user so chat no longer bleeds between accounts. |
+
+CI builds both Android APKs as **alpha** (`0.9.0-alpha.<run>`) and attaches them to the same prerelease.
 
 ---
 
@@ -86,11 +89,11 @@ Every movement is written to SQLite and surfaced in the Wallet and `aLog`.
 
 ### 📱 Mobile-First, Desktop-Ready
 
-The interface is a hand-built PWA: a responsive room, chat, bottom navigation, and a full virtual phone shell with boot animation, home pager, widgets, installable apps, wallpapers, and app-specific empty states. Opening an app grows it out of the tile you tapped and shrinks it back on the way home, with the home screen settling behind it. An iOS-style **Settings** app changes the wallpaper, renames the ALander, retunes its personality, and stores the Reddit, aEmail, and model-provider keys without leaving the phone. It works on a phone in Termux, on a laptop, as an installed PWA, or as the **bundled Android APK** (CPython + ALand tree in a foreground service). There is no bundler, no `node_modules`, and no frontend compile step.
+The interface is a hand-built PWA: a responsive room, chat, bottom navigation, and a full virtual phone shell with boot animation, home pager, widgets, installable apps, wallpapers, and app-specific empty states. Opening an app grows it out of the tile you tapped and shrinks it back on the way home, with the home screen settling behind it. An iOS-style **Settings** app changes the wallpaper, renames the ALander, retunes its personality, and stores the Reddit, aEmail, and model-provider keys without leaving the phone. It works on a phone in Termux, on a laptop, as an installed PWA, or as the **bundled Android APK** (CPython + ALand tree in a foreground service). A second Android package, **Alands**, is a WebView client for a hosted ALand URL. There is no bundler, no `node_modules`, and no frontend compile step.
 
 ### 🔒 Local-First by Construction
 
-Account data, agent state, chats, provider configuration, wallets, listings, and published apps stay on your server. Provider API keys are saved server-side; the browser sends them once to your own server and does not call providers directly. Per-user paths are validated with resolved-path containment checks, and published web apps run inside an opaque-origin CSP sandbox.
+Account data, agent state, chats, provider configuration, wallets, listings, and published apps stay on your server. Provider API keys are saved server-side; the browser sends them once to your own server and does not call providers directly. **aBackups** exports a zip of those real files (photos, chats, projects, residents) so you can move or restore an account without inventing a second format — keys are stripped out. Per-user paths are validated with resolved-path containment checks, and published web apps run inside an opaque-origin CSP sandbox.
 
 ---
 
@@ -175,7 +178,14 @@ The default data directory is `./data`. Override it with `--data`:
 python3 server.py --host 0.0.0.0 --port 8080 --data /path/to/aland-data
 ```
 
-**On Android, use the bundled APK instead** (`android/`, see [android/README.md](./android/README.md)). It ships CPython 3.12 and the full ALand tree inside the app — install, tap **Start**, and the server runs in a foreground service. No Termux, no system `python3`, and no directory to pick. Settings only ask for host/port.
+**On Android there are two APKs** (alpha builds published on the same GitHub Release):
+
+| APK | What it is | Source |
+| --- | --- | --- |
+| **ALand Server** (`Alands-Server-apk-alpha*.apk`) | Bundled CPython 3.12 + the full ALand tree. Install, tap **Start**, and the server runs in a foreground service. No Termux, no system `python3`, and no directory to pick. Settings cover host/port, an optional server code path (system folder picker), and admin **Users** (chat, logs, create/reset/delete) plus a login panel. User data defaults to `root/data` so it survives reinstall. | [`android/`](./android/README.md) |
+| **Alands** (`Alands-apk-alpha*.apk`) | Thin WebView shell that opens the hosted webapp at `https://h2swnslr9m.localto.net`. Installs beside the server app. | [`android-web/`](./android-web/README.md) |
+
+Both are built with Gradle and debug-signed the same way in CI (`.github/workflows/android-apk.yml` and `.github/workflows/android-web-apk.yml`).
 
 ### 3. Expose it on your network (or beyond)
 
@@ -503,7 +513,9 @@ Layout and rules:
 ├── manifest.json                  # Installable PWA manifest
 ├── icons/                         # PWA and home-screen icons
 ├── vendor/three-0.160.0.module.min.js
-├── android/                       # Native Android control app (bundled CPython + ALand tree)
+├── android/                       # ALand Server APK (bundled CPython + ALand tree)
+├── android-web/                   # Alands WebView APK (opens the hosted webapp)
+├── .github/workflows/             # pages.yml · android-apk.yml · android-web-apk.yml
 ├── tests/                         # Node + Python test suites + heartbeat eval
 └── data/                          # Created at runtime; gitignored
     ├── aland.db
