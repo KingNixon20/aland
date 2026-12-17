@@ -125,10 +125,13 @@ jobs:
             # Refresh notes so both artifacts are mentioned when we created the tag first.
             CURRENT="$(gh release view "$TAG" --repo "$REPO" --json body --jq .body)"
             if ! printf '%s' "$CURRENT" | grep -q 'Alands WebView'; then
-              gh release edit "$TAG" --repo "$REPO" \
-                --notes "${CURRENT:+$CURRENT
-
-}Alands WebView APK included: \`${APK}\` (opens https://h2swnslr9m.localto.net)."
+              APPEND="Alands WebView APK included: \`${APK}\` (opens https://h2swnslr9m.localto.net)."
+              if [ -n "$CURRENT" ]; then
+                NOTES_BODY="${CURRENT}"$'\n\n'"${APPEND}"
+              else
+                NOTES_BODY="${APPEND}"
+              fi
+              gh release edit "$TAG" --repo "$REPO" --notes "$NOTES_BODY"
             fi
           fi
           echo "RELEASE_URL=https://github.com/${REPO}/releases/tag/${TAG}" >> "$GITHUB_ENV"
