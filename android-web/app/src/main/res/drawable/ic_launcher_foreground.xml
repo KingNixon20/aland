@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Minimal launcher mark: a single four-pointed star (✦).
+     Tips sit at r=22 of the 108 canvas; sides pinch to r≈10, so every
+     pixel stays inside the 66dp (r=33) adaptive safe circle with room
+     left for circular, squircle, and rounded-square masks. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <path
+        android:fillColor="#F2FAFA"
+        android:pathData="M54,32
+                         Q61,47 76,54
+                         Q61,61 54,76
+                         Q47,61 32,54
+                         Q47,47 54,32 Z" />
+</vector>

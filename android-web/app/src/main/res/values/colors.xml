@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="ic_launcher_bg">#1B3A4B</color>
+    <color name="ic_launcher_fg">#F2FAFA</color>
+
+    <color name="md_primary">#1B3A4B</color>
+    <color name="md_on_primary">#FFFFFF</color>
+    <color name="md_primary_container">#C7E9E8</color>
+    <color name="md_on_primary_container">#0A242E</color>
+    <color name="md_secondary">#2A6B78</color>
+    <color name="md_on_secondary">#FFFFFF</color>
+    <color name="md_surface">#F6F9FA</color>
+    <color name="md_on_surface">#152028</color>
+    <color name="md_on_surface_variant">#516168</color>
+</resources>

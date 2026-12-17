@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Alands</string>
+    <string name="error_title">Could not load Alands</string>
+    <string name="error_generic">The webapp did not load. Check your connection and try again.</string>
+    <string name="error_format">The webapp did not load.\n\n%1$s</string>
+    <string name="error_retry">Retry</string>
+</resources>

@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="md_surface">#0F1518</color>
+    <color name="md_on_surface">#E4ECEF</color>
+    <color name="md_on_surface_variant">#A8B6BC</color>
+</resources>

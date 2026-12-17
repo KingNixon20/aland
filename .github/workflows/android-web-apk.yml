@@ -1,0 +1,153 @@
+name: Build Alands WebView APK
+
+on:
+  push:
+    branches: [master, main]
+    paths:
+      - "android-web/**"
+      - ".github/workflows/android-web-apk.yml"
+  pull_request:
+    paths:
+      - "android-web/**"
+      - ".github/workflows/android-web-apk.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: android-web-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build alpha Alands APK
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      # v3 defaults to installing the retired `tools` package; Google removed it
+      # and sdkmanager now fails with exit code 1. v4 defaults to platform-tools.
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: 'platform-tools platforms;android-36'
+
+      - name: Compute alpha version
+        id: version
+        run: |
+          set -euo pipefail
+          BASE_VERSION="$(sed -n 's/^val alandsBaseVersion = "\([0-9.]*\)"/\1/p' android-web/app/build.gradle.kts | head -1)"
+          if [ -z "${BASE_VERSION}" ]; then
+            BASE_VERSION="0.9.0"
+          fi
+          RUN_NUMBER="${GITHUB_RUN_NUMBER:-1}"
+          # Same shape as the server APK: 0.9.0-alpha.<run_number>
+          VERSION_NAME="${BASE_VERSION}-alpha.${RUN_NUMBER}"
+          VERSION_CODE=$((2000000 + RUN_NUMBER))
+          echo "base=${BASE_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
+          echo "code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
+          echo "Alpha version ${VERSION_NAME} (code ${VERSION_CODE})"
+
+      - name: Grant execute on gradlew
+        run: chmod +x android-web/gradlew
+
+      # Same signing path as the server app (android-apk.yml): debug keystore
+      # via assembleDebug. Keep both workflows on the same signing step.
+      - name: Build debug APK
+        working-directory: android-web
+        env:
+          ANDROID_HOME: ${{ env.ANDROID_HOME }}
+        run: |
+          ./gradlew :app:assembleDebug --no-daemon \
+            -PversionName="${{ steps.version.outputs.name }}" \
+            -PversionCode="${{ steps.version.outputs.code }}"
+
+      - name: Name artifact
+        run: |
+          set -euo pipefail
+          OUT="android-web/app/build/outputs/apk/debug/app-debug.apk"
+          test -f "$OUT"
+          DEST="Alands-apk-alpha${{ steps.version.outputs.name }}.apk"
+          cp "$OUT" "$DEST"
+          echo "APK_PATH=${DEST}" >> "$GITHUB_ENV"
+          ls -lh "$DEST"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Alands-apk-alpha${{ steps.version.outputs.name }}
+          path: ${{ env.APK_PATH }}
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish to the same GitHub Release as the server APK
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          APK: ${{ env.APK_PATH }}
+          VERSION_NAME: ${{ steps.version.outputs.name }}
+        run: |
+          set -euo pipefail
+          test -f "$APK"
+          REPO="${GITHUB_REPOSITORY}"
+
+          # Prefer the newest ALand Android alpha release (created by
+          # android-apk.yml) so both APKs land on the same release page.
+          TAG="$(gh api "repos/${REPO}/releases" --paginate \
+            --jq '[.[] | select(.prerelease == true and (.tag_name | test("alpha")))][0].tag_name // empty')"
+
+          NOTES="Alands WebView APK (alpha) for commit ${GITHUB_SHA}. Opens https://h2swnslr9m.localto.net"
+
+          if [ -z "${TAG}" ]; then
+            TAG="${VERSION_NAME}"
+            if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+              gh release upload "$TAG" "$APK" --repo "$REPO" --clobber
+            else
+              gh release create "$TAG" "$APK" \
+                --repo "$REPO" \
+                --title "ALand Android ${TAG}" \
+                --notes "$NOTES" \
+                --target "$GITHUB_SHA" \
+                --prerelease
+            fi
+          else
+            # Same release as Alands-Server-apk-alpha*.apk
+            gh release upload "$TAG" "$APK" --repo "$REPO" --clobber
+            # Refresh notes so both artifacts are mentioned when we created the tag first.
+            CURRENT="$(gh release view "$TAG" --repo "$REPO" --json body --jq .body)"
+            if ! printf '%s' "$CURRENT" | grep -q 'Alands WebView'; then
+              gh release edit "$TAG" --repo "$REPO" \
+                --notes "${CURRENT:+$CURRENT
+
+}Alands WebView APK included: \`${APK}\` (opens https://h2swnslr9m.localto.net)."
+            fi
+          fi
+          echo "RELEASE_URL=https://github.com/${REPO}/releases/tag/${TAG}" >> "$GITHUB_ENV"
+          echo "Published ${APK} on release ${TAG}"
+
+      - name: Upload build summary
+        run: |
+          {
+            echo "## Alands WebView APK (alpha)"
+            echo ""
+            echo "| Field | Value |"
+            echo "| --- | --- |"
+            echo "| App name | \`Alands\` |"
+            echo "| Version name | \`${{ steps.version.outputs.name }}\` |"
+            echo "| Version code | \`${{ steps.version.outputs.code }}\` |"
+            echo "| Commit | \`${{ github.sha }}\` |"
+            echo "| Artifact | \`Alands-apk-alpha${{ steps.version.outputs.name }}.apk\` |"
+            echo "| Opens | \`https://h2swnslr9m.localto.net\` |"
+            if [ -n "${RELEASE_URL:-}" ]; then
+              echo "| Release | ${RELEASE_URL} |"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"

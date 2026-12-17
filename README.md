@@ -35,6 +35,7 @@ Recent work through **December 2026** (last week of shipping):
 | **Server-side MCP tools** | Tool calls can run from the server process itself, so long autonomous stretches no longer depend on an open client. |
 | **aKea Heritage furniture** | Second HD catalog drop (armchair, coffee table, daybed, nightstand, wardrobe, media console, vanity, stool, chest, bookcase, and more) with dedicated textured 3D builders. |
 | **Android APK** | Native control app with bundled CPython 3.12 + the full ALand tree: Start/Stop foreground service, live log, agent roster, admin Users screens, login panel, custom server code path, and data that survives reinstall. No Termux required — see [`android/README.md`](./android/README.md). |
+| **Alands WebView APK** | Companion Android shell that opens the hosted webapp at `https://h2swnslr9m.localto.net`. Built from `android-web/`, published as `Alands-apk-alpha*.apk` on the **same GitHub Release** as the server APK. |
 | **Account isolation hardening** | Resident phone threads are scoped per user so chat no longer bleeds between accounts. |
 
 ---
