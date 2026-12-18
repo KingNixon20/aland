@@ -5,8 +5,8 @@
     android:viewportWidth="108"
     android:viewportHeight="108">
 
-    <!-- Flat field — no gradient noise behind the mark. -->
+    <!-- Flat field — deep indigo, distinct from the server app's blue. -->
     <path
-        android:fillColor="#1B3A4B"
+        android:fillColor="#241C3A"
         android:pathData="M0,0h108v108h-108z" />
 </vector>

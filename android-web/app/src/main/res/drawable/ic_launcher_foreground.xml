@@ -1,8 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Minimal launcher mark: a single four-pointed star (✦).
-     Tips sit at r=22 of the 108 canvas; sides pinch to r≈10, so every
-     pixel stays inside the 66dp (r=33) adaptive safe circle with room
-     left for circular, squircle, and rounded-square masks. -->
+<!-- WebView shell mark: a simple globe (outer ring, meridian, equator).
+     Centered at (54,54) with r=20 of the 108 canvas, so the stroke stays
+     well inside the 66dp (r=33) adaptive safe circle. -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="108dp"
     android:height="108dp"
@@ -10,10 +9,14 @@
     android:viewportHeight="108">
 
     <path
-        android:fillColor="#F2FAFA"
-        android:pathData="M54,32
-                         Q61,47 76,54
-                         Q61,61 54,76
-                         Q47,61 32,54
-                         Q47,47 54,32 Z" />
+        android:strokeColor="#F5E9D7"
+        android:strokeWidth="3.5"
+        android:strokeLineCap="round"
+        android:pathData="M54,34
+                         A20,20 0 0 1 54,74
+                         A20,20 0 0 1 54,34 Z
+                         M54,34
+                         A9,20 0 0 1 54,74
+                         A9,20 0 0 1 54,34 Z
+                         M34,54 H74" />
 </vector>
