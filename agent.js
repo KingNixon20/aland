@@ -949,16 +949,8 @@
       && !message.handledAt);
   }
 
-  // Short human-readable digest of what a claimed note was, for status text.
-  function noteDigest(message) {
-    if (!message) return "";
-    const body = message.text || message.attachment?.label || "";
-    return snip(body, 60) || "(a note)";
-  }
-
   // Progress of the tool loop so far, recorded while the loop runs. Used by
-  // the pause/status message so the human learns where the work stopped
-  // instead of the turn dying silently.
+  // pause traces and retry bookkeeping when a turn stops early.
   let activeTurn = null;
 
   // `epoch` is the caller's turn token: a zombie of an orphaned turn must not
@@ -972,26 +964,6 @@
     activeTurn.steps += 1;
     const failure = results.find((entry) => entry && entry.ok === false);
     if (failure) activeTurn.lastError = String(failure.error || "a tool call failed").slice(0, 160);
-  }
-
-  // The brief status line posted to chat when a turn pauses (provider failure,
-  // timeout, or a retry that is now waiting). Plain text only: it is a system
-  // status update, not model output.
-  function pausedStatusText(reason, claimed) {
-    const notes = Array.isArray(claimed) ? claimed : [];
-    const subject = notes.length > 1
-      ? `${notes.length} messages`
-      : `“${noteDigest(notes[0])}”`;
-    const steps = activeTurn && activeTurn.steps > 0
-      ? `${activeTurn.steps} tool step${activeTurn.steps === 1 ? "" : "s"}`
-      : "no tool step yet";
-    const tools = activeTurn && activeTurn.tools.length
-      ? ` (last: ${snip(activeTurn.tools[activeTurn.tools.length - 1], 40)})`
-      : "";
-    const error = activeTurn && activeTurn.lastError
-      ? ` — ${snip(activeTurn.lastError, 120)}`
-      : "";
-    return `Paused while working on ${subject} after ${steps}${tools}${error}. ${reason}`.slice(0, 600);
   }
 
   // ---- Goals ------------------------------------------------------------
@@ -3951,7 +3923,7 @@ ${recent}
     // busy is owned by the caller (tick / sendCodeChat): a nested write here
     // would clear the flag while the caller is still running and let a second
     // turn race this one.
-    // Turn-local progress used by the pause/status message if the loop fails.
+    // Turn-local progress recorded while the loop runs.
     activeTurn = { steps: 0, tools: [], lastError: "" };
     const claimed = [];
     try {
@@ -4011,8 +3983,7 @@ ${recent}
       if (!loop.ok) {
         // The loop itself failed (no model / cancelled). Every note stays
         // claimed-but-unanswered: a wallet-empty note waits for a top-up, and
-        // anything else is either retried once automatically or finalized with
-        // a status message so the turn never dies silently.
+        // anything else is either retried once automatically or finalized.
         const walletEmpty = providerInfo.configured && (Number(state.agent.walletBalance) || 0) <= 0;
         const reason = !providerInfo.configured
           ? "No provider is connected, so no reply was written."
@@ -4122,8 +4093,7 @@ ${recent}
       // A mid-turn failure (provider timeout, abort, network error) must not
       // leave the notes unread for the next heartbeat to replay. Every note
       // already claimed stays claimed: it gets at most one automatic retry
-      // (retryCount + retryAt), and otherwise a status message is posted to
-      // chat explaining where the turn paused.
+      // (retryCount + retryAt), and otherwise it is marked handled.
       const paymentPaused = isProviderPaymentError(error);
       const timedOut = isProviderTimeoutError(error);
       const detail = String((error && error.message) || error).slice(0, 200);
@@ -4160,8 +4130,8 @@ ${recent}
 
   // Finalizes a turn that failed before a reply: every claimed note either
   // waits for one automatic retry (retryCount + retryAt set, never replayed as
-  // a fresh unread message) or is marked handled, and a brief status message
-  // is posted to chat so the pause is visible instead of dying silently.
+  // a fresh unread message) or is marked handled. The pause is only traced;
+  // no status line is posted to the chat.
   function finalizeFailedTurn(claimed, options = {}) {
     const notes = Array.isArray(claimed) ? claimed.filter(Boolean) : [];
     if (!notes.length) return { retried: false };
@@ -4184,17 +4154,13 @@ ${recent}
       }
     }
     const reason = String(options.reason || "The turn paused before a reply was written.").slice(0, 300);
-    const statusText = canRetry
-      ? pausedStatusText(`${reason} I'll try once more in a moment.`, notes)
-      : pausedStatusText(`${reason} Tell me if you'd like me to continue.`, notes);
-    const pushed = pushAgentMessage(statusText, { force: true });
     trace({
       kind: "system",
       title: canRetry ? "Chat turn paused · retry queued" : "Chat turn paused",
-      detail: statusText,
+      detail: reason,
       meta: { claimed: notes.map((note) => note.id), retryCount: notes.map((note) => retryCountFor(note)) },
     });
-    return { retried: canRetry, pushed: Boolean(pushed && pushed.ok), statusText };
+    return { retried: canRetry, pushed: false };
   }
 
   // ---- Chess turns --------------------------------------------------------

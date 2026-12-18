@@ -147,7 +147,7 @@ test("a mid-loop provider failure claims the note instead of leaving it unread",
   await wait(25);
   hb.tick();
   const deadline = Date.now() + 5000;
-  while (!state.messages.some((m) => m.role === "agent" && /Paused while working on/.test(m.text || "")) && Date.now() < deadline) await wait(20);
+  while (!(state.messages.find((m) => m.id === "u1") || {}).retryCount && Date.now() < deadline) await wait(20);
   await wait(150);
 
   const claimed = state.messages.find((message) => message.id === "u1");
@@ -159,11 +159,9 @@ test("a mid-loop provider failure claims the note instead of leaving it unread",
   assert.equal(claimed.retryCount, 1, "exactly one automatic retry was used");
   assert.ok((claimed.retryAt || 0) > Date.now() - 1, "a retry window is scheduled");
   assert.ok(getChatCalls() >= 2, "the loop ran at least one tool step before failing");
-  // A status message was posted so the pause is visible, not silent.
-  const statusMessages = state.messages.filter((message) => message.role === "agent" && /Paused while working on/.test(message.text || ""));
-  assert.equal(statusMessages.length, 1, "exactly one pause status message was posted");
-  assert.match(statusMessages[0].text, /plant sim/i, "the status names the task it paused on");
-  assert.match(statusMessages[0].text, /tool step/i, "the status reports the tool progress");
+  // The pause is traced only — no status message is posted into the chat.
+  const statusMessages = state.messages.filter((message) => message.role === "agent" && /Paused while working on/i.test(message.text || ""));
+  assert.equal(statusMessages.length, 0, "no pause status message was posted to chat");
   assert.ok(traces.some((entry) => entry.title === "Chat turn paused · retry queued"), "the pause was traced");
 });
 

@@ -182,9 +182,10 @@ class StaticPageTests(unittest.TestCase):
         self.assertIn("retryCount", agent)
         self.assertIn("MAX_MESSAGE_RETRIES", agent)
         self.assertNotIn("delete message.readAt;\n        delete message.handledAt", agent)
-        # A paused turn posts a status message rather than dying silently.
+        # A paused turn is finalized and traced, without posting a status
+        # message into the chat.
         self.assertIn("finalizeFailedTurn", agent)
-        self.assertIn("Paused while working on", agent)
+        self.assertNotIn("Paused while working on", agent)
         # Only a real reply (or an explicit empty turn) clears the pending flag.
         self.assertIn("delete message.unread", agent)
         # The chat sends the note flagged unread and shows an awaiting tick.
